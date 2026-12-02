@@ -1,0 +1,109 @@
+"""Metal X-Ray (`metal_xray` v0.2): Static AIR Forensics, Multi-Silicon Cost Model,
+Subgraph Fusion Planner, Differential Micro-Fuzzer, and Specialization Autotuner.
+"""
+from __future__ import annotations
+
+__version__ = "0.2.0"
+
+from .air_analyzer import (
+    AIRBufferArg,
+    AIRKernelProfile,
+    analyze_msl_source_fallback,
+    compile_msl_batch_to_air,
+    compile_msl_to_air,
+    parse_air_llvm_ir,
+    wrap_mlx_fast_kernel,
+)
+from .autotuner import (
+    build_local_runner_binary,
+    check_remote_worker_status,
+    local_gpu_lock_is_free,
+    rank_specializations_analytical,
+    reflect_pso_local,
+    run_probe_local,
+    run_probe_on_remote_mac,
+    specialize_msl_function_constants,
+)
+from .chip_profiles import (
+    APPLE_SILICON_PROFILES,
+    ChipProfile,
+    render_chip_idiom_sheet,
+    resolve_chip_profile,
+)
+from .cost_model import (
+    KernelCostEstimate,
+    WorkloadCost,
+    compare_kernels_static,
+    eval_grid_dim,
+    eval_grid_dim_checked,
+    evaluate_kernel_cost,
+    render_compact_turn2_digest,
+    render_synthesis_dossier,
+    render_turn1_guardrails,
+)
+from .diff_tester import (
+    DiffTestVerdict,
+    classify_mismatch_forensics,
+    emit_multi_silicon_dispatch_table,
+    pack_params_struct_hex,
+    parse_kernel_buffer_signature,
+    run_differential_micro_fuzz,
+    synthesize_two_tiny_shapes,
+)
+from .fusion_planner import (
+    FusionGroup,
+    FusionPlan,
+    OpNode,
+    SubgraphDAG,
+    TensorEdge,
+    plan_subgraph_fusion,
+    render_fusion_blueprint,
+    render_fusion_plan_dossier,
+)
+
+__all__ = [
+    "__version__",
+    "APPLE_SILICON_PROFILES",
+    "AIRBufferArg",
+    "AIRKernelProfile",
+    "ChipProfile",
+    "DiffTestVerdict",
+    "FusionGroup",
+    "FusionPlan",
+    "KernelCostEstimate",
+    "OpNode",
+    "SubgraphDAG",
+    "TensorEdge",
+    "WorkloadCost",
+    "analyze_msl_source_fallback",
+    "build_local_runner_binary",
+    "check_remote_worker_status",
+    "classify_mismatch_forensics",
+    "compare_kernels_static",
+    "compile_msl_batch_to_air",
+    "compile_msl_to_air",
+    "emit_multi_silicon_dispatch_table",
+    "eval_grid_dim",
+    "eval_grid_dim_checked",
+    "evaluate_kernel_cost",
+    "local_gpu_lock_is_free",
+    "pack_params_struct_hex",
+    "parse_air_llvm_ir",
+    "parse_kernel_buffer_signature",
+    "plan_subgraph_fusion",
+    "rank_specializations_analytical",
+    "reflect_pso_local",
+    "render_chip_idiom_sheet",
+    "render_compact_turn2_digest",
+    "render_fusion_blueprint",
+    "render_fusion_plan_dossier",
+    "render_synthesis_dossier",
+    "render_turn1_guardrails",
+    "resolve_chip_profile",
+    "run_differential_micro_fuzz",
+    "run_probe_local",
+    "run_probe_on_remote_mac",
+    "specialize_msl_function_constants",
+    "synthesize_two_tiny_shapes",
+    "wrap_mlx_fast_kernel",
+]

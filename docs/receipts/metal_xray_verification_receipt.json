@@ -1,0 +1,583 @@
+{
+  "gate1_cost_model_ranking": {
+    "air_ir_compile_hits": 262,
+    "blind_by_chip": {
+      "m1_ultra_64c": {
+        "n": 45,
+        "regex_acc": 44.4,
+        "xray_acc": 51.1
+      },
+      "m2_max_38c": {
+        "n": 11,
+        "regex_acc": 45.5,
+        "xray_acc": 72.7
+      },
+      "m4_pro_14c": {
+        "n": 51,
+        "regex_acc": 60.8,
+        "xray_acc": 60.8
+      },
+      "m5_max_40c": {
+        "n": 1,
+        "regex_acc": 0.0,
+        "xray_acc": 0.0
+      }
+    },
+    "mlx_serve_kernels_ingested": [
+      {
+        "backend": "remote_xcrun_air:m4-mini.local",
+        "barriers_total": 1,
+        "compiled_to_air": true,
+        "error": null,
+        "est_live_regs_32b": 27,
+        "kernel": "mlx-serve/inkling2/norm.metal",
+        "num_loops": 3,
+        "simd_collectives": 2,
+        "static_tg_bytes": 32
+      }
+    ],
+    "sample_misranked_diagnostics": [
+      {
+        "chip_id": "m1_ultra_64c",
+        "est_fast_vs_slow_us": "16920.5us vs 10481.6us",
+        "family": "topk",
+        "fast_flags": [
+          "INNER_LOOP_BARRIERS(3)",
+          "LOW_WAVE_FILL(64_TGs)",
+          "MULTI_PASS_GLOBAL_REREAD(scores)",
+          "SEVERE_CORE_UNDERFILL(32_TGs_on_64_cores)",
+          "SEVERE_CORE_UNDERFILL(8_TGs_on_64_cores)",
+          "SMEM_POW2_BANK_CONFLICT(4hist[256])",
+          "UNCOALESCED_OR_SCALAR_GATHER"
+        ],
+        "measured_fast_vs_slow": "119.36x vs 12.50x (9.55x)",
+        "slow_flags": [
+          "HIGH_LIVE_REGISTERS(~297x32b)",
+          "INNER_LOOP_BARRIERS(7)",
+          "LOW_WAVE_FILL(64_TGs)",
+          "MULTI_PASS_GLOBAL_REREAD(scores)",
+          "SCALAR_UNVECTORIZED_LOADS",
+          "SEVERE_CORE_UNDERFILL(32_TGs_on_64_cores)",
+          "SEVERE_CORE_UNDERFILL(8_TGs_on_64_cores)",
+          "SMEM_POW2_BANK_CONFLICT(4hist[256])"
+        ],
+        "task_id": "blk_topk_bitmap_f32"
+      },
+      {
+        "chip_id": "m4_pro_14c",
+        "est_fast_vs_slow_us": "205.4us vs 161.1us",
+        "family": "matmul",
+        "fast_flags": [
+          "HIGH_LIVE_REGISTERS(~163x32b)",
+          "INNER_LOOP_BARRIERS(2)",
+          "LOW_DATA_REUSE(12.9x_compulsory_bytes)",
+          "LOW_DATA_REUSE(15.3x_compulsory_bytes)",
+          "LOW_DATA_REUSE(5.1x_compulsory_bytes)",
+          "LOW_DATA_REUSE(7.6x_compulsory_bytes)",
+          "MISSING_SIMDGROUP_OR_MTL4_MMA",
+          "MULTI_PASS_GLOBAL_REREAD(lhs,rhs)",
+          "SMEM_POW2_BANK_CONFLICT(2Bs[16, 64])",
+          "UNCOALESCED_OR_SCALAR_GATHER"
+        ],
+        "measured_fast_vs_slow": "7.11x vs 5.35x (1.33x)",
+        "slow_flags": [
+          "HIGH_LIVE_REGISTERS(~159x32b)",
+          "INNER_LOOP_BARRIERS(2)",
+          "LOW_DATA_REUSE(12.9x_compulsory_bytes)",
+          "LOW_DATA_REUSE(15.3x_compulsory_bytes)",
+          "LOW_DATA_REUSE(5.1x_compulsory_bytes)",
+          "LOW_DATA_REUSE(7.6x_compulsory_bytes)",
+          "MISSING_SIMDGROUP_OR_MTL4_MMA",
+          "MULTI_PASS_GLOBAL_REREAD(lhs,rhs)",
+          "UNCOALESCED_OR_SCALAR_GATHER"
+        ],
+        "task_id": "bmm_strided_f32"
+      },
+      {
+        "chip_id": "m1_ultra_64c",
+        "est_fast_vs_slow_us": "24.0us vs 24.0us",
+        "family": "memory",
+        "fast_flags": [
+          "UNCOALESCED_OR_SCALAR_GATHER"
+        ],
+        "measured_fast_vs_slow": "25.57x vs 16.45x (1.55x)",
+        "slow_flags": [
+          "UNCOALESCED_OR_SCALAR_GATHER"
+        ],
+        "task_id": "concat_rows_f16"
+      },
+      {
+        "chip_id": "m4_pro_14c",
+        "est_fast_vs_slow_us": "59665.6us vs 42818.1us",
+        "family": "attention",
+        "fast_flags": [
+          "HIGH_LIVE_REGISTERS(~218x32b)",
+          "INNER_LOOP_BARRIERS(2)",
+          "SCALAR_UNVECTORIZED_LOADS",
+          "SMEM_POW2_BANK_CONFLICT(8D_shared[1024])"
+        ],
+        "measured_fast_vs_slow": "2.91x vs 1.15x (2.52x)",
+        "slow_flags": [
+          "MISSING_SIMDGROUP_OR_MTL4_MMA",
+          "SMEM_POW2_BANK_CONFLICT(5poolT[4096])"
+        ],
+        "task_id": "dsa_index_scores_bf16"
+      },
+      {
+        "chip_id": "m4_pro_14c",
+        "est_fast_vs_slow_us": "970.2us vs 924.0us",
+        "family": "attention",
+        "fast_flags": [
+          "HIGH_LIVE_REGISTERS(~123x32b)",
+          "MISSING_SIMDGROUP_OR_MTL4_MMA",
+          "MULTI_PASS_GLOBAL_REREAD(comp_kv,raw_kv)"
+        ],
+        "measured_fast_vs_slow": "12.22x vs 8.99x (1.36x)",
+        "slow_flags": [
+          "HIGH_LIVE_REGISTERS(~66x32b)",
+          "INNER_LOOP_BARRIERS(1)",
+          "MISSING_SIMDGROUP_OR_MTL4_MMA",
+          "MULTI_PASS_GLOBAL_REREAD(topk)",
+          "SMEM_POW2_BANK_CONFLICT(5smem2[2, 256])"
+        ],
+        "task_id": "dsv4_idx_prefill_sink"
+      }
+    ],
+    "summary_by_split": {
+      "blind_1_5x": {
+        "dispatch_only_acc": 23.9,
+        "metal_xray_acc": 58.0,
+        "n_pairs": 88,
+        "regex_heuristic_acc": 55.7
+      },
+      "blind_2_0x": {
+        "dispatch_only_acc": 31.1,
+        "metal_xray_acc": 60.7,
+        "n_pairs": 61,
+        "regex_heuristic_acc": 59.0
+      },
+      "blind_all_1_25x": {
+        "dispatch_only_acc": 22.2,
+        "metal_xray_acc": 57.4,
+        "n_pairs": 108,
+        "regex_heuristic_acc": 51.9
+      },
+      "calib": {
+        "dispatch_only_acc": 43.5,
+        "metal_xray_acc": 65.2,
+        "n_pairs": 23,
+        "regex_heuristic_acc": 65.2
+      }
+    },
+    "unique_kernels_compiled": 262
+  },
+  "gate2_specialization_and_pso": {
+    "analytical_per_chip_winners_N64_decode": {
+      "m1_mini_8c": {
+        "best": "vec4_rows1_nsg4",
+        "best_est_us": 5.032,
+        "predicted_gain": 1.859,
+        "worst": "scalar_rows8_nsg4",
+        "worst_est_us": 9.354
+      },
+      "m1_ultra_64c": {
+        "best": "vec4_rows1_nsg1",
+        "best_est_us": 3.845,
+        "predicted_gain": 1.204,
+        "worst": "scalar_rows8_nsg4",
+        "worst_est_us": 4.63
+      },
+      "m4_pro_14c": {
+        "best": "vec4_rows1_nsg1",
+        "best_est_us": 2.533,
+        "predicted_gain": 1.539,
+        "worst": "scalar_rows8_nsg4",
+        "worst_est_us": 3.899
+      },
+      "m5_max_40c": {
+        "best": "vec4_rows1_nsg1",
+        "best_est_us": 2.089,
+        "predicted_gain": 1.382,
+        "worst": "scalar_rows8_nsg4",
+        "worst_est_us": 2.888
+      }
+    },
+    "live_hardware_abba_sweeps": {
+      "m1-mini.local": {
+        "error": "user@m1-mini.local: Permission denied (publickey,password,keyboard-interactive).",
+        "reachable": false
+      },
+      "mac-studio.local": {
+        "lock_status": "inkling-varloop-ce-week-round1-out-0dfb429e 2026-12-02 05:10:54",
+        "reachable": true,
+        "skipped_busy_lock": true
+      },
+      "local_m5_max": {
+        "lock_status": "inkling-week-gen-r0_val_m3-t1-e098e706 2026-12-02 05:27:25",
+        "skipped_busy_lock": true
+      },
+      "m4-mini.local": {
+        "all_specializations_parity_ok": true,
+        "best": {
+          "label": "vec4_r1_sg4",
+          "median_gpu_us": 27.97
+        },
+        "device": "Apple M4 Pro",
+        "measured_specialization_speedup": 8.404,
+        "num_valid": 12,
+        "ok": true,
+        "top3": [
+          {
+            "label": "vec4_r1_sg4",
+            "max_abs_diff": 7.6e-05,
+            "median_gpu_us": 27.97
+          },
+          {
+            "label": "vec4_r1_sg2",
+            "max_abs_diff": 7.6e-05,
+            "median_gpu_us": 28.09
+          },
+          {
+            "label": "vec4_r2_sg4",
+            "max_abs_diff": 7.6e-05,
+            "median_gpu_us": 49.57
+          }
+        ],
+        "worst": {
+          "label": "scalar_r4_sg2",
+          "median_gpu_us": 235.05
+        }
+      }
+    },
+    "pso_hardware_register_cliff_reflection": {
+      "device": {
+        "apple10": true,
+        "apple7": true,
+        "apple8": true,
+        "apple9": true,
+        "max_threadgroup_memory_bytes": 32768,
+        "name": "Apple M5 Max",
+        "recommended_max_working_set_mb": 110100.484375
+      },
+      "mode": "reflect",
+      "ok": true,
+      "results": [
+        {
+          "label": "acc_2x_float4",
+          "ok": true,
+          "pso_max_threads_per_tg": 1024,
+          "pso_static_tg_bytes": 0,
+          "pso_thread_execution_width": 32
+        },
+        {
+          "label": "acc_8x_float4",
+          "ok": true,
+          "pso_max_threads_per_tg": 1024,
+          "pso_static_tg_bytes": 0,
+          "pso_thread_execution_width": 32
+        },
+        {
+          "label": "acc_16x_float4",
+          "ok": true,
+          "pso_max_threads_per_tg": 1024,
+          "pso_static_tg_bytes": 0,
+          "pso_thread_execution_width": 32
+        },
+        {
+          "label": "acc_32x_float4",
+          "ok": true,
+          "pso_max_threads_per_tg": 1024,
+          "pso_static_tg_bytes": 0,
+          "pso_thread_execution_width": 32
+        }
+      ]
+    }
+  },
+  "gate3_subgraph_fusion": {
+    "all_invariants_passed": true,
+    "invariants": {
+      "inkling2_prelude_fuses_streams": true,
+      "inkling2_prep_fuses_qkv_conv_gate": true,
+      "mla_never_fuses_down_and_up_gemms": true,
+      "moe_never_fuses_ups_and_downs_across_reduction": true,
+      "negative_trap_prefill_gemm_rejects_norm_prologue": true,
+      "negative_trap_sort_isolated": true,
+      "router_fuses_at_S1_decode": true,
+      "router_splits_to_gemm_at_S512_prefill": true
+    },
+    "live_hardware_fusion_abba": {
+      "m4_pro_mini_S1": {
+        "device": "Apple M4 Pro",
+        "max_abs_diff": 0.0,
+        "naive_1tg_fused_us": 52.74,
+        "naive_1tg_speedup": 0.627,
+        "parallel_tg_fused_speedup": 1.744,
+        "parallel_tg_fused_us": 18.95,
+        "parity_ok_all": true,
+        "unfused_3_dispatches_us": 33.05
+      },
+      "m4_pro_mini_S16": {
+        "device": "Apple M4 Pro",
+        "max_abs_diff": 0.0,
+        "naive_1tg_fused_us": 55.56,
+        "naive_1tg_speedup": 0.932,
+        "parallel_tg_fused_speedup": 0.889,
+        "parallel_tg_fused_us": 58.22,
+        "parity_ok_all": true,
+        "unfused_3_dispatches_us": 51.76
+      }
+    },
+    "subgraph_plans": [
+      {
+        "decode_S1": {
+          "est_us": "8.2 -> 2.4 (3.42x)",
+          "groups": [
+            [
+              "depth_scores_dot",
+              "depth_softmax_mix",
+              "weighted_rmsnorm_3",
+              "unweighted_rmsnorm"
+            ]
+          ],
+          "launches": "4 -> 1"
+        },
+        "prefill_S512": {
+          "est_us": "41.3 -> 19.2 (2.15x)",
+          "groups": [
+            [
+              "depth_scores_dot",
+              "depth_softmax_mix",
+              "weighted_rmsnorm_3",
+              "unweighted_rmsnorm"
+            ]
+          ],
+          "launches": "4 -> 1"
+        },
+        "subgraph": "1_inkling2_prelude_streams"
+      },
+      {
+        "decode_S1": {
+          "est_us": "9.8 -> 2.2 (4.42x)",
+          "groups": [
+            [
+              "k_short_conv",
+              "v_short_conv",
+              "q_l2_clip",
+              "k_l2_clip",
+              "out_gate_sigmoid"
+            ]
+          ],
+          "launches": "5 -> 1"
+        },
+        "prefill_S512": {
+          "est_us": "20.6 -> 17.9 (1.15x)",
+          "groups": [
+            [
+              "k_short_conv",
+              "k_l2_clip"
+            ],
+            [
+              "v_short_conv"
+            ],
+            [
+              "q_l2_clip"
+            ],
+            [
+              "out_gate_sigmoid"
+            ]
+          ],
+          "launches": "5 -> 4"
+        },
+        "subgraph": "2_inkling2_qkv_conv_prep"
+      },
+      {
+        "decode_S1": {
+          "est_us": "6.7 -> 2.9 (2.29x)",
+          "groups": [
+            [
+              "post_rmsnorm",
+              "router_proj",
+              "router_topk"
+            ]
+          ],
+          "launches": "3 -> 1"
+        },
+        "prefill_S512": {
+          "est_us": "14.0 -> 14.0 (1.00x)",
+          "groups": [
+            [
+              "post_rmsnorm"
+            ],
+            [
+              "router_proj"
+            ],
+            [
+              "router_topk"
+            ]
+          ],
+          "launches": "3 -> 3"
+        },
+        "subgraph": "3_inkling2_norm_router_topk"
+      },
+      {
+        "decode_S1": {
+          "est_us": "99.6 -> 95.3 (1.04x)",
+          "groups": [
+            [
+              "expert_gate_up",
+              "softcap_swiglu"
+            ],
+            [
+              "expert_down",
+              "weighted_sum_res"
+            ]
+          ],
+          "launches": "4 -> 2"
+        },
+        "prefill_S512": {
+          "est_us": "1174.8 -> 1050.1 (1.12x)",
+          "groups": [
+            [
+              "expert_gate_up",
+              "softcap_swiglu"
+            ],
+            [
+              "expert_down",
+              "weighted_sum_res"
+            ]
+          ],
+          "launches": "4 -> 2"
+        },
+        "subgraph": "4_inkling2_moe_expert_block"
+      },
+      {
+        "decode_S1": {
+          "est_us": "7.9 -> 2.2 (3.64x)",
+          "groups": [
+            [
+              "q_rmsnorm",
+              "k_rmsnorm",
+              "q_rope_apply",
+              "k_rope_kv_append"
+            ]
+          ],
+          "launches": "4 -> 1"
+        },
+        "prefill_S512": {
+          "est_us": "16.2 -> 8.3 (1.95x)",
+          "groups": [
+            [
+              "q_rmsnorm",
+              "q_rope_apply"
+            ],
+            [
+              "k_rmsnorm",
+              "k_rope_kv_append"
+            ]
+          ],
+          "launches": "4 -> 2"
+        },
+        "subgraph": "5_llama_qknorm_rope_kvwrite"
+      },
+      {
+        "decode_S1": {
+          "est_us": "20.5 -> 18.6 (1.10x)",
+          "groups": [
+            [
+              "kv_down_proj"
+            ],
+            [
+              "latent_rmsnorm"
+            ],
+            [
+              "rope_concat",
+              "kv_up_proj"
+            ]
+          ],
+          "launches": "4 -> 3"
+        },
+        "prefill_S512": {
+          "est_us": "44.9 -> 42.2 (1.06x)",
+          "groups": [
+            [
+              "kv_down_proj"
+            ],
+            [
+              "latent_rmsnorm",
+              "rope_concat"
+            ],
+            [
+              "kv_up_proj"
+            ]
+          ],
+          "launches": "4 -> 3"
+        },
+        "subgraph": "6_deepseek_mla_latent_block"
+      },
+      {
+        "decode_S1": {
+          "est_us": "5.8 -> 2.0 (2.95x)",
+          "groups": [
+            [
+              "causal_conv1d",
+              "silu_gate",
+              "ssm_step"
+            ]
+          ],
+          "launches": "3 -> 1"
+        },
+        "prefill_S512": {
+          "est_us": "18.0 -> 6.0 (3.00x)",
+          "groups": [
+            [
+              "causal_conv1d",
+              "silu_gate",
+              "ssm_step"
+            ]
+          ],
+          "launches": "3 -> 1"
+        },
+        "subgraph": "7_mamba2_conv_silu_state"
+      },
+      {
+        "decode_S1": {
+          "est_us": "226.8 -> 226.8 (1.00x)",
+          "groups": [
+            [
+              "pre_rmsnorm"
+            ],
+            [
+              "ffn_gemm"
+            ],
+            [
+              "token_sort"
+            ],
+            [
+              "post_scale"
+            ]
+          ],
+          "launches": "4 -> 4"
+        },
+        "prefill_S512": {
+          "est_us": "541.6 -> 541.6 (1.00x)",
+          "groups": [
+            [
+              "pre_rmsnorm"
+            ],
+            [
+              "ffn_gemm"
+            ],
+            [
+              "token_sort"
+            ],
+            [
+              "post_scale"
+            ]
+          ],
+          "launches": "4 -> 4"
+        },
+        "subgraph": "8_negative_trap_gemm_and_sort"
+      }
+    ]
+  }
+}

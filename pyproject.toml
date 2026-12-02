@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "metal-xray"
+version = "0.2.0"
+description = "Static AIR LLVM-IR analyzer, multi-generation Apple Silicon (Apple7..Apple10/Metal-4) cost model, differential micro-fuzzer, ABBA Function-Constant autotuner, and regime-aware subgraph fusion planner."
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [{name = "Jason Titus"}]
+dependencies = []
+
+[project.scripts]
+metal-xray = "metal_xray.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+metal_xray = ["native/*.mm"]

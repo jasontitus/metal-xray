@@ -1,0 +1,158 @@
+{
+  "deepseek-ai/DeepSeek-V4.1-Flash-1017": {
+    "final_2turn_summary": {
+      "arm0_raw": {
+        "bounded_utility": 0.0651,
+        "compile_count": 15,
+        "compile_ok": "15/16 (93.8%)",
+        "correct": "11/16 (68.8%)",
+        "correct_count": 11,
+        "geomean_correct_speedup": 2.634,
+        "median_correct_speedup": 2.322,
+        "n_tasks": 16,
+        "verified_fast_count": 7,
+        "verified_fast_m4": "7/16 (43.8%)"
+      },
+      "arm1_xray_dossier": {
+        "bounded_utility": -0.4054,
+        "compile_count": 13,
+        "compile_ok": "13/16 (81.2%)",
+        "correct": "6/16 (37.5%)",
+        "correct_count": 6,
+        "geomean_correct_speedup": 3.339,
+        "median_correct_speedup": 3.66,
+        "n_tasks": 16,
+        "verified_fast_count": 4,
+        "verified_fast_m4": "4/16 (25.0%)"
+      },
+      "arm2_xray_autotune": {
+        "bounded_utility": 0.1413,
+        "compile_count": 15,
+        "compile_ok": "15/16 (93.8%)",
+        "correct": "11/16 (68.8%)",
+        "correct_count": 11,
+        "geomean_correct_speedup": 2.979,
+        "median_correct_speedup": 2.948,
+        "n_tasks": 16,
+        "verified_fast_count": 8,
+        "verified_fast_m4": "8/16 (50.0%)"
+      }
+    },
+    "turn1_summary": {
+      "arm0_raw": {
+        "bounded_utility": -0.2129,
+        "compile_count": 12,
+        "compile_ok": "12/16 (75.0%)",
+        "correct": "8/16 (50.0%)",
+        "correct_count": 8,
+        "geomean_correct_speedup": 2.431,
+        "median_correct_speedup": 2.582,
+        "n_tasks": 16,
+        "verified_fast_count": 5,
+        "verified_fast_m4": "5/16 (31.2%)"
+      },
+      "arm1_xray_dossier": {
+        "bounded_utility": -0.8125,
+        "compile_count": 9,
+        "compile_ok": "9/16 (56.2%)",
+        "correct": "2/16 (12.5%)",
+        "correct_count": 2,
+        "geomean_correct_speedup": 2.413,
+        "median_correct_speedup": 28.498,
+        "n_tasks": 16,
+        "verified_fast_count": 1,
+        "verified_fast_m4": "1/16 (6.2%)"
+      },
+      "arm2_xray_autotune": {
+        "bounded_utility": -0.2103,
+        "compile_count": 11,
+        "compile_ok": "11/16 (68.8%)",
+        "correct": "8/16 (50.0%)",
+        "correct_count": 8,
+        "geomean_correct_speedup": 2.022,
+        "median_correct_speedup": 2.391,
+        "n_tasks": 16,
+        "verified_fast_count": 5,
+        "verified_fast_m4": "5/16 (31.2%)"
+      }
+    }
+  },
+  "zai-org/GLM-5.3-Flash": {
+    "final_2turn_summary": {
+      "arm0_raw": {
+        "bounded_utility": -0.3679,
+        "compile_count": 11,
+        "compile_ok": "11/16 (68.8%)",
+        "correct": "6/16 (37.5%)",
+        "correct_count": 6,
+        "geomean_correct_speedup": 3.134,
+        "median_correct_speedup": 3.379,
+        "n_tasks": 16,
+        "verified_fast_count": 4,
+        "verified_fast_m4": "4/16 (25.0%)"
+      },
+      "arm1_xray_dossier": {
+        "bounded_utility": -0.244,
+        "compile_count": 11,
+        "compile_ok": "11/16 (68.8%)",
+        "correct": "7/16 (43.8%)",
+        "correct_count": 7,
+        "geomean_correct_speedup": 4.01,
+        "median_correct_speedup": 2.781,
+        "n_tasks": 16,
+        "verified_fast_count": 6,
+        "verified_fast_m4": "6/16 (37.5%)"
+      },
+      "arm2_xray_autotune": {
+        "bounded_utility": -0.348,
+        "compile_count": 11,
+        "compile_ok": "11/16 (68.8%)",
+        "correct": "6/16 (37.5%)",
+        "correct_count": 6,
+        "geomean_correct_speedup": 4.851,
+        "median_correct_speedup": 5.727,
+        "n_tasks": 16,
+        "verified_fast_count": 5,
+        "verified_fast_m4": "5/16 (31.2%)"
+      }
+    },
+    "turn1_summary": {
+      "arm0_raw": {
+        "bounded_utility": -0.6697,
+        "compile_count": 6,
+        "compile_ok": "6/16 (37.5%)",
+        "correct": "3/16 (18.8%)",
+        "correct_count": 3,
+        "geomean_correct_speedup": 7.542,
+        "median_correct_speedup": 3.814,
+        "n_tasks": 16,
+        "verified_fast_count": 2,
+        "verified_fast_m4": "2/16 (12.5%)"
+      },
+      "arm1_xray_dossier": {
+        "bounded_utility": -0.7038,
+        "compile_count": 8,
+        "compile_ok": "8/16 (50.0%)",
+        "correct": "3/16 (18.8%)",
+        "correct_count": 3,
+        "geomean_correct_speedup": 1.992,
+        "median_correct_speedup": 2.472,
+        "n_tasks": 16,
+        "verified_fast_count": 2,
+        "verified_fast_m4": "2/16 (12.5%)"
+      },
+      "arm2_xray_autotune": {
+        "bounded_utility": -0.348,
+        "compile_count": 10,
+        "compile_ok": "10/16 (62.5%)",
+        "correct": "6/16 (37.5%)",
+        "correct_count": 6,
+        "geomean_correct_speedup": 4.851,
+        "median_correct_speedup": 5.727,
+        "n_tasks": 16,
+        "verified_fast_count": 5,
+        "verified_fast_m4": "5/16 (31.2%)"
+      }
+    }
+  }
+}

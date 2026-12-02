@@ -1,0 +1,198 @@
+{
+  "deepseek-ai/DeepSeek-V4.1-Flash-1017": {
+    "arm0_raw_fusion": {
+      "correct": "4/4",
+      "geomean_fusion_speedup": 1.643,
+      "per_task": {
+        "sub1_norm_router_decode_s1": {
+          "cand_fused_us": 16.1,
+          "m1_mini_speedup": 1.533,
+          "max_abs_diff": 0.0,
+          "pso_max_threads": 1024,
+          "pso_static_tg_bytes": 32,
+          "ref_unfused_us": 33.98,
+          "selected_variant": "default",
+          "speedup": 2.111,
+          "status": "correct"
+        },
+        "sub2_res_rmsnorm_silugate_s16": {
+          "cand_fused_us": 14.98,
+          "m1_mini_speedup": 1.74,
+          "max_abs_diff": 0.0,
+          "pso_max_threads": 1024,
+          "pso_static_tg_bytes": 32,
+          "ref_unfused_us": 24.49,
+          "selected_variant": "default",
+          "speedup": 1.635,
+          "status": "correct"
+        },
+        "sub3_headnorm_rope_clip_s8": {
+          "cand_fused_us": 6.66,
+          "m1_mini_speedup": 1.788,
+          "max_abs_diff": 0.0,
+          "pso_max_threads": 1024,
+          "pso_static_tg_bytes": 528,
+          "ref_unfused_us": 14.51,
+          "selected_variant": "default",
+          "speedup": 2.18,
+          "status": "correct"
+        },
+        "sub4_conv1d_silu_res_s64": {
+          "cand_fused_us": 25.61,
+          "m1_mini_speedup": 0.881,
+          "max_abs_diff": 0.0,
+          "pso_max_threads": 1024,
+          "pso_static_tg_bytes": 0,
+          "ref_unfused_us": 24.82,
+          "selected_variant": "default",
+          "speedup": 0.969,
+          "status": "correct"
+        }
+      },
+      "verified_faster_than_unfused": "3/4"
+    },
+    "arm2_xray_fusion": {
+      "correct": "4/4",
+      "geomean_fusion_speedup": 2.291,
+      "per_task": {
+        "sub1_norm_router_decode_s1": {
+          "cand_fused_us": 17.31,
+          "m1_mini_speedup": 1.551,
+          "max_abs_diff": 0.0,
+          "pso_max_threads": 1024,
+          "pso_static_tg_bytes": 48,
+          "ref_unfused_us": 30.69,
+          "selected_variant": "spec_2_{'TG_THREADS': 256, 'EXPERTS_PER_TG': 8}",
+          "speedup": 1.773,
+          "status": "correct"
+        },
+        "sub2_res_rmsnorm_silugate_s16": {
+          "cand_fused_us": 8.44,
+          "m1_mini_speedup": 2.65,
+          "max_abs_diff": 0.0,
+          "pso_max_threads": 1024,
+          "pso_static_tg_bytes": 64,
+          "ref_unfused_us": 24.26,
+          "selected_variant": "spec_2_{'TG_THREADS': 512}",
+          "speedup": 2.876,
+          "status": "correct"
+        },
+        "sub3_headnorm_rope_clip_s8": {
+          "cand_fused_us": 6.22,
+          "m1_mini_speedup": 1.831,
+          "max_abs_diff": 0.0,
+          "pso_max_threads": 1024,
+          "pso_static_tg_bytes": 16,
+          "ref_unfused_us": 14.49,
+          "selected_variant": "default",
+          "speedup": 2.328,
+          "status": "correct"
+        },
+        "sub4_conv1d_silu_res_s64": {
+          "cand_fused_us": 10.66,
+          "m1_mini_speedup": 1.756,
+          "max_abs_diff": 0.0,
+          "pso_max_threads": 1024,
+          "pso_static_tg_bytes": 0,
+          "ref_unfused_us": 24.72,
+          "selected_variant": "spec_1_{'TG_THREADS': 256, 'ROWS_PER_TG': 2}",
+          "speedup": 2.319,
+          "status": "correct"
+        }
+      },
+      "verified_faster_than_unfused": "4/4"
+    }
+  },
+  "zai-org/GLM-5.3-Flash": {
+    "arm0_raw_fusion": {
+      "correct": "3/4",
+      "geomean_fusion_speedup": 1.333,
+      "per_task": {
+        "sub1_norm_router_decode_s1": {
+          "cand_fused_us": 50.59,
+          "m1_mini_speedup": 0.579,
+          "max_abs_diff": 0.0,
+          "pso_max_threads": 1024,
+          "pso_static_tg_bytes": 8352,
+          "ref_unfused_us": 32.25,
+          "selected_variant": "default",
+          "speedup": 0.637,
+          "status": "correct"
+        },
+        "sub2_res_rmsnorm_silugate_s16": {
+          "cand_fused_us": 11.37,
+          "m1_mini_speedup": 2.279,
+          "max_abs_diff": 0.0,
+          "pso_max_threads": 1024,
+          "pso_static_tg_bytes": 32,
+          "ref_unfused_us": 24.39,
+          "selected_variant": "default",
+          "speedup": 2.144,
+          "status": "correct"
+        },
+        "sub3_headnorm_rope_clip_s8": {
+          "error": "incorrect:max_abs_diff=7.700641185045242",
+          "speedup": 0.0,
+          "status": "incorrect"
+        },
+        "sub4_conv1d_silu_res_s64": {
+          "cand_fused_us": 14.29,
+          "m1_mini_speedup": 1.424,
+          "max_abs_diff": 0.0,
+          "pso_max_threads": 1024,
+          "pso_static_tg_bytes": 0,
+          "ref_unfused_us": 24.76,
+          "selected_variant": "default",
+          "speedup": 1.733,
+          "status": "correct"
+        }
+      },
+      "verified_faster_than_unfused": "2/4"
+    },
+    "arm2_xray_fusion": {
+      "correct": "3/4",
+      "geomean_fusion_speedup": 1.983,
+      "per_task": {
+        "sub1_norm_router_decode_s1": {
+          "cand_fused_us": 24.83,
+          "m1_mini_speedup": 1.218,
+          "max_abs_diff": 0.0,
+          "pso_max_threads": 1024,
+          "pso_static_tg_bytes": 0,
+          "ref_unfused_us": 31.89,
+          "selected_variant": "spec_1_{'TG_THREADS': 32, 'GRID_X': 32}",
+          "speedup": 1.284,
+          "status": "correct"
+        },
+        "sub2_res_rmsnorm_silugate_s16": {
+          "cand_fused_us": 9.55,
+          "m1_mini_speedup": 2.514,
+          "max_abs_diff": 0.0,
+          "pso_max_threads": 1024,
+          "pso_static_tg_bytes": 32,
+          "ref_unfused_us": 27.04,
+          "selected_variant": "spec_0_{'TG_THREADS': 256, 'VEC_WIDTH': 4}",
+          "speedup": 2.832,
+          "status": "correct"
+        },
+        "sub3_headnorm_rope_clip_s8": {
+          "cand_fused_us": 6.81,
+          "m1_mini_speedup": 1.715,
+          "max_abs_diff": 0.0,
+          "pso_max_threads": 1024,
+          "pso_static_tg_bytes": 528,
+          "ref_unfused_us": 14.6,
+          "selected_variant": "default",
+          "speedup": 2.144,
+          "status": "correct"
+        },
+        "sub4_conv1d_silu_res_s64": {
+          "error": "incorrect:max_abs_diff=0.28671979904174805",
+          "speedup": 0.0,
+          "status": "incorrect"
+        }
+      },
+      "verified_faster_than_unfused": "3/4"
+    }
+  }
+}
