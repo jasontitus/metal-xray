@@ -54,7 +54,6 @@ from eval_kbench import sha256_json, sha256_text  # noqa: E402
 from eval_openai_kbench import load_api_key, post_chat, split_think_tags  # noqa: E402
 from prepare_metal_data import parse_kbench_response  # noqa: E402
 from metal_xray import (  # noqa: E402
-    analyze_msl_source_fallback,
     compile_msl_batch_to_air,
     evaluate_kernel_cost,
     parse_air_llvm_ir,
@@ -212,20 +211,22 @@ def select_best_autotune_variant(
     # Evaluate across target M4 Pro (`apple9`) AND cross-predict M1 (`apple7`) & M5 Max (`apple10`)
     compiled_airs: list[tuple[dict[str, Any], Any]] = []
     for cand, (ir_txt, backend, err) in zip(candidates, batch_ir):
-        if ir_txt is None and backend == "compile_failed":
+        if not ir_txt:
             continue
         t_arr = [int(x) for x in (cand["dispatch"].get("threads") or [32, 1, 1])] + [1, 1, 1]
         t_prod = t_arr[0] * t_arr[1] * t_arr[2]
         if t_prod <= 0 or t_prod > chip.max_threads_per_tg:
             continue
-        air = (
-            parse_air_llvm_ir(ir_txt, function_name=fn_name, backend_tag=backend, metal_std=chip.metal_std, original_msl=cand["code"])
-            if ir_txt else analyze_msl_source_fallback(cand["code"], fn_name or "kern")
-        )
+        try:
+            air = parse_air_llvm_ir(ir_txt, function_name=fn_name, backend_tag=backend, metal_std=chip.metal_std, original_msl=cand["code"])
+        except ValueError:
+            continue
         if air.static_tg_bytes > int(chip.max_tg_mem_kb * 1024):
             continue
-        compiled_airs.append((cand, air))
         est = evaluate_kernel_cost(air, cand["dispatch"], wls, chip, family=fam)
+        if not est.eligible_for_ranking:
+            continue
+        compiled_airs.append((cand, air))
         valid_ranked.append(
             {
                 "cand": cand,
@@ -242,11 +243,32 @@ def select_best_autotune_variant(
 
     for cid in ("m1_mini_8c", "m4_pro_14c", "m5_max_40c"):
         c_prof = resolve_chip_profile(cid)
-        best_lbl = min(
-            compiled_airs,
-            key=lambda pair: evaluate_kernel_cost(pair[1], pair[0]["dispatch"], wls, c_prof, family=fam).geomean_est_us,
-        )[0]["label"]
-        per_silicon_map[cid] = best_lbl
+        chip_airs = compiled_airs
+        if c_prof.metal_std != chip.metal_std:
+            chip_airs = []
+            cross_ir = compile_msl_batch_to_air(
+                [(cand["code"], c_prof.metal_std) for cand, _ in compiled_airs],
+                allow_remote=True,
+            )
+            for (cand, _), (ir_txt, backend, _) in zip(compiled_airs, cross_ir):
+                if not ir_txt:
+                    continue
+                try:
+                    air = parse_air_llvm_ir(
+                        ir_txt, function_name=fn_name, backend_tag=backend,
+                        metal_std=c_prof.metal_std, original_msl=cand["code"],
+                    )
+                except ValueError:
+                    continue
+                chip_airs.append((cand, air))
+        eligible = [
+            (cand, estimate)
+            for cand, air in chip_airs
+            for estimate in [evaluate_kernel_cost(air, cand["dispatch"], wls, c_prof, family=fam)]
+            if estimate.eligible_for_ranking
+        ]
+        if eligible:
+            per_silicon_map[cid] = min(eligible, key=lambda pair: pair[1].geomean_est_us)[0]["label"]
 
     rendered_answer = (
         f"{(rationale or 'Optimized parameterized Metal kernel.').strip()}\n\n"

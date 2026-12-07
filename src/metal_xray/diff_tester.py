@@ -1,30 +1,14 @@
-"""Differential Tiny-Shape Bug Localizer & Live Multi-Chip Specialization Sweeper (`diff_tester.py`).
-
-Uses ONLY the input problem's own `baseline_source` + `baseline_dispatch` + `params_abi` (ZERO benchmark
-test-case oracle!) to execute candidate kernels and `#ifndef` / `[[function_constant]]` specializations on:
-  1. `aligned_tiny` (clean multiples of 32/64) with poison-initialized output buffers (`-9876.5`), and
-  2. `odd_tail_tiny` (non-multiple prime tail dimensions) with poison-initialized output buffers.
-
-Pinpoints exact root-cause numerical bugs in <80 ms on any unlocked worker (defaulting to contention-free
-`m1-mini.local` Apple M1 or `m4-mini.local` Apple M4 Pro):
-  - `TAIL_BOUNDS_MASK_BUG`: passes `aligned_tiny`, fails `odd_tail_tiny` (or leaves poison values unwritten).
-  - `UNWRITTEN_OUTPUT_POISON`: leaves output regions untouched (`cand == -9876.5`).
-  - `CROSS_SIMD_REDUCTION_BUG`: SIMD group 0 (`idx 0..31`) matches, `sg >= 1` (`idx >= 32`) mismatches!
-  - `NAN_OR_INF_OVERFLOW`: uninitialized `threadgroup` memory, missing barrier, or `half` overflow.
-  - `SCALE_OR_STRIDE_MISMATCH`: systematic mismatches across both aligned and odd shapes.
-
-And for all parity-passing specializations, runs a live ABBA timing sweep across available Apple Silicon
-workers and emits ready-to-drop C++/Zig/Python per-chip dispatch switch tables!
-"""
+"""Guarded differential checks and controlled comparisons on declared workloads."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import re
+import math
 import struct
 from typing import Any
 
-from .autotuner import check_remote_worker_status, local_gpu_lock_is_free, run_probe_local, run_probe_on_remote_mac
-from .cost_model import eval_grid_dim
+from .autotuner import _strict_dispatch, check_remote_worker_status, local_gpu_lock_is_free, run_probe_local, run_probe_on_remote_mac
+from .cost_model import eval_grid_dim_strict
 
 _BUFFER_PARAM_RE = re.compile(
     r"(device|constant)\s+(?:const\s+)?([A-Za-z0-9_]+)\s*(\*|\&)\s*([A-Za-z_]\w*)\s*\[\[\s*buffer\s*\(\s*(\d+)\s*\)\s*\]\]"
@@ -41,15 +25,22 @@ _DTYPE_INFO: dict[str, tuple[int, str, str]] = {
     "bfloat": (2, "bf16_rand", "bf16"),
     "bfloat2": (4, "bf16_rand", "bf16"),
     "bfloat4": (8, "bf16_rand", "bf16"),
-    "uchar": (1, "u8_quant", "f32"),
-    "char": (1, "u8_quant", "f32"),
-    "uint8_t": (1, "u8_quant", "f32"),
-    "int8_t": (1, "u8_quant", "f32"),
-    "ushort": (2, "u8_quant", "f32"),
-    "short": (2, "u8_quant", "f32"),
-    "uint": (4, "u8_quant", "f32"),
-    "int": (4, "u8_quant", "f32"),
-    "ulong": (8, "u8_quant", "f32"),
+    "uchar": (1, "u8_quant", "u8"),
+    "char": (1, "u8_quant", "i8"),
+    "uint8_t": (1, "u8_quant", "u8"),
+    "int8_t": (1, "u8_quant", "i8"),
+    "ushort": (2, "u8_quant", "u16"),
+    "short": (2, "u8_quant", "i16"),
+    "uint": (4, "u8_quant", "u32"),
+    "int": (4, "u8_quant", "i32"),
+    "ulong": (8, "u8_quant", "u64"),
+    "long": (8, "u8_quant", "i64"),
+    "uint16_t": (2, "u8_quant", "u16"),
+    "int16_t": (2, "u8_quant", "i16"),
+    "uint32_t": (4, "u8_quant", "u32"),
+    "int32_t": (4, "u8_quant", "i32"),
+    "uint64_t": (8, "u8_quant", "u64"),
+    "int64_t": (8, "u8_quant", "i64"),
 }
 
 _STRUCT_FMT_MAP = {
@@ -77,9 +68,11 @@ class DiffTestVerdict:
     odd_shape: dict[str, int] = field(default_factory=dict)
     aligned_ok: bool = False
     odd_ok: bool = False
-    winning_variant_label: str = "default"
+    winning_variant_label: str | None = None
     measured_speedup_vs_baseline: float | None = None
     per_host_winners: dict[str, dict[str, Any]] = field(default_factory=dict)
+    case_results: list[dict[str, Any]] = field(default_factory=list)
+    comparisons: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -111,28 +104,37 @@ def parse_kernel_buffer_signature(msl_source: str, function_name: str | None = N
                 "writable": not is_const,
             }
         )
+    if len(out) != len(re.findall(r"\[\[\s*buffer\s*\(", sig_body)):
+        return []
     out.sort(key=lambda x: x["index"])
     return out
 
 
 def pack_params_struct_hex(params_abi: list[dict[str, str]], shape_env: dict[str, Any]) -> str:
-    """Pack a C-aligned `Params` struct (`params_abi`) into hex bytes for `metal_runner` (`init='hex_bytes'`)."""
+    """Pack explicit scalar ABI fields with C alignment; never invent parameters."""
     buf = bytearray()
+    max_alignment = 1
+    seen = set()
     for field_spec in params_abi:
-        fname = field_spec["name"]
-        mtype = field_spec.get("metal_type", "uint").strip()
-        fmt, align = _STRUCT_FMT_MAP.get(mtype, ("I", 4))
-        while len(buf) % align != 0:
-            buf.append(0)
-        if mtype == "float":
-            val_f = float(shape_env.get(fname, 1e-5 if "eps" in fname.lower() else 1.0))
-            buf.extend(struct.pack("<" + fmt, val_f))
-        else:
-            val_i = int(shape_env.get(fname, 1))
-            buf.extend(struct.pack("<" + fmt, max(0, val_i) if fmt.isupper() else val_i))
-    while len(buf) % 4 != 0:
-        buf.append(0)
-    return bytes(buf).hex()
+        name = field_spec["name"]
+        dtype = field_spec.get("metal_type")
+        if name in seen or name not in shape_env or dtype not in _STRUCT_FMT_MAP:
+            raise ValueError(f"Missing/duplicate ABI field or unsupported type: {name}")
+        seen.add(name)
+        fmt, alignment = _STRUCT_FMT_MAP[dtype]
+        max_alignment = max(max_alignment, alignment)
+        buf.extend(b"\0" * (-len(buf) % alignment))
+        value = shape_env[name]
+        if fmt != "f" and type(value) is not int:
+            raise ValueError(f"ABI field {name} requires an integer")
+        if fmt == "f" and (type(value) not in (int, float) or not math.isfinite(value)):
+            raise ValueError(f"ABI field {name} requires a finite float")
+        try:
+            buf.extend(struct.pack("<" + fmt, value))
+        except (struct.error, OverflowError) as exc:
+            raise ValueError(f"ABI value out of range: {name}") from exc
+    buf.extend(b"\0" * (-len(buf) % max_alignment))
+    return buf.hex()
 
 
 def synthesize_two_tiny_shapes(dims: list[str], sample_workload: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -181,23 +183,27 @@ def synthesize_two_tiny_shapes(dims: list[str], sample_workload: dict[str, Any] 
 
 
 def _execute_probe_any_worker(payload: dict[str, Any], preferred_hosts: tuple[str, ...]) -> tuple[dict[str, Any], str]:
-    for h in preferred_hosts:
-        if h == "local":
-            free, _ = local_gpu_lock_is_free()
-            if free:
-                res = run_probe_local(payload, require_free_lock=True)
-                if res.get("ok") or res.get("compile_error"):
-                    return res, "local"
-        else:
-            st = check_remote_worker_status(h)
-            if st.get("reachable") and st.get("lock_free"):
-                try:
-                    res = run_probe_on_remote_mac(h, payload, require_free_lock=(h != "m1-mini.local"))
-                    if res.get("ok") or res.get("compile_error"):
-                        return res, h
-                except Exception:
-                    continue
-    return {"ok": False, "error": "no unlocked Metal worker reachable"}, "none"
+    unavailable = []
+    for host in preferred_hosts:
+        if host == "local":
+            try:
+                free, status = local_gpu_lock_is_free()
+            except KeyboardInterrupt:
+                return {"ok": False, "error_kind": "interrupt", "error": "Worker selection interrupted"}, host
+            if not free:
+                unavailable.append({"host": host, "lock_status": status})
+                continue
+            return run_probe_local(payload, require_free_lock=True), host
+        status = check_remote_worker_status(host)
+        if status.get("error_kind") == "interrupt":
+            return {"ok": False, **status}, host
+        if not status.get("reachable") or not status.get("lock_free"):
+            unavailable.append(status)
+            continue
+        # Once a worker is selected, its failure is evidence, not "no worker".
+        return run_probe_on_remote_mac(host, payload, require_free_lock=True), host
+    return {"ok": False, "error_kind": "unavailable", "error": "no unlocked Metal worker reachable",
+            "workers": unavailable}, "none"
 
 
 def classify_mismatch_forensics(
@@ -206,7 +212,7 @@ def classify_mismatch_forensics(
     aligned_shape: dict[str, Any],
     odd_shape: dict[str, Any],
 ) -> tuple[str, str]:
-    """Turn raw `metal_runner` mismatch telemetry into an exact, actionable root-cause diagnosis."""
+    """Classify observed failure patterns; suggested causes remain hypotheses."""
     failing = odd_res if (aligned_res and aligned_res.get("parity_ok") and odd_res and not odd_res.get("parity_ok")) else (aligned_res or odd_res or {})
     a_ok = bool(aligned_res and aligned_res.get("parity_ok"))
     o_ok = bool(odd_res and odd_res.get("parity_ok"))
@@ -219,7 +225,7 @@ def classify_mismatch_forensics(
     tot = int(failing.get("total_checked_elems") or 0)
     mms = failing.get("first_mismatches") or []
     sample_str = ", ".join(
-        f"idx={m['flat_idx']} (got {m['cand_val']:.4g} vs ref {m['ref_val']:.4g}, {m['kind']})"
+        f"idx={m['flat_idx']} (got {m.get('cand_val')} vs ref {m.get('ref_val')}, {m.get('kind', 'mismatch')})"
         for m in mms[:3]
     )
 
@@ -230,40 +236,39 @@ def classify_mismatch_forensics(
             "missing `threadgroup_barrier(mem_flags::mem_threadgroup)`, division by zero, or `half` overflow without `float` accumulator.",
         )
 
-    if oobs > 0 and poisons == 0:
+    if oobs > 0:
         return (
             "OOB_WRITE_PAST_END",
-            f"Overwrote {oobs} output elements PAST the valid tensor boundary ({sample_str}) on shape {odd_shape if a_ok else aligned_shape}. "
-            "Guard vectorized stores (`device float4*` / `half4*`) and boundary threads with `if (idx < N)` so out-of-bounds lanes do not clobber memory.",
+            f"Detected {oobs} corrupted guard bytes on shape {odd_shape if a_ok else aligned_shape} ({sample_str}). "
+            "This proves writes outside a declared buffer extent, not which instruction caused them; inspect bounds and vectorized stores.",
         )
 
     if a_ok and not o_ok:
         return (
             "TAIL_BOUNDS_MASK_BUG",
             f"PASSED aligned shape {aligned_shape}, but FAILED odd-tail shape {odd_shape} ({failing.get('mismatch_count')}/{tot} mismatches; "
-            f"unwritten_poison={poisons}, oob_writes={oobs}; {sample_str}). Partial-tile / non-multiple dimension boundary bug: guard vectorized loads/stores "
-            "and ensure tail threads still participate in barriers and write remaining elements.",
+            f"initialization_sensitive={poisons}, corrupted_guard_bytes={oobs}; {sample_str}). "
+            "A tail/bounds error is a hypothesis; inspect dispatch coverage, vectorized stores, and barrier participation.",
         )
 
     if poisons > 0:
         return (
             "UNWRITTEN_OUTPUT_POISON",
-            f"Left {poisons}/{tot} output elements unwritten ({sample_str}) on shape {aligned_shape if not a_ok else odd_shape}. "
-            "Verify your dispatch `grid` covers the full output tensor (remember `grid` in JSON is NUMBER OF THREADGROUPS, not total threads!).",
+            f"Found {poisons}/{tot} initialization-sensitive output elements ({sample_str}) on shape {aligned_shape if not a_ok else odd_shape}. "
+            "Unwritten output, dependence on initial values, or nondeterminism can produce this pattern; verify writes and synchronization.",
         )
 
     if sg0_mm == 0 and sgl_mm > 0 and tot >= 64:
         return (
             "CROSS_SIMD_REDUCTION_BUG",
-            f"Elements 0..31 (SIMD group 0) matched reference, while later SIMD groups had {sgl_mm} mismatches ({sample_str}). "
-            "Classic cross-SIMD bug: when reducing `threadgroup float red[NSG]`, write `(lane < NSG ? red[lane] : 0.0f)` before `simd_sum`, "
-            "NOT `(tid < NSG)` (which leaves `sg >= 1` with 0.0f)!",
+            f"Flat output indices 0..31 matched, while later indices had {sgl_mm} mismatches ({sample_str}). "
+            "This may indicate cross-SIMD reduction or indexing errors; flat indices do not identify executing SIMD groups.",
         )
 
     return (
         "VALUE_OR_LAYOUT_MISMATCH",
-        f"Mismatched {failing.get('mismatch_count')}/{tot} elements on both aligned {aligned_shape} and odd {odd_shape} ({sample_str}). "
-        "Re-check input stride indexing, sub-byte nibble high/low order, or scale block offset against the baseline kernel.",
+        f"Observed {failing.get('mismatch_count')}/{tot} mismatches for the supplied failing case ({sample_str}). "
+        "Possible causes include value computation, strides, or layout; telemetry alone does not establish a root cause.",
     )
 
 
@@ -279,283 +284,317 @@ def run_differential_micro_fuzz(
     preferred_hosts: tuple[str, ...] = ("m1-mini.local", "m4-mini.local", "local"),
     atol: float = 1e-2,
     rtol: float = 1e-2,
+    output_elements: int | str | None = None,
+    buffer_elements: dict[int, int | str] | None = None,
+    representative_cases: list[dict[str, Any]] | None = None,
+    work_contract: dict[str, Any] | None = None,
 ) -> DiffTestVerdict:
-    """Differential micro-fuzzer & live specialization timer against `baseline_source` (`<100 ms`)."""
-    sig_params = parse_kernel_buffer_signature(baseline_source, function_name)
-    writable_params = [p for p in sig_params if p["writable"]]
-    if not sig_params or len(writable_params) != 1:
-        return DiffTestVerdict(
-            ok=False,
-            parity_passed=False,
-            bug_category="UNSUPPORTED_SIGNATURE",
-            diagnostic_summary="Skipped micro-fuzz (multi-output or non-standard buffer signature).",
-        )
+    """Check explicit extents; report winners only after a confirmed actual-case matrix.
 
-    # Skip Apple7 M1 worker automatically if kernel uses `bfloat` (Apple7 lacks native bfloat!)
-    uses_bf16 = "bfloat" in baseline_source or any("bfloat" in (v.get("code") or "") for v in candidate_variants)
-    hosts = tuple(h for h in preferred_hosts if not (uses_bf16 and h == "m1-mini.local"))
-    if not hosts:
-        hosts = ("m4-mini.local", "local")
+    ``output_elements`` counts scalar values (including vector lanes).
+    ``buffer_elements`` counts declared pointer elements at each input binding.
+    Synthetic boundary cases are diagnostics, never representative timing inputs.
+    """
+    def unavailable(message: str) -> DiffTestVerdict:
+        return DiffTestVerdict(False, False, "UNAVAILABLE", message)
 
-    aligned_sh, odd_sh = synthesize_two_tiny_shapes(dims or [], sample_workload)
-    out_param = writable_params[0]
-    out_eb, _, check_dt = _DTYPE_INFO.get(out_param["type"], (4, "f32_rand", "f32"))
-    uses_atomics = "atomic" in baseline_source
-    use_poison = not uses_atomics
+    if output_elements is None:
+        return unavailable("Correctness unavailable: explicit output_elements is required.")
+    if not candidate_variants:
+        return unavailable("No candidates supplied.")
+    signatures = parse_kernel_buffer_signature(baseline_source, function_name)
+    writable = [p for p in signatures if p["writable"]]
+    if not signatures or len(writable) != 1 or len({p["index"] for p in signatures}) != len(signatures):
+        return unavailable("Unsupported or duplicate buffer signature; exactly one writable output is required.")
+    output = writable[0]
+    if output["kind"] != "ptr" or output["type"] not in _DTYPE_INFO:
+        return unavailable("Unsupported output dtype or reference output.")
+    if any(p["index"] >= 31 for p in signatures):
+        return unavailable("Buffer binding must be in [0, 30].")
+    signature_contract = [(p["index"], p["type"], p["kind"], p["writable"]) for p in signatures]
+    for variant in candidate_variants:
+        candidate_signature = parse_kernel_buffer_signature(variant.get("code", ""), variant.get("function_name") or function_name)
+        if [(p["index"], p["type"], p["kind"], p["writable"]) for p in candidate_signature] != signature_contract:
+            return unavailable("Candidate buffer signature does not match baseline.")
+    labels = [variant.get("label", f"cand_{index}") for index, variant in enumerate(candidate_variants)]
+    if len(set(labels)) != len(labels) or "baseline" in labels:
+        return unavailable("Candidate labels must be unique and not baseline.")
+    actual_cases = [dict(case) for case in representative_cases or []]
+    seed = dict(sample_workload) if sample_workload is not None else (dict(actual_cases[0]) if actual_cases else None)
+    if seed is None:
+        return unavailable("Supply sample_workload or actual representative_cases; shapes are not inferred.")
+    cases = [("sample", seed)]
+    # Caller-declared dimensions are the only dimensions varied. Coupled stride
+    # and quantization metadata must be provided as explicit cases instead.
+    coupled = any("stride" in key.lower() or key.lower().startswith("nb") or
+                  "group" in key.lower() or "blk" in key.lower() for key in seed)
+    if not coupled:
+        for dimension in dims or []:
+            if type(seed.get(dimension)) is not int or seed[dimension] < 0:
+                return unavailable(f"Dimension {dimension} must be an explicit nonnegative integer.")
+            for extent in (0, 1, 3, 5, 31, 32, 33):
+                shape = {**seed, dimension: extent}
+                if shape not in [item[1] for item in cases]:
+                    cases.append((f"{dimension}={extent}", shape))
+    for index, case in enumerate(actual_cases):
+        if case not in [item[1] for item in cases]:
+            cases.append((f"representative_{index}", case))
+    _, _, check_dtype = _DTYPE_INFO[output["type"]]
+    scalar_width = {"f32": 4, "f16": 2, "bf16": 2}.get(check_dtype)
+    if scalar_width is None:
+        scalar_width = int(check_dtype[1:]) // 8
+    input_extents = buffer_elements or {}
+    expected_inputs = {p["index"] for p in signatures if p["kind"] == "ptr" and not p["writable"]}
+    if set(input_extents) != expected_inputs:
+        return unavailable("buffer_elements must declare exactly the input pointer binding slots.")
+    if any(p["kind"] == "ref" for p in signatures) and not params_abi:
+        return unavailable("Reference parameters require an explicit params_abi.")
+    if sum(p["kind"] == "ref" for p in signatures) > 1:
+        return unavailable("Multiple reference parameter ABIs are unsupported.")
 
-    def _safe_elems_for_shape(sh: dict[str, Any]) -> int:
-        ints = sorted(
-            (int(v) for k, v in sh.items() if isinstance(v, int) and v > 0 and not k.lower().startswith("nb")),
-            reverse=True,
-        )
-        prod = 1
-        for x in ints[:3]:
-            prod *= x
-        # Pad generously (+4096) to safely absorb tail overrun probes and quantized/strided layouts
-        return max(32768, min(1048576, prod * 2 + 4096))
-
-    def _build_buffers_for_shape(sh: dict[str, Any]) -> list[dict[str, Any]]:
-        max_elems = _safe_elems_for_shape(sh)
-        bufs: list[dict[str, Any]] = []
-        for p in sig_params:
-            if p["kind"] == "ref" or p["type"] == "Params":
-                if params_abi:
-                    hex_b = pack_params_struct_hex(params_abi, sh)
-                    bufs.append({"size_bytes": max(4, len(hex_b) // 2), "init": "hex_bytes", "hex": hex_b})
-                else:
-                    first_int = next((int(v) for v in sh.values() if isinstance(v, int)), 64)
-                    bufs.append({"size_bytes": 16, "init": "scalar_u32", "value": first_int})
-            elif p["writable"]:
-                bufs.append({
-                    "size_bytes": max_elems * out_eb,
-                    "init": "poison" if use_poison else "zeros",
-                    "writable": True,
-                })
+    def payload_for(shape: dict[str, Any], indices: list[int]) -> dict[str, Any]:
+        extent = eval_grid_dim_strict(output_elements, shape, allow_zero=True)
+        buffers = []
+        for param in signatures:
+            spec = {"binding_index": param["index"], "writable": param["writable"]}
+            if param["kind"] == "ref":
+                packed = pack_params_struct_hex(params_abi or [], shape)
+                spec.update(size_bytes=len(packed) // 2, init="hex_bytes", hex=packed)
+            elif param["writable"]:
+                spec.update(size_bytes=extent * scalar_width, init="zeros")
             else:
-                eb, init_k, _ = _DTYPE_INFO.get(p["type"], (4, "f32_rand", "f32"))
-                bufs.append({"size_bytes": max_elems * eb, "init": init_k})
-        return bufs
+                if param["type"] not in _DTYPE_INFO:
+                    raise ValueError(f"Unsupported input dtype: {param['type']}")
+                width, initializer, _ = _DTYPE_INFO[param["type"]]
+                count = eval_grid_dim_strict(input_extents[param["index"]], shape, allow_zero=True)
+                spec.update(size_bytes=count * width, init=initializer)
+            buffers.append(spec)
+        threads, grid = _strict_dispatch(baseline_dispatch, shape)
+        candidates = [{"label": "baseline", "source": baseline_source, "function_name": function_name,
+                       "threads": threads, "grid": grid}]
+        for index in indices:
+            variant = candidate_variants[index]
+            threads, grid = _strict_dispatch(variant["dispatch"], shape)
+            candidates.append({"label": labels[index], "source": variant["code"],
+                               "function_name": variant.get("function_name") or function_name,
+                               "constants": variant.get("constants", []), "threads": threads, "grid": grid})
+        return {"mode": "parity_only", "reference_index": 0, "check_buffer_index": output["index"],
+                "check_dtype": check_dtype, "check_elements": extent, "atol": atol, "rtol": rtol,
+                "buffers": buffers, "candidates": candidates}
 
-    def _eval_disp(disp: dict[str, Any], sh: dict[str, Any]) -> tuple[list[int], list[int]]:
-        t = [max(1, int(x)) for x in (disp.get("threads") or [32, 1, 1])[:3]]
-        while len(t) < 3:
-            t.append(1)
-        g = [eval_grid_dim(e, sh) for e in (disp.get("grid") or [1, 1, 1])[:3]]
-        while len(g) < 3:
-            g.append(1)
-        return t, g
-
-    # Batch ALL candidate specializations + isolated `baseline_source` in one `metal_runner` call per shape!
-    # Each candidate carries its own `"source"`, eliminating any symbol, struct, or `#define` collision.
-    shape_results: dict[str, list[dict[str, Any]]] = {}
-    runner_err: str | None = None
-
-    for tag, sh in (("aligned", aligned_sh), ("odd", odd_sh)):
-        rt, rg = _eval_disp(baseline_dispatch, sh)
-        cands_payload: list[dict[str, Any]] = [
-            {
-                "label": "baseline",
-                "source": baseline_source,
-                "function_name": function_name,
-                "threads": rt,
-                "grid": rg,
-            }
-        ]
-        for idx, v in enumerate(candidate_variants):
-            ct, cg = _eval_disp(v["dispatch"], sh)
-            cands_payload.append(
-                {
-                    "label": v.get("label", f"cand_{idx}"),
-                    "source": v["code"],
-                    "function_name": v.get("function_name") or function_name,
-                    "constants": v.get("constants", []),
-                    "threads": ct,
-                    "grid": cg,
-                }
-            )
-        payload = {
-            "mode": "parity_only",
-            "reference_index": 0,
-            "check_buffer_index": out_param["index"],
-            "check_dtype": check_dt,
-            "poison_outputs": use_poison,
-            "atol": atol,
-            "rtol": rtol,
-            "buffers": _build_buffers_for_shape(sh),
-            "candidates": cands_payload,
-        }
-        res, _ = _execute_probe_any_worker(payload, hosts)
-        if not res.get("ok"):
-            runner_err = res.get("compile_error") or res.get("error") or "runner failed"
-            break
-        shape_results[tag] = res.get("results") or []
-
-    if runner_err is not None or "aligned" not in shape_results or "odd" not in shape_results:
-        return DiffTestVerdict(
-            ok=False,
-            parity_passed=False,
-            bug_category="RUNNER_OR_REFERENCE_ERROR",
-            diagnostic_summary=f"Differential micro-fuzz runner could not execute: {(runner_err or 'unknown')[:320]}",
-            aligned_shape=aligned_sh,
-            odd_shape=odd_sh,
+    try:
+        payloads = [(tag, shape, payload_for(shape, list(range(len(candidate_variants))))) for tag, shape in cases]
+    except (ValueError, KeyError, TypeError) as exc:
+        return unavailable(f"Invalid declared workload metadata: {exc}")
+    records = []
+    passing = set(range(len(candidate_variants)))
+    first_failure: tuple[str, str, dict[str, Any]] | None = None
+    seed_rows = []
+    for tag, shape, payload in payloads:
+        response, host = _execute_probe_any_worker(payload, preferred_hosts)
+        records.append({"case": tag, "shape": shape, "host": host, "response": response})
+        envelope = response if isinstance(response, dict) else {}
+        rows = envelope.get("results")
+        if envelope.get("error_kind") == "interrupt":
+            return DiffTestVerdict(False, False, "INTERRUPTED", str(envelope.get("error", "Probe interrupted")), case_results=records)
+        valid_rows = (
+            isinstance(rows, list) and len(rows) == len(candidate_variants) + 1
+            and all(isinstance(row, dict) and type(row.get("ok")) is bool
+                    and type(row.get("parity_ok")) is bool
+                    and ("label" not in row or row["label"] == candidate["label"])
+                    for row, candidate in zip(rows, payload["candidates"]))
         )
+        # Native `ok` aggregates candidate-local build/execution failures. Only
+        # a complete response with a healthy reference can isolate those errors.
+        candidate_failure = valid_rows and any(not row["ok"] for row in rows[1:])
+        if (type(envelope.get("ok")) is not bool
+                or any(envelope.get(key) for key in ("error", "compile_error", "error_kind"))
+                or not valid_rows or not rows[0]["ok"] or not rows[0]["parity_ok"]
+                or (not envelope["ok"] and not candidate_failure)):
+            reference_error = rows[0].get("error") if valid_rows else None
+            return DiffTestVerdict(False, False, "RUNNER_OR_REFERENCE_ERROR",
+                                   str(envelope.get("error") or envelope.get("compile_error") or reference_error or "Missing or invalid reference result"),
+                                   case_results=records)
+        if not seed_rows:
+            seed_rows = rows[1:]
+        for index, row in enumerate(rows[1:]):
+            if not row.get("ok"):
+                passing.discard(index)
+                if first_failure is None:
+                    first_failure = ("EXECUTION_ERROR", str(row.get("error") or "Candidate failed execution"), shape)
+            elif not row.get("parity_ok"):
+                passing.discard(index)
+                if first_failure is None:
+                    changed = [key for key in dims or [] if seed.get(key) != shape.get(key)]
+                    aligned_to_odd = bool(changed) and all(
+                        type(seed.get(key)) is int and seed[key] > 0 and seed[key] % 32 == 0 and
+                        type(shape.get(key)) is int and shape[key] % 2 == 1 for key in changed)
+                    previous = seed_rows[index] if aligned_to_odd and seed_rows[index].get("parity_ok") else row
+                    category, message = classify_mismatch_forensics(previous, row, seed if previous is not row else shape, shape)
+                    first_failure = (category, message, shape)
+    if not passing:
+        category, message, failing_shape = first_failure or ("VALUE_OR_LAYOUT_MISMATCH", "No candidate passed all cases.", seed)
+        return DiffTestVerdict(True, False, category, message,
+                               aligned_shape=seed, odd_shape=failing_shape, case_results=records)
 
-    aligned_rows = shape_results["aligned"][1:]
-    odd_rows = shape_results["odd"][1:]
-    passing_variants: list[dict[str, Any]] = []
-    first_compile_err: str | None = None
-    sample_fail_aligned: dict[str, Any] | None = None
-    sample_fail_odd: dict[str, Any] | None = None
+    comparisons = {}
+    winners = {}
+    if actual_cases and work_contract:
+        from .measurement import controlled_compare
 
-    for v, a_row, o_row in zip(candidate_variants, aligned_rows, odd_rows):
-        if not a_row.get("ok") or not o_row.get("ok"):
-            if first_compile_err is None:
-                first_compile_err = str(a_row.get("error") or o_row.get("error") or "compile/PSO error")
-            continue
-        if a_row.get("parity_ok") and o_row.get("parity_ok"):
-            passing_variants.append(v)
-        elif sample_fail_aligned is None:
-            sample_fail_aligned = a_row
-            sample_fail_odd = o_row
+        def compare_case(index: int, shape: dict[str, Any], host: str) -> dict[str, Any]:
+            payload = payload_for(shape, [index])
+            payload["mode"] = "sweep"
+            work = dict(work_contract.get("work", {}))
+            for key in ("operations", "bytes", "tokens"):
+                if key in work:
+                    work[key] = eval_grid_dim_strict(work[key], shape)
+            payload["work"] = work
+            payload["execution"] = dict(work_contract.get("execution", {}))
+            return controlled_compare(payload, host=host, rounds=5)
 
-    if not passing_variants:
-        if sample_fail_aligned is not None or sample_fail_odd is not None:
-            cat, diag = classify_mismatch_forensics(sample_fail_aligned, sample_fail_odd, aligned_sh, odd_sh)
-            return DiffTestVerdict(
-                ok=True,
-                parity_passed=False,
-                bug_category=cat,
-                diagnostic_summary=diag,
-                aligned_shape=aligned_sh,
-                odd_shape=odd_sh,
-                aligned_ok=bool(sample_fail_aligned and sample_fail_aligned.get("parity_ok")),
-                odd_ok=bool(sample_fail_odd and sample_fail_odd.get("parity_ok")),
-            )
-        return DiffTestVerdict(
-            ok=True,
-            parity_passed=False,
-            bug_category="COMPILE_ERROR",
-            diagnostic_summary=f"Failed Metal compilation/PSO check: {(first_compile_err or 'unknown')[:360]}",
-            aligned_shape=aligned_sh,
-            odd_shape=odd_sh,
-        )
+        def compare_matrix(index: int, host: str) -> list[dict[str, Any]]:
+            matrix = []
+            for case in actual_cases:
+                row = compare_case(index, case, host)
+                matrix.append(row)
+                if row.get("verdict") == "INTERRUPTED":
+                    break
+            return matrix
 
-    # Time ALL parity-passing variants simultaneously in one interleaved ABBA sweep per available host!
-    med_sh = {
-        k: (v * 4 if isinstance(v, int) and k.lower() in ("m", "n", "rows", "cols", "s", "seq_len") else v)
-        for k, v in aligned_sh.items()
-    }
-    if "nb02" in med_sh and "ne01" in med_sh:
-        med_sh["nb02"] = int(med_sh["nb01"]) * int(med_sh["ne01"])
+        def interrupted(matrix: list[dict[str, Any]]) -> bool:
+            return any(row.get("verdict") == "INTERRUPTED" for row in matrix)
 
-    per_host_winners: dict[str, dict[str, Any]] = {}
-    best_overall_lbl = passing_variants[0].get("label", "default")
-    best_overall_sp: float | None = None
+        def interrupted_verdict() -> DiffTestVerdict:
+            return DiffTestVerdict(False, True, "INTERRUPTED", "Controlled comparison interrupted; no winner accepted.",
+                                   case_results=records, comparisons=comparisons)
 
-    rt_m, rg_m = _eval_disp(baseline_dispatch, med_sh)
-    sweep_cands: list[dict[str, Any]] = [
-        {
-            "label": "baseline",
-            "source": baseline_source,
-            "function_name": function_name,
-            "threads": rt_m,
-            "grid": rg_m,
-        }
-    ]
-    for idx, pv in enumerate(passing_variants):
-        ct_m, cg_m = _eval_disp(pv["dispatch"], med_sh)
-        sweep_cands.append(
-            {
-                "label": pv.get("label", f"cand_{idx}"),
-                "source": pv["code"],
-                "function_name": pv.get("function_name") or function_name,
-                "constants": pv.get("constants", []),
-                "threads": ct_m,
-                "grid": cg_m,
-            }
-        )
+        def accepted(matrix: list[dict[str, Any]]) -> bool:
+            return (bool(matrix) and all(row.get("eligible") and row.get("gpu_speedup") and
+                    (row.get("uncertainty") or {}).get("lower", 0) >= 0.98 for row in matrix)
+                    and math.prod(row["gpu_speedup"] for row in matrix) ** (1 / len(matrix)) > 1
+                    and any(row.get("verdict") == "GPU_TIMESTAMP_VERIFIED_FASTER" for row in matrix))
 
-    t_payload = {
-        "mode": "sweep",
-        "reference_index": 0,
-        "check_buffer_index": -1,
-        "warmup": 3,
-        "iters": 8,
-        "repeats_per_cb": 6,
-        "buffers": _build_buffers_for_shape(med_sh),
-        "candidates": sweep_cands,
-    }
-
-    for h in hosts[:2]:
-        res_t, _ = _execute_probe_any_worker(t_payload, (h,))
-        rows_t = res_t.get("results") or []
-        if res_t.get("ok") and len(rows_t) >= 2 and rows_t[0].get("ok"):
-            b_us = float(rows_t[0].get("median_gpu_us") or 0.0)
-            host_scores: list[tuple[float, str, float, float]] = []
-            for r_cand in rows_t[1:]:
-                c_us = float(r_cand.get("median_gpu_us") or 0.0)
-                if r_cand.get("ok") and b_us > 0.0 and c_us > 0.0:
-                    host_scores.append((b_us / c_us, r_cand["label"], c_us, b_us))
-            if host_scores:
-                host_scores.sort(reverse=True)
-                top_sp, top_lbl, top_cus, top_bus = host_scores[0]
-                dev_name = (res_t.get("device") or {}).get("name", h)
-                per_host_winners[h] = {
-                    "device": dev_name,
-                    "best_variant": top_lbl,
-                    "cand_us": round(top_cus, 2),
-                    "base_us": round(top_bus, 2),
-                    "speedup": round(top_sp, 3),
-                }
-                if best_overall_sp is None:
-                    best_overall_sp = round(top_sp, 3)
-                    best_overall_lbl = top_lbl
-
-    return DiffTestVerdict(
-        ok=True,
-        parity_passed=True,
-        bug_category="NONE",
-        diagnostic_summary=f"Passed both aligned {aligned_sh} and odd-tail {odd_sh} poison-buffer checks; selected `{best_overall_lbl}`.",
-        aligned_shape=aligned_sh,
-        odd_shape=odd_sh,
-        aligned_ok=True,
-        odd_ok=True,
-        winning_variant_label=best_overall_lbl,
-        measured_speedup_vs_baseline=best_overall_sp,
-        per_host_winners=per_host_winners,
-    )
+        for host in preferred_hosts:
+            host_results = {}
+            comparisons[host] = host_results
+            eligible = []
+            for index in sorted(passing):
+                try:
+                    matrix = compare_matrix(index, host)
+                except (ValueError, KeyError, TypeError) as exc:
+                    host_results[labels[index]] = {"error": str(exc), "eligible": False}
+                    continue
+                host_results[labels[index]] = {"initial": matrix}
+                if interrupted(matrix):
+                    return interrupted_verdict()
+                if accepted(matrix):
+                    score = math.prod(row["gpu_speedup"] for row in matrix) ** (1 / len(matrix))
+                    eligible.append((score, index))
+            if not eligible:
+                continue
+            _, index = max(eligible)
+            confirmation = compare_matrix(index, host)
+            host_results[labels[index]]["confirmation"] = confirmation
+            if interrupted(confirmation):
+                return interrupted_verdict()
+            initial = host_results[labels[index]]["initial"]
+            # controlled_compare guards each comparison; cross-run identity must
+            # also match before a fresh confirmation can support this winner.
+            identity = (initial[0].get("measurement") or {})
+            device = identity.get("device") or {}
+            provenance = identity.get("provenance")
+            identity_matches = bool(provenance and device.get("registry_id")) and all(
+                (row.get("measurement") or {}).get("provenance") == provenance and
+                ((row.get("measurement") or {}).get("device") or {}).get("registry_id") == device["registry_id"]
+                for row in initial + confirmation)
+            if accepted(confirmation) and identity_matches:
+                speedup = math.prod(row["gpu_speedup"] for row in confirmation) ** (1 / len(confirmation))
+                winners[host] = {"best_variant": labels[index], "speedup": speedup,
+                                 "measurement_kind": "gpu_timestamp", "cases": actual_cases}
+    selected = next(iter(winners.values()), None)
+    summary = f"Passed {len(cases)} declared/diagnostic cases with independent native guards."
+    summary += " Confirmed GPU-timestamp winner on supplied cases." if selected else " No confirmed performance winner; representative cases and eligible controlled comparisons are required."
+    return DiffTestVerdict(True, True, "NONE", summary, aligned_shape=seed, odd_shape=cases[-1][1],
+                           aligned_ok=True, odd_ok=True,
+                           winning_variant_label=selected["best_variant"] if selected else None,
+                           measured_speedup_vs_baseline=selected["speedup"] if selected else None,
+                           per_host_winners=winners, case_results=records, comparisons=comparisons)
 
 
 def emit_multi_silicon_dispatch_table(
     function_name: str,
     per_silicon_specs: dict[str, dict[str, Any]],
 ) -> dict[str, str]:
-    """Emit ready-to-paste Zig (`mlx-serve`) and Python (`mlx`) per-chip specialization switch tables."""
-    zig_lines = [
-        f"// Auto-generated by Metal X-Ray for `{function_name}`",
-        "pub fn selectSpecialization(gpu_family: u32) struct { threads: [3]c_int, variant: []const u8 } {",
-        "    return switch (gpu_family) {",
-    ]
-    py_dict: dict[str, Any] = {}
-    fam_num = {"m1_mini_8c": 7, "m1_ultra_64c": 7, "m2_max_38c": 8, "m4_pro_14c": 9, "m5_max_40c": 10}
-    seen_fams: set[int] = set()
-    for cid, spec in per_silicon_specs.items():
-        t = (spec.get("threads") or [128, 1, 1])[:3]
-        lbl = spec.get("label", "default")
-        py_dict[cid] = {"variant": lbl, "defines": spec.get("defines", {}), "threads": t, "grid": spec.get("grid", [1, 1, 1])}
-        fnum = fam_num.get(cid, 9)
-        if fnum not in seen_fams:
-            seen_fams.add(fnum)
-            zig_lines.append(f'        {fnum} => .{{ .threads = .{{ {t[0]}, {t[1]}, {t[2]} }}, .variant = "{lbl}" }},')
-    zig_lines.extend(
-        [
-            '        else => .{ .threads = .{ 128, 1, 1 }, .variant = "default" },',
-            "    };",
-            "}",
-        ]
-    )
+    """Export complete specializations keyed by exact chip, never GPU family.
+
+    Zig returns serialized specialization JSON, or null for an unlisted chip.
+    Grid expressions remain expressions for the consuming dispatch evaluator.
+    """
     import json
-    return {
-        "zig": "\n".join(zig_lines),
-        "python": f"DISPATCH_TABLE_{function_name.upper()} = " + json.dumps(py_dict, indent=2),
-    }
+    import pprint
+    from .chip_profiles import CHIP_PROFILES
+
+    identifier = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\Z")
+    if not isinstance(function_name, str) or not identifier.fullmatch(function_name):
+        raise ValueError("function_name must be an identifier")
+    table = {}
+    for chip_id, raw in per_silicon_specs.items():
+        if chip_id not in CHIP_PROFILES:
+            raise ValueError(f"Unknown exact chip_id: {chip_id}")
+        spec = dict(raw)
+        selected_function = spec.get("function_name", function_name)
+        if not isinstance(selected_function, str) or not identifier.fullmatch(selected_function):
+            raise ValueError("Specialization function_name must be an identifier")
+        if not isinstance(spec.get("label"), str) or not spec["label"]:
+            raise ValueError("Specialization label is required")
+        for field in ("threads", "grid"):
+            dimensions = spec.get(field)
+            if not isinstance(dimensions, list) or not 1 <= len(dimensions) <= 3:
+                raise ValueError(f"Specialization {field} must contain one to three dimensions")
+            for value in dimensions:
+                if type(value) is int:
+                    if value < (1 if field == "threads" else 0):
+                        raise ValueError(f"Invalid {field} dimension")
+                elif not isinstance(value, str) or not value.strip():
+                    raise ValueError(f"Invalid {field} expression")
+        constants = spec.get("constants", [])
+        if not isinstance(constants, list):
+            raise ValueError("constants must be a list of explicitly defined constants")
+        indices = set()
+        for constant in constants:
+            if (not isinstance(constant, dict) or type(constant.get("index")) is not int or
+                    constant["index"] < 0 or constant["index"] in indices or
+                    not isinstance(constant.get("type"), str) or "value" not in constant):
+                raise ValueError("Invalid or duplicate defined function constant")
+            if "name" in constant and (not isinstance(constant["name"], str) or not identifier.fullmatch(constant["name"])):
+                raise ValueError("Invalid function constant name")
+            indices.add(constant["index"])
+        defines = spec.get("defines", {})
+        if not isinstance(defines, dict) or any(not isinstance(key, str) or not identifier.fullmatch(key) for key in defines):
+            raise ValueError("defines must map identifiers to explicit values")
+        spec.update(function_name=selected_function, constants=constants, defines=defines)
+        # Reject non-JSON values and non-finite numbers rather than emitting
+        # syntax that silently changes the specialization.
+        json.dumps(spec, allow_nan=False)
+        table[chip_id] = spec
+
+    def zig_string(value: str) -> str:
+        escaped = []
+        for byte in value.encode("utf-8"):
+            if byte in (34, 92):
+                escaped.append("\\" + chr(byte))
+            elif 32 <= byte < 127:
+                escaped.append(chr(byte))
+            else:
+                escaped.append(f"\\x{byte:02x}")
+        return '"' + "".join(escaped) + '"'
+
+    zig_lines = ['const std = @import("std");',
+                 "pub fn selectSpecialization(chip_id: []const u8) ?[]const u8 {"]
+    for chip_id, spec in table.items():
+        serialized = json.dumps(spec, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+        zig_lines.append(f"    if (std.mem.eql(u8, chip_id, {zig_string(chip_id)})) return {zig_string(serialized)};")
+    zig_lines.extend(["    return null;", "}"])
+    return {"zig": "\n".join(zig_lines),
+            "python": f"DISPATCH_TABLE_{function_name.upper()} = " + pprint.pformat(table, sort_dicts=True)}

@@ -42,7 +42,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     ir_txt, backend, err = compile_msl_to_air(code, metal_std=chip.metal_std, allow_remote=not args.offline)
     air = (
         parse_air_llvm_ir(ir_txt, function_name=args.function, backend_tag=backend, metal_std=chip.metal_std, original_msl=code)
-        if ir_txt else analyze_msl_source_fallback(code, args.function or "kernel_fn")
+        if ir_txt else analyze_msl_source_fallback(code, args.function or "kernel_fn", backend_tag=backend, metal_std=chip.metal_std, compile_error=err)
     )
     if args.reflect_pso:
         pso = reflect_pso_local(code, [{"label": "default", "threads": dispatch.get("threads", [128, 1, 1])}], function_name=air.function_name)
@@ -59,21 +59,25 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         "cost_estimate": est.to_dict(),
     }
     print(json.dumps(out, indent=2))
-    return 0
+    return 0 if air.available and est.eligible_for_ranking else 2
 
 
 def cmd_dossier(args: argparse.Namespace) -> int:
     code = Path(args.kernel).read_text(encoding="utf-8") if args.kernel else ""
     chips = [c.strip() for c in args.chips.split(",") if c.strip()]
+    if not chips:
+        raise ValueError("at least one chip is required")
+    if args.phase != "turn1" and not args.kernel:
+        raise ValueError("--kernel is required for turn2 and full dossiers")
     dispatch = _load_json_arg(args.dispatch, {"threads": [128, 1, 1], "grid": [64, 1, 1]})
     workloads = _load_json_arg(args.workloads, [{"M": 64, "N": 1024, "K": 1024}])
 
     if args.phase == "turn1":
         print(render_turn1_guardrails(chips[0], family=args.family))
     elif args.phase == "turn2":
-        print(render_compact_turn2_digest(code, dispatch, workloads, chips[0], family=args.family, function_name=args.function))
+        print(render_compact_turn2_digest(code, dispatch, workloads, chips[0], family=args.family, function_name=args.function, require_available=True))
     else:
-        print(render_synthesis_dossier(code, dispatch, workloads, chips, family=args.family, function_name=args.function))
+        print(render_synthesis_dossier(code, dispatch, workloads, chips, family=args.family, function_name=args.function, require_available=True))
     return 0
 
 
@@ -96,6 +100,11 @@ def cmd_diff_test(args: argparse.Namespace) -> int:
         preferred_hosts=hosts,
         atol=args.atol,
         rtol=args.rtol,
+        output_elements=args.output_elements,
+        sample_workload=_load_json_arg(args.workload, None),
+        buffer_elements={int(k): v for k, v in _load_json_arg(args.buffer_elements, {}).items()},
+        representative_cases=_load_json_arg(args.cases, None),
+        work_contract=_load_json_arg(args.work, None),
     )
     print(json.dumps(verdict.to_dict(), indent=2))
     return 0 if verdict.parity_passed else 2
@@ -116,8 +125,11 @@ def cmd_plan_fusion(args: argparse.Namespace) -> int:
     ops = [OpNode(**op) for op in (spec.get("ops") or [])]
     dag = SubgraphDAG(name=spec.get("name", "subgraph"), seq_len=int(spec.get("seq_len", 1)), tensors=tensors, ops=ops)
     if args.json:
-        plan = plan_subgraph_fusion(dag, args.chip)
-        print(json.dumps(plan.to_dict(), indent=2))
+        chips = [c.strip() for c in args.chip.split(",") if c.strip()]
+        if not chips:
+            raise ValueError("at least one chip is required")
+        plan = plan_subgraph_fusion(dag, chips[0]) if len(chips) == 1 else None
+        print(json.dumps(plan.to_dict() if plan else {c: plan_subgraph_fusion(dag, c).to_dict() for c in chips}, indent=2))
     else:
         chips = [c.strip() for c in args.chip.split(",") if c.strip()]
         print(render_fusion_plan_dossier(dag, chips))
@@ -152,6 +164,41 @@ def cmd_worker_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_evidence(args: argparse.Namespace) -> int:
+    if args.cmd == "experiment":
+        from .experiments import run_experiment
+        report = run_experiment(args.manifest, args.output)
+    elif args.cmd == "abba":
+        from .measurement import controlled_compare
+        report = controlled_compare(_load_json_arg(args.request, {}), host=args.host, rounds=args.rounds)
+    elif args.cmd == "workload":
+        from .workload import analyze_workload
+        report = analyze_workload(args.manifest)
+    elif args.cmd == "probe":
+        from .search import run_probe
+        report = run_probe(args.manifest, args.output)
+    elif args.cmd == "rank-hypotheses":
+        from .search import rank_hypotheses
+        report = rank_hypotheses(args.manifest)
+    else:
+        from .search import evaluate_search
+        report = evaluate_search(args.manifest)
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0 if report.get("ok", True) and report.get("status") not in ("failed", "unavailable", "error") else 2
+
+
+def cmd_counters(args: argparse.Namespace) -> int:
+    payload = _load_json_arg(args.request, {})
+    if not isinstance(payload, dict):
+        raise ValueError("counter request must be a JSON object")
+    payload["diagnostic_counters"] = True
+    if args.counter_set:
+        payload["counter_set"] = args.counter_set
+    result = run_probe_local(payload) if args.host == "local" else run_probe_on_remote_mac(args.host, payload)
+    print(json.dumps(result, indent=2, allow_nan=False))
+    return 0 if result.get("ok") and result.get("counters", {}).get("available") else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="metal-xray",
@@ -167,7 +214,7 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--family", default="", help="Kernel family hint (e.g. quant, norm, matmul, attention)")
     pa.add_argument("--dispatch", default=None, help="Dispatch JSON string or file (`{\"threads\":[128,1,1],\"grid\":[64,1,1]}`)")
     pa.add_argument("--workloads", default=None, help="Workloads JSON list or file")
-    pa.add_argument("--reflect-pso", action="store_true", help="Query local Metal PSO register/threadgroup caps (CPU-only)")
+    pa.add_argument("--reflect-pso", action="store_true", help="Query local Metal PSO thread/threadgroup limits (not measured registers or occupancy)")
     pa.add_argument("--offline", action="store_true", help="Disable remote SSH `xcrun metal` compiler fallback")
     pa.set_defaults(func=cmd_analyze)
 
@@ -192,6 +239,11 @@ def build_parser() -> argparse.ArgumentParser:
     pt.add_argument("--hosts", default="m1-mini.local,m4-mini.local,local", help="Ordered worker hosts")
     pt.add_argument("--atol", type=float, default=1e-2)
     pt.add_argument("--rtol", type=float, default=1e-2)
+    pt.add_argument("--output-elements", required=True, help="Exact output element count or shape expression, e.g. M*N")
+    pt.add_argument("--workload", default=None, help="Concrete shape/parameter JSON; never inferred output extents")
+    pt.add_argument("--buffer-elements", required=True, help="Input binding to exact element-count expression JSON, e.g. {\"0\":\"M*N\",\"1\":\"N\"}")
+    pt.add_argument("--cases", default=None, help="Explicit representative workload cases for controlled performance selection")
+    pt.add_argument("--work", default=None, help="Equal-work and reset/idempotence contract JSON for timing")
     pt.set_defaults(func=cmd_diff_test)
 
     pf = sub.add_parser("plan-fusion", help="Plan optimal S=1 decode vs S>>1 prefill subgraph fusion boundaries")
@@ -205,13 +257,45 @@ def build_parser() -> argparse.ArgumentParser:
     pw.add_argument("--deep-device-info", action="store_true", help="Query `MTLDevice` families and `MTLCounterSet` names on reachable workers")
     pw.set_defaults(func=cmd_worker_status)
 
+    for command, help_text in (
+        ("experiment", "Freeze and verify a GPU workload matrix with fresh confirmation"),
+        ("probe", "Test one preregistered diagnostic hypothesis; never accept a production winner"),
+        ("workload", "Validate provenance-bound GPU workload telemetry"),
+        ("rank-hypotheses", "Rank explicitly supported hypotheses using scoped evidence"),
+        ("evaluate-search", "Evaluate declared held-out fixes and regressions without history leakage"),
+    ):
+        pe = sub.add_parser(command, help=help_text)
+        pe.add_argument("manifest", help="Path to versioned JSON manifest")
+        if command in ("experiment", "probe"):
+            pe.add_argument("--output", required=True, help="New evidence bundle directory; never overwritten")
+        pe.set_defaults(func=cmd_evidence)
+
+    pb = sub.add_parser("abba", help="Correctness-checked GPU timestamp comparison with before/after A/A controls")
+    pb.add_argument("request", help="Native two-candidate request JSON file")
+    pb.add_argument("--host", default="local")
+    pb.add_argument("--rounds", type=int, default=5)
+    pb.set_defaults(func=cmd_evidence)
+
+    pc = sub.add_parser("counters", help="Collect supported GPU counters in a separate diagnostic dispatch")
+    pc.add_argument("request", help="Native request JSON file")
+    pc.add_argument("--host", default="local")
+    pc.add_argument("--counter-set", default=None, help="Exact supported Metal counter-set name")
+    pc.set_defaults(func=cmd_counters)
+
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print(json.dumps({"ok": False, "error": "interrupted"}), file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

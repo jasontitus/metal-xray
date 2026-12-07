@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -99,10 +100,18 @@ class AIRKernelProfile:
     loop_int_bitops: int = 0
     loop_fdiv_transcendentals: int = 0
 
-    # True backward-liveness register estimate (32-bit scalar-equivalent regs) + optional PSO hardware reflection
+    # AIR backward-liveness proxy (not allocated GPU registers) and optional PSO reflection.
     est_live_regs_32b: int = 0
     pso_max_threads_per_tg: int | None = None
     pso_static_tg_bytes: int | None = None
+
+    available: bool = False
+    eligible_for_ranking: bool = False
+    evidence_kind: str = "unavailable"
+    compile_provenance: dict[str, Any] = field(default_factory=dict)
+    field_evidence: dict[str, str] = field(default_factory=dict)
+    specialization_identity: dict[str, Any] = field(default_factory=dict)
+    limitations: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -227,28 +236,114 @@ def _detect_metal_std(code: str, requested_std: str | None = None) -> str:
     return "metal3.1"
 
 
-def _cache_key(code: str, std: str) -> str:
-    h = hashlib.sha256()
-    h.update(b"v2\0")
-    h.update(std.encode("utf-8"))
-    h.update(b"\0")
-    h.update(code.encode("utf-8"))
-    return h.hexdigest()
+_PROVENANCE_PREFIX = "; metal-xray-provenance: "
+_COMPILE_OPTIONS = ["-x", "metal", "-O2", "-S", "-emit-llvm", "-", "-o", "-"]
+_PREPROCESS_OPTIONS = [option for option in _COMPILE_OPTIONS if option not in {"-S", "-emit-llvm"}] + ["-E", "-P"]
 
 
-_LOCAL_METAL_WORKS: bool | None = None
+class _CompileBackend(str):
+    """String-compatible backend carrying provenance even when compilation fails."""
+
+    def __new__(cls, value: str, provenance: dict[str, Any] | None = None) -> "_CompileBackend":
+        obj = super().__new__(cls, value)
+        obj.provenance = provenance or {}
+        return obj
 
 
-def _check_local_xcrun_metal() -> bool:
-    global _LOCAL_METAL_WORKS
-    if _LOCAL_METAL_WORKS is not None:
-        return _LOCAL_METAL_WORKS
-    try:
-        r = subprocess.run(["xcrun", "metal", "-v"], capture_output=True, text=True, timeout=5)
-        _LOCAL_METAL_WORKS = r.returncode == 0
-    except Exception:
-        _LOCAL_METAL_WORKS = False
-    return _LOCAL_METAL_WORKS
+def _toolchain_identity() -> dict[str, Any]:
+    identity: dict[str, Any] = {}
+    for name, args in (
+        ("compiler_path", ["--find", "metal"]),
+        ("compiler_version", ["metal", "-v"]),
+        ("sdk_path", ["--show-sdk-path"]),
+        ("sdk_version", ["--show-sdk-version"]),
+        ("sdk_build", ["--show-sdk-build-version"]),
+    ):
+        try:
+            result = subprocess.run(["xcrun", *args], capture_output=True, text=True, timeout=5)
+            identity[name] = (result.stdout.strip() or result.stderr.strip()) if result.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            identity[name] = None
+    identity["compiler_sha256"] = None
+    if identity["compiler_path"]:
+        try:
+            digest = hashlib.sha256()
+            with Path(identity["compiler_path"]).open("rb") as compiler:
+                for chunk in iter(lambda: compiler.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            identity["compiler_sha256"] = digest.hexdigest()
+        except OSError:
+            pass
+    return identity
+
+
+def _preprocessed_specialization_evidence(preprocessed: str | None, error: str | None = None) -> dict[str, Any]:
+    """Inspect active compiler-expanded declarations, never inactive raw source."""
+    evidence: dict[str, Any] = {
+        "status": "unavailable", "origin": "compiler_preprocessor",
+        "preprocessed_sha256": None, "error": error,
+    }
+    if preprocessed is None:
+        return evidence
+    evidence["preprocessed_sha256"] = hashlib.sha256(preprocessed.encode("utf-8")).hexdigest()
+    tokens = re.sub(
+        r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/',
+        " ",
+        re.sub(r"\\\r?\n", "", preprocessed),
+        flags=re.S,
+    )
+    if re.search(r"(?m)^\s*(?:#|%:|\?\?=)\s*(?!pragma\b)[A-Za-z_]", tokens):
+        evidence["error"] = "Compiler output still contains unexpanded preprocessor directives"
+    elif re.search(r"\bfunction_constant\s*\(", tokens):
+        evidence["status"] = "unresolved"
+    else:
+        evidence["status"] = "materialized_or_absent"
+    return evidence
+
+
+def _compile_provenance(code: str, requested_std: str | None, toolchain: dict[str, Any], host: str) -> dict[str, Any]:
+    std = _detect_metal_std(code, requested_std)
+    # The string API has no source-root/include-path contract. Even macro includes
+    # and conditional includes must disable reuse rather than hash just the MSL.
+    untracked = any(token in code for token in ("#", "%:", "??=")) or bool(re.search(r"\b(?:import|__has_include)\b", code))
+    complete_toolchain = all(toolchain.get(k) for k in (
+        "compiler_path", "compiler_version", "compiler_sha256", "sdk_path", "sdk_version", "sdk_build",
+    ))
+    return {
+        "requested_metal_std": requested_std,
+        "effective_metal_std": std,
+        "source_sha256": hashlib.sha256(code.encode("utf-8")).hexdigest(),
+        "specialization_evidence": _preprocessed_specialization_evidence(None, "Preprocessing has not succeeded"),
+        "options": [f"-std={std}", *_COMPILE_OPTIONS],
+        "preprocessing_options": [f"-std={std}", *_PREPROCESS_OPTIONS],
+        "toolchain": toolchain,
+        "host": host,
+        "dependencies": {
+            "tracked": not untracked,
+            "directives": re.findall(r"(?m)^\s*#.*$", code),
+            "reason": "Preprocessor/include dependencies are not tracked by the string API." if untracked else None,
+        },
+        "environment": {k: os.environ.get(k) for k in (
+            "DEVELOPER_DIR", "SDKROOT", "CPATH", "CPLUS_INCLUDE_PATH", "MACOSX_DEPLOYMENT_TARGET",
+        )} if host == "local" else None,
+        "cache_eligible": not untracked and complete_toolchain and host == "local",
+        "cache_hit": False,
+        "compile_succeeded": False,
+    }
+
+
+def _compilation_identity(provenance: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in provenance.items() if key not in {
+        "cache_hit", "compile_succeeded", "error",
+    }}
+
+
+def _cache_key(provenance: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(_compilation_identity(provenance), sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _with_provenance(ir: str, provenance: dict[str, Any]) -> str:
+    return _PROVENANCE_PREFIX + json.dumps(provenance, sort_keys=True) + "\n" + ir
 
 
 def _select_polite_remote_host(candidates: tuple[str, ...]) -> list[str]:
@@ -288,92 +383,116 @@ def compile_msl_batch_to_air(
     remote_hosts: tuple[str, ...] = DEFAULT_REMOTE_COMPILER_HOSTS,
     allow_remote: bool = True,
 ) -> list[tuple[str | None, str, str | None]]:
-    """Compile `(msl_code, metal_std)` items to `(llvm_ir | None, backend_tag, err_or_none)`."""
-    cache_dir = _get_air_cache_dir()
-    try:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        pass
-    results: list[tuple[str | None, str, str | None] | None] = [None] * len(items)
-    uncached_indices: list[int] = []
-    uncached_payload: list[dict[str, str]] = []
+    """Compile exact standards; the backend string also exposes `.provenance`.
 
-    for idx, (code, req_std) in enumerate(items):
-        std = _detect_metal_std(code, req_std)
-        key = _cache_key(code, std)
-        cache_file = cache_dir / f"{key}.json"
-        try:
-            if cache_file.is_file():
-                cached = json.loads(cache_file.read_text(encoding="utf-8"))
-                results[idx] = (cached.get("ir"), cached.get("backend", "disk_cache"), cached.get("err"))
-                continue
-        except Exception:
-            pass
-        uncached_indices.append(idx)
-        uncached_payload.append({"key": key, "std": std, "code": code})
-
-    if not uncached_indices:
-        return [r for r in results if r is not None]
-
-    if _check_local_xcrun_metal():
-        for idx, item in zip(uncached_indices, uncached_payload):
-            ir, err = _run_single_local_xcrun(item["code"], item["std"])
-            backend = "local_xcrun_air"
-            _save_cache(cache_dir, item["key"], ir, backend if ir else "compile_failed", err)
-            results[idx] = (ir, backend if ir else "compile_failed", err)
-        return [r for r in results if r is not None]
+    Successful IR embeds the same provenance as an LLVM comment. Failed builds
+    are never cached; includes disable caching until their transitive contents
+    can be tracked. No standard is silently downgraded.
+    """
+    if not items:
+        return []
+    toolchain = _toolchain_identity()
+    if toolchain.get("compiler_path") and toolchain.get("compiler_version"):
+        results: list[tuple[str | None, str, str | None]] = []
+        cache_dir = _get_air_cache_dir()
+        for code, requested in items:
+            provenance = _compile_provenance(code, requested, toolchain, "local")
+            preprocessed, preprocess_error = _run_single_local_preprocess(code, provenance["effective_metal_std"])
+            provenance["specialization_evidence"] = _preprocessed_specialization_evidence(preprocessed, preprocess_error)
+            provenance["cache_eligible"] = provenance["cache_eligible"] and provenance["specialization_evidence"]["status"] != "unavailable"
+            key = _cache_key(provenance)
+            ir = None
+            err = None
+            if provenance["cache_eligible"]:
+                try:
+                    cached = json.loads((cache_dir / f"{key}.json").read_text(encoding="utf-8"))
+                    cached_ir = cached["ir"]
+                    cached_provenance = cached.get("provenance")
+                    if (
+                        isinstance(cached_provenance, dict)
+                        and cached_provenance.get("compile_succeeded") is True
+                        and _compilation_identity(cached_provenance) == _compilation_identity(provenance)
+                        and isinstance(cached_ir, str) and cached_ir.strip()
+                        and cached.get("ir_sha256") == hashlib.sha256(cached_ir.encode("utf-8")).hexdigest()
+                    ):
+                        ir = cached_ir
+                        provenance["cache_hit"] = True
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+            if ir is None:
+                ir, err = _run_single_local_xcrun(code, provenance["effective_metal_std"])
+                provenance["compile_succeeded"] = ir is not None
+                provenance["error"] = err
+                if ir and provenance["cache_eligible"]:
+                    _save_cache(cache_dir, key, ir, provenance)
+            provenance["compile_succeeded"] = ir is not None
+            provenance["error"] = err
+            backend = _CompileBackend("local_xcrun_air" if ir else "compile_failed", provenance)
+            results.append((_with_provenance(ir, provenance) if ir else None, backend, err))
+        return results
 
     if allow_remote and os.environ.get("METAL_XRAY_NO_REMOTE") != "1":
         remote_script = (
-            "import json, subprocess, sys\n"
+            "from __future__ import annotations\n"
+            "import hashlib, json, re, subprocess, sys\n"
+            + inspect.getsource(_preprocessed_specialization_evidence) + "\n"
             "items = json.loads(sys.stdin.read())\n"
+            "toolchain = {}\n"
+            "for name, args in [('compiler_path',['--find','metal']), ('compiler_version',['metal','-v']), "
+            "('sdk_path',['--show-sdk-path']), ('sdk_version',['--show-sdk-version']), ('sdk_build',['--show-sdk-build-version'])]:\n"
+            "    p = subprocess.run(['xcrun'] + args, text=True, capture_output=True, timeout=5)\n"
+            "    toolchain[name] = (p.stdout.strip() or p.stderr.strip()) if p.returncode == 0 else None\n"
             "out = []\n"
             "for it in items:\n"
-            "    stds = [it['std']] + (['metal3.2', 'metal3.1'] if it['std'] == 'metal4.0' else [])\n"
-            "    ir, err, used = None, '', stds[0]\n"
-            "    for st in stds:\n"
-            "        p = subprocess.run(['nice', '-n', '15', 'xcrun', 'metal', '-x', 'metal', f'-std={st}', '-O2', '-S', '-emit-llvm', '-', '-o', '-'],\n"
-            "                           input=it['code'], text=True, capture_output=True, timeout=15)\n"
-            "        if p.returncode == 0 and p.stdout.strip():\n"
-            "            ir, err, used = p.stdout, None, st\n"
-            "            break\n"
-            "        err = p.stderr[-600:]\n"
-            "    out.append({'ir': ir, 'err': err, 'std': used})\n"
+            "    try:\n"
+            "        pp = subprocess.run(['nice','-n','15','xcrun','metal','-std=' + it['std']] + it['preprocess_options'],\n"
+            "                            input=it['code'], text=True, capture_output=True, timeout=15)\n"
+            "        evidence = _preprocessed_specialization_evidence(pp.stdout if pp.returncode == 0 else None,\n"
+            "                   None if pp.returncode == 0 else (pp.stderr[-2000:] or 'Preprocessing failed'))\n"
+            "    except (OSError, subprocess.SubprocessError) as exc:\n"
+            "        evidence = _preprocessed_specialization_evidence(None, str(exc))\n"
+            "    p = subprocess.run(['nice','-n','15','xcrun','metal','-std=' + it['std']] + it['options'],\n"
+            "                       input=it['code'], text=True, capture_output=True, timeout=15)\n"
+            "    ir = p.stdout if p.returncode == 0 and p.stdout.strip() else None\n"
+            "    out.append({'ir':ir, 'err':None if ir else (p.stderr[-2000:] or 'Compiler produced no AIR'), 'toolchain':toolchain, 'specialization_evidence':evidence})\n"
             "sys.stdout.write(json.dumps(out))\n"
         )
-        ordered_hosts = _select_polite_remote_host(remote_hosts)
-        for host in ordered_hosts:
+        payload = [{"code": code, "std": _detect_metal_std(code, std), "options": _COMPILE_OPTIONS, "preprocess_options": _PREPROCESS_OPTIONS} for code, std in items]
+        for host in _select_polite_remote_host(remote_hosts):
             try:
                 batch_outs: list[dict[str, Any]] = []
-                ok_host = True
-                for start in range(0, len(uncached_payload), 30):
-                    chunk = uncached_payload[start : start + 30]
-                    remote_cmd = f"/usr/bin/python3 -c {shlex.quote(remote_script)}"
+                for start in range(0, len(payload), 20):
                     proc = subprocess.run(
-                        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, remote_cmd],
-                        input=json.dumps(chunk),
-                        capture_output=True,
-                        text=True,
-                        timeout=60,
+                        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host,
+                         f"/usr/bin/python3 -c {shlex.quote(remote_script)}"],
+                        input=json.dumps(payload[start:start + 20]),
+                        capture_output=True, text=True, timeout=660,
                     )
-                    if proc.returncode != 0 or not proc.stdout.strip():
-                        ok_host = False
-                        break
+                    if proc.returncode != 0:
+                        raise ValueError("Remote compiler transport failed")
                     batch_outs.extend(json.loads(proc.stdout))
-                if ok_host and len(batch_outs) == len(uncached_payload):
-                    backend = f"remote_xcrun_air:{host}"
-                    for idx, item, res in zip(uncached_indices, uncached_payload, batch_outs):
-                        ir = res.get("ir")
-                        err = res.get("err")
-                        _save_cache(cache_dir, item["key"], ir, backend if ir else "compile_failed", err)
-                        results[idx] = (ir, backend if ir else "compile_failed", err)
-                    return [r for r in results if r is not None]
-            except Exception:
+                if len(batch_outs) != len(items):
+                    raise ValueError("Incomplete remote compiler response")
+                results = []
+                for (code, requested), res in zip(items, batch_outs):
+                    provenance = _compile_provenance(code, requested, res["toolchain"], host)
+                    provenance["specialization_evidence"] = res["specialization_evidence"]
+                    ir, err = res["ir"], res["err"]
+                    provenance["compile_succeeded"] = ir is not None
+                    provenance["error"] = err
+                    backend = _CompileBackend(f"remote_xcrun_air:{host}" if ir else "compile_failed", provenance)
+                    results.append((_with_provenance(ir, provenance) if ir else None, backend, err))
+                return results
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
                 continue
 
-    for idx in uncached_indices:
-        results[idx] = (None, "static_msl_fallback", "xcrun metal unavailable in current environment")
-    return [r for r in results if r is not None]
+    results = []
+    for code, requested in items:
+        provenance = _compile_provenance(code, requested, toolchain, "local")
+        err = "xcrun metal unavailable in current environment"
+        provenance["error"] = err
+        results.append((None, _CompileBackend("static_msl_fallback", provenance), err))
+    return results
 
 
 def compile_msl_to_air(
@@ -385,30 +504,40 @@ def compile_msl_to_air(
     return compile_msl_batch_to_air([(code, metal_std)], allow_remote=allow_remote)[0]
 
 
-def _run_single_local_xcrun(code: str, std: str) -> tuple[str | None, str | None]:
-    stds = [std] + (["metal3.2", "metal3.1"] if std == "metal4.0" else [])
-    last_err = ""
-    for st in stds:
-        p = subprocess.run(
-            ["xcrun", "metal", "-x", "metal", f"-std={st}", "-O2", "-S", '-emit-llvm', '-', '-o', '-'],
-            input=code,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        if p.returncode == 0 and p.stdout.strip():
-            return p.stdout, None
-        last_err = p.stderr[-600:]
-    return None, last_err
-
-
-def _save_cache(cache_dir: Path, key: str, ir: str | None, backend: str, err: str | None) -> None:
+def _run_single_local_preprocess(code: str, std: str) -> tuple[str | None, str | None]:
     try:
+        process = subprocess.run(
+            ["xcrun", "metal", f"-std={std}", *_PREPROCESS_OPTIONS],
+            input=code, capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, str(exc)
+    if process.returncode == 0:
+        return process.stdout, None
+    return None, process.stderr[-2000:] or "Preprocessing failed"
+
+
+def _run_single_local_xcrun(code: str, std: str) -> tuple[str | None, str | None]:
+    try:
+        p = subprocess.run(
+            ["xcrun", "metal", f"-std={std}", *_COMPILE_OPTIONS],
+            input=code, capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, str(exc)
+    if p.returncode == 0 and p.stdout.strip():
+        return p.stdout, None
+    return None, p.stderr[-2000:] or "Compiler produced no AIR"
+
+
+def _save_cache(cache_dir: Path, key: str, ir: str, provenance: dict[str, Any]) -> None:
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
         (cache_dir / f"{key}.json").write_text(
-            json.dumps({"ir": ir, "backend": backend, "err": err}),
+            json.dumps({"ir": ir, "ir_sha256": hashlib.sha256(ir.encode("utf-8")).hexdigest(), "provenance": provenance}),
             encoding="utf-8",
         )
-    except Exception:
+    except OSError:
         pass
 
 
@@ -556,21 +685,77 @@ def parse_air_llvm_ir(
             func_blocks[fn_name] = (sig_args, body_lines)
         idx += 1
 
+    if function_name is not None and function_name not in func_blocks:
+        raise ValueError(f"Requested function {function_name!r} is absent from AIR; available: {sorted(func_blocks)}")
     chosen_fn = function_name
-    if not chosen_fn or chosen_fn not in func_blocks:
-        for k in kernel_arg_mds:
-            if k in func_blocks:
-                chosen_fn = k
-                break
-        if (not chosen_fn or chosen_fn not in func_blocks) and func_blocks:
-            chosen_fn = next(iter(func_blocks))
+    if chosen_fn is None:
+        kernels = [name for name in kernel_arg_mds if name in func_blocks]
+        choices = kernels or list(func_blocks)
+        if len(choices) != 1:
+            raise ValueError(f"Select an exact AIR function; available: {choices}")
+        chosen_fn = choices[0]
 
     prof = AIRKernelProfile(
         function_name=chosen_fn or (function_name or "unknown"),
-        compile_backend=backend_tag,
+        compile_backend=str(backend_tag),
         metal_std=metal_std,
-        uses_bf16=("bfloat" in ir_text or "bf16" in ir_text or "bfloat" in original_msl),
+        uses_bf16=any(token in (func_blocks[chosen_fn][0] + "\n".join(func_blocks[chosen_fn][1]) + " ".join(kernel_arg_mds.get(chosen_fn, []))) for token in ("bfloat", "bf16")),
     )
+    provenance = dict(getattr(backend_tag, "provenance", {}))
+    if lines and lines[0].startswith(_PROVENANCE_PREFIX):
+        provenance = json.loads(lines[0][len(_PROVENANCE_PREFIX):])
+    prof.compile_provenance = provenance or {
+        "origin": "supplied_air", "compiler_identity_available": False,
+        "requested_metal_std": metal_std, "effective_metal_std": None,
+    }
+    if provenance.get("effective_metal_std"):
+        prof.metal_std = provenance["effective_metal_std"]
+    prof.available = True
+    prof.eligible_for_ranking = bool(provenance.get("compile_succeeded"))
+    prof.evidence_kind = "compiler_derived_static"
+    prof.field_evidence = {
+        name: "compiler_derived_static" for name in prof.__dataclass_fields__
+        if name.startswith(("loop_", "outer_")) or name in {
+            "buffers", "thread_attrs", "static_tg_bytes", "private_alloca_bytes",
+            "num_basic_blocks", "num_loops", "max_loop_depth", "barriers_total",
+            "barriers_in_loop", "device_barriers", "global_atomics", "tg_atomics",
+            "simd_collectives", "mma_ops", "metal4_tensor_ops", "max_vec_load_bytes",
+        }
+    }
+    prof.field_evidence.update({
+        "est_live_regs_32b": "modeled_from_air_liveness_not_hardware_registers",
+        "bank_conflict_arrays": "static_layout_hypothesis_not_measured_conflicts",
+        "pso_max_threads_per_tg": "reflection_if_supplied_not_occupancy",
+        "pso_static_tg_bytes": "reflection_if_supplied_not_runtime_usage",
+        "uses_bf16": "selected_function_air_type_hint",
+    })
+    for name in prof.field_evidence:
+        if "coalesced" in name or "gather" in name or "uniform" in name:
+            prof.field_evidence[name] = "modeled_from_static_air_affine_accesses"
+    specialization = provenance.get("specialization_evidence", {"status": "unavailable"})
+    prof.specialization_identity = {
+        "function_name": chosen_fn,
+        "air_sha256": hashlib.sha256(("\n".join(lines[1:]) if lines and lines[0].startswith(_PROVENANCE_PREFIX) else ir_text.rstrip("\n")).encode("utf-8")).hexdigest(),
+        "source_sha256": provenance.get("source_sha256") or (hashlib.sha256(original_msl.encode("utf-8")).hexdigest() if original_msl else None),
+        "function_constants": specialization["status"],
+        "preprocessed_sha256": specialization.get("preprocessed_sha256"),
+    }
+    prof.limitations = [
+        "AIR is compiler-derived static evidence, not executed GPU machine code or timing.",
+        "AIR liveness estimates are not allocated hardware registers; reflection caps do not measure occupancy.",
+        "Static instruction counts do not establish dynamic execution frequency or causal stalls.",
+    ]
+    if not provenance:
+        prof.limitations.append("Compiler, SDK and source-build correspondence are unavailable for supplied AIR.")
+    source_hash = hashlib.sha256(original_msl.encode("utf-8")).hexdigest() if original_msl else None
+    if source_hash and provenance.get("source_sha256") and source_hash != provenance["source_sha256"]:
+        raise ValueError("Supplied MSL does not match the compiled AIR source identity")
+    if specialization["status"] != "materialized_or_absent":
+        prof.eligible_for_ranking = False
+        if specialization["status"] == "unresolved":
+            prof.limitations.append("Unresolved function constants: specialize before ranking this pipeline.")
+        else:
+            prof.limitations.append("Specialization evidence unavailable: " + str(specialization.get("error") or "successful compiler preprocessing is required"))
 
     for line in lines:
         gm = _TG_GLOBAL_RE.match(line.strip())
@@ -587,9 +772,6 @@ def parse_air_llvm_ir(
             eb, _ = _ir_type_bytes(elem_ty)
             if nbytes >= 512 and inner >= 32 and (inner & (inner - 1)) == 0 and eb in (2, 4):
                 prof.bank_conflict_arrays.append(f"{clean_name}{dims}")
-
-    if not chosen_fn or chosen_fn not in func_blocks:
-        return prof
 
     sig_str, body_lines = func_blocks[chosen_fn]
 
@@ -986,24 +1168,55 @@ def parse_air_llvm_ir(
 
     prof.multi_pass_buffers = sorted(b for b, lset in buf_loops_touched.items() if len(lset) >= 2)
 
-    if original_msl:
-        if prof.mma_ops == 0 and re.search(r"\bsimdgroup_(?:matrix|float8x8|half8x8|bfloat8x8|multiply_accumulate)\w*\b", original_msl):
-            prof.mma_ops = len(re.findall(r"\bsimdgroup_multiply_accumulate\b", original_msl)) or 1
-        if prof.metal4_tensor_ops == 0 and re.search(r"\b(?:cooperative_tensor|tensor_ops|matmul2d)\b", original_msl):
-            prof.metal4_tensor_ops = 1
-            prof.mma_ops = max(prof.mma_ops, 1)
 
     return prof
 
 
-def analyze_msl_source_fallback(code: str, function_name: str = "kernel_fn") -> AIRKernelProfile:
-    """Pure-Python static fallback when `xcrun metal` is offline/disabled."""
+def analyze_msl_source_fallback(
+    code: str, function_name: str | None = None, *,
+    backend_tag: str = "static_msl_fallback", metal_std: str | None = None,
+    compile_error: str | None = None,
+) -> AIRKernelProfile:
+    """Source-text hints only: never eligible to rank an uncompiled kernel."""
+    functions = re.findall(r"\b(?:kernel|__kernel)\s+void\s+([A-Za-z_]\w*)\s*\(", code)
+    selected = function_name or (functions[0] if len(functions) == 1 else "unknown")
+    provenance = dict(getattr(backend_tag, "provenance", {}))
     prof = AIRKernelProfile(
-        function_name=function_name,
-        compile_backend="static_msl_fallback",
-        metal_std=_detect_metal_std(code),
+        function_name=selected,
+        compile_backend=str(backend_tag),
+        metal_std=_detect_metal_std(code, metal_std),
         uses_bf16=("bfloat" in code),
     )
+    prof.evidence_kind = "source_fallback"
+    prof.compile_provenance = provenance or {
+        "source_sha256": hashlib.sha256(code.encode("utf-8")).hexdigest(),
+        "requested_metal_std": metal_std, "effective_metal_std": None,
+        "compile_succeeded": False,
+    }
+    prof.specialization_identity = {
+        "function_name": selected,
+        "source_sha256": hashlib.sha256(code.encode("utf-8")).hexdigest(),
+        "function_constants": "unresolved_unless_materialized_in_source",
+    }
+    prof.limitations = [
+        "Compilation unavailable or failed; source hints cannot establish supported code or a tuning winner.",
+        "All counts and resource values are textual heuristics, not compiler or measured GPU evidence.",
+    ]
+    if compile_error or provenance.get("error"):
+        prof.limitations.append(str(compile_error or provenance["error"]))
+    prof.field_evidence = {name: "source_text_heuristic" for name in (
+        "num_loops", "max_loop_depth", "loop_vec_coalesced_loads", "max_vec_load_bytes",
+        "loop_coalesced_bytes_per_iter", "loop_scalar_coalesced_loads",
+        "loop_strided_or_gather_loads", "loop_gather_bytes_per_iter", "simd_collectives",
+        "mma_ops", "barriers_total", "barriers_in_loop", "static_tg_bytes", "bank_conflict_arrays",
+    )}
+    prof.field_evidence["est_live_regs_32b"] = "unavailable"
+    if selected not in functions:
+        prof.limitations.append(f"Requested function {selected!r} is absent or cannot be resolved from source.")
+        return prof
+    if len(functions) != 1:
+        prof.limitations.append("Multi-function source cannot be isolated reliably without compilation.")
+        return prof
     prof.num_loops = len(re.findall(r"\b(?:for|while)\s*\(", code))
     prof.max_loop_depth = min(2, prof.num_loops)
     vec_hits = len(re.findall(r"\b(?:float|half|bfloat|uint|int)[48]\b|\b(?:uchar16|ushort8|ulong2|ulong4)\b", code))
@@ -1019,7 +1232,7 @@ def analyze_msl_source_fallback(code: str, function_name: str = "kernel_fn") -> 
     prof.mma_ops = len(re.findall(r"\bsimdgroup_(?:multiply_accumulate|matrix)\w*\b|\bcooperative_tensor\b|\bmatmul2d\b", code))
     prof.barriers_total = len(re.findall(r"\bthreadgroup_barrier\s*\(", code))
     prof.barriers_in_loop = max(0, prof.barriers_total - 1) if prof.num_loops >= 2 else 0
-    prof.est_live_regs_32b = 24
+    prof.est_live_regs_32b = 0
     for m in re.finditer(r"\bthreadgroup\s+([A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)\s*\[(\d+)\]", code):
         eb = 2 if m.group(1) in ("half", "bfloat", "ushort", "short") else 4
         cnt = int(m.group(3))

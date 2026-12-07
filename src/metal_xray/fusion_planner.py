@@ -104,6 +104,15 @@ class FusionPlan:
     bytes_eliminated_mb: float
     groups: list[FusionGroup] = field(default_factory=list)
     rejected_merges: list[dict[str, str]] = field(default_factory=list)
+    evidence_kind: str = "static_hypothesis"
+    measured: bool = False
+    eligible_for_acceptance: bool = False
+    limitations: list[str] = field(default_factory=lambda: [
+        "Fusion groups are hypotheses from a generic DAG model, not compiled or verified kernels.",
+        "Latency, resource usage, traffic savings and speedup are static estimates, not GPU measurements.",
+        "Structural legality does not establish numerical parity, synchronization correctness or runtime occupancy.",
+        "Compile each proposed fusion and run correctness and controlled timing before selecting a production winner.",
+    ])
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -351,7 +360,7 @@ def plan_subgraph_fusion(
     *,
     min_gain_us: float = 0.15,
 ) -> FusionPlan:
-    """Partition `dag` into latency-optimal legal `FusionGroup`s for `(chip, dag.seq_len)`."""
+    """Suggest structurally legal fusion hypotheses using a static latency model."""
     chip_prof = resolve_chip_profile(chip) if isinstance(chip, str) else chip
     op_order = {o.op_id: idx for idx, o in enumerate(dag.ops)}
 
@@ -494,6 +503,7 @@ def render_fusion_blueprint(plan: FusionPlan, dag: SubgraphDAG) -> str:
     """Render an actionable LLM Fused-Kernel Synthesis Blueprint from a `FusionPlan`."""
     lines: list[str] = [
         f"=== SUBGRAPH FUSION PLAN: `{plan.subgraph_name}` (chip={plan.chip_id}, S={plan.seq_len}) ===",
+        "STATIC HYPOTHESIS ONLY: no compiled fusion, measured speedup, register usage or occupancy evidence.",
         (
             f"Summary: {plan.launches_before} ops -> {plan.launches_after} launches | "
             f"unfused={plan.unfused_total_us:.1f}us -> fused={plan.fused_total_us:.1f}us "

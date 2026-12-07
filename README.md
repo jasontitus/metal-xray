@@ -7,10 +7,12 @@
 - **`air_analyzer.py` — Hardened `air64` LLVM-IR Forensics:** Compiles `.metal` (or wrapped headerless MLX bodies) via `xcrun metal -O2 -S -emit-llvm` and computes **exact CFG Dominators** (`Dom(u)`) for natural-loop detection, **affine lane-stride** dataflow (`uniform`, `unit_coalesced`, `strided`, `indirect`), **backward SSA live-register** pressure, static threadgroup bank-conflict detection, and `simdgroup_matrix` / Metal-4 `cooperative_tensor` counts.
 - **`cost_model.py` — 3-Regime AGX Physics Model & Two-Phase Prompting:** Evaluates launch/wave-fill, SLC-vs-DRAM memory traffic (distinguishing `O(MNK)` untiled re-reads from `BM×BN` shared-memory / `simdgroup_matrix` reuse), and Dynamic Caching (`Apple9+`) vs. fixed-partition (`Apple7/8`) occupancy. Provides **Two-Phase LLM Prompting**:
   - *Turn 1 (`render_turn1_guardrails`)*: ~85-token numerical guardrails + `#ifndef` parameterization scaffold.
-  - *Turn 2+ (`render_compact_turn2_digest`)*: ~220-token post-attempt surgical forensics combining AIR loop/memory metrics, hardware PSO register caps, and exact mismatch coordinates.
-- **`diff_tester.py` — Differential Tiny-Shape Bug Localizer & Specialization Sweeper:** Uses *only* a problem's `baseline_source` + `params_abi` (zero benchmark oracle!) to run candidate kernels and `#define` / `[[function_constant]]` variants on `aligned_tiny` + `odd_tail_tiny` shapes with `-123.5` poison-sentinel output buffers (`<80 ms`). Pinpoints `TAIL_BOUNDS_MASK_BUG`, `CROSS_SIMD_REDUCTION_BUG`, `UNWRITTEN_OUTPUT_POISON`, `OOB_WRITE_PAST_END`, and `NAN_OR_INF`, then sweeps passing specializations via interleaved **ABBA** GPU timing and emits Zig (`mlx-serve`) + Python (`mlx`) per-chip dispatch tables.
+  - *Turn 2+ (`render_compact_turn2_digest`)*: Post-attempt AIR diagnostics, PSO thread/threadgroup limits and mismatch coordinates. PSO limits do not measure register use or occupancy.
+- **`diff_tester.py` — Differential Tiny-Shape Bug Localizer:** Requires declared input/output extents and buffer ABI. Checks typed output parity and independent guards, distinguishes baseline failures, and rejects missing execution evidence. Representative performance cases and work contracts are explicit; tiny-shape parity alone never selects a performance winner.
 - **`fusion_planner.py` — Quotient-DAG Subgraph Fusion Planner:** Determines optimal `S=1` decode vs. `S>>1` prefill fusion boundaries while preventing single-threadgroup core-starvation traps and prefill GEMM fusions.
 - **`native/metal_runner.mm` & `autotuner.py` — Native Objective-C++ Runner:** Zero-GPU-queue PSO reflection (`maxTotalThreadsPerThreadgroup`, `staticThreadgroupMemoryLength`, `MTLCounterSet` enumeration), dynamic `recommendedMaxWorkingSetSize` memory caps, `gpu-lock.sh` coordination, and symmetric **ABBA** command-buffer timing across local and SSH Apple Silicon workers.
+- **`measurement.py` & `experiments.py` — Controlled GPU Experiments:** Frozen, integrity-checked source/input bundles, ordered ABBA/BAAB samples, before/after A/A controls, paired uncertainty, representative matrices and independent confirmation.
+- **`workload.py` & `search.py` — Evidence-Bound Search:** Provenance-checked telemetry, preregistered diagnostic probes, scoped rejected-attempt history and held-out search evaluation.
 
 ---
 
@@ -22,7 +24,7 @@ Requires macOS with Apple Command Line Tools (`/usr/bin/clang++` + `Metal.framew
 pip install -e .
 ```
 
-Run the self-contained CPU unit test suite (`<20 ms`, zero GPU access required):
+Run the unit and native regression tests. Native tests require an available Metal device:
 
 ```bash
 PYTHONPATH=src /usr/bin/python3 -m unittest discover -s tests -p "test_*.py" -v
@@ -49,6 +51,9 @@ metal-xray diff-test \
   --candidate cand.metal \
   --function rms_norm \
   --dims M,N \
+  --output-elements 'M*N' \
+  --buffer-elements '{"0":"M*N","1":"N"}' \
+  --workload '{"M":5,"N":37,"eps":0.00001}' \
   --params-abi '[{"name":"M","metal_type":"uint"},{"name":"N","metal_type":"uint"},{"name":"eps","metal_type":"float"}]'
 
 # 5. Plan optimal S=1 decode vs S=512 prefill fusion boundaries for an operator DAG
@@ -57,9 +62,156 @@ metal-xray plan-fusion subgraph.json --chip m4_pro_14c,m5_max_40c
 
 ---
 
+## Controlled optimization workflow
+
+```bash
+# Correctness-checked two-candidate GPU timing, including A/A controls.
+metal-xray abba request.json --host local --rounds 5
+
+# Frozen representative cases; select once, then freshly confirm every case.
+metal-xray experiment experiment.json --output results/new-experiment
+
+# GPU counters are a separate diagnostic dispatch, not acceptance timing.
+metal-xray counters request.json --host local
+
+# Instrumented workload distributions and falsifiable search.
+metal-xray workload telemetry.json
+metal-xray probe probe.json --output results/new-probe
+metal-xray rank-hypotheses search.json
+metal-xray evaluate-search holdout.json
+```
+
+### Evidence and acceptance
+
+- Unknown chips, missing requested functions, compiler failures and unresolved
+  live dispatch expressions are unavailable, not substitute kernels or winners.
+  AIR/source estimates and fusion plans are explicitly static hypotheses.
+- Compiler provenance records the requested/effective standard, compiler, SDK,
+  options and source identity. Untracked includes cannot produce reusable cache
+  evidence. Function constants retain their index, type, value and undefined
+  state; optional constants do not receive invented defaults.
+  Specializing macro/conditional templates requires a local Metal preprocessor
+  and matching compiler evidence for the requested standard; unavailable
+  preprocessing is an explicit failure, not raw-source substitution.
+- Native requests specify `check_buffer_index` as a binding slot,
+  `check_elements` as the exact scalar output extent and `check_dtype` as its
+  actual type. Sparse bindings use buffer `binding_index` fields. Integer parity
+  is exact; floating parity rejects nonfinite output. Correctness checks cover
+  the declared initial output state as well as poisoned output. Baseline
+  unwritten output, guard corruption and mutation of declared read-only inputs
+  are failures, not candidate agreement. Finite guard regions do not prove
+  general memory safety.
+- Every GPU execution error invalidates timing; ordered samples and failures
+  remain evidence. Repeated dispatches require explicit idempotence or reset
+  semantics. GPU command-buffer latency excludes host setup/transfers and is
+  not end-to-end application latency.
+- Controlled comparisons require complete paired rounds, before/after A/A,
+  stable device identity and acceptable thermal/control evidence. A lock or
+  nominal thermal state alone does not establish an idle GPU. Paired intervals
+  do not remove systematic bias or multiple-selection bias.
+- Matrix acceptance requires per-case nonregression (95% interval lower bound
+  at least 0.98), positive equal-case geometric gain and a verified gain.
+  Selection happens once; fresh confirmation cannot switch to another winner.
+  A completed experiment may correctly report `accepted_candidate: null`.
+- Counter-set enumeration is not collection. Supported counters report scope,
+  units and availability; unsupported diagnostics remain unavailable. GPU
+  timestamps are not PMU stall attribution. This tool does **not** recover
+  sampled AGX instruction PCs or GPU inline DWARF chains, and CPU MCA models
+  do not apply to AGX.
+
+### Experiment manifest
+
+Version 1 uses source paths relative to the manifest and a new output directory:
+
+```json
+{
+  "version": 1,
+  "rounds": 5,
+  "fingerprint": {
+    "device": "Apple M2 Max",
+    "toolchain": "record the actual compiler and SDK",
+    "api": "copy_u32",
+    "workload": "contiguous 1024 uint elements"
+  },
+  "baseline": {
+    "id": "baseline", "source": "baseline.metal", "function_name": "copy_u32",
+    "threads": [64, 1, 1], "grid": [16, 1, 1]
+  },
+  "candidates": [{
+    "id": "candidate", "source": "candidate.metal", "function_name": "copy_u32",
+    "threads": [64, 1, 1], "grid": [16, 1, 1],
+    "hypothesis": "Remove a redundant load without changing output."
+  }],
+  "cases": [{
+    "id": "u32-1024", "shape": [1024], "dtype": "u32",
+    "layout": "contiguous", "device": "Apple M2 Max", "host": "local",
+    "buffers": [
+      {"binding_index": 0, "size_bytes": 4096, "init": "u8_quant"},
+      {"binding_index": 1, "size_bytes": 4096, "init": "zeros", "writable": true}
+    ],
+    "check_buffer_index": 1, "check_elements": 1024, "check_dtype": "u32",
+    "work": {"fixed": true, "operations": 1024, "bytes": 4096},
+    "execution": {"idempotent": true, "reset": "before_sample"},
+    "repeats_per_cb": 1
+  }]
+}
+```
+
+Add real shape/dtype/layout/device cases rather than extrapolating from this
+example. Source, input files, requests, runtime provenance and rejected results
+are retained and hash checked. Fingerprints scope evidence; caller declarations
+are not independent proof of workload equivalence.
+
+### Telemetry, probes and search history
+
+Telemetry JSON has `version: 1`, `provenance` entries `source`, `workload` and
+`artifact` (each `{path, sha256}`), `counters` mapping names to `{value, unit}`,
+and `histograms` mapping names to `{unit, bins: [{value, count}]}`.
+Record actual shapes, layouts, sparsity, padding, copies, allocations and launches;
+do not infer those distributions from an opcode or source string.
+
+A probe declares `fingerprint: {device, toolchain, api, workload}`,
+`hypothesis: {id, family, statement}`, a changed
+`independent_variable: {kind, name, path, baseline, intervention}`,
+`prediction: {metric: "gpu_time", direction: "decrease", threshold: 0.02}`,
+equal `work`/`intervention_work`, and `payload: {path, sha256}` pointing to a
+two-candidate native request. `path` in the independent variable is a JSON
+pointer relative to the candidate. Diagnostic support never accepts production
+code. `rounds` must be at least five.
+
+Input-conditioned probes use `prediction.metric: "relative_speedup"`, not
+direct cross-input latency. Supply `input_payloads.baseline` and
+`input_payloads.intervention` as `{path, sha256}` request references, and
+`independent_variable` with `kind: "input"`, `path: "/buffers/0/hex"` and
+baseline/intervention `{path, sha256}` input-file references. The requests
+must differ only in that read-only `init: "hex_bytes"` buffer, with distinct
+equal-sized input bytes and identical code, dispatch and declared work.
+Each condition gets its own controlled comparison; independent round
+uncertainty measures the change in relative speedup. Conditions are not
+falsely treated as paired samples.
+
+Ranking manifests bind explicit evidence references to that same fingerprint.
+They contain `hypotheses: [{id, family, statement, evidence}]` and
+`telemetry`/`probes`/`history` lists of `{id, path, sha256}`.
+Evidence entries name `{source, id, reason}`; telemetry also identifies a
+numeric `metric` and `minimum`. Missing/mismatched evidence is excluded,
+not guessed or used as a global blacklist.
+
+Held-out evaluation declares `ranking_history`, `holdout` cases
+`{id, label: "fix" | "regression", candidate_id, result: {path, sha256}}`,
+`recommendations` and `search_budget: {max_candidates}`. It rejects
+history/holdout leakage and reports wins per attempt, false recommendations
+and escaped regressions. Labels and predeclaration chronology remain
+caller-attested.
+
+
 ## Empirical Benchmark Highlights
 
 Full benchmark receipts are documented in [`docs/BENCHMARK_RESULTS.md`](docs/BENCHMARK_RESULTS.md):
+These are historical receipts, not reruns under the current A/A, uncertainty,
+integrity and independent-confirmation gates. Their historical “verified”
+labels must not be treated as current acceptance.
+
 
 - **Function-Constant Specialization Sweep (`param_q8_gemv`):** **`8.54x` speedup on `Apple M4 Pro`** (`234.4 µs -> 27.5 µs`) and **`5.87x` speedup on `Apple M1`** (`159.6 µs -> 27.2 µs`) from one parameterized `.metal` kernel (`12/12` parity pass).
 - **Multi-Kernel Subgraph Fusion (`4` Subgraphs, Live `M4 Pro` + `M1` ABBA Timing):** Lifted `DeepSeek-V4.1-Flash` from `3/4` faster (`1.64x` geomean, with `0.59x` single-TG decode slowdown) to **`4/4 (100%)` verified-faster (`2.29x` geomean, `+39%`)**, and lifted `GLM-5.3-Flash` from `1.33x` to **`1.98x` geomean (`+49%`)**.

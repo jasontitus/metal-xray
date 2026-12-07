@@ -193,6 +193,9 @@ def main() -> int:
         function_name="rms_row",
         params_abi=abi,
         dims=["M", "N"],
+        output_elements="M*N",
+        buffer_elements={0: "M*N", 1: "N"},
+        sample_workload={"M": 16, "N": 64, "eps": 1e-5},
     )
     dt_tail_ms = (time.perf_counter() - t0) * 1000.0
     print(f"[Case 1: Odd-Tail Bug ({dt_tail_ms:.1f} ms)] category={v_tail.bug_category} | aligned_ok={v_tail.aligned_ok} | odd_ok={v_tail.odd_ok}")
@@ -208,6 +211,8 @@ def main() -> int:
         params_abi=abi,
         dims=["M", "N"],
         sample_workload={"M": 1, "N": 128, "eps": 1e-5},
+        output_elements="M*N",
+        buffer_elements={0: "M*N", 1: "N"},
     )
     dt_simd_ms = (time.perf_counter() - t1) * 1000.0
     print(f"[Case 2: Cross-SIMD Bug ({dt_simd_ms:.1f} ms)] category={v_simd.bug_category}")
@@ -225,6 +230,18 @@ def main() -> int:
         function_name="rms_row",
         params_abi=abi,
         dims=["M", "N"],
+        output_elements="M*N",
+        buffer_elements={0: "M*N", 1: "N"},
+        sample_workload={"M": 16, "N": 64, "eps": 1e-5},
+        representative_cases=[
+            {"M": 1, "N": 128, "eps": 1e-5},
+            {"M": 5, "N": 37, "eps": 1e-5},
+            {"M": 8, "N": 64, "eps": 1e-5},
+        ],
+        work_contract={
+            "work": {"fixed": True, "operations": "M*N", "bytes": "4*M*N"},
+            "execution": {"idempotent": True, "reset": "before_sample"},
+        },
     )
     print(f"[Case 3: Multi-Specialization Sweep] parity_passed={v_clean.parity_passed} | winner={v_clean.winning_variant_label}")
     print("  per_host_winners:", json.dumps(v_clean.per_host_winners, indent=2))

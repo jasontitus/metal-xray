@@ -80,79 +80,149 @@ def _c_ternary_to_py(expr: str) -> str:
     return expr
 
 
-def eval_grid_dim_checked(expr: Any, env: dict[str, int]) -> tuple[int, list[str]]:
-    """Evaluate a C/Python integer dispatch expression against `env`, returning `(dim, unresolved_vars)`."""
-    if isinstance(expr, (int, float)):
-        return max(1, int(expr)), []
-    s = str(expr).strip()
-    if not s:
-        return 1, []
-    if s.isdigit():
-        return max(1, int(s)), []
+class _UnresolvedDispatch(ValueError):
+    def __init__(self, names: list[str]) -> None:
+        self.names = names
+        super().__init__("Unresolved dispatch variables: " + ", ".join(names))
+
+
+def eval_grid_dim_strict(expr: Any, env: dict[str, int], *, allow_zero: bool = False) -> int:
+    """Evaluate integer dispatch syntax without aliases, guessed variables or eval."""
+    def integer(value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("Dispatch values must be integers")
+        if value.bit_length() > 64:
+            raise ValueError("Dispatch intermediate exceeds the 64-bit integer range")
+        return value
 
     def ceil_div(a: int, b: int) -> int:
-        b_i = max(1, int(b))
-        return (int(a) + b_i - 1) // b_i
+        if b <= 0:
+            raise ValueError("ceil_div requires a positive divisor")
+        return integer(a // b + int(a % b != 0))
 
-    safe_ns: dict[str, Any] = {
-        "ceil_div": ceil_div,
-        "div_up": ceil_div,
-        "cdiv": ceil_div,
-        "min": min,
-        "max": max,
-        "abs": abs,
-        "int": int,
-        "uint": int,
-        "ceil": math.ceil,
-        "true": 1,
-        "false": 0,
-        "True": 1,
-        "False": 0,
+    functions = {
+        "ceil_div": ceil_div, "div_up": ceil_div, "cdiv": ceil_div,
+        "min": lambda *args: min(args), "max": lambda *args: max(args),
+        "abs": abs, "int": integer, "uint": integer, "ceil": integer,
     }
-    lower_map: dict[str, int] = {}
-    for k, v in env.items():
-        if isinstance(v, (int, float)):
-            iv = int(v)
-            safe_ns[k] = iv
-            lower_map[k.lower()] = iv
+    if isinstance(expr, int) and not isinstance(expr, bool):
+        value = integer(expr)
+    else:
+        if not isinstance(expr, str) or not expr.strip() or len(expr) > 4096:
+            raise ValueError("Dispatch expression must be a nonempty integer expression")
+        if re.search(r"\(\s*(?:float|double)\s*\)", expr):
+            raise ValueError("Floating-point casts are unsupported in integer dispatch expressions")
+        cleaned = _C_CAST_RE.sub("", expr.strip())
+        cleaned = cleaned.replace("std::max", "max").replace("std::min", "min").replace("metal::max", "max").replace("metal::min", "min")
+        cleaned = cleaned.replace("&&", " and ").replace("||", " or ")
+        cleaned = re.sub(r"\b(\d+)[uUlL]+\b", r"\1", cleaned)
+        cleaned = _c_ternary_to_py(cleaned)
+        try:
+            tree = ast.parse(cleaned, mode="eval")
+        except (SyntaxError, RecursionError) as exc:
+            raise ValueError(f"Invalid dispatch expression: {expr!r}") from exc
+        nodes = list(ast.walk(tree))
+        if len(nodes) > 256:
+            raise ValueError("Dispatch expression is too complex")
+        names = sorted({node.id for node in nodes if isinstance(node, ast.Name) and node.id not in env and node.id not in functions})
+        if names:
+            raise _UnresolvedDispatch(names)
 
-    alias_pairs = [
-        ("rows", "m"), ("num_rows", "m"), ("seq_len", "s"),
-        ("cols", "n"), ("num_cols", "n"), ("hidden", "d"),
-    ]
-    for a, b in alias_pairs:
-        if a in lower_map and b not in lower_map:
-            lower_map[b] = lower_map[a]
-        elif b in lower_map and a not in lower_map:
-            lower_map[a] = lower_map[b]
+        def evaluate(node: ast.AST) -> int:
+            if isinstance(node, ast.Constant):
+                return integer(node.value)
+            if isinstance(node, ast.Name) and node.id in env:
+                return integer(env[node.id])
+            if isinstance(node, ast.UnaryOp):
+                arg = evaluate(node.operand)
+                if isinstance(node.op, ast.UAdd):
+                    return arg
+                if isinstance(node.op, ast.USub):
+                    return -arg
+                if isinstance(node.op, ast.Not):
+                    return int(not arg)
+                if isinstance(node.op, ast.Invert):
+                    return integer(~arg)
+            if isinstance(node, ast.BinOp):
+                left, right = evaluate(node.left), evaluate(node.right)
+                if isinstance(node.op, ast.Add):
+                    return integer(left + right)
+                if isinstance(node.op, ast.Sub):
+                    return integer(left - right)
+                if isinstance(node.op, ast.Mult):
+                    return integer(left * right)
+                if isinstance(node.op, ast.Div):
+                    quotient = abs(left) // abs(right)
+                    return -quotient if (left < 0) != (right < 0) else quotient
+                if isinstance(node.op, ast.FloorDiv):
+                    return left // right
+                if isinstance(node.op, ast.Mod):
+                    return left % right
+                if isinstance(node.op, (ast.LShift, ast.RShift)):
+                    if not 0 <= right < 64:
+                        raise ValueError("Dispatch shift count must be between 0 and 63")
+                    return integer(left << right if isinstance(node.op, ast.LShift) else left >> right)
+                if isinstance(node.op, ast.BitAnd):
+                    return integer(left & right)
+                if isinstance(node.op, ast.BitOr):
+                    return integer(left | right)
+                if isinstance(node.op, ast.BitXor):
+                    return integer(left ^ right)
+            if isinstance(node, ast.IfExp):
+                return evaluate(node.body if evaluate(node.test) else node.orelse)
+            if isinstance(node, ast.BoolOp):
+                if isinstance(node.op, ast.And):
+                    return int(all(evaluate(child) for child in node.values))
+                if isinstance(node.op, ast.Or):
+                    return int(any(evaluate(child) for child in node.values))
+            if isinstance(node, ast.Compare):
+                left = evaluate(node.left)
+                for op, child in zip(node.ops, node.comparators):
+                    right = evaluate(child)
+                    if isinstance(op, ast.Lt):
+                        matched = left < right
+                    elif isinstance(op, ast.LtE):
+                        matched = left <= right
+                    elif isinstance(op, ast.Gt):
+                        matched = left > right
+                    elif isinstance(op, ast.GtE):
+                        matched = left >= right
+                    elif isinstance(op, ast.Eq):
+                        matched = left == right
+                    elif isinstance(op, ast.NotEq):
+                        matched = left != right
+                    else:
+                        raise ValueError("Unsupported dispatch comparison")
+                    if not matched:
+                        return 0
+                    left = right
+                return 1
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in functions and not node.keywords:
+                return functions[node.func.id](*(evaluate(arg) for arg in node.args))
+            raise ValueError("Unsupported dispatch expression syntax")
 
-    cleaned = _C_CAST_RE.sub("", s)
-    cleaned = cleaned.replace("std::max", "max").replace("std::min", "min").replace("metal::max", "max").replace("metal::min", "min")
-    cleaned = cleaned.replace("&&", " and ").replace("||", " or ")
-    cleaned = re.sub(r"\b(\d+)[uUlL]+\b", r"\1", cleaned)
-    cleaned = _c_ternary_to_py(cleaned)
-    cleaned = cleaned.replace("//", "__FLOORDIV__").replace("/", "//").replace("__FLOORDIV__", "//")
+        try:
+            value = evaluate(tree.body)
+        except (ArithmeticError, TypeError, RecursionError) as exc:
+            raise ValueError(f"Invalid dispatch expression: {expr!r}: {exc}") from exc
+    if value < (0 if allow_zero else 1) or value > (1 << 63) - 1:
+        raise ValueError("Dispatch dimension is outside the permitted integer range")
+    return value
 
-    unresolved: list[str] = []
+
+def eval_grid_dim_checked(expr: Any, env: dict[str, int]) -> tuple[int, list[str]]:
+    """Diagnostic-only evaluator; invalid dimensions carry explicit blockers."""
     try:
-        tree = ast.parse(cleaned, mode="eval")
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Name) and node.id not in safe_ns:
-                low_id = node.id.lower()
-                if low_id in lower_map:
-                    safe_ns[node.id] = lower_map[low_id]
-                else:
-                    unresolved.append(node.id)
-                    safe_ns[node.id] = max(lower_map.values(), default=256)
-        val = eval(compile(tree, "<dispatch>", "eval"), {"__builtins__": {}}, safe_ns)
-        return max(1, int(val)), unresolved
-    except Exception:
-        return 1, [f"parse_fail:{s[:32]}"]
+        return eval_grid_dim_strict(expr, env), []
+    except _UnresolvedDispatch as exc:
+        return 1, exc.names
+    except ValueError as exc:
+        return 1, [f"invalid_dispatch:{exc}"]
 
 
 def eval_grid_dim(expr: Any, env: dict[str, int]) -> int:
-    val, _ = eval_grid_dim_checked(expr, env)
-    return val
+    """Fail-closed convenience API for live callers."""
+    return eval_grid_dim_strict(expr, env)
 
 
 @dataclass
@@ -184,6 +254,10 @@ class KernelCostEstimate:
     bottleneck_flags: list[str] = field(default_factory=list)
     workload_costs: list[WorkloadCost] = field(default_factory=list)
     air_profile: AIRKernelProfile | None = None
+    evidence_kind: str = "static_hypothesis"
+    measured: bool = False
+    eligible_for_ranking: bool = False
+    limitations: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -345,12 +419,10 @@ def evaluate_kernel_cost(
 ) -> KernelCostEstimate:
     """Evaluate 3-regime AGX execution cost across all workloads for `chip`."""
     chip_prof = resolve_chip_profile(chip) if isinstance(chip, str) else chip
-    raw_t = dispatch.get("threads") or [32, 1, 1]
-    raw_g = dispatch.get("grid") or [1, 1, 1]
-    t_dims = [max(1, int(x)) for x in raw_t] + [1, 1, 1]
-    threads_per_tg = t_dims[0] * t_dims[1] * t_dims[2]
-
-    occ = _compute_occupancy(air, threads_per_tg, chip_prof)
+    raw_t = dispatch.get("threads", [32, 1, 1])
+    raw_g = dispatch.get("grid", [1, 1, 1])
+    if any(not isinstance(dims, (list, tuple)) or not 1 <= len(dims) <= 3 for dims in (raw_t, raw_g)):
+        raise ValueError("Dispatch threads/grid must be lists or tuples with one to three dimensions")
 
     c_bytes = air.loop_coalesced_bytes_per_iter
     g_bytes = air.loop_gather_bytes_per_iter
@@ -372,12 +444,16 @@ def evaluate_kernel_cost(
     wl_costs: list[WorkloadCost] = []
     flags: set[str] = set()
 
-    if threads_per_tg % 32 != 0:
-        flags.add(f"PARTIAL_SIMD_GROUP(threads={threads_per_tg})")
-    if threads_per_tg > chip_prof.max_threads_per_tg or (
-        air.pso_max_threads_per_tg is not None and threads_per_tg > air.pso_max_threads_per_tg
-    ):
-        flags.add(f"EXCEEDS_MAX_THREADS_PER_TG({threads_per_tg})")
+    if not air.eligible_for_ranking:
+        flags.add("UNAVAILABLE_COMPILER_OR_SPECIALIZATION_EVIDENCE")
+    if max(air.static_tg_bytes, air.pso_static_tg_bytes or 0) > chip_prof.max_tg_mem_kb * 1024:
+        flags.add("EXCEEDS_THREADGROUP_MEMORY")
+    if air.metal4_tensor_ops and not chip_prof.has_metal4_tensor:
+        flags.add("UNSUPPORTED_METAL4_TENSOR")
+    if air.mma_ops and not chip_prof.has_simdgroup_mma:
+        flags.add("UNSUPPORTED_SIMDGROUP_MMA")
+    if air.metal_std > chip_prof.metal_std:
+        flags.add("UNSUPPORTED_METAL_STANDARD")
     if air.loop_strided_or_gather_loads > 0 and air.loop_vec_coalesced_loads == 0:
         flags.add("UNCOALESCED_OR_SCALAR_GATHER")
     elif air.loop_vec_coalesced_loads == 0 and (air.loop_scalar_coalesced_loads > 0):
@@ -403,6 +479,20 @@ def evaluate_kernel_cost(
         flags.add("MISSING_SIMDGROUP_OR_MTL4_MMA")
 
     for wl in wls:
+        t_dims = []
+        for expr in raw_t:
+            tv, unresolved = eval_grid_dim_checked(expr, wl)
+            t_dims.append(tv)
+            flags.update(f"UNRESOLVED_THREADS_EXPR({name})" for name in unresolved)
+        t_dims += [1] * (3 - len(t_dims))
+        threads_per_tg = math.prod(t_dims)
+        occ = _compute_occupancy(air, threads_per_tg, chip_prof)
+        if threads_per_tg % 32 != 0:
+            flags.add(f"PARTIAL_SIMD_GROUP(threads={threads_per_tg})")
+        if threads_per_tg > chip_prof.max_threads_per_tg or (
+            air.pso_max_threads_per_tg is not None and threads_per_tg > air.pso_max_threads_per_tg
+        ):
+            flags.add(f"EXCEEDS_MAX_THREADS_PER_TG({threads_per_tg})")
         g_dims: list[int] = []
         for expr in raw_g:
             gv, unres = eval_grid_dim_checked(expr, wl)
@@ -507,6 +597,15 @@ def evaluate_kernel_cost(
         bottleneck_flags=sorted(flags),
         workload_costs=wl_costs,
         air_profile=air,
+        eligible_for_ranking=air.eligible_for_ranking and not any(
+            flag.startswith(("UNAVAILABLE", "UNRESOLVED", "UNSUPPORTED", "EXCEEDS")) for flag in flags
+        ),
+        limitations=[
+            "All latency, occupancy, traffic, cache, coalescing and bottleneck outputs are static hypotheses, not measurements.",
+            "PSO reflection reports limits; it does not measure allocated registers, resident waves or runtime occupancy.",
+            "Chip throughput and bandwidth parameters are assumptions, not calibration of this device.",
+            *air.limitations,
+        ],
     )
 
 
@@ -523,27 +622,32 @@ def compare_kernels_static(
 ) -> dict[str, Any]:
     """Statically rank two `.metal` kernels `(A, B)` on `chip` without GPU execution."""
     chip_prof = resolve_chip_profile(chip) if isinstance(chip, str) else chip
-    ir_a, back_a, _ = compile_msl_to_air(code_a, metal_std=chip_prof.metal_std)
-    ir_b, back_b, _ = compile_msl_to_air(code_b, metal_std=chip_prof.metal_std)
+    ir_a, back_a, err_a = compile_msl_to_air(code_a, metal_std=chip_prof.metal_std)
+    ir_b, back_b, err_b = compile_msl_to_air(code_b, metal_std=chip_prof.metal_std)
 
     air_a = (
         parse_air_llvm_ir(ir_a, function_name=function_name, backend_tag=back_a, metal_std=chip_prof.metal_std, original_msl=code_a)
-        if ir_a else analyze_msl_source_fallback(code_a, function_name or "kernel_a")
+        if ir_a else analyze_msl_source_fallback(code_a, function_name, backend_tag=back_a, metal_std=chip_prof.metal_std, compile_error=err_a)
     )
     air_b = (
         parse_air_llvm_ir(ir_b, function_name=function_name, backend_tag=back_b, metal_std=chip_prof.metal_std, original_msl=code_b)
-        if ir_b else analyze_msl_source_fallback(code_b, function_name or "kernel_b")
+        if ir_b else analyze_msl_source_fallback(code_b, function_name, backend_tag=back_b, metal_std=chip_prof.metal_std, compile_error=err_b)
     )
 
     est_a = evaluate_kernel_cost(air_a, dispatch_a, workloads, chip_prof, family=family)
     est_b = evaluate_kernel_cost(air_b, dispatch_b, workloads, chip_prof, family=family)
 
-    winner = "A" if est_a.geomean_est_us < est_b.geomean_est_us else "B"
-    pred_ratio = est_b.geomean_est_us / max(1e-3, est_a.geomean_est_us)
+    eligible = est_a.eligible_for_ranking and est_b.eligible_for_ranking
+    winner = ("A" if est_a.geomean_est_us < est_b.geomean_est_us else "B") if eligible else None
+    pred_ratio = est_b.geomean_est_us / max(1e-3, est_a.geomean_est_us) if eligible else None
     return {
         "chip_id": chip_prof.chip_id,
         "predicted_winner": winner,
-        "predicted_speedup_a_over_b": round(pred_ratio, 3),
+        "predicted_speedup_a_over_b": round(pred_ratio, 3) if pred_ratio is not None else None,
+        "eligible_for_ranking": eligible,
+        "evidence_kind": "static_hypothesis",
+        "measured": False,
+        "limitations": est_a.limitations + est_b.limitations,
         "est_a": est_a,
         "est_b": est_b,
     }
@@ -585,19 +689,23 @@ def render_compact_turn2_digest(
     function_name: str | None = None,
     measured_score_row: dict[str, Any] | None = None,
     diff_verdict: Any | None = None,
+    require_available: bool = False,
 ) -> str:
     """Phase 2 (Turn-2+) surgical forensics block (~220 tokens): AIR loop/memory metrics + PSO cap + diff-fuzz root cause."""
     ch = resolve_chip_profile(chip) if isinstance(chip, str) else chip
-    ir_txt, backend, _ = compile_msl_to_air(code, metal_std=ch.metal_std)
+    ir_txt, backend, err = compile_msl_to_air(code, metal_std=ch.metal_std)
     air = (
         parse_air_llvm_ir(ir_txt, function_name=function_name, backend_tag=backend, metal_std=ch.metal_std, original_msl=code)
-        if ir_txt else analyze_msl_source_fallback(code, function_name or "kernel_fn")
+        if ir_txt else analyze_msl_source_fallback(code, function_name, backend_tag=backend, metal_std=ch.metal_std, compile_error=err)
     )
     est = evaluate_kernel_cost(air, dispatch, workloads, ch, family=family)
+    if require_available and not est.eligible_for_ranking:
+        raise ValueError("Static ranking unavailable: " + "; ".join(est.bottleneck_flags + air.limitations))
     min_wc = min(est.workload_costs, key=lambda w: w.waves_per_core)
 
     lines: list[str] = [
         f"=== METAL X-RAY TURN-2 FORENSICS (`{air.function_name}` on {ch.display_name}) ===",
+        f"Evidence: {air.evidence_kind}; {'AVAILABLE' if est.eligible_for_ranking else 'UNAVAILABLE for ranking'}; static hypotheses only, not measured occupancy/registers or speedup.",
     ]
     if diff_verdict is not None:
         d_dict = diff_verdict.to_dict() if hasattr(diff_verdict, "to_dict") else dict(diff_verdict)
@@ -628,6 +736,8 @@ def render_compact_turn2_digest(
     )
     if est.bottleneck_flags:
         lines.append("Actionable Bottleneck Flags: " + ", ".join(est.bottleneck_flags[:5]))
+    if not est.eligible_for_ranking:
+        lines.extend("Limitation: " + limitation for limitation in air.limitations)
     return "\n".join(lines)
 
 
@@ -640,27 +750,28 @@ def render_synthesis_dossier(
     family: str = "",
     function_name: str | None = None,
     measured_score_row: dict[str, Any] | None = None,
+    require_available: bool = False,
 ) -> str:
     """Produce a full multi-chip Synthesis Dossier for deep offline kernel analysis + autotuning."""
     chips = [resolve_chip_profile(c) if isinstance(c, str) else c for c in (target_chips or ["m5_max_40c"])]
-    primary_chip = chips[0]
-    ir_txt, backend, _ = compile_msl_to_air(code, metal_std=primary_chip.metal_std)
-    air = (
-        parse_air_llvm_ir(ir_txt, function_name=function_name, backend_tag=backend, metal_std=primary_chip.metal_std, original_msl=code)
-        if ir_txt else analyze_msl_source_fallback(code, function_name or "kernel_fn")
-    )
-    est = evaluate_kernel_cost(air, dispatch, workloads, primary_chip, family=family)
+    profiles: dict[str, AIRKernelProfile] = {}
+    estimates: list[tuple[ChipProfile, AIRKernelProfile, KernelCostEstimate]] = []
+    for chip in chips:
+        if chip.metal_std not in profiles:
+            ir_txt, backend, err = compile_msl_to_air(code, metal_std=chip.metal_std)
+            profiles[chip.metal_std] = (
+                parse_air_llvm_ir(ir_txt, function_name=function_name, backend_tag=backend, metal_std=chip.metal_std, original_msl=code)
+                if ir_txt else analyze_msl_source_fallback(code, function_name, backend_tag=backend, metal_std=chip.metal_std, compile_error=err)
+            )
+        air = profiles[chip.metal_std]
+        estimate = evaluate_kernel_cost(air, dispatch, workloads, chip, family=family)
+        if require_available and not estimate.eligible_for_ranking:
+            raise ValueError(f"Static ranking unavailable on {chip.chip_id}: " + "; ".join(estimate.bottleneck_flags + air.limitations))
+        estimates.append((chip, air, estimate))
 
     lines: list[str] = [
-        f"=== METAL X-RAY SYNTHESIS DOSSIER: `{air.function_name}` ({backend}) ===",
-        (
-            f"AIR Static Forensics: loops={air.num_loops} (depth={air.max_loop_depth}), "
-            f"loop_loads=[vec_coal={air.loop_vec_coalesced_loads}, scalar_coal={air.loop_scalar_coalesced_loads}, "
-            f"strided_gather={air.loop_strided_or_gather_loads}, uniform={air.loop_uniform_loads}], "
-            f"max_vec={air.max_vec_load_bytes}B, simd_ops={air.simd_collectives}, mma_ops={air.mma_ops}, "
-            f"barriers={air.barriers_total} (in_loop={air.barriers_in_loop}), "
-            f"static_smem={air.static_tg_bytes}B, est_live_regs={air.est_live_regs_32b}x32b"
-        ),
+        f"=== METAL X-RAY SYNTHESIS DOSSIER: `{estimates[0][1].function_name}` ===",
+        "All estimates are static hypotheses, not measured occupancy/registers or speedup.",
     ]
 
     if measured_score_row and measured_score_row.get("workloads"):
@@ -671,8 +782,20 @@ def render_synthesis_dossier(
         ]
         lines.append("Measured Timing (worst-first): " + " | ".join(parts))
 
-    for ch in chips:
-        ch_est = est if ch.chip_id == primary_chip.chip_id else evaluate_kernel_cost(air, dispatch, workloads, ch, family=family)
+    for ch, air, ch_est in estimates:
+        lines.append(
+            f"Evidence [{ch.chip_id}]: {air.evidence_kind}; "
+            f"{'AVAILABLE' if ch_est.eligible_for_ranking else 'UNAVAILABLE for ranking'}; "
+            f"standard={air.metal_std}, backend={air.compile_backend}"
+        )
+        lines.append(
+            f"AIR Static Forensics: loops={air.num_loops} (depth={air.max_loop_depth}), "
+            f"loop_loads=[vec_coal={air.loop_vec_coalesced_loads}, scalar_coal={air.loop_scalar_coalesced_loads}, "
+            f"strided_gather={air.loop_strided_or_gather_loads}, uniform={air.loop_uniform_loads}], "
+            f"max_vec={air.max_vec_load_bytes}B, simd_ops={air.simd_collectives}, mma_ops={air.mma_ops}, "
+            f"barriers={air.barriers_total} (in_loop={air.barriers_in_loop}), "
+            f"static_smem={air.static_tg_bytes}B, est_live_regs={air.est_live_regs_32b}x32b"
+        )
         min_wave_wc = min(ch_est.workload_costs, key=lambda w: w.waves_per_core)
         lines.append(
             f"[{ch.chip_id} | {ch.gpu_family.upper()} {ch.gpu_cores}c] est_geomean={ch_est.geomean_est_us:.1f}us | "
@@ -682,9 +805,11 @@ def render_synthesis_dossier(
         )
         if ch_est.bottleneck_flags:
             lines.append("  Flags: " + ", ".join(ch_est.bottleneck_flags))
+        if not ch_est.eligible_for_ranking:
+            lines.append("  UNAVAILABLE for ranking: " + "; ".join(air.limitations))
 
-    decode_dom = any(wc.waves_per_core < 1.5 or wc.compulsory_mb < 0.5 for wc in est.workload_costs)
-    for ch in chips:
+    for ch, _, ch_est in estimates:
+        decode_dom = any(wc.waves_per_core < 1.5 or wc.compulsory_mb < 0.5 for wc in ch_est.workload_costs)
         lines.append("")
         lines.append(render_chip_idiom_sheet(ch, family=family, decode_dominant=decode_dom))
 

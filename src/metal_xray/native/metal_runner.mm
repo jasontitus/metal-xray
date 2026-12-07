@@ -1,6 +1,4 @@
-// Metal X-Ray v0.2 Native Runner (`metal_runner.mm`)
-// Multi-Generation Apple Silicon PSO Reflector, Poison-Canary Differential Parity Localizer,
-// Counter-Set Telemetry Probe, and Symmetric Interleaved ABBA GPU Timer.
+// Metal X-Ray: reflected pipelines, guarded differential checks, and raw GPU timings.
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -12,8 +10,39 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <limits>
+#include <map>
+#include <set>
+#include <cerrno>
+#include <cstdlib>
+#include <climits>
+#include <utility>
 
-static constexpr float POISON_SENTINEL_F32 = -123.5f; // Bit-exact in f32, f16, and bf16 (7 mantissa bits)
+static constexpr NSUInteger GUARD_BYTES = 256; // Also a safe Metal buffer offset alignment.
+static constexpr uint8_t GUARD_VALUE = 0xD3;
+
+static bool unsigned_number(id value, uint64_t& out) {
+    if (![value isKindOfClass:[NSNumber class]] ||
+        CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) return false;
+    const char* text = [[value stringValue] UTF8String];
+    if (!text || !*text || *text == '-') return false;
+    char* end = nullptr;
+    errno = 0;
+    unsigned long long n = std::strtoull(text, &end, 10);
+    if (errno || !end || *end) return false;
+    out = n;
+    return true;
+}
+
+static NSString* thermal_state() {
+    switch (NSProcessInfo.processInfo.thermalState) {
+        case NSProcessInfoThermalStateNominal: return @"nominal";
+        case NSProcessInfoThermalStateFair: return @"fair";
+        case NSProcessInfoThermalStateSerious: return @"serious";
+        case NSProcessInfoThermalStateCritical: return @"critical";
+    }
+    return @"unknown";
+}
 
 static uint16_t f32_to_f16(float f) {
     __fp16 h = (__fp16)f;
@@ -63,17 +92,59 @@ struct BuiltStep {
     id<MTLComputePipelineState> pso;
     MTLSize grid_tgs;
     MTLSize tg_threads;
-    std::vector<int> buf_map;
+    std::vector<std::pair<NSUInteger, size_t>> bindings; // Metal slot -> request buffer.
     uint32_t dyn_tg_bytes;
 };
 
-struct MismatchSample {
-    size_t flat_idx;
-    float cand_val;
-    float ref_val;
-    double abs_diff;
-    NSString* kind;
+struct BufferState {
+    id<MTLBuffer> buffer;
+    NSUInteger size = 0;
+    NSUInteger extent = 0;
+    bool writable = false;
+    std::vector<uint8_t> initial;
 };
+
+struct OutputType {
+    NSUInteger bytes = 0;
+    bool floating = false;
+    bool signed_integer = false;
+};
+
+static OutputType output_type(NSString* name) {
+    if ([name isEqual:@"f32"]) return {4, true, false};
+    if ([name isEqual:@"f16"] || [name isEqual:@"bf16"]) return {2, true, false};
+    for (NSUInteger bytes : {1u, 2u, 4u, 8u}) {
+        if ([name isEqual:[NSString stringWithFormat:@"i%lu", bytes * 8]]) return {bytes, false, true};
+        if ([name isEqual:[NSString stringWithFormat:@"u%lu", bytes * 8]]) return {bytes, false, false};
+    }
+    return {};
+}
+
+static double float_value(const uint8_t* p, NSString* dtype) {
+    if ([dtype isEqual:@"f32"]) {
+        float f;
+        std::memcpy(&f, p, 4);
+        return f;
+    }
+    uint16_t h;
+    std::memcpy(&h, p, 2);
+    return [dtype isEqual:@"f16"] ? f16_to_f32(h) : bf16_to_f32(h);
+}
+
+static id output_value(const uint8_t* p, OutputType type, NSString* dtype) {
+    if (type.floating) {
+        double f = float_value(p, dtype);
+        return std::isfinite(f) ? (id)@(f) : (id)[NSNull null];
+    }
+    uint64_t u = 0;
+    std::memcpy(&u, p, type.bytes);
+    if (!type.signed_integer) return @(u);
+    if (type.bytes < 8 && (u & (1ULL << (type.bytes * 8 - 1))))
+        u |= ~((1ULL << (type.bytes * 8)) - 1);
+    int64_t s;
+    std::memcpy(&s, &u, 8);
+    return @(s);
+}
 
 struct CandidatePlan {
     NSString* label;
@@ -90,10 +161,14 @@ struct CandidatePlan {
     size_t nan_count = 0;
     size_t unwritten_poison_count = 0;
     size_t oob_write_count = 0;
+    size_t input_mutated_bytes = 0;
     size_t sg0_mismatches = 0;
     size_t sg_later_mismatches = 0;
     size_t total_checked_elems = 0;
-    std::vector<MismatchSample> first_mismatches;
+    NSMutableArray* first_mismatches = [NSMutableArray array];
+    NSMutableArray* evidence = [NSMutableArray array];
+    bool timing_failed = false;
+    NSString* timing_error = nil;
     std::vector<double> samples_us;
 };
 
@@ -109,11 +184,11 @@ int main(int argc, const char* argv[]) {
 
         NSData* json_data = [NSData dataWithBytes:input_str.data() length:input_str.size()];
         NSError* json_err = nil;
-        NSDictionary* req = [NSJSONSerialization JSONObjectWithData:json_data options:0 error:&json_err];
-        if (!req || json_err) {
-            std::cerr << "{\"ok\": false, \"error\": \"invalid JSON input\"}\n";
+        id parsed = [NSJSONSerialization JSONObjectWithData:json_data options:0 error:&json_err];
+        if (![parsed isKindOfClass:[NSDictionary class]] || json_err) {
             return 1;
         }
+        NSDictionary* req = parsed;
 
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) {
@@ -121,6 +196,11 @@ int main(int argc, const char* argv[]) {
         }
 
         NSString* mode = req[@"mode"] ?: @"sweep";
+        auto fail = [&](NSString* error) {
+            emit_json_and_exit(@{@"ok": @NO, @"error": error}, 0);
+        };
+        if (![@[@"sweep", @"parity_only", @"reflect", @"device_info", @"counters"] containsObject:mode])
+            fail(@"unsupported mode");
         uint64_t rec_ws = device.recommendedMaxWorkingSetSize > 0
             ? device.recommendedMaxWorkingSetSize
             : (2ULL * 1024ULL * 1024ULL * 1024ULL);
@@ -142,6 +222,11 @@ int main(int argc, const char* argv[]) {
         dev_info[@"apple9"] = @([device supportsFamily:MTLGPUFamilyApple9]);
         dev_info[@"apple10"] = @([device supportsFamily:(MTLGPUFamily)1010]);
         dev_info[@"counter_sets"] = counter_set_names;
+        dev_info[@"registry_id"] = [NSString stringWithFormat:@"%llu", (unsigned long long)device.registryID];
+        dev_info[@"registry_id_hex"] = [NSString stringWithFormat:@"0x%016llx", (unsigned long long)device.registryID];
+        dev_info[@"thermal_state_before"] = thermal_state();
+        dev_info[@"low_power_mode"] = @(NSProcessInfo.processInfo.lowPowerModeEnabled);
+        dev_info[@"os_version"] = NSProcessInfo.processInfo.operatingSystemVersionString;
 
         if ([mode isEqualToString:@"device_info"]) {
             emit_json_and_exit(@{@"ok": @YES, @"device": dev_info}, 0);
@@ -171,9 +256,22 @@ int main(int argc, const char* argv[]) {
         NSArray* candidates = req[@"candidates"] ?: @[];
         std::vector<CandidatePlan> plans(candidates.count);
         NSArray* buf_specs = req[@"buffers"] ?: @[];
+        if (![candidates isKindOfClass:[NSArray class]] || candidates.count == 0)
+            fail(@"candidates must be a nonempty array");
+        if (![buf_specs isKindOfClass:[NSArray class]]) fail(@"buffers must be an array");
+        std::map<NSUInteger, size_t> buffer_slots;
+        for (NSUInteger bi = 0; bi < buf_specs.count; ++bi) {
+            NSDictionary* spec = buf_specs[bi];
+            uint64_t slot;
+            if (![spec isKindOfClass:[NSDictionary class]] ||
+                !unsigned_number(spec[@"binding_index"] ?: @(bi), slot) || slot >= 31)
+                fail(@"buffer binding_index must be an integer in [0, 30]");
+            if (!buffer_slots.emplace((NSUInteger)slot, bi).second) fail(@"duplicate buffer binding_index");
+        }
 
         for (NSUInteger ci = 0; ci < candidates.count; ci++) {
             NSDictionary* cand = candidates[ci];
+            if (![cand isKindOfClass:[NSDictionary class]]) fail(@"candidate must be an object");
             CandidatePlan& plan = plans[ci];
             plan.label = cand[@"label"] ?: [NSString stringWithFormat:@"cand_%lu", (unsigned long)ci];
 
@@ -194,9 +292,16 @@ int main(int argc, const char* argv[]) {
             }
 
             NSArray* steps = cand[@"steps"] ?: @[cand];
+            if (![steps isKindOfClass:[NSArray class]] || steps.count == 0) {
+                plan.error_msg = @"candidate steps must be a nonempty array";
+                continue;
+            }
             bool ok = true;
 
             for (NSDictionary* st in steps) {
+                if (![st isKindOfClass:[NSDictionary class]]) {
+                    plan.error_msg = @"step must be an object"; ok = false; break;
+                }
                 id<MTLLibrary> lib = cand_default_lib;
                 NSString* step_src = st[@"source"];
                 if (step_src && step_src.length > 0) {
@@ -218,41 +323,86 @@ int main(int argc, const char* argv[]) {
                     break;
                 }
                 NSString* fn_name = st[@"function_name"] ?: req[@"function_name"] ?: @"kernel_main";
+                id<MTLFunction> base_fn = [lib newFunctionWithName:fn_name];
                 MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
                 NSArray* consts = st[@"constants"] ?: @[];
+                std::set<NSUInteger> supplied_constants;
+                if (![consts isKindOfClass:[NSArray class]]) {
+                    plan.error_msg = @"constants must be an array";
+                    ok = false;
+                    break;
+                }
                 for (NSDictionary* c in consts) {
-                    NSUInteger cidx = [c[@"index"] unsignedIntegerValue];
-                    NSString* ctype = c[@"type"] ?: @"uint";
-                    if ([ctype isEqualToString:@"bool"]) {
-                        bool bv = [c[@"value"] boolValue];
-                        [fcv setConstantValue:&bv type:MTLDataTypeBool atIndex:cidx];
-                    } else if ([ctype isEqualToString:@"int"]) {
-                        int32_t iv = [c[@"value"] intValue];
-                        [fcv setConstantValue:&iv type:MTLDataTypeInt atIndex:cidx];
-                    } else if ([ctype isEqualToString:@"float"]) {
-                        float fv = [c[@"value"] floatValue];
-                        [fcv setConstantValue:&fv type:MTLDataTypeFloat atIndex:cidx];
-                    } else {
-                        uint32_t uv = [c[@"value"] unsignedIntValue];
-                        [fcv setConstantValue:&uv type:MTLDataTypeUInt atIndex:cidx];
+                    uint64_t index;
+                    if (![c isKindOfClass:[NSDictionary class]] || !unsigned_number(c[@"index"], index) ||
+                        index > 65535 || !supplied_constants.insert((NSUInteger)index).second) {
+                        plan.error_msg = @"invalid or duplicate function constant index"; ok = false; break;
+                    }
+                    MTLFunctionConstant* declared = nil;
+                    for (MTLFunctionConstant* fc in base_fn.functionConstantsDictionary.allValues)
+                        if (fc.index == index) declared = fc;
+                    NSString* type = c[@"type"];
+                    NSNumber* value = c[@"value"];
+                    if (!declared || ![type isKindOfClass:[NSString class]] ||
+                        ![value isKindOfClass:[NSNumber class]]) {
+                        plan.error_msg = @"function constants require a declared index, explicit type and numeric value";
+                        ok = false; break;
+                    }
+                    MTLDataType data_type = MTLDataTypeNone;
+                    if ([type isEqual:@"bool"]) data_type = MTLDataTypeBool;
+                    else if ([type isEqual:@"int"]) data_type = MTLDataTypeInt;
+                    else if ([type isEqual:@"uint"]) data_type = MTLDataTypeUInt;
+                    else if ([type isEqual:@"float"]) data_type = MTLDataTypeFloat;
+                    else if ([type isEqual:@"half"]) data_type = MTLDataTypeHalf;
+                    else if ([type isEqual:@"short"]) data_type = MTLDataTypeShort;
+                    else if ([type isEqual:@"ushort"]) data_type = MTLDataTypeUShort;
+                    else if ([type isEqual:@"char"]) data_type = MTLDataTypeChar;
+                    else if ([type isEqual:@"uchar"]) data_type = MTLDataTypeUChar;
+                    double v = value.doubleValue;
+                    if (data_type == MTLDataTypeNone || data_type != declared.type || !std::isfinite(v)) {
+                        plan.error_msg = @"unsupported or mismatched function constant type/value"; ok = false; break;
+                    }
+                    double lo = 0, hi = 0;
+                    switch (data_type) {
+                        case MTLDataTypeBool: hi = 1; break;
+                        case MTLDataTypeInt: lo = INT32_MIN; hi = INT32_MAX; break;
+                        case MTLDataTypeUInt: hi = UINT32_MAX; break;
+                        case MTLDataTypeShort: lo = INT16_MIN; hi = INT16_MAX; break;
+                        case MTLDataTypeUShort: hi = UINT16_MAX; break;
+                        case MTLDataTypeChar: lo = INT8_MIN; hi = INT8_MAX; break;
+                        case MTLDataTypeUChar: hi = UINT8_MAX; break;
+                        default: break;
+                    }
+                    if (data_type != MTLDataTypeFloat && data_type != MTLDataTypeHalf &&
+                        (std::floor(v) != v || v < lo || v > hi)) {
+                        plan.error_msg = @"function constant value is out of range"; ok = false; break;
+                    }
+                    if ((data_type == MTLDataTypeFloat && !std::isfinite((float)v)) ||
+                        (data_type == MTLDataTypeHalf && std::abs(v) > 65504)) {
+                        plan.error_msg = @"floating function constant is out of range"; ok = false; break;
+                    }
+                    switch (data_type) {
+                        case MTLDataTypeBool: { bool x = v != 0; [fcv setConstantValue:&x type:data_type atIndex:index]; break; }
+                        case MTLDataTypeInt: { int32_t x = v; [fcv setConstantValue:&x type:data_type atIndex:index]; break; }
+                        case MTLDataTypeUInt: { uint32_t x = v; [fcv setConstantValue:&x type:data_type atIndex:index]; break; }
+                        case MTLDataTypeShort: { int16_t x = v; [fcv setConstantValue:&x type:data_type atIndex:index]; break; }
+                        case MTLDataTypeUShort: { uint16_t x = v; [fcv setConstantValue:&x type:data_type atIndex:index]; break; }
+                        case MTLDataTypeChar: { int8_t x = v; [fcv setConstantValue:&x type:data_type atIndex:index]; break; }
+                        case MTLDataTypeUChar: { uint8_t x = v; [fcv setConstantValue:&x type:data_type atIndex:index]; break; }
+                        case MTLDataTypeFloat: { float x = v; [fcv setConstantValue:&x type:data_type atIndex:index]; break; }
+                        case MTLDataTypeHalf: { __fp16 x = v; [fcv setConstantValue:&x type:data_type atIndex:index]; break; }
+                        default: break;
                     }
                 }
-
-                // Check unspecialized function first to auto-populate any unset `[[function_constant]]` defaults!
-                id<MTLFunction> base_fn = [lib newFunctionWithName:fn_name];
-                bool needs_fcv = (consts.count > 0) || (base_fn && base_fn.functionConstantsDictionary.count > 0);
-                if (base_fn && base_fn.functionConstantsDictionary.count > 0 && consts.count == 0) {
-                    for (NSString* key in base_fn.functionConstantsDictionary) {
-                        MTLFunctionConstant* fc = base_fn.functionConstantsDictionary[key];
-                        uint32_t def_u = 1u;
-                        bool def_b = false;
-                        float def_f = 1.0f;
-                        if (fc.type == MTLDataTypeBool) [fcv setConstantValue:&def_b type:MTLDataTypeBool atIndex:fc.index];
-                        else if (fc.type == MTLDataTypeFloat) [fcv setConstantValue:&def_f type:MTLDataTypeFloat atIndex:fc.index];
-                        else if (fc.type == MTLDataTypeInt) [fcv setConstantValue:(int32_t*)&def_u type:MTLDataTypeInt atIndex:fc.index];
-                        else [fcv setConstantValue:&def_u type:MTLDataTypeUInt atIndex:fc.index];
+                for (MTLFunctionConstant* fc in base_fn.functionConstantsDictionary.allValues) {
+                    if (fc.required && !supplied_constants.count(fc.index)) {
+                        plan.error_msg = [NSString stringWithFormat:@"missing required function constant %lu", fc.index];
+                        ok = false;
                     }
                 }
+                if (!ok) break;
+                // Unprovided optional constants stay undefined, including definedness branches.
+                bool needs_fcv = consts.count > 0 || base_fn.functionConstantsDictionary.count > 0;
 
                 NSError* fn_err = nil;
                 id<MTLFunction> fn = needs_fcv
@@ -265,7 +415,9 @@ int main(int argc, const char* argv[]) {
                 }
 
                 NSError* pso_err = nil;
-                id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&pso_err];
+                MTLComputePipelineReflection* reflection = nil;
+                id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn
+                    options:MTLPipelineOptionArgumentInfo reflection:&reflection error:&pso_err];
                 if (!pso) {
                     plan.error_msg = pso_err ? pso_err.localizedDescription : @"PSO creation failed";
                     ok = false;
@@ -276,20 +428,39 @@ int main(int argc, const char* argv[]) {
                 plan.thread_exec_width = pso.threadExecutionWidth;
                 plan.total_static_tg += pso.staticThreadgroupMemoryLength;
 
-                NSArray* g_arr = st[@"grid"] ?: @[@(1), @(1), @(1)];
-                NSArray* t_arr = st[@"threads"] ?: @[@(32), @(1), @(1)];
-                NSUInteger tx = std::max<NSUInteger>(1, [t_arr[0] unsignedIntegerValue]);
-                NSUInteger ty = (t_arr.count > 1) ? std::max<NSUInteger>(1, [t_arr[1] unsignedIntegerValue]) : 1;
-                NSUInteger tz = (t_arr.count > 2) ? std::max<NSUInteger>(1, [t_arr[2] unsignedIntegerValue]) : 1;
+                NSArray* g_arr = st[@"grid"] ?: @[@1, @1, @1];
+                NSArray* t_arr = st[@"threads"] ?: @[@32, @1, @1];
+                uint64_t gd[3] = {1, 1, 1}, td[3] = {1, 1, 1};
+                for (int kind = 0; kind < 2 && ok; ++kind) {
+                    NSArray* dims = kind ? t_arr : g_arr;
+                    if (![dims isKindOfClass:[NSArray class]] || dims.count < 1 || dims.count > 3) {
+                        plan.error_msg = @"grid and threads must have one to three dimensions"; ok = false; break;
+                    }
+                    for (NSUInteger d = 0; d < dims.count; ++d) {
+                        uint64_t n;
+                        if (!unsigned_number(dims[d], n) || n > UINT32_MAX || (kind && n == 0)) {
+                            plan.error_msg = @"invalid launch dimension"; ok = false; break;
+                        }
+                        (kind ? td : gd)[d] = n;
+                    }
+                }
+                if (!ok) break;
+                NSUInteger tx = td[0], ty = td[1], tz = td[2];
 
-                if (![mode isEqualToString:@"reflect"] && (tx * ty * tz > pso.maxTotalThreadsPerThreadgroup)) {
+                if (tx > device.maxThreadsPerThreadgroup.width || ty > device.maxThreadsPerThreadgroup.height ||
+                    tz > device.maxThreadsPerThreadgroup.depth || tx > pso.maxTotalThreadsPerThreadgroup / ty / tz) {
                     plan.error_msg = [NSString stringWithFormat:@"threads %lu exceeds PSO maxTotalThreadsPerThreadgroup %lu",
                                       (unsigned long)(tx * ty * tz), (unsigned long)pso.maxTotalThreadsPerThreadgroup];
                     ok = false;
                     break;
                 }
 
-                uint32_t dyn_tg = [st[@"dynamic_tg_bytes"] ?: @(0) unsignedIntValue];
+                uint64_t dyn_tg_value;
+                if (!unsigned_number(st[@"dynamic_tg_bytes"] ?: @0, dyn_tg_value) || dyn_tg_value > UINT32_MAX ||
+                    dyn_tg_value % 16 != 0) {
+                    plan.error_msg = @"dynamic_tg_bytes must be a nonnegative multiple of 16"; ok = false; break;
+                }
+                uint32_t dyn_tg = (uint32_t)dyn_tg_value;
                 if (pso.staticThreadgroupMemoryLength + dyn_tg > device.maxThreadgroupMemoryLength) {
                     plan.error_msg = [NSString stringWithFormat:@"threadgroup bytes %lu exceeds device limit %lu",
                                       (unsigned long)(pso.staticThreadgroupMemoryLength + dyn_tg),
@@ -300,20 +471,65 @@ int main(int argc, const char* argv[]) {
 
                 BuiltStep bs_item;
                 bs_item.pso = pso;
-                bs_item.grid_tgs = MTLSizeMake(
-                    std::max<NSUInteger>(1, [g_arr[0] unsignedIntegerValue]),
-                    (g_arr.count > 1) ? std::max<NSUInteger>(1, [g_arr[1] unsignedIntegerValue]) : 1,
-                    (g_arr.count > 2) ? std::max<NSUInteger>(1, [g_arr[2] unsignedIntegerValue]) : 1
-                );
+                bs_item.grid_tgs = MTLSizeMake(gd[0], gd[1], gd[2]);
                 bs_item.tg_threads = MTLSizeMake(tx, ty, tz);
                 bs_item.dyn_tg_bytes = dyn_tg;
 
-                NSArray* bmap = st[@"buffer_indices"];
+                id bmap = st[@"buffer_indices"];
+                std::map<NSUInteger, size_t> bindings = buffer_slots;
                 if (bmap) {
-                    for (NSNumber* bi in bmap) bs_item.buf_map.push_back([bi intValue]);
-                } else {
-                    for (NSUInteger bi = 0; bi < buf_specs.count; bi++) bs_item.buf_map.push_back((int)bi);
+                    bindings.clear();
+                    if ([bmap isKindOfClass:[NSArray class]]) {
+                        // Legacy array maps consecutive shader slots to request buffer ordinals.
+                        for (NSUInteger slot = 0; slot < [bmap count]; ++slot) {
+                            uint64_t bi;
+                            if (slot >= 31 || !unsigned_number(bmap[slot], bi) || bi >= buf_specs.count) {
+                                plan.error_msg = @"invalid buffer_indices entry"; ok = false; break;
+                            }
+                            bindings[slot] = (size_t)bi;
+                        }
+                    } else if ([bmap isKindOfClass:[NSDictionary class]]) {
+                        // Explicit map maps shader slot strings to declared binding indices.
+                        for (NSString* key in bmap) {
+                            NSScanner* scanner = [NSScanner scannerWithString:key];
+                            unsigned long long slot;
+                            uint64_t source_slot;
+                            if (![scanner scanUnsignedLongLong:&slot] || !scanner.isAtEnd || slot >= 31 ||
+                                !unsigned_number(bmap[key], source_slot) || !buffer_slots.count(source_slot) ||
+                                bindings.count((NSUInteger)slot)) {
+                                plan.error_msg = @"invalid or duplicate buffer_indices mapping"; ok = false; break;
+                            }
+                            bindings[(NSUInteger)slot] = buffer_slots.at(source_slot);
+                        }
+                    } else {
+                        plan.error_msg = @"buffer_indices must be an array or object"; ok = false;
+                    }
                 }
+                if (!ok) break;
+                if (![mode isEqual:@"reflect"]) {
+                    for (MTLArgument* arg in reflection.arguments) {
+                        if (!arg.active) continue;
+                        if (arg.type == MTLArgumentTypeBuffer && !bindings.count(arg.index)) {
+                            plan.error_msg = [NSString stringWithFormat:@"missing used buffer binding %lu", arg.index];
+                            ok = false; break;
+                        }
+                        if (arg.type == MTLArgumentTypeTexture || arg.type == MTLArgumentTypeSampler) {
+                            plan.error_msg = @"texture and sampler arguments are not supported"; ok = false; break;
+                        }
+                    }
+                }
+                if (!ok) break;
+                for (const auto& binding : bindings) bs_item.bindings.push_back(binding);
+                [plan.evidence addObject:@{
+                    @"source": step_src.length ? step_src : (cand_src.length ? cand_src : src),
+                    @"library_function_names": lib.functionNames,
+                    @"function_name": fn_name, @"constants": consts,
+                    @"grid": @[@(gd[0]), @(gd[1]), @(gd[2])],
+                    @"threads": @[@(tx), @(ty), @(tz)], @"dynamic_tg_bytes": @(dyn_tg),
+                    @"compile_options": @{@"fast_math": req[@"fast_math"] ?: @YES,
+                        @"language_version": @(comp_opts.languageVersion)},
+                    @"buffer_indices": bmap ?: (id)[NSNull null]
+                }];
                 plan.steps.push_back(bs_item);
             }
             plan.valid = ok;
@@ -331,6 +547,7 @@ int main(int argc, const char* argv[]) {
                         @"pso_max_threads_per_tg": @(pl.min_max_threads),
                         @"pso_thread_execution_width": @(pl.thread_exec_width),
                         @"pso_static_tg_bytes": @(pl.total_static_tg)
+                        , @"evidence": pl.evidence
                     }];
                 }
             }
@@ -344,16 +561,42 @@ int main(int argc, const char* argv[]) {
             : default_cap_bytes;
 
         uint64_t total_alloc_bytes = 0;
-        std::vector<id<MTLBuffer>> buffers;
-        std::vector<bool> buf_writable;
-        std::vector<std::vector<uint8_t>> writable_snapshots;
-        buffers.reserve(buf_specs.count);
-        buf_writable.reserve(buf_specs.count);
-        writable_snapshots.resize(buf_specs.count);
-
-        int check_buf_idx = req[@"check_buffer_index"] ? [req[@"check_buffer_index"] intValue] : -1;
+        std::vector<BufferState> buffers(buf_specs.count);
+        bool checking = req[@"check_buffer_index"] != nil;
+        size_t check_buffer = 0;
+        uint64_t check_elements = 0, ref_idx = 0;
         NSString* check_dtype = req[@"check_dtype"] ?: @"f32";
-        bool poison_outputs = [req[@"poison_outputs"] ?: @NO boolValue];
+        OutputType dtype = output_type(check_dtype);
+        if (checking) {
+            uint64_t slot;
+            if (!unsigned_number(req[@"check_buffer_index"], slot) || !buffer_slots.count(slot))
+                fail(@"check_buffer_index does not name an allocated binding");
+            check_buffer = buffer_slots.at(slot);
+            if (!dtype.bytes) fail(@"unsupported check_dtype");
+            if (!unsigned_number(req[@"check_elements"], check_elements))
+                fail(@"correctness requires explicit nonnegative check_elements");
+            if (!unsigned_number(req[@"reference_index"] ?: @0, ref_idx) || ref_idx >= plans.size())
+                fail(@"reference_index is out of range");
+        } else if ([mode isEqual:@"parity_only"]) {
+            fail(@"parity_only requires check_buffer_index and check_elements");
+        }
+        double atol = [req[@"atol"] ?: @1e-2 doubleValue];
+        double rtol = [req[@"rtol"] ?: @1e-2 doubleValue];
+        if (!std::isfinite(atol) || !std::isfinite(rtol) || atol < 0 || rtol < 0)
+            fail(@"tolerances must be finite and nonnegative");
+        uint64_t warmup, rounds, repeats, abba_rounds = 0;
+        if (!unsigned_number(req[@"warmup"] ?: @4, warmup) ||
+            !unsigned_number(req[@"iters"] ?: @12, rounds) || rounds == 0 ||
+            !unsigned_number(req[@"repeats_per_cb"] ?: @1, repeats) || repeats == 0 ||
+            warmup > INT_MAX || rounds > INT_MAX || repeats > INT_MAX)
+            fail(@"invalid warmup, iters, or repeats_per_cb");
+        if (req[@"abba_rounds"] && (!unsigned_number(req[@"abba_rounds"], abba_rounds) ||
+            abba_rounds == 0 || abba_rounds > INT_MAX || plans.size() != 2))
+            fail(@"abba_rounds requires a positive integer and exactly two candidates");
+        bool reset_repetitions = [req[@"reset_between_repetitions"] boolValue];
+        bool idempotent = [req[@"idempotent"] boolValue];
+        if (repeats > 1 && !idempotent && !reset_repetitions)
+            fail(@"repetitions require idempotent:true or reset_between_repetitions:true");
 
         uint32_t rng_state = 1337u;
         auto next_rand = [&]() -> float {
@@ -363,19 +606,24 @@ int main(int argc, const char* argv[]) {
 
         for (NSUInteger bi = 0; bi < buf_specs.count; bi++) {
             NSDictionary* bs = buf_specs[bi];
-            uint64_t sz = std::max<uint64_t>(4ULL, [bs[@"size_bytes"] ?: @(4) unsignedLongLongValue]);
-            total_alloc_bytes += sz;
-            if (total_alloc_bytes > max_alloc_bytes) {
-                emit_json_and_exit(@{
-                    @"ok": @NO,
-                    @"device": dev_info,
-                    @"error": [NSString stringWithFormat:@"buffer allocation %llu MB exceeds safe device cap (%llu MB)",
-                               total_alloc_bytes / (1024ULL * 1024ULL), max_alloc_bytes / (1024ULL * 1024ULL)]
-                }, 0);
+            uint64_t sz;
+            if (!unsigned_number(bs[@"size_bytes"], sz) || sz > device.maxBufferLength - 2 * GUARD_BYTES ||
+                sz + 2 * GUARD_BYTES > max_alloc_bytes - std::min(max_alloc_bytes, total_alloc_bytes))
+                fail(@"invalid buffer size or safe allocation cap exceeded");
+            BufferState& state = buffers[bi];
+            state.size = (NSUInteger)sz;
+            state.extent = state.size;
+            state.writable = [bs[@"writable"] ?: @(checking && bi == check_buffer) boolValue];
+            if (checking && bi == check_buffer) {
+                if (!state.writable) fail(@"checked output must be writable");
+                if (check_elements > sz / dtype.bytes) fail(@"check_elements exceeds output buffer size");
+                state.extent = (NSUInteger)check_elements * dtype.bytes;
             }
-            id<MTLBuffer> buf = [device newBufferWithLength:(NSUInteger)sz options:MTLResourceStorageModeShared];
+            total_alloc_bytes += sz + 2 * GUARD_BYTES;
+            state.buffer = [device newBufferWithLength:sz + 2 * GUARD_BYTES options:MTLResourceStorageModeShared];
+            if (!state.buffer) fail(@"Metal buffer allocation failed");
             NSString* init_kind = bs[@"init"] ?: @"zeros";
-            uint8_t* ptr = (uint8_t*)buf.contents;
+            uint8_t* ptr = (uint8_t*)state.buffer.contents + GUARD_BYTES;
             std::memset(ptr, 0, (size_t)sz);
 
             if ([init_kind isEqualToString:@"f32_rand"]) {
@@ -397,6 +645,10 @@ int main(int argc, const char* argv[]) {
                 }
             } else if ([init_kind isEqualToString:@"hex_bytes"]) {
                 NSString* hex_s = bs[@"hex"] ?: @"";
+                if (hex_s.length % 2 || hex_s.length / 2 > sz ||
+                    [hex_s rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:
+                        @"0123456789abcdefABCDEF"] invertedSet]].location != NSNotFound)
+                    fail(@"hex_bytes must contain complete hexadecimal bytes within buffer size");
                 size_t nhex = [hex_s length] / 2;
                 size_t lim = std::min(nhex, (size_t)sz);
                 const char* cstr = [hex_s UTF8String];
@@ -405,9 +657,11 @@ int main(int argc, const char* argv[]) {
                     ptr[i] = (uint8_t)std::strtoul(byte_str, nullptr, 16);
                 }
             } else if ([init_kind isEqualToString:@"scalar_u32"]) {
+                if (sz < 4) fail(@"scalar_u32 requires four bytes");
                 uint32_t v = [bs[@"value"] ?: @(0) unsignedIntValue];
                 std::memcpy(ptr, &v, sizeof(uint32_t));
             } else if ([init_kind isEqualToString:@"scalar_f32"]) {
+                if (sz < 4) fail(@"scalar_f32 requires four bytes");
                 float v = [bs[@"value"] ?: @(0.0) floatValue];
                 std::memcpy(ptr, &v, sizeof(float));
             } else if ([init_kind isEqualToString:@"u32_array"]) {
@@ -420,259 +674,477 @@ int main(int argc, const char* argv[]) {
                 float* fp = (float*)ptr;
                 size_t lim = std::min((size_t)vals.count, (size_t)sz / sizeof(float));
                 for (size_t i = 0; i < lim; i++) fp[i] = [vals[i] floatValue];
-            } else if ([init_kind isEqualToString:@"poison"] || (poison_outputs && (int)bi == check_buf_idx)) {
-                if ([check_dtype isEqualToString:@"f16"]) {
-                    uint16_t pv = f32_to_f16(POISON_SENTINEL_F32);
-                    uint16_t* hp = (uint16_t*)ptr;
-                    for (size_t i = 0; i < (size_t)sz / 2; i++) hp[i] = pv;
-                } else if ([check_dtype isEqualToString:@"bf16"]) {
-                    uint16_t pv = f32_to_bf16(POISON_SENTINEL_F32);
-                    uint16_t* bp = (uint16_t*)ptr;
-                    for (size_t i = 0; i < (size_t)sz / 2; i++) bp[i] = pv;
-                } else {
-                    float* fp = (float*)ptr;
-                    for (size_t i = 0; i < (size_t)sz / 4; i++) fp[i] = POISON_SENTINEL_F32;
-                }
+            } else if ([init_kind isEqual:@"poison"]) {
+                std::memset(ptr, 0xA5, (size_t)sz);
+            } else if (![init_kind isEqual:@"zeros"]) {
+                fail(@"unsupported buffer initializer");
             }
-
-            bool is_wr = [bs[@"writable"] ?: @((int)bi == check_buf_idx) boolValue];
-            buf_writable.push_back(is_wr);
-            if (is_wr) {
-                writable_snapshots[bi].assign(ptr, ptr + sz);
-            }
-            buffers.push_back(buf);
+            state.initial.assign(ptr, ptr + state.extent);
         }
 
-        auto restore_writable_buffers = [&]() {
-            for (size_t bi = 0; bi < buffers.size(); bi++) {
-                if (buf_writable[bi] && !writable_snapshots[bi].empty()) {
-                    std::memcpy(buffers[bi].contents, writable_snapshots[bi].data(), writable_snapshots[bi].size());
-                }
+        auto restore = [&]() {
+            for (auto& b : buffers) {
+                uint8_t* base = (uint8_t*)b.buffer.contents;
+                if (!b.initial.empty())
+                    std::memcpy(base + GUARD_BYTES, b.initial.data(), b.initial.size());
+                std::memset(base, GUARD_VALUE, GUARD_BYTES);
+                std::memset(base + GUARD_BYTES + b.extent, GUARD_VALUE,
+                    b.buffer.length - GUARD_BYTES - b.extent);
             }
         };
+        auto corrupt_guard_bytes = [&]() -> size_t {
+            size_t count = 0;
+            for (const auto& b : buffers) {
+                const uint8_t* base = (const uint8_t*)b.buffer.contents;
+                for (NSUInteger i = 0; i < GUARD_BYTES; ++i) count += base[i] != GUARD_VALUE;
+                for (NSUInteger i = GUARD_BYTES + b.extent; i < b.buffer.length; ++i)
+                    count += base[i] != GUARD_VALUE;
+            }
+            return count;
+        };
+        auto mutated_input_bytes = [&]() -> size_t {
+            size_t count = 0;
+            for (const auto& b : buffers) {
+                if (b.writable || b.initial.empty()) continue;
+                const uint8_t* current = (const uint8_t*)b.buffer.contents + GUARD_BYTES;
+                if (std::memcmp(current, b.initial.data(), b.initial.size()) == 0) continue;
+                for (size_t i = 0; i < b.initial.size(); ++i)
+                    count += current[i] != b.initial[i];
+            }
+            return count;
+        };
 
+        // Reflection returned above: no queue, buffers, or command submission in reflect mode.
         id<MTLCommandQueue> queue = [device newCommandQueue];
-        auto run_plan_cb = [&](const CandidatePlan& pl, int repeats) -> double {
-            id<MTLCommandBuffer> cb = [queue commandBuffer];
-            for (int r = 0; r < repeats; r++) {
-                for (const auto& bs_item : pl.steps) {
-                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                    [enc setComputePipelineState:bs_item.pso];
-                    for (size_t slot = 0; slot < bs_item.buf_map.size(); slot++) {
-                        int bidx = bs_item.buf_map[slot];
-                        if (bidx >= 0 && bidx < (int)buffers.size()) {
-                            [enc setBuffer:buffers[bidx] offset:0 atIndex:slot];
+        if (!queue) fail(@"Metal command queue allocation failed");
+        struct Execution {
+            bool ok = false;
+            double gpu_us = 0;
+            NSString* error = nil;
+        };
+        auto execute = [&](CandidatePlan& pl, NSUInteger count,
+                           id<MTLCounterSampleBuffer> counter_buffer, bool stage_sampling) -> Execution {
+            @try {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                if (!cb) return {false, 0, @"command buffer allocation failed"};
+                NSUInteger sample = 0;
+                bool has_work = false;
+                for (NSUInteger r = 0; r < count; ++r) {
+                    for (const auto& step : pl.steps) {
+                        if (!step.grid_tgs.width || !step.grid_tgs.height || !step.grid_tgs.depth) {
+                            if (counter_buffer) return {false, 0, @"zero-sized dispatch has no counter samples"};
+                            continue;
+                        }
+                        has_work = true;
+                        id<MTLComputeCommandEncoder> enc;
+                        if (counter_buffer && stage_sampling) {
+                            MTLComputePassDescriptor* desc = [MTLComputePassDescriptor computePassDescriptor];
+                            desc.sampleBufferAttachments[0].sampleBuffer = counter_buffer;
+                            desc.sampleBufferAttachments[0].startOfEncoderSampleIndex = sample;
+                            desc.sampleBufferAttachments[0].endOfEncoderSampleIndex = sample + 1;
+                            enc = [cb computeCommandEncoderWithDescriptor:desc];
+                        } else {
+                            enc = [cb computeCommandEncoder];
+                        }
+                        if (!enc) return {false, 0, @"compute encoder allocation failed"};
+                        [enc setComputePipelineState:step.pso];
+                        for (const auto& binding : step.bindings)
+                            [enc setBuffer:buffers[binding.second].buffer offset:GUARD_BYTES atIndex:binding.first];
+                        if (step.dyn_tg_bytes)
+                            [enc setThreadgroupMemoryLength:step.dyn_tg_bytes atIndex:0];
+                        if (counter_buffer && !stage_sampling)
+                            [enc sampleCountersInBuffer:counter_buffer atSampleIndex:sample withBarrier:YES];
+                        [enc dispatchThreadgroups:step.grid_tgs threadsPerThreadgroup:step.tg_threads];
+                        if (counter_buffer && !stage_sampling)
+                            [enc sampleCountersInBuffer:counter_buffer atSampleIndex:sample + 1 withBarrier:YES];
+                        [enc endEncoding];
+                        sample += 2;
+                    }
+                }
+                [cb commit];
+                [cb waitUntilCompleted];
+                size_t mutated = mutated_input_bytes();
+                if (mutated) {
+                    pl.input_mutated_bytes += mutated;
+                    pl.parity_ok = false;
+                    pl.timing_failed = true;
+                    pl.error_msg = pl.timing_error = @"declared read-only input was modified by GPU execution";
+                    return {false, 0, pl.error_msg};
+                }
+                if (cb.status != MTLCommandBufferStatusCompleted || cb.error)
+                    return {false, 0, cb.error.localizedDescription ?: @"GPU command buffer did not complete"};
+                double us = has_work ? (cb.GPUEndTime - cb.GPUStartTime) * 1e6 / count : 0;
+                // Counter collection and correctness do not require a timestamp, but timing does.
+                return {true, us, nil};
+            } @catch (NSException* ex) {
+                return {false, 0, ex.reason ?: @"Metal command encoding exception"};
+            }
+        };
+        auto record_failure = [&](CandidatePlan& pl, NSString* error) {
+            pl.timing_failed = true;
+            pl.timing_error = error;
+            pl.error_msg = error;
+        };
+        auto record_mismatch = [&](CandidatePlan& pl, size_t index, const uint8_t* cur,
+                                   const uint8_t* ref, NSString* kind, double difference) {
+            ++pl.mismatch_count;
+            if (index < pl.thread_exec_width) ++pl.sg0_mismatches;
+            else ++pl.sg_later_mismatches;
+            if (pl.first_mismatches.count < 4)
+                [pl.first_mismatches addObject:@{
+                    @"flat_idx": @(index), @"cand_val": output_value(cur, dtype, check_dtype),
+                    @"ref_val": ref ? output_value(ref, dtype, check_dtype) : (id)[NSNull null],
+                    @"abs_diff": std::isfinite(difference) ? (id)@(difference) : (id)[NSNull null],
+                    @"kind": kind
+                }];
+        };
+        auto equal_value = [&](const uint8_t* a, const uint8_t* b, double& difference) {
+            if (!dtype.floating) {
+                // No float conversion, including u64 values beyond the exact double range.
+                difference = 0;
+                return std::memcmp(a, b, dtype.bytes) == 0;
+            }
+            double av = float_value(a, check_dtype), bv = float_value(b, check_dtype);
+            difference = std::abs(av - bv);
+            return std::isfinite(av) && std::isfinite(bv) && difference <= atol + rtol * std::abs(bv);
+        };
+        auto compare_output = [&](CandidatePlan& pl, const uint8_t* data,
+                                  const std::vector<uint8_t>& expected, NSString* kind) {
+            bool matches = true;
+            for (size_t i = 0; i < check_elements; ++i) {
+                const uint8_t* cur = data + i * dtype.bytes;
+                const uint8_t* ref = expected.data() + i * dtype.bytes;
+                double difference;
+                bool equal = equal_value(cur, ref, difference);
+                if (dtype.floating) {
+                    if (!std::isfinite(float_value(cur, check_dtype))) ++pl.nan_count;
+                    if (std::isfinite(difference)) {
+                        pl.max_abs_diff = std::max(pl.max_abs_diff, difference);
+                        double denominator = std::abs(float_value(ref, check_dtype));
+                        double relative = denominator ? difference / denominator : (difference ? INFINITY : 0);
+                        pl.max_rel_diff = std::max(pl.max_rel_diff, relative);
+                    }
+                }
+                if (!equal) {
+                    matches = false;
+                    pl.parity_ok = false;
+                    record_mismatch(pl, i, cur, ref, kind, difference);
+                }
+            }
+            return matches;
+        };
+
+        std::vector<uint8_t> reference;
+        bool reference_ok = !checking;
+        if (checking) {
+            std::vector<size_t> order{(size_t)ref_idx};
+            for (size_t ci = 0; ci < plans.size(); ++ci) if (ci != ref_idx) order.push_back(ci);
+            for (size_t ci : order) {
+                CandidatePlan& pl = plans[ci];
+                if (!pl.valid) continue;
+                std::vector<uint8_t> first;
+                bool passes_ok = true;
+                // First execute the declared initializer used by timing, then
+                // independently require both poison passes to reproduce it.
+                for (int pass = 0; pass < 3; ++pass) {
+                    restore();
+                    BufferState& out = buffers[check_buffer];
+                    uint8_t* data = (uint8_t*)out.buffer.contents + GUARD_BYTES;
+                    if (pass) std::memset(data, pass == 1 ? 0xA5 : 0x5A, out.extent);
+                    Execution ex = execute(pl, 1, nil, false);
+                    if (!ex.ok) {
+                        record_failure(pl, ex.error);
+                        passes_ok = false;
+                        break;
+                    }
+                    size_t damaged = corrupt_guard_bytes();
+                    if (damaged) {
+                        pl.oob_write_count += damaged;
+                        pl.error_msg = @"guard corruption during correctness check";
+                        passes_ok = false;
+                    }
+                    if (!pass) {
+                        first.assign(data, data + out.extent);
+                    } else {
+                        pl.total_checked_elems = check_elements;
+                        for (size_t i = 0; i < check_elements; ++i) {
+                            const uint8_t* a = first.data() + i * dtype.bytes;
+                            const uint8_t* b = data + i * dtype.bytes;
+                            double difference = dtype.floating
+                                ? std::abs(float_value(a, check_dtype) - float_value(b, check_dtype)) : 0;
+                            // Coverage must not be weakened by numerical parity tolerances.
+                            if (std::memcmp(a, b, dtype.bytes) != 0) {
+                                ++pl.unwritten_poison_count;
+                                record_mismatch(pl, i, b, a, @"unwritten_or_initial_value_dependent", difference);
+                                passes_ok = false;
+                            }
+                            if (dtype.floating && (!std::isfinite(float_value(a, check_dtype)) ||
+                                !std::isfinite(float_value(b, check_dtype)))) {
+                                ++pl.nan_count;
+                                passes_ok = false;
+                            }
                         }
                     }
-                    if (bs_item.dyn_tg_bytes > 0) {
-                        [enc setThreadgroupMemoryLength:bs_item.dyn_tg_bytes atIndex:0];
-                    }
-                    [enc dispatchThreadgroups:bs_item.grid_tgs threadsPerThreadgroup:bs_item.tg_threads];
-                    [enc endEncoding];
                 }
-            }
-            [cb commit];
-            [cb waitUntilCompleted];
-            if (cb.status == MTLCommandBufferStatusError) {
-                return -1.0;
-            }
-            return ((cb.GPUEndTime - cb.GPUStartTime) * 1e6) / std::max(1, repeats);
-        };
-
-        auto decode_output_buffer = [&](int bidx, NSString* dtype) -> std::vector<float> {
-            std::vector<float> out;
-            if (bidx < 0 || bidx >= (int)buffers.size()) return out;
-            id<MTLBuffer> b = buffers[bidx];
-            if ([dtype isEqualToString:@"f16"]) {
-                const uint16_t* hp = (const uint16_t*)b.contents;
-                size_t n = b.length / sizeof(uint16_t);
-                out.resize(n);
-                for (size_t i = 0; i < n; i++) out[i] = f16_to_f32(hp[i]);
-            } else if ([dtype isEqualToString:@"bf16"]) {
-                const uint16_t* bp = (const uint16_t*)b.contents;
-                size_t n = b.length / sizeof(uint16_t);
-                out.resize(n);
-                for (size_t i = 0; i < n; i++) out[i] = bf16_to_f32(bp[i]);
-            } else {
-                const float* fp = (const float*)b.contents;
-                size_t n = b.length / sizeof(float);
-                out.resize(n);
-                for (size_t i = 0; i < n; i++) out[i] = fp[i];
-            }
-            return out;
-        };
-
-        int ref_idx = [req[@"reference_index"] ?: @(0) intValue];
-        double atol = [req[@"atol"] ?: @(1e-2) doubleValue];
-        double rtol = [req[@"rtol"] ?: @(1e-2) doubleValue];
-        float poison_ref_val = [check_dtype isEqualToString:@"f16"]
-            ? f16_to_f32(f32_to_f16(POISON_SENTINEL_F32))
-            : ([check_dtype isEqualToString:@"bf16"] ? bf16_to_f32(f32_to_bf16(POISON_SENTINEL_F32)) : POISON_SENTINEL_F32);
-
-        std::vector<float> ref_output;
-        if (check_buf_idx >= 0 && check_buf_idx < (int)buffers.size()) {
-            if (ref_idx < 0 || ref_idx >= (int)plans.size() || !plans[ref_idx].valid) {
-                emit_json_and_exit(@{
-                    @"ok": @NO,
-                    @"device": dev_info,
-                    @"error": [NSString stringWithFormat:@"designated reference_index %d failed to compile/build PSO: %@",
-                               ref_idx, (ref_idx >= 0 && ref_idx < (int)plans.size()) ? plans[ref_idx].error_msg : @"out_of_range"]
-                }, 0);
-            }
-
-            restore_writable_buffers();
-            double ref_us = run_plan_cb(plans[ref_idx], 1);
-            if (ref_us < 0.0) {
-                emit_json_and_exit(@{@"ok": @NO, @"device": dev_info, @"error": @"reference candidate failed GPU execution"}, 0);
-            }
-            ref_output = decode_output_buffer(check_buf_idx, check_dtype);
-            for (float v : ref_output) {
-                if (std::isnan(v) || std::isinf(v)) {
-                    emit_json_and_exit(@{@"ok": @NO, @"device": dev_info, @"error": @"reference candidate produced NaN or Inf"}, 0);
-                }
-            }
-            plans[ref_idx].parity_ok = true;
-            plans[ref_idx].total_checked_elems = ref_output.size();
-
-            for (size_t ci = 0; ci < plans.size(); ci++) {
-                if ((int)ci == ref_idx || !plans[ci].valid) continue;
-                restore_writable_buffers();
-                double u = run_plan_cb(plans[ci], 1);
-                if (u < 0.0) {
-                    plans[ci].valid = false;
-                    plans[ci].error_msg = @"GPU command buffer execution error";
+                if (ci == ref_idx) {
+                    reference_ok = passes_ok;
+                    if (reference_ok) reference = std::move(first);
+                    else if (!pl.error_msg) pl.error_msg = @"reference output is unwritten, initial-value-dependent, or nonfinite";
+                    pl.parity_ok = reference_ok;
                     continue;
                 }
-                std::vector<float> cur = decode_output_buffer(check_buf_idx, check_dtype);
-                bool ok_par = (cur.size() == ref_output.size());
-                size_t n = std::min(cur.size(), ref_output.size());
-                plans[ci].total_checked_elems = n;
-
-                for (size_t i = 0; i < n; i++) {
-                    if (std::isnan(cur[i]) || std::isinf(cur[i])) {
-                        ok_par = false;
-                        plans[ci].nan_count++;
-                        plans[ci].mismatch_count++;
-                        plans[ci].max_abs_diff = 1e9;
-                        if (plans[ci].first_mismatches.size() < 4) {
-                            plans[ci].first_mismatches.push_back({i, cur[i], ref_output[i], 1e9, @"nan_or_inf"});
+                if (!passes_ok || !reference_ok) {
+                    if (!pl.error_msg) pl.error_msg = reference_ok ? @"output coverage check failed" : @"reference correctness failed";
+                    continue;
+                }
+                pl.parity_ok = true;
+                compare_output(pl, first.data(), reference, @"value_mismatch");
+            }
+            if (repeats > 1 && !reset_repetitions) {
+                // An idempotence attestation is not proof: inspect every prefix,
+                // since an alternating output can match again at the final repeat.
+                // Keep these CPU checks outside the timed command buffer.
+                for (size_t ci : order) {
+                    CandidatePlan& pl = plans[ci];
+                    if (!reference_ok || !pl.parity_ok) continue;
+                    restore();
+                    for (NSUInteger r = 0; r < repeats; ++r) {
+                        Execution ex = execute(pl, 1, nil, false);
+                        size_t damaged = corrupt_guard_bytes();
+                        if (damaged) {
+                            pl.oob_write_count += damaged;
+                            ex = {false, 0, @"guard corruption during repetition correctness check"};
                         }
-                        continue;
-                    }
-                    double d = std::abs((double)cur[i] - (double)ref_output[i]);
-                    double r = d / std::max(1e-6, std::abs((double)ref_output[i]));
-                    if (d > plans[ci].max_abs_diff) plans[ci].max_abs_diff = d;
-                    if (r > plans[ci].max_rel_diff) plans[ci].max_rel_diff = r;
-
-                    if (d > atol + rtol * std::abs((double)ref_output[i])) {
-                        ok_par = false;
-                        plans[ci].mismatch_count++;
-                        if (i < 32) plans[ci].sg0_mismatches++;
-                        else plans[ci].sg_later_mismatches++;
-
-                        bool is_poison = poison_outputs && (std::abs(cur[i] - poison_ref_val) < 0.25f) && (std::abs(ref_output[i] - poison_ref_val) > 0.25f);
-                        bool is_oob = poison_outputs && (std::abs(ref_output[i] - poison_ref_val) < 0.25f) && (std::abs(cur[i] - poison_ref_val) > 0.25f);
-                        if (is_poison) plans[ci].unwritten_poison_count++;
-                        if (is_oob) plans[ci].oob_write_count++;
-
-                        if (plans[ci].first_mismatches.size() < 4) {
-                            NSString* mkind = is_poison ? @"unwritten_poison_tail"
-                                : (is_oob ? @"oob_write_past_end"
-                                : ((std::abs(cur[i]) < 1e-7f && std::abs(ref_output[i]) > 1e-3f) ? @"zero_where_nonzero" : @"value_mismatch"));
-                            plans[ci].first_mismatches.push_back({i, cur[i], ref_output[i], d, mkind});
+                        if (ex.ok && !compare_output(pl,
+                                (const uint8_t*)buffers[check_buffer].buffer.contents + GUARD_BYTES,
+                                reference, @"repetition_value_mismatch"))
+                            ex = {false, 0, @"output changed during repetition correctness check"};
+                        if (!ex.ok) {
+                            pl.parity_ok = false;
+                            record_failure(pl, ex.error);
+                            if (ci == ref_idx) reference_ok = false;
+                            break;
                         }
                     }
                 }
-                plans[ci].parity_ok = ok_par;
-            }
-        } else {
-            for (auto& pl : plans) {
-                if (pl.valid) pl.parity_ok = true;
             }
         }
 
-        // Skip timing rounds when `mode == "parity_only"` (ultra-fast <25ms differential fuzz check!)
-        bool skip_timing = [mode isEqualToString:@"parity_only"];
-        int warmup = std::max(1, [req[@"warmup"] ?: @(4) intValue]);
-        int rounds = std::max(1, [req[@"iters"] ?: @(12) intValue]);
-        int repeats_per_cb = std::max(1, [req[@"repeats_per_cb"] ?: @(4) intValue]);
-
-        std::vector<size_t> runnable;
+        bool skip_timing = [mode isEqual:@"parity_only"] || [mode isEqual:@"counters"];
+        NSMutableArray* ordered_samples = [NSMutableArray array];
+        auto sample_plan = [&](size_t ci, NSUInteger round, NSUInteger position, NSString* phase) {
+            CandidatePlan& pl = plans[ci];
+            Execution ex;
+            if (!pl.valid || pl.timing_failed || (checking && (!reference_ok || !pl.parity_ok || check_elements == 0))) {
+                ex.error = pl.timing_error ?: pl.error_msg ?: (checking && check_elements == 0
+                    ? @"empty correctness extent is diagnostic only" : @"candidate is not eligible for timing");
+            } else {
+                restore();
+                if (reset_repetitions) {
+                    ex.ok = true;
+                    for (NSUInteger r = 0; r < repeats; ++r) {
+                        restore();
+                        Execution part = execute(pl, 1, nil, false);
+                        if (!part.ok || !std::isfinite(part.gpu_us) || part.gpu_us <= 0) {
+                            ex = {false, 0, part.error ?: @"invalid GPU timestamp"};
+                            break;
+                        }
+                        size_t damaged = corrupt_guard_bytes();
+                        if (damaged) {
+                            pl.oob_write_count += damaged;
+                            ex = {false, 0, @"guard corruption during timing"};
+                            break;
+                        }
+                        if (checking && !compare_output(pl,
+                                (const uint8_t*)buffers[check_buffer].buffer.contents + GUARD_BYTES,
+                                reference, @"timed_value_mismatch")) {
+                            ex = {false, 0, @"output mismatch during timing"};
+                            break;
+                        }
+                        ex.gpu_us += part.gpu_us / repeats;
+                    }
+                } else {
+                    ex = execute(pl, repeats, nil, false);
+                    size_t damaged = corrupt_guard_bytes();
+                    if (damaged) {
+                        pl.oob_write_count += damaged;
+                        ex = {false, 0, @"guard corruption during timing"};
+                    }
+                    if (ex.ok && checking && !compare_output(pl,
+                            (const uint8_t*)buffers[check_buffer].buffer.contents + GUARD_BYTES,
+                            reference, @"timed_value_mismatch"))
+                        ex = {false, 0, @"output mismatch during timing"};
+                }
+                if (ex.ok && (!std::isfinite(ex.gpu_us) || ex.gpu_us <= 0))
+                    ex = {false, 0, @"invalid GPU timestamp"};
+                if (!ex.ok) {
+                    record_failure(pl, ex.error);
+                    if (checking && ci == ref_idx) reference_ok = false;
+                }
+            }
+            [ordered_samples addObject:@{
+                @"round": @(round), @"position": @(position), @"candidate_index": @(ci),
+                @"gpu_us": ex.ok ? (id)@(ex.gpu_us) : (id)[NSNull null],
+                @"ok": @(ex.ok), @"error": ex.error ?: (id)[NSNull null], @"phase": phase
+            }];
+            if (ex.ok && [phase isEqual:@"measurement"]) pl.samples_us.push_back(ex.gpu_us);
+        };
         if (!skip_timing) {
-            for (size_t ci = 0; ci < plans.size(); ci++) {
-                if (plans[ci].valid) runnable.push_back(ci);
+            for (NSUInteger w = 0; w < warmup; ++w)
+                for (size_t ci = 0; ci < plans.size(); ++ci) sample_plan(ci, w, ci, @"warmup");
+            if (abba_rounds) {
+                for (NSUInteger r = 0; r < abba_rounds; ++r) {
+                    size_t a = r % 2, b = 1 - a;
+                    size_t order[4] = {a, b, b, a};
+                    for (NSUInteger p = 0; p < 4; ++p) sample_plan(order[p], r, p, @"measurement");
+                }
+            } else {
+                for (NSUInteger r = 0; r < rounds; ++r)
+                    for (size_t p = 0; p < plans.size(); ++p)
+                        sample_plan(r % 2 ? plans.size() - 1 - p : p, r, p, @"measurement");
             }
         }
+        dev_info[@"thermal_state_after"] = thermal_state();
 
-        if (!runnable.empty()) {
-            for (int w = 0; w < warmup; w++) {
-                for (size_t ci : runnable) {
-                    (void)run_plan_cb(plans[ci], repeats_per_cb);
+        // Diagnostic submissions are isolated after all acceptance timestamp samples.
+        bool counters_requested = [req[@"diagnostic_counters"] boolValue] || [mode isEqual:@"counters"];
+        NSMutableArray* counter_results = [NSMutableArray array];
+        bool counters_available = false;
+        NSString* counter_reason = counters_requested ? @"no supported counter set available" : @"not requested";
+        if (counters_requested) {
+            bool dispatch_sampling = [device supportsCounterSampling:MTLCounterSamplingPointAtDispatchBoundary];
+            bool stage_sampling = [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary];
+            if (!dispatch_sampling && !stage_sampling) counter_reason = @"device supports neither dispatch nor stage boundary sampling";
+            else for (id<MTLCounterSet> set in device.counterSets) {
+                if (req[@"counter_set"] && ![set.name isEqual:req[@"counter_set"]]) continue;
+                bool timestamp = [set.name isEqual:MTLCommonCounterSetTimestamp];
+                bool statistic = [set.name isEqual:MTLCommonCounterSetStatistic];
+                if (!timestamp && !statistic) {
+                    [counter_results addObject:@{@"set": set.name, @"available": @NO,
+                        @"values": [NSNull null], @"reason": @"counter set has no supported decoder"}];
+                    continue;
                 }
-            }
-            int half_rounds = std::max(1, (rounds + 1) / 2);
-            for (int r = 0; r < half_rounds; r++) {
-                for (size_t idx = 0; idx < runnable.size(); idx++) {
-                    size_t ci = runnable[idx];
-                    double us = run_plan_cb(plans[ci], repeats_per_cb);
-                    if (us > 0.0) plans[ci].samples_us.push_back(us);
-                }
-                for (size_t idx = runnable.size(); idx-- > 0;) {
-                    size_t ci = runnable[idx];
-                    double us = run_plan_cb(plans[ci], repeats_per_cb);
-                    if (us > 0.0) plans[ci].samples_us.push_back(us);
+                for (size_t ci = 0; ci < plans.size(); ++ci) {
+                    CandidatePlan& pl = plans[ci];
+                    NSMutableDictionary* row = [@{@"set": set.name, @"candidate_index": @(ci),
+                        @"available": @NO, @"values": [NSNull null],
+                        @"scope": @"separate diagnostic dispatch; not an acceptance timing or CPU PMU measurement",
+                        @"sampling_point": dispatch_sampling ? @"dispatch_boundary" : @"stage_boundary"} mutableCopy];
+                    if (!pl.valid || pl.timing_failed || (checking && (!reference_ok || !pl.parity_ok))) {
+                        row[@"reason"] = @"candidate failed validation, correctness, or timing";
+                        [counter_results addObject:row]; continue;
+                    }
+                    @try {
+                    MTLCounterSampleBufferDescriptor* desc = [[MTLCounterSampleBufferDescriptor alloc] init];
+                    desc.counterSet = set;
+                    desc.storageMode = MTLStorageModeShared;
+                    desc.sampleCount = pl.steps.size() * 2;
+                    NSError* error = nil;
+                    id<MTLCounterSampleBuffer> samples = [device newCounterSampleBufferWithDescriptor:desc error:&error];
+                    if (!samples) {
+                        row[@"reason"] = error.localizedDescription ?: @"counter sample buffer allocation failed";
+                        [counter_results addObject:row]; continue;
+                    }
+                    restore();
+                    Execution ex = execute(pl, 1, samples, !dispatch_sampling);
+                    if (!ex.ok || corrupt_guard_bytes()) {
+                        row[@"reason"] = ex.error ?: @"diagnostic dispatch corrupted guards";
+                        [counter_results addObject:row]; continue;
+                    }
+                    NSData* data = [samples resolveCounterRange:NSMakeRange(0, desc.sampleCount)];
+                    NSUInteger stride = timestamp ? sizeof(MTLCounterResultTimestamp) : sizeof(MTLCounterResultStatistic);
+                    if (!data || data.length != desc.sampleCount * stride) {
+                        row[@"reason"] = @"counter resolve returned missing or malformed samples";
+                        [counter_results addObject:row]; continue;
+                    }
+                    NSArray* names = timestamp ? @[MTLCommonCounterTimestamp] : @[
+                        MTLCommonCounterTessellationInputPatches, MTLCommonCounterVertexInvocations,
+                        MTLCommonCounterPostTessellationVertexInvocations, MTLCommonCounterClipperInvocations,
+                        MTLCommonCounterClipperPrimitivesOut, MTLCommonCounterFragmentInvocations,
+                        MTLCommonCounterFragmentsPassed, MTLCommonCounterComputeKernelInvocations];
+                    NSMutableSet* exposed = [NSMutableSet set];
+                    for (id<MTLCounter> counter in set.counters) [exposed addObject:counter.name];
+                    NSMutableArray* values = [NSMutableArray array];
+                    bool any = false;
+                    for (NSUInteger step = 0; step < pl.steps.size(); ++step) {
+                        for (NSUInteger field = 0; field < names.count; ++field) {
+                            uint64_t before, after;
+                            const uint8_t* bytes = (const uint8_t*)data.bytes;
+                            std::memcpy(&before, bytes + (step * 2) * stride + field * 8, 8);
+                            std::memcpy(&after, bytes + (step * 2 + 1) * stride + field * 8, 8);
+                            bool valid = [exposed containsObject:names[field]] && before != MTLCounterErrorValue &&
+                                after != MTLCounterErrorValue && after >= before;
+                            any |= valid;
+                            [values addObject:@{
+                                @"step": @(step), @"counter": names[field],
+                                @"unit": timestamp ? @"gpu_timestamp_ticks" :
+                                    (field == 0 ? @"patches" : (field == 4 ? @"primitives" :
+                                    (field == 6 ? @"fragments" : @"invocations"))),
+                                @"before": valid ? (id)@(before) : (id)[NSNull null],
+                                @"after": valid ? (id)@(after) : (id)[NSNull null],
+                                @"value": valid ? (id)@(after - before) : (id)[NSNull null],
+                                @"reason": valid ? (id)[NSNull null] : @"counter absent, invalid, or nonmonotonic"
+                            }];
+                        }
+                    }
+                    row[@"values"] = values;
+                    row[@"available"] = @(any);
+                    row[@"reason"] = any ? (id)[NSNull null] : @"no valid resolved counters";
+                    counters_available |= any;
+                    [counter_results addObject:row];
+                    } @catch (NSException* exception) {
+                        row[@"reason"] = exception.reason ?: @"counter collection exception";
+                        [counter_results addObject:row];
+                    }
                 }
             }
         }
-
         NSMutableArray* cand_results = [NSMutableArray arrayWithCapacity:plans.size()];
+        bool all_built = true;
+        bool all_execution_ok = true;
+        bool all_correct = checking && reference_ok;
         for (const auto& pl : plans) {
-            if (!pl.valid) {
-                [cand_results addObject:@{@"label": pl.label, @"ok": @NO, @"error": pl.error_msg ?: @"invalid"}];
-                continue;
-            }
-            NSMutableArray* mm_arr = [NSMutableArray arrayWithCapacity:pl.first_mismatches.size()];
-            for (const auto& m : pl.first_mismatches) {
-                [mm_arr addObject:@{
-                    @"flat_idx": @(m.flat_idx),
-                    @"cand_val": @(std::isnan(m.cand_val) || std::isinf(m.cand_val) ? -999999.0 : (double)m.cand_val),
-                    @"ref_val": @((double)m.ref_val),
-                    @"abs_diff": @(m.abs_diff),
-                    @"kind": m.kind
-                }];
-            }
-            double med_us = median_of(pl.samples_us);
-            double min_us = pl.samples_us.empty() ? 0.0 : *std::min_element(pl.samples_us.begin(), pl.samples_us.end());
+            all_built &= pl.valid;
+            all_execution_ok &= !pl.timing_failed;
+            all_correct &= pl.parity_ok;
+            NSMutableArray* samples = [NSMutableArray arrayWithCapacity:pl.samples_us.size()];
+            for (double us : pl.samples_us) [samples addObject:@(us)];
+            bool timing_ok = pl.valid && !pl.timing_failed && !pl.samples_us.empty();
             [cand_results addObject:@{
-                @"label": pl.label,
-                @"ok": @YES,
-                @"parity_ok": @(pl.parity_ok),
-                @"max_abs_diff": @(pl.max_abs_diff),
-                @"max_rel_diff": @(pl.max_rel_diff),
-                @"mismatch_count": @(pl.mismatch_count),
-                @"total_checked_elems": @(pl.total_checked_elems),
-                @"nan_count": @(pl.nan_count),
-                @"unwritten_poison_count": @(pl.unwritten_poison_count),
-                @"oob_write_count": @(pl.oob_write_count),
-                @"sg0_mismatches": @(pl.sg0_mismatches),
-                @"sg_later_mismatches": @(pl.sg_later_mismatches),
-                @"first_mismatches": mm_arr,
-                @"median_gpu_us": @(med_us),
-                @"min_gpu_us": @(min_us),
-                @"samples_count": @(pl.samples_us.size()),
+                @"label": pl.label, @"ok": @(pl.valid && !pl.timing_failed),
+                @"error": pl.error_msg ?: (id)[NSNull null],
+                @"parity_ok": @(pl.parity_ok), @"correctness_checked": @(checking),
+                @"timing_ok": @(timing_ok), @"timing_error": pl.timing_error ?: (id)[NSNull null],
+                @"max_abs_diff": dtype.floating ? (id)@(pl.max_abs_diff) : (id)[NSNull null],
+                @"max_rel_diff": dtype.floating && std::isfinite(pl.max_rel_diff) ? (id)@(pl.max_rel_diff) : (id)[NSNull null],
+                @"mismatch_count": @(pl.mismatch_count), @"total_checked_elems": @(pl.total_checked_elems),
+                @"nan_count": @(pl.nan_count), @"unwritten_poison_count": @(pl.unwritten_poison_count),
+                @"oob_write_count": @(pl.oob_write_count), @"guard_corrupted_bytes": @(pl.oob_write_count),
+                @"input_mutated_bytes": @(pl.input_mutated_bytes),
+                @"sg0_mismatches": @(pl.sg0_mismatches), @"sg_later_mismatches": @(pl.sg_later_mismatches),
+                @"first_mismatches": pl.first_mismatches,
+                @"median_gpu_us": timing_ok ? (id)@(median_of(pl.samples_us)) : (id)[NSNull null],
+                @"min_gpu_us": timing_ok ? (id)@(*std::min_element(pl.samples_us.begin(), pl.samples_us.end())) : (id)[NSNull null],
+                @"samples_count": @(pl.samples_us.size()), @"samples_us": samples,
                 @"pso_max_threads_per_tg": @(pl.min_max_threads),
                 @"pso_thread_execution_width": @(pl.thread_exec_width),
-                @"pso_static_tg_bytes": @(pl.total_static_tg)
+                @"pso_static_tg_bytes": @(pl.total_static_tg), @"evidence": pl.evidence
             }];
         }
-
         emit_json_and_exit(@{
-            @"ok": @YES,
-            @"mode": mode,
-            @"device": dev_info,
-            @"allocated_bytes": @(total_alloc_bytes),
-            @"repeats_per_cb": @(repeats_per_cb),
-            @"results": cand_results
+            @"ok": @(all_built && reference_ok && all_execution_ok), @"mode": mode, @"device": dev_info,
+            @"allocated_bytes": @(total_alloc_bytes), @"repeats_per_cb": @(repeats),
+            @"reset_semantics": reset_repetitions ? @"before_each_repetition" : @"before_each_sample",
+            @"idempotent_attested": @(idempotent), @"correctness_eligible": @(all_correct),
+            @"guard_bytes": @(GUARD_BYTES), @"poison_passes": checking ? @2 : @0,
+            @"ordered_samples": ordered_samples, @"results": cand_results,
+            @"evidence": @{@"source": src, @"buffers": buf_specs,
+                @"compile_options": @{@"fast_math": req[@"fast_math"] ?: @YES,
+                    @"language_version": @(comp_opts.languageVersion)},
+                @"check_dtype": check_dtype, @"check_elements": checking ? (id)@(check_elements) : (id)[NSNull null],
+                @"check_buffer_index": req[@"check_buffer_index"] ?: (id)[NSNull null]},
+            @"counters": @{@"requested": @(counters_requested), @"available": @(counters_available),
+                @"sets": counter_results, @"reason": counters_available ? (id)[NSNull null] : counter_reason}
         }, 0);
     }
     return 0;

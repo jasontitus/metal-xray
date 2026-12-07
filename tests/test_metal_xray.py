@@ -177,11 +177,12 @@ class TestMetalXRayV02(unittest.TestCase):
     def test_function_constant_folding(self) -> None:
         tmpl = (
             "constant uint ROWS [[function_constant(0)]];\n"
+            "constant uint UNSET_CONST [[function_constant(1)]];\n"
             "constant bool HAS_ROWS = is_function_constant_defined(ROWS);\n"
             "constant bool OTHER = is_function_constant_defined(UNSET_CONST);\n"
         )
         folded = specialize_msl_function_constants(tmpl, [{"name": "ROWS", "index": 0, "type": "uint", "value": 4}])
-        self.assertIn("constant constexpr uint ROWS = 4;", folded)
+        self.assertIn("constant constexpr uint ROWS = 4u;", folded)
         self.assertIn("true", folded)
         self.assertIn("false", folded)
 
@@ -314,9 +315,11 @@ class TestMetalXRayV02(unittest.TestCase):
                 "m4_pro_14c": {"label": "rpsg4_tg128", "threads": [128, 1, 1], "grid": [128, 1, 1]},
             },
         )
-        self.assertIn("7 => .{ .threads = .{ 128, 1, 1 }", tables["zig"])
-        self.assertIn("9 => .{ .threads = .{ 128, 1, 1 }", tables["zig"])
-        self.assertIn("DISPATCH_TABLE_Q8_GEMV", tables["python"])
+        namespace = {}
+        exec(compile(tables["python"], "<dispatch-table>", "exec"), namespace)
+        table = namespace["DISPATCH_TABLE_Q8_GEMV"]
+        self.assertEqual(table["m1_mini_8c"]["grid"], [256, 1, 1])
+        self.assertEqual(table["m4_pro_14c"]["grid"], [128, 1, 1])
 
     def test_cli_parser_subcommands(self) -> None:
         parser = build_parser()

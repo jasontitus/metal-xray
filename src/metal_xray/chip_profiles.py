@@ -172,27 +172,14 @@ HOST_TO_CHIP: dict[str, str] = {
 
 
 def resolve_chip_profile(name_or_host: str | None) -> ChipProfile:
-    if not name_or_host:
+    if name_or_host is None:
         return CHIP_PROFILES["m5_max_40c"]
-    key = name_or_host.strip()
+    key = name_or_host.strip().lower()
     if key in CHIP_PROFILES:
         return CHIP_PROFILES[key]
-    low = key.lower().split(".")[0] if not key[0].isdigit() else key.lower()
-    if low in HOST_TO_CHIP:
-        return CHIP_PROFILES[HOST_TO_CHIP[low]]
-    if key.lower() in HOST_TO_CHIP:
-        return CHIP_PROFILES[HOST_TO_CHIP[key.lower()]]
-    if "m5" in low or "apple10" in low:
-        return CHIP_PROFILES["m5_max_40c"]
-    if "m4" in low or "m3" in low or "apple9" in low:
-        return CHIP_PROFILES["m4_pro_14c"]
-    if "m2" in low or "apple8" in low:
-        return CHIP_PROFILES["m2_max_38c"]
-    if "studio" in low or "ultra" in low:
-        return CHIP_PROFILES["m1_ultra_64c"]
-    if "m1" in low or "apple7" in low:
-        return CHIP_PROFILES["m1_mini_8c"]
-    return CHIP_PROFILES["m5_max_40c"]
+    if key in HOST_TO_CHIP:
+        return CHIP_PROFILES[HOST_TO_CHIP[key]]
+    raise ValueError(f"Unknown chip or host {name_or_host!r}; choose one of {', '.join(CHIP_PROFILES)}")
 
 
 def render_chip_idiom_sheet(chip: ChipProfile, family: str = "", *, decode_dominant: bool = False) -> str:

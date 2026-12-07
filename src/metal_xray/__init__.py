@@ -60,6 +60,10 @@ from .fusion_planner import (
     render_fusion_blueprint,
     render_fusion_plan_dossier,
 )
+from .experiments import run_experiment
+from .measurement import controlled_compare
+from .search import evaluate_search, rank_hypotheses, run_probe
+from .workload import analyze_workload
 
 __all__ = [
     "__version__",
@@ -76,22 +80,26 @@ __all__ = [
     "TensorEdge",
     "WorkloadCost",
     "analyze_msl_source_fallback",
+    "analyze_workload",
     "build_local_runner_binary",
     "check_remote_worker_status",
     "classify_mismatch_forensics",
     "compare_kernels_static",
     "compile_msl_batch_to_air",
     "compile_msl_to_air",
+    "controlled_compare",
     "emit_multi_silicon_dispatch_table",
     "eval_grid_dim",
     "eval_grid_dim_checked",
     "evaluate_kernel_cost",
+    "evaluate_search",
     "local_gpu_lock_is_free",
     "pack_params_struct_hex",
     "parse_air_llvm_ir",
     "parse_kernel_buffer_signature",
     "plan_subgraph_fusion",
     "rank_specializations_analytical",
+    "rank_hypotheses",
     "reflect_pso_local",
     "render_chip_idiom_sheet",
     "render_compact_turn2_digest",
@@ -101,6 +109,8 @@ __all__ = [
     "render_turn1_guardrails",
     "resolve_chip_profile",
     "run_differential_micro_fuzz",
+    "run_experiment",
+    "run_probe",
     "run_probe_local",
     "run_probe_on_remote_mac",
     "specialize_msl_function_constants",
