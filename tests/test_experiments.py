@@ -267,6 +267,57 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(frozen["candidates"], loaded["candidates"])
         self.assertNotEqual(json.loads(self.manifest_path.read_bytes())["candidates"], loaded["candidates"])
 
+
+    def use_zig_sources(self):
+        self.zig = self.root / "app.zig"
+        self.zig.write_text(
+            'pub const baseline = @embedFile("base.metal");\n'
+            'pub const candidate = @embedFile("fast.metal");\n'
+        )
+        self.manifest["baseline"].update(source="app.zig", zig_symbol="baseline")
+        self.manifest["candidates"][0].update(source="app.zig", zig_symbol="candidate")
+
+    def test_zig_bundle_retains_host_dependencies_and_extracted_requests(self):
+        self.use_zig_sources()
+        result = self.run_bundle()
+        self.assertEqual(result["accepted_candidate"], "fast")
+        self.assertTrue(experiments.validate_artifacts(self.root / "bundle")["ok"])
+        originals = {Path(ref["original_path"]).name for ref in result["artifacts"] if "original_path" in ref}
+        self.assertTrue({"app.zig", "base.metal", "fast.metal"} <= originals)
+        for phase, serial in (("screening", 0), ("confirmation", 1)):
+            retained = json.loads((self.root / ("bundle/%s/%04d-request.json" % (phase, serial))).read_text())
+            self.assertEqual(retained["candidates"][0]["source"], (self.root / "base.metal").read_text())
+            self.assertEqual(retained["candidates"][1]["source"], (self.root / "fast.metal").read_text())
+
+    def test_zig_requests_use_frozen_extraction_after_originals_disappear(self):
+        self.use_zig_sources()
+        self.manifest_path.write_text(json.dumps(self.manifest))
+        loaded = experiments.load_manifest(self.manifest_path)
+        self.zig.unlink()
+        (self.root / "base.metal").unlink()
+        (self.root / "fast.metal").unlink()
+        payload = experiments.build_request(loaded, loaded["baseline"], loaded["candidates"][0], loaded["cases"][0])
+        self.assertEqual(payload["candidates"][0]["source"], "#include <metal_stdlib>\nkernel void base() {}")
+        self.assertEqual(payload["candidates"][1]["source"], "#include <metal_stdlib>\nkernel void fast() {}")
+
+    def test_mutating_zig_embed_invalidates_experiment_evidence(self):
+        self.use_zig_sources()
+        def execute(payload, host):
+            (self.root / "fast.metal").write_text("kernel void changed() {}")
+            return response(payload)
+        result = self.run_bundle(execute)
+        self.assertEqual(result["status"], "error")
+        self.assertIsNone(result["accepted_candidate"])
+        self.assertIn("original artifact changed", " ".join(result["errors"]))
+
+    def test_zig_embedded_mutable_metal_includes_are_rejected(self):
+        self.use_zig_sources()
+        (self.root / "fast.metal").write_text('#include "mutable.h"\nkernel void fast() {}')
+        result = self.run_bundle()
+        self.assertEqual(result["status"], "error")
+        self.assertIsNone(result["accepted_candidate"])
+        self.assertIn("source include dependency", " ".join(result["errors"]))
+
     def test_freezes_sources_inputs_requests_and_independent_confirmation(self):
         result = self.run_bundle()
         self.assertEqual(result["accepted_candidate"], "fast")

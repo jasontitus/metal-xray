@@ -29,6 +29,7 @@ import sys
 from typing import Any
 
 from .measurement import controlled_compare, validate_request, validate_source
+from .source_loader import load_metal_source
 
 
 def _json_bytes(value: Any) -> bytes:
@@ -104,11 +105,12 @@ def load_manifest(manifest_path: Any) -> dict:
     manifest["_base_dir"] = str(path.parent)
     # Read once; these in-memory snapshots feed every request and confirmation.
     files = {str(path): manifest_bytes}
+    sources = {}
     for spec in [manifest["baseline"]] + manifest["candidates"]:
         source_path = (path.parent / spec["source"]).resolve()
-        data = source_path.read_bytes()
-        validate_source(data.decode("utf-8"))
-        files[str(source_path)] = data
+        source = load_metal_source(source_path, zig_symbol=spec.get("zig_symbol"), files=files)
+        validate_source(source)
+        sources[spec["id"]] = source
     for case in manifest["cases"]:
         for buffer in case.get("buffers", []):
             if "data_file" in buffer:
@@ -120,6 +122,7 @@ def load_manifest(manifest_path: Any) -> dict:
                     raise ValueError("data_file cannot override another initializer")
                 files[str(input_path)] = data
     manifest["_files"] = files
+    manifest["_sources"] = sources
     for case in manifest["cases"]:
         for candidate in manifest["candidates"]:
             validate_request(build_request(manifest, manifest["baseline"], candidate, case), manifest.get("rounds", 5))
@@ -136,7 +139,7 @@ def build_request(manifest: dict, baseline: dict, candidate: dict, case: dict) -
             raise ValueError("case dispatch overrides cannot be combined with candidate steps")
         native = {k: copy.deepcopy(spec[k]) for k in ("function_name", "constants", "grid", "threads", "steps") if k in spec}
         native.update(copy.deepcopy(case.get("dispatch", {})))
-        native.update(label=spec["id"], source=files[str((base / spec["source"]).resolve())].decode("utf-8"))
+        native.update(label=spec["id"], source=manifest["_sources"][spec["id"]])
         candidates.append(native)
     buffers = copy.deepcopy(case["buffers"])
     for buffer in buffers:

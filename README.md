@@ -60,6 +60,48 @@ metal-xray diff-test \
 metal-xray plan-fusion subgraph.json --chip m4_pro_14c,m5_max_40c
 ```
 
+### Metal embedded in Zig
+
+`.zig` inputs work with `analyze`, `dossier`, `diff-test`, and experiment
+baseline/candidate `source` paths. No Zig compiler is required: extraction reads
+`const` initializers, never executes Zig or follows imports.
+
+```zig
+pub const shader =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\kernel void copy_u32(device const uint *src [[buffer(0)]],
+    \\                     device uint *dst [[buffer(1)]],
+    \\                     uint i [[thread_position_in_grid]]) {
+    \\    dst[i] = src[i];
+    \\}
+;
+// Alternatively: pub const shader = @embedFile("kernels/copy.metal");
+```
+
+```bash
+metal-xray analyze app.zig --zig-symbol shader --function copy_u32 --chip m4_pro_14c
+metal-xray dossier --phase turn2 --kernel app.zig --zig-symbol shader --function copy_u32
+```
+
+Supported initializers are Zig multiline strings, escaped quoted strings, and
+`@embedFile("literal/path")`, resolved relative to the Zig file. Concatenation,
+aliases, imports, and computed/comptime expressions are not evaluated. Extraction
+does not validate the host Zig program or infer its dispatch, buffers, or ABI.
+The extracted source still needs to compile as Metal.
+
+Without `--zig-symbol`, exactly one supported const must contain a Metal kernel
+declaration or embed a `.metal` file. Multiple matches fail rather than guessing.
+Explicit selection uses a const name unique across the file; it also allows
+headerless Metal bodies. `--function` selects the Metal entry point, not the Zig
+const. Differential tests use separate `--baseline-zig-symbol` and
+`--candidate-zig-symbol` options.
+
+Experiment source entries accept `"source": "app.zig", "zig_symbol": "shader"`.
+Bundles retain both the Zig file and any selected embedded file, hash-check them
+through confirmation, and execute only the frozen extracted Metal. Existing
+self-contained Metal include restrictions still apply.
+
 ---
 
 ## Controlled optimization workflow
