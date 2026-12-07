@@ -176,6 +176,17 @@ metal-xray evaluate-search holdout.json
   sampled AGX instruction PCs or GPU inline DWARF chains, and CPU MCA models
   do not apply to AGX.
 
+### Inkling 2 kernel benchmark
+
+`benchmarks/inkling2_native.py` publishes its final `result.json` only after
+the routing edge checks finish. A failed edge invalidates the measurement
+verdict; `screening_result` retains its earlier outcome for diagnostics, and
+`edges.json` retains the raw correctness evidence. Exit status is 0 for valid
+measurements (including regressions or inconclusive results), 1 for failed
+evidence, and 2 for invalid arguments. Output-projection mode (`--kind oproj`)
+accepts row-width experiments but rejects `--body`, `--split-route`, and
+`--groups`, which are supported only for up projection.
+
 ### Experiment manifest
 
 Version 1 uses source paths relative to the manifest and a new output directory:

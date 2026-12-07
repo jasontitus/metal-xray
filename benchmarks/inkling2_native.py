@@ -109,18 +109,36 @@ def oproj_request(body, header, rows) -> dict:
                 execution=dict(idempotent=True, reset="before_sample"), fast_math=True)
 
 
+def _edge_passed(raw, request):
+    results = raw.get("results", [])
+    return (raw.get("ok") is True and raw.get("correctness_eligible") is True
+            and len(results) == len(request["candidates"])
+            and all(row.get("ok") is True and row.get("parity_ok") is True
+                    and row.get("correctness_checked") is True
+                    and row.get("total_checked_elems", 0) >= request["check_elements"]
+                    and row.get("guard_corrupted_bytes", 0) == 0
+                    and row.get("input_mutated_bytes", 0) == 0
+                    for row in results))
+
+
 def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument("--engine-src", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--kind", choices=["ups", "oproj"], default="ups")
     parser.add_argument("--rows", type=int, required=True)
-    parser.add_argument("--groups", type=int, default=8)
+    parser.add_argument("--groups", type=int)
     parser.add_argument("--body", type=Path)
     parser.add_argument("--split-route", action="store_true")
     parser.add_argument("--hypothesis", required=True)
     args = parser.parse_args()
-    groups = args.groups if args.kind == "ups" else 4
+    if args.kind == "oproj":
+        unsupported = [flag for flag, supplied in (
+            ("--body", args.body is not None), ("--split-route", args.split_route),
+            ("--groups", args.groups is not None)) if supplied]
+        if unsupported:
+            parser.error("--kind oproj does not support " + ", ".join(unsupported))
+    groups = (8 if args.groups is None else args.groups) if args.kind == "ups" else 4
     extent = 1152 if args.kind == "ups" else 2304
     if args.rows < 1 or not 1 <= groups <= 32 or extent % (args.rows * groups):
         parser.error("rows times groups must divide the output extent; groups must be 1..32")
@@ -132,10 +150,10 @@ def main():
     header = "\n".join(texts[p] for p in HELPERS)
     baseline = texts[f"plugins/inkling2/kernels/{args.kind}.metal"]
     if args.kind == "ups":
-        request = ups_request(baseline, header, args.rows, args.groups, args.split_route,
+        request = ups_request(baseline, header, args.rows, groups, args.split_route,
                               texts["plugins/inkling2/kernels/topk.metal"])
         if args.body:
-            request["candidates"][1]["steps"][-2]["source"] = ups_source(args.body.read_text(), header, args.rows, args.groups, not args.split_route)
+            request["candidates"][1]["steps"][-2]["source"] = ups_source(args.body.read_text(), header, args.rows, groups, not args.split_route)
     else:
         request = oproj_request(baseline, header, args.rows)
     save(args.output / "request.json", request)
@@ -152,9 +170,6 @@ def main():
         report["static"].append(dict(air=profile, reflection=reflection))
     save(args.output / "static.json", report)
     report["measurement"] = controlled_compare(request, rounds=5)
-    save(args.output / "result.json", report)
-    measured = report["measurement"]
-    print(json.dumps({k: measured.get(k) for k in ("verdict", "gpu_speedup", "uncertainty", "error")}), flush=True)
     # Routing ties and reverse order are separate correctness-only cases.
     if args.kind == "ups":
         edges = {}
@@ -165,8 +180,22 @@ def main():
             edge["buffers"][4] = buffer(512, "f32_array", values=scores)
             edges[name] = run_probe_local(edge)
         save(args.output / "edges.json", edges)
-        print("edge parity", {k: v.get("ok") for k, v in edges.items()}, flush=True)
+        report["edge_parity"] = {name: _edge_passed(raw, request) for name, raw in edges.items()}
+        failed = [name for name, passed in report["edge_parity"].items() if not passed]
+        if failed:
+            measured = report["measurement"]
+            measured["screening_result"] = {key: measured.get(key) for key in (
+                "ok", "eligible", "verdict", "gpu_speedup", "uncertainty", "error")}
+            measured.update(ok=False, eligible=False, verdict="EVIDENCE_FAILED",
+                            gpu_speedup=None, uncertainty=None,
+                            error="edge correctness failed: " + ", ".join(failed))
+    save(args.output / "result.json", report)
+    measured = report["measurement"]
+    print(json.dumps({k: measured.get(k) for k in ("verdict", "gpu_speedup", "uncertainty", "error")}), flush=True)
+    if "edge_parity" in report:
+        print("edge parity", report["edge_parity"], flush=True)
+    return 0 if measured.get("ok") is True and measured.get("eligible") is True else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
