@@ -85,10 +85,18 @@ metal-xray dossier --phase turn2 --kernel app.zig --zig-symbol shader --function
 ```
 
 Supported initializers are Zig multiline strings, escaped quoted strings, and
-`@embedFile("literal/path")`, resolved relative to the Zig file. Concatenation,
-aliases, imports, and computed/comptime expressions are not evaluated. Extraction
-does not validate the host Zig program or infer its dispatch, buffers, or ABI.
-The extracted source still needs to compile as Metal.
+`@embedFile("literal/path")` (including a trailing comma), resolved relative to
+the Zig file. Const declarations may have type annotations and
+`align`/`addrspace`/`linksection` attributes; mutable `var` declarations are not
+source candidates. Unicode escapes allow leading zeros; unrelated byte-valued
+Zig identifiers do not prevent source selection.
+
+Concatenation, aliases, imports, and computed/comptime expressions are not
+evaluated. Extraction does not validate the host Zig program or infer its
+dispatch, buffers, or ABI. The extracted source still needs to compile as Metal.
+For symlink inputs, the supplied filename's extension determines the source
+language, not the target filename. Embedded paths in a symlinked Zig file resolve
+relative to the target file's directory.
 
 Without `--zig-symbol`, exactly one supported const must contain a Metal kernel
 declaration or embed a `.metal` file. Multiple matches fail rather than guessing.
@@ -99,8 +107,10 @@ const. Differential tests use separate `--baseline-zig-symbol` and
 
 Experiment source entries accept `"source": "app.zig", "zig_symbol": "shader"`.
 Bundles retain both the Zig file and any selected embedded file, hash-check them
-through confirmation, and execute only the frozen extracted Metal. Existing
-self-contained Metal include restrictions still apply.
+through confirmation, and execute only the frozen extracted Metal. A file used
+as both source and buffer data shares one frozen byte snapshot, including aliases
+to the same canonical path. Existing self-contained Metal include restrictions
+still apply.
 
 ---
 

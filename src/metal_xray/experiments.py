@@ -107,7 +107,7 @@ def load_manifest(manifest_path: Any) -> dict:
     files = {str(path): manifest_bytes}
     sources = {}
     for spec in [manifest["baseline"]] + manifest["candidates"]:
-        source_path = (path.parent / spec["source"]).resolve()
+        source_path = path.parent / spec["source"]
         source = load_metal_source(source_path, zig_symbol=spec.get("zig_symbol"), files=files)
         validate_source(source)
         sources[spec["id"]] = source
@@ -115,12 +115,14 @@ def load_manifest(manifest_path: Any) -> dict:
         for buffer in case.get("buffers", []):
             if "data_file" in buffer:
                 input_path = (path.parent / buffer["data_file"]).resolve()
-                data = input_path.read_bytes()
+                key = str(input_path)
+                if key not in files:
+                    files[key] = input_path.read_bytes()
+                data = files[key]
                 if len(data) != buffer.get("size_bytes"):
                     raise ValueError("data_file length must exactly match buffer size_bytes")
                 if any(k in buffer for k in ("init", "hex", "values", "value")):
                     raise ValueError("data_file cannot override another initializer")
-                files[str(input_path)] = data
     manifest["_files"] = files
     manifest["_sources"] = sources
     for case in manifest["cases"]:

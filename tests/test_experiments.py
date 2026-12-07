@@ -300,6 +300,131 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(payload["candidates"][0]["source"], "#include <metal_stdlib>\nkernel void base() {}")
         self.assertEqual(payload["candidates"][1]["source"], "#include <metal_stdlib>\nkernel void fast() {}")
 
+    def use_source_data_alias(self, kind):
+        if kind in ("zig_host", "embed"):
+            self.use_zig_sources()
+        target = (self.root / {"metal": "base.metal", "zig_host": "app.zig",
+                               "embed": "base.metal", "input": "input.bin"}[kind]).resolve()
+        original = target.read_bytes()
+        alias = self.root / (kind + "-input")
+        alias.symlink_to(target.name)
+        buffers = self.manifest["cases"][0]["buffers"]
+        buffers[1].update(data_file=target.name, size_bytes=len(original))
+        buffers[2:] = [dict(buffers[1], binding_index=1, data_file=alias.name)]
+        return target, original
+
+    def test_source_and_duplicate_data_aliases_share_first_snapshot(self):
+        for kind in ("metal", "zig_host", "embed", "input"):
+            with self.subTest(kind=kind):
+                target, original = self.use_source_data_alias(kind)
+                expected_sources = [(self.root / name).read_text() for name in ("base.metal", "fast.metal")]
+                self.manifest_path.write_text(json.dumps(self.manifest))
+                read_bytes = Path.read_bytes
+                changed = []
+                def changing_read(path):
+                    data = read_bytes(path)
+                    if path == target and not changed:
+                        changed.append(True)
+                        path.write_bytes(b"x" * len(original))
+                    return data
+                try:
+                    with patch.object(Path, "read_bytes", new=changing_read):
+                        loaded = experiments.load_manifest(self.manifest_path)
+                    payload = experiments.build_request(
+                        loaded, loaded["baseline"], loaded["candidates"][0], loaded["cases"][0])
+                    self.assertEqual([c["source"] for c in payload["candidates"]], expected_sources)
+                    self.assertEqual([bytes.fromhex(b["hex"]) for b in payload["buffers"][1:]],
+                                     [original, original])
+                    self.assertEqual(loaded["_files"][str(target.resolve())], original)
+                    self.assertNotEqual(target.read_bytes(), original)
+                finally:
+                    target.write_bytes(original)
+
+    def test_source_data_aliases_retain_executed_snapshot_and_reject_mutation(self):
+        for kind in ("metal", "zig_host", "embed", "input"):
+            with self.subTest(kind=kind):
+                target, original = self.use_source_data_alias(kind)
+                expected_sources = {name: (self.root / (name + ".metal")).read_text() for name in ("base", "fast")}
+                self.manifest_path.write_text(json.dumps(self.manifest))
+                output = self.root / ("bundle-" + kind)
+                executed = []
+                def execute(payload, host):
+                    executed.append(payload)
+                    target.write_bytes(b"x" * len(original))
+                    return response(payload)
+                try:
+                    with patch.object(measurement, "_execute", side_effect=execute):
+                        result = experiments.run_experiment(self.manifest_path, output)
+                    self.assertTrue(executed)
+                    for payload in executed:
+                        for candidate in payload["candidates"]:
+                            self.assertEqual(candidate["source"], expected_sources[candidate["label"]])
+                        self.assertEqual([bytes.fromhex(b["hex"]) for b in payload["buffers"][1:]],
+                                         [original, original])
+                    retained = json.loads((output / "screening/0000-request.json").read_text())
+                    self.assertEqual([c["source"] for c in retained["candidates"]],
+                                     [expected_sources["base"], expected_sources["fast"]])
+                    self.assertEqual([bytes.fromhex(b["hex"]) for b in retained["buffers"][1:]],
+                                     [original, original])
+                    frozen = next(ref for ref in result["artifacts"]
+                                  if ref.get("original_path") == str(target.resolve()))
+                    self.assertEqual((output / frozen["path"]).read_bytes(), original)
+                    self.assertEqual(result["status"], "error")
+                    self.assertIsNone(result["accepted_candidate"])
+                    self.assertIn("original artifact changed", " ".join(result["errors"]))
+                    self.assertTrue(experiments.validate_artifacts(output)["ok"])
+                finally:
+                    target.write_bytes(original)
+
+    def test_source_data_alias_mutation_during_freeze_cannot_replace_evidence(self):
+        for kind in ("metal", "zig_host", "embed", "input"):
+            with self.subTest(kind=kind):
+                target, original = self.use_source_data_alias(kind)
+                self.manifest_path.write_text(json.dumps(self.manifest))
+                output = self.root / ("bundle-" + kind)
+                read_bytes = Path.read_bytes
+                changed = []
+                def changing_read(path):
+                    data = read_bytes(path)
+                    if path == target and not changed:
+                        changed.append(True)
+                        path.write_bytes(b"x" * len(original))
+                    return data
+                try:
+                    with patch.object(Path, "read_bytes", new=changing_read), patch.object(measurement, "_execute") as execute:
+                        result = experiments.run_experiment(self.manifest_path, output)
+                    self.assertEqual(result["status"], "error")
+                    self.assertIsNone(result["accepted_candidate"])
+                    self.assertIn("original artifact changed", " ".join(result["errors"]))
+                    execute.assert_not_called()
+                    frozen = next(ref for ref in result["artifacts"]
+                                  if ref.get("original_path") == str(target.resolve()))
+                    self.assertEqual((output / frozen["path"]).read_bytes(), original)
+                    self.assertTrue(experiments.validate_artifacts(output)["ok"])
+                finally:
+                    target.write_bytes(original)
+
+    def test_manifest_source_format_uses_symlink_filename_before_resolution(self):
+        expected = (self.root / "base.metal").read_text()
+        for kind in ("zig-selected", "zig-inferred", "metal"):
+            with self.subTest(kind=kind):
+                is_zig = kind.startswith("zig")
+                target = self.root / ("extensionless-" + kind if is_zig else "raw-source.zig")
+                target.write_text('pub const shader = @embedFile("base.metal");\n' if is_zig else expected)
+                alias = self.root / ("source-" + kind + (".zig" if is_zig else ".metal"))
+                alias.symlink_to(target.name)
+                self.manifest["baseline"]["source"] = alias.name
+                if kind == "zig-selected":
+                    self.manifest["baseline"]["zig_symbol"] = "shader"
+                else:
+                    self.manifest["baseline"].pop("zig_symbol", None)
+                self.manifest_path.write_text(json.dumps(self.manifest))
+                loaded = experiments.load_manifest(self.manifest_path)
+                payload = experiments.build_request(
+                    loaded, loaded["baseline"], loaded["candidates"][0], loaded["cases"][0])
+                self.assertEqual(payload["candidates"][0]["source"], expected)
+                self.assertEqual(loaded["_files"][str(target.resolve())], target.read_bytes())
+
     def test_mutating_zig_embed_invalidates_experiment_evidence(self):
         self.use_zig_sources()
         def execute(payload, host):

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from metal_xray.cli import main
 
@@ -65,6 +66,58 @@ class EvidenceCommandTests(unittest.TestCase):
         result = json.loads(error or output)
         self.assertIsNone(result.get("accepted_candidate"))
         self.assertFalse(result.get("ok", False))
+
+    def test_zig_selection_failures_never_reach_analysis_or_execution(self):
+        sources = [
+            (
+                'var shader: []const u8 = "kernel void wrong() {}";',
+                None, "no matching",
+            ),
+            (
+                'const A = struct { const shader align(16) = "kernel void a() {}"; };'
+                'const B = struct { const shader = "kernel void b() {}"; };',
+                "shader", "ambiguous",
+            ),
+            (
+                'const shader = @embedFile("missing.metal",);'
+                'const other = "kernel void b() {}";',
+                None, "ambiguous",
+            ),
+            (
+                r'const shader = "\u{000006b}ernel void a() {}";'
+                'const other = "kernel void b() {}";',
+                None, "ambiguous",
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "app.zig"
+            baseline = Path(directory) / "baseline.metal"
+            baseline.write_text("kernel void baseline() {}")
+            for source, symbol, message in sources:
+                path.write_text(source)
+                selection = ["--zig-symbol", symbol] if symbol else []
+                candidate_selection = ["--candidate-zig-symbol", symbol] if symbol else []
+                commands = [
+                    ["analyze", str(path), "--offline"] + selection,
+                    ["dossier", "--kernel", str(path), "--phase", "turn2"] + selection,
+                    ["diff-test", "--baseline", str(baseline), "--candidate", str(path),
+                     "--function", "baseline", "--output-elements", "1",
+                     "--buffer-elements", "{}", "--hosts", "local"] + candidate_selection,
+                ]
+                for command in commands:
+                    with self.subTest(source=source, command=command), \
+                            patch("metal_xray.cli.compile_msl_to_air",
+                                  side_effect=AssertionError("ambiguous source reached compiler")), \
+                            patch("metal_xray.cli.render_compact_turn2_digest",
+                                  side_effect=AssertionError("ambiguous source reached dossier")), \
+                            patch("metal_xray.cli.run_differential_micro_fuzz",
+                                  side_effect=AssertionError("ambiguous source reached runner")):
+                        code, output, error = self.invoke(command)
+                        self.assertEqual(code, 2)
+                        self.assertEqual(output, "")
+                        result = json.loads(error)
+                        self.assertFalse(result["ok"])
+                        self.assertIn(message, result["error"])
 
 
 if __name__ == "__main__":

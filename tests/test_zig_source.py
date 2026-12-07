@@ -53,6 +53,140 @@ const shader =
 '''
         self.assertEqual(self.load(source), 'kernel\nvoid copy() {}')
 
+    def test_mutable_pointer_qualifiers_are_not_const_declarations(self):
+        declarations = [
+            'var shader: []const u8 = "kernel void wrong() {}";',
+            'var shader: [*:0]const u8 = "kernel void wrong() {}";',
+            'var shader: *const [21:0]u8 = "kernel void wrong() {}";',
+            'var shader: []align(16) const u8 = "kernel void wrong() {}";',
+        ]
+        for declaration in declarations:
+            for wrapper in ('{}', 'fn host() void {{ {} }}'):
+                source = wrapper.format(declaration)
+                with self.subTest(source=source):
+                    with self.assertRaisesRegex(ValueError, 'no matching'):
+                        self.load(source)
+                    for name in ('shader', 'u8'):
+                        with self.assertRaisesRegex(ValueError, 'no matching'):
+                            self.load(source, zig_symbol=name)
+                    self.assertEqual(self.load(source + '\nconst real = "kernel void real() {}";'),
+                                     'kernel void real() {}')
+
+    def test_declaration_attributes_and_balanced_types(self):
+        metal = 'kernel void copy() {}'
+        headers = [
+            'const shader align(16)',
+            'pub const shader: []const u8 align(@alignOf(u128))',
+            'const shader addrspace(.generic)',
+            'const shader linksection("shader=section")',
+            'const shader align(16) addrspace(.generic) linksection("shader")',
+            'const shader: @TypeOf("kernel void copy() {}") align(16)',
+            'const shader: @TypeOf(blk: { const n = 0; _ = n; '
+            'break :blk "kernel void copy() {}"; })',
+            'const shader align(blk: { const n = 16; break :blk n; })',
+        ]
+        for header in headers:
+            with self.subTest(header=header):
+                source = header + ' = "' + metal + '";'
+                self.assertEqual(self.load(source), metal)
+                self.assertEqual(load_metal_source(self.path, zig_symbol='shader'), metal)
+
+    def test_attributes_do_not_hide_nested_duplicate_names(self):
+        for attribute in ('align(16)', 'addrspace(.generic)', 'linksection("shader")'):
+            source = ('const A = struct { const shader = "kernel void a() {}"; };\n'
+                      'const B = struct { const shader ' + attribute + ' = "kernel void b() {}"; };')
+            for selector in (None, 'shader'):
+                with self.subTest(attribute=attribute, selector=selector):
+                    with self.assertRaisesRegex(ValueError, 'ambiguous'):
+                        self.load(source, zig_symbol=selector)
+
+    def test_nested_consts_in_types_and_attributes_remain_visible(self):
+        for header in (
+            'const outer: @TypeOf(blk: { const shader = "kernel void a() {}"; '
+            'break :blk shader; })',
+            'const outer align(blk: { const shader = "kernel void a() {}"; '
+            '_ = shader; break :blk 16; })',
+        ):
+            source = header + ' = "kernel void b() {}";'
+            with self.subTest(header=header):
+                self.assertEqual(self.load(source, zig_symbol='shader'), 'kernel void a() {}')
+                with self.assertRaisesRegex(ValueError, 'ambiguous'):
+                    load_metal_source(self.path)
+
+    def test_nested_scopes_and_container_fields_allow_const_declarations(self):
+        for source in (
+            'const Host = struct { field: u8, pub const shader: []const u8 = '
+            '"kernel void copy() {}"; };',
+            'fn host() void { var bytes: []const u8 = "host"; _ = bytes; '
+            '{ const shader: []const u8 = "kernel void copy() {}"; _ = shader; } }',
+            'fn host() void {} const shader = "kernel void copy() {}";',
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.load(source), 'kernel void copy() {}')
+                self.assertEqual(load_metal_source(self.path, zig_symbol='shader'), 'kernel void copy() {}')
+
+    def test_unicode_escapes_allow_unlimited_leading_zeros(self):
+        source = (r'const @"\u{000000000073}hader" = "kernel void copy() {}\n// '
+                  r'\u{000000000041} \u{000000001f680} \u{0000000010ffff} \u{000000000}";')
+        expected = 'kernel void copy() {}\n// A 🚀 \U0010ffff \0'
+        self.assertEqual(self.load(source), expected)
+        self.assertEqual(load_metal_source(self.path, zig_symbol='shader'), expected)
+
+    def test_byte_identifiers_do_not_require_utf8_or_alias_unicode_names(self):
+        source = (r'const @"\xff" = 0; const @"ÿ" = "kernel void copy() {}";')
+        self.assertEqual(self.load(source), 'kernel void copy() {}')
+        self.assertEqual(load_metal_source(self.path, zig_symbol='ÿ'), 'kernel void copy() {}')
+        source = (r'const @"\xff" = "kernel void bytes() {}"; '
+                  r'const @"ÿ" = "kernel void unicode() {}";')
+        self.assertEqual(self.load(source, zig_symbol='ÿ'), 'kernel void unicode() {}')
+        with self.assertRaisesRegex(ValueError, r'ambiguous.*\\xff.*ÿ'):
+            load_metal_source(self.path)
+
+    def test_embed_file_accepts_only_one_literal_argument_with_optional_comma(self):
+        metal = 'kernel void copy() {}'
+        (self.root / 'copy.metal').write_text(metal)
+        for expression in (
+            '@embedFile("copy.metal",)',
+            '@embedFile(\n// path\n"copy.metal" // separator\n,\n// end\n)',
+        ):
+            with self.subTest(expression=expression):
+                self.assertEqual(self.load('const shader = ' + expression + ';'), metal)
+                self.assertEqual(load_metal_source(self.path, zig_symbol='shader'), metal)
+
+    def test_symlink_format_uses_supplied_suffix_and_canonical_snapshots(self):
+        target_dir = self.root / 'target'
+        target_dir.mkdir()
+        target = target_dir / 'extensionless'
+        source = 'const shader = @embedFile("copy.metal",);'
+        metal = b'kernel void target() {}\r\n'
+        target.write_text(source)
+        (target_dir / 'copy.metal').write_bytes(metal)
+        (self.root / 'copy.metal').write_text('kernel void wrong_directory() {}')
+        self.path.symlink_to(target)
+        snapshots = {}
+        for selector in (None, 'shader'):
+            with self.subTest(selector=selector):
+                self.assertEqual(load_metal_source(self.path, zig_symbol=selector, files=snapshots),
+                                 metal.decode())
+        self.assertEqual(snapshots, {
+            str(target.resolve()): source.encode(),
+            str((target_dir / 'copy.metal').resolve()): metal,
+        })
+        target.write_text('changed')
+        (target_dir / 'copy.metal').write_text('changed')
+        self.assertEqual(load_metal_source(self.path, files=snapshots), metal.decode())
+
+    def test_metal_symlink_to_zig_filename_remains_literal(self):
+        source = b'kernel void literal() {}\r\n'
+        self.path.write_bytes(source)
+        link = self.root / 'literal.metal'
+        link.symlink_to(self.path)
+        snapshots = {}
+        self.assertEqual(load_metal_source(link, files=snapshots), source.decode())
+        self.assertEqual(snapshots, {str(self.path.resolve()): source})
+        with self.assertRaisesRegex(ValueError, 'requires a .zig'):
+            load_metal_source(link, zig_symbol='shader')
+
     def test_relative_embed_paths_and_snapshot_reuse(self):
         (self.root / 'kernels').mkdir()
         embedded = self.root / 'kernels' / 'copy.metal'
@@ -89,7 +223,11 @@ const shader =
     def test_expressions_and_invalid_escapes_are_not_partially_extracted(self):
         expressions = ['"kernel void copy() {}" ++ suffix', 'makeShader()',
                        '@embedFile(path)', '@embedFile("copy.metal") ++ suffix',
-                       r'"bad\q"', r'"bad\u{d800}"', r'"bad\u{110000}"', r'"bad\xFF"']
+                       '@embedFile("copy.metal", "extra")', '@embedFile("copy.metal",,)',
+                       '@embedFile("copy" ++ ".metal",)', '@embedFile(path,)',
+                       r'"bad\q"', r'"bad\u{d800}"', r'"bad\u{110000}"', r'"bad\xFF"',
+                       r'"bad\u{00000000dfff}"', r'"bad\u{00000000110000}"',
+                       r'"bad\u{123456789abcdef}"', r'"bad\u{}"', r'"bad\u{xyz}"']
         for expression in expressions:
             with self.subTest(expression=expression), self.assertRaises(ValueError):
                 self.load('const shader = ' + expression + ';', zig_symbol='shader')
