@@ -452,8 +452,8 @@ def evaluate_kernel_cost(
         flags.add("UNSUPPORTED_METAL4_TENSOR")
     if air.mma_ops and not chip_prof.has_simdgroup_mma:
         flags.add("UNSUPPORTED_SIMDGROUP_MMA")
-    if air.metal_std > chip_prof.metal_std:
-        flags.add("UNSUPPORTED_METAL_STANDARD")
+    if air.metal_std != chip_prof.metal_std:
+        flags.add("METAL_LANGUAGE_REQUIRES_RUNTIME_VALIDATION")
     if air.loop_strided_or_gather_loads > 0 and air.loop_vec_coalesced_loads == 0:
         flags.add("UNCOALESCED_OR_SCALAR_GATHER")
     elif air.loop_vec_coalesced_loads == 0 and (air.loop_scalar_coalesced_loads > 0):
@@ -604,6 +604,7 @@ def evaluate_kernel_cost(
             "All latency, occupancy, traffic, cache, coalescing and bottleneck outputs are static hypotheses, not measurements.",
             "PSO reflection reports limits; it does not measure allocated registers, resident waves or runtime occupancy.",
             "Chip throughput and bandwidth parameters are assumptions, not calibration of this device.",
+            "A chip's default Metal language version is not a hardware capability ceiling; target SDK/runtime support must be verified separately.",
             *air.limitations,
         ],
     )

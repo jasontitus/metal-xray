@@ -80,6 +80,31 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(self.compare(speedup=1)["verdict"], "INCONCLUSIVE")
         self.assertEqual(self.compare(speedup=0.9)["verdict"], "REGRESSION")
 
+    def test_control_noise_floor_applies_to_both_speed_directions(self):
+        for bias in (0.985, 1.015):
+            for speedup, verdict in (
+                (0.99, "INCONCLUSIVE"), (1.01, "INCONCLUSIVE"),
+                (0.97, "REGRESSION"), (1.03, "GPU_TIMESTAMP_VERIFIED_FASTER"),
+            ):
+                with self.subTest(bias=bias, speedup=speedup):
+                    def execute(payload, host):
+                        raw = response(payload, speedup)
+                        if payload["candidates"][0] == payload["candidates"][1]:
+                            for row in raw["ordered_samples"]:
+                                if row["candidate_index"] == 1:
+                                    row["gpu_us"] *= bias
+                            raw["results"][1]["samples_us"] = [
+                                row["gpu_us"] for row in raw["ordered_samples"]
+                                if row["candidate_index"] == 1
+                            ]
+                        return raw
+
+                    with patch.object(measurement, "_execute", side_effect=execute):
+                        result = measurement.controlled_compare(request())
+                    self.assertTrue(result["eligible"], result)
+                    self.assertEqual(result["verdict"], verdict)
+                    self.assertGreater(result["control_noise_floor"], 1.01)
+
     def test_rejects_incomplete_reordered_and_failed_raw_evidence(self):
         mutations = [lambda r: r["ordered_samples"].pop(),
                      lambda r: r["ordered_samples"].reverse(),
@@ -424,6 +449,80 @@ class ExperimentTests(unittest.TestCase):
                     loaded, loaded["baseline"], loaded["candidates"][0], loaded["cases"][0])
                 self.assertEqual(payload["candidates"][0]["source"], expected)
                 self.assertEqual(loaded["_files"][str(target.resolve())], target.read_bytes())
+
+    def use_candidate_symlink(self, kind):
+        directory = self.root / kind
+        directory.mkdir()
+        source = (self.root / "fast.metal").read_bytes()
+        original = directory / "fast-v1.metal"
+        replacement = directory / "fast-v2.metal"
+        original.write_bytes(source)
+        replacement.write_bytes(source + b"\n// replacement\n")
+        alias = directory / "candidate.metal"
+        candidate = self.manifest["candidates"][0]
+        candidate.pop("zig_symbol", None)
+        if kind == "zig":
+            original = directory / "host-v1"
+            replacement = directory / "host-v2"
+            original.write_text('pub const shader = @embedFile("fast-v1.metal");\n')
+            replacement.write_text('pub const shader = @embedFile("fast-v2.metal");\n')
+            alias = directory / "candidate.zig"
+        alias.symlink_to(original.name)
+        selected = alias
+        if kind == "embed":
+            selected = directory / "candidate.zig"
+            selected.write_text('pub const shader = @embedFile("candidate.metal");\n')
+        candidate["source"] = str(selected.relative_to(self.root))
+        return alias, original, replacement, source
+
+    def test_unchanged_source_and_embed_symlinks_confirm_frozen_source(self):
+        for kind in ("metal", "zig", "embed"):
+            with self.subTest(kind=kind):
+                _, _, _, source = self.use_candidate_symlink(kind)
+                self.manifest_path.write_text(json.dumps(self.manifest))
+                output = self.root / ("bundle-" + kind)
+                with patch.object(measurement, "_execute", side_effect=lambda p, h: response(p)):
+                    result = experiments.run_experiment(self.manifest_path, output)
+                self.assertEqual(result["status"], "accepted")
+                self.assertEqual(result["accepted_candidate"], "fast")
+                for phase, serial in (("screening", 0), ("confirmation", 1)):
+                    retained = json.loads((output / ("%s/%04d-request.json" % (phase, serial))).read_text())
+                    self.assertEqual(retained["candidates"][1]["source"], source.decode())
+                self.assertTrue(experiments.validate_artifacts(output)["ok"])
+
+    def test_retargeted_source_and_embed_symlinks_block_confirmation(self):
+        summarize = experiments.summarize_matrix
+        for kind in ("metal", "zig", "embed"):
+            with self.subTest(kind=kind):
+                alias, original, replacement, source = self.use_candidate_symlink(kind)
+                original_bytes = original.read_bytes()
+                self.manifest_path.write_text(json.dumps(self.manifest))
+                output = self.root / ("bundle-" + kind)
+                measured = []
+                def execute(payload, host):
+                    if payload["candidates"][0] != payload["candidates"][1]:
+                        measured.append(payload["candidates"][1]["source"])
+                    return response(payload)
+                def retarget_after_screening(candidate_id, rows):
+                    summary = summarize(candidate_id, rows)
+                    alias.unlink()
+                    alias.symlink_to(replacement.name)
+                    return summary
+                with patch.object(measurement, "_execute", side_effect=execute), \
+                        patch.object(experiments, "summarize_matrix", side_effect=retarget_after_screening):
+                    result = experiments.run_experiment(self.manifest_path, output)
+                self.assertTrue(result["screening"][0]["eligible"])
+                self.assertEqual(result["selected_candidate"], "fast")
+                self.assertEqual(result["status"], "error")
+                self.assertIsNone(result["accepted_candidate"])
+                self.assertEqual(measured, [source.decode()])
+                self.assertFalse(result["confirmation"]["cases"])
+                self.assertIn("original source dependency changed", " ".join(result["errors"]))
+                self.assertEqual(original.read_bytes(), original_bytes)
+                self.assertEqual(alias.resolve(), replacement.resolve())
+                retained = json.loads((output / "screening/0000-request.json").read_text())
+                self.assertEqual(retained["candidates"][1]["source"], source.decode())
+                self.assertTrue(experiments.validate_artifacts(output)["ok"])
 
     def test_mutating_zig_embed_invalidates_experiment_evidence(self):
         self.use_zig_sources()

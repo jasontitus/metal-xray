@@ -1,6 +1,7 @@
 """Load Metal directly or from literal Zig const initializers, without running Zig."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import re
 from typing import Any
@@ -84,7 +85,7 @@ def _until(tokens: list, start: int, terminator: str) -> int | None:
 
 
 def _bindings(source: str) -> list:
-    tokens = [(m.lastgroup, m[0]) for m in _ZIG_TOKEN.finditer(source)
+    tokens = [(m.lastgroup, m[0]) for m in _ZIG_TOKEN.finditer(source, int(source.startswith('\ufeff')))
               if m.lastgroup not in ('space', 'comment')]
     bindings = []
     for i, (_, text) in enumerate(tokens):
@@ -93,6 +94,9 @@ def _bindings(source: str) -> list:
             continue
         name = tokens[i + 1][1]
         name = _quoted(name[1:]) if name.startswith('@"') else name.encode('utf-8')
+        # Unsupported declarations still count when a name must be unique.
+        # In particular, destructuring and extern declarations need no literal.
+        bindings.append((name, []))
         j = i + 2
         if tokens[j][1] == ':':
             j = _until(tokens, j + 1, '=')
@@ -110,7 +114,7 @@ def _bindings(source: str) -> list:
             continue
         end = _until(tokens, j + 1, ';')
         if end is not None:
-            bindings.append((name, tokens[j + 1:end]))
+            bindings[-1] = (name, tokens[j + 1:end])
         # Keep scanning inside types, attributes and initializers: nested consts
         # participate in selection and duplicate-name ambiguity too.
     return bindings
@@ -126,7 +130,7 @@ def _literal(expression: list) -> tuple[str, bool]:
             and [text for _, text in expression[:3]] == ['@', 'embedFile', '(']
             and expression[3][0] == 'string' and expression[-1][1] == ')'
             and (len(expression) == 5 or expression[4][1] == ',')):
-        return _quoted(expression[3][1]).decode('utf-8'), True
+        return os.fsdecode(_quoted(expression[3][1])), True
     raise ValueError('Zig source must be a literal string or @embedFile("path"); expressions are not evaluated')
 
 

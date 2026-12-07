@@ -51,6 +51,28 @@ def _dispatch(spec: dict) -> None:
             raise ValueError("dispatch %s requires three positive integers" % key)
 
 
+class _SourceFiles(dict):
+    """Track resolved dependencies without copying the shared byte snapshots."""
+
+    def __init__(self, files: dict[str, bytes], expected: list[str] | None = None):
+        self.files = files
+        self.paths = []
+        self.expected = expected
+
+    def __contains__(self, path: str) -> bool:
+        index = len(self.paths)
+        if self.expected is not None and (index >= len(self.expected) or self.expected[index] != path):
+            raise ValueError("original source dependency changed during experiment: " + path)
+        self.paths.append(path)
+        return path in self.files
+
+    def __getitem__(self, path: str) -> bytes:
+        return self.files[path]
+
+    def __setitem__(self, path: str, data: bytes) -> None:
+        self.files[path] = data
+
+
 def load_manifest(manifest_path: Any) -> dict:
     """Load and validate a runnable v1 manifest; no native/GPU execution."""
     path = Path(manifest_path).resolve()
@@ -106,11 +128,14 @@ def load_manifest(manifest_path: Any) -> dict:
     # Read once; these in-memory snapshots feed every request and confirmation.
     files = {str(path): manifest_bytes}
     sources = {}
+    source_paths = {}
     for spec in [manifest["baseline"]] + manifest["candidates"]:
         source_path = path.parent / spec["source"]
-        source = load_metal_source(source_path, zig_symbol=spec.get("zig_symbol"), files=files)
+        snapshots = _SourceFiles(files)
+        source = load_metal_source(source_path, zig_symbol=spec.get("zig_symbol"), files=snapshots)
         validate_source(source)
         sources[spec["id"]] = source
+        source_paths[spec["id"]] = snapshots.paths
     for case in manifest["cases"]:
         for buffer in case.get("buffers", []):
             if "data_file" in buffer:
@@ -125,6 +150,7 @@ def load_manifest(manifest_path: Any) -> dict:
                     raise ValueError("data_file cannot override another initializer")
     manifest["_files"] = files
     manifest["_sources"] = sources
+    manifest["_source_paths"] = source_paths
     for case in manifest["cases"]:
         for candidate in manifest["candidates"]:
             validate_request(build_request(manifest, manifest["baseline"], candidate, case), manifest.get("rounds", 5))
@@ -231,6 +257,15 @@ def run_experiment(manifest_path: Any, output_dir: Any) -> dict:
         for name, digest in originals.items():
             if _sha(Path(name).read_bytes()) != digest:
                 raise ValueError("original artifact changed during experiment: " + name)
+        # Resolve the original selections again, but parse only frozen bytes.
+        # Comparing each dependency also catches aliases retargeted to a file
+        # already frozen for another candidate, even when its bytes are equal.
+        for spec in [manifest["baseline"]] + manifest["candidates"]:
+            snapshots = _SourceFiles(manifest["_files"], manifest["_source_paths"][spec["id"]])
+            load_metal_source(Path(manifest["_base_dir"]) / spec["source"],
+                              zig_symbol=spec.get("zig_symbol"), files=snapshots)
+            if snapshots.paths != snapshots.expected:
+                raise ValueError("original source dependencies changed during experiment: " + spec["id"])
         validation = validate_artifacts(output)
         if not validation["ok"]:
             raise ValueError("; ".join(validation["errors"]))

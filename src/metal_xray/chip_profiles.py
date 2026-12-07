@@ -9,7 +9,7 @@ class ChipProfile:
     chip_id: str
     display_name: str
     gpu_family: str          # "apple7", "apple8", "apple9", "apple10"
-    metal_std: str           # "metal3.1", "metal3.2", "metal4.0"
+    metal_std: str           # Default compiler language, not a hardware capability ceiling.
     gpu_cores: int
     dram_bw_gbs: float
     slc_mb: float

@@ -2,6 +2,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -20,6 +21,22 @@ class ZigSourceTests(unittest.TestCase):
     def load(self, source, **kwargs):
         self.path.write_bytes(source.encode('utf-8'))
         return load_metal_source(self.path, **kwargs)
+
+    def test_initial_bom_preserves_first_const_and_snapshot_bytes(self):
+        metal = 'kernel void copy() {}'
+        source = '\ufeffconst shader = "' + metal + '";'
+        snapshots = {}
+        self.assertEqual(self.load(source, files=snapshots), metal)
+        self.assertEqual(load_metal_source(self.path, zig_symbol='shader', files=snapshots), metal)
+        self.assertEqual(snapshots, {str(self.path.resolve()): source.encode('utf-8')})
+
+    def test_initial_bom_does_not_hide_ambiguous_first_const(self):
+        source = ('\ufeffconst first = "kernel void first() {}"; '
+                  'const second = "kernel void second() {}";')
+        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+            self.load(source)
+        self.assertEqual(load_metal_source(self.path, zig_symbol='first'), 'kernel void first() {}')
+        self.assertEqual(load_metal_source(self.path, zig_symbol='second'), 'kernel void second() {}')
 
     def test_multiline_preserves_content_and_zig_newline_semantics(self):
         metal = '#include <metal_stdlib>\n// literal \\n and "quotes"\nkernel void copy() {}'
@@ -142,6 +159,57 @@ const shader =
         with self.assertRaisesRegex(ValueError, r'ambiguous.*\\xff.*ÿ'):
             load_metal_source(self.path)
 
+    def test_embed_file_byte_paths_preserve_snapshots_and_selection(self):
+        filename = os.fsdecode(b'copy-\xff-\xc3\xa9-\xf0\x9f\x9a\x80.metal')
+        embedded = self.root / filename
+        metal = b'kernel void copy() {}\r\n// \xc3\xa9\n'
+        source = r'const shader = @embedFile("copy-\xff-\xC3\xA9-\u{0000001f680}.metal");'
+        for selector in (None, 'shader'):
+            # Frozen inputs also work on filesystems that reject byte-valued names.
+            snapshots = {str(embedded.resolve()): metal}
+            with self.subTest(selector=selector):
+                self.assertEqual(self.load(source, zig_symbol=selector, files=snapshots), metal.decode())
+                self.assertEqual(snapshots, {
+                    str(self.path.resolve()): source.encode(),
+                    str(embedded.resolve()): metal,
+                })
+                self.path.write_text('changed')
+                self.assertEqual(load_metal_source(self.path, zig_symbol=selector, files=snapshots),
+                                 metal.decode())
+
+    def test_embed_file_byte_paths_participate_in_automatic_ambiguity(self):
+        source = (r'const embedded = @embedFile("copy-\xff.metal"); '
+                  'const literal = "kernel void literal() {}";')
+        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+            self.load(source)
+        self.assertEqual(load_metal_source(self.path, zig_symbol='literal'),
+                         'kernel void literal() {}')
+
+    def test_embed_file_paths_decode_supported_zig_escapes(self):
+        (self.root / 'sub').mkdir()
+        embedded = self.root / 'sub' / 'copy-"-\'-\\-\t-\r-\n-é.metal'
+        metal = 'kernel void copy() {}'
+        embedded.write_text(metal)
+        source = r'''const shader = @embedFile("sub\x2fcopy-\"-\'-\\-\t-\r-\n-\u{e9}.metal",);'''
+        self.assertEqual(self.load(source), metal)
+        self.assertEqual(load_metal_source(self.path, zig_symbol='shader'), metal)
+
+    def test_embed_file_contents_still_require_utf8(self):
+        (self.root / 'copy.metal').write_bytes(b'kernel void copy() {}\n// \xff')
+        source = 'const shader = @embedFile("copy.metal");'
+        for selector in (None, 'shader'):
+            with self.subTest(selector=selector), self.assertRaises(UnicodeDecodeError):
+                self.load(source, zig_symbol=selector)
+
+    def test_embed_file_unsupported_expressions_keep_literal_error(self):
+        for expression in (r'@embedFile("copy-\xff" ++ ".metal")',
+                           r'@embedFile("copy-\xff.metal", other)', '@embedFile(path)'):
+            with self.subTest(expression=expression):
+                with self.assertRaisesRegex(ValueError, 'literal string or @embedFile'):
+                    self.load('const shader = ' + expression + ';', zig_symbol='shader')
+                with self.assertRaisesRegex(ValueError, 'no matching'):
+                    load_metal_source(self.path)
+
     def test_embed_file_accepts_only_one_literal_argument_with_optional_comma(self):
         metal = 'kernel void copy() {}'
         (self.root / 'copy.metal').write_text(metal)
@@ -212,6 +280,44 @@ const shader =
                     'const B = struct { const shader = "kernel void b() {}"; };'
         with self.assertRaisesRegex(ValueError, 'ambiguous'):
             self.load(duplicate, zig_symbol='shader')
+
+    def test_unsupported_const_declarations_reject_duplicate_symbol_selection(self):
+        declarations = (
+            'fn host() void { const shader, const other = pair(); }',
+            'fn host() void { const other, const shader = pair(); }',
+            'fn host() void { const shader: []const u8, const other = pair(); }',
+            'fn host() void { const shader, var other = pair(); }',
+            'fn host() void { var other, const shader = pair(); }',
+            r'fn host() void { const @"sh\u{61}der", const other = pair(); }',
+            'extern const shader: []const u8;',
+            'pub extern const shader: []const u8;',
+            'extern "c" const shader: []const u8;',
+            'extern const shader: []const u8 align(16);',
+        )
+        metal = 'kernel void selected() {}'
+        supported = 'const Host = struct { const shader = "' + metal + '"; };'
+        for declaration in declarations:
+            with self.subTest(declaration=declaration):
+                with self.assertRaisesRegex(ValueError, 'literal string or @embedFile'):
+                    self.load(declaration, zig_symbol='shader')
+                for source in (declaration + supported, supported + declaration):
+                    with self.assertRaisesRegex(ValueError, 'ambiguous'):
+                        self.load(source, zig_symbol='shader')
+                    self.assertEqual(load_metal_source(self.path), metal)
+
+    def test_unsupported_declaration_pointer_qualifiers_do_not_duplicate_names(self):
+        declarations = (
+            'extern const data: *const shader;',
+            'extern "c" const data: []const shader;',
+            'fn host() void { const data: [*:0]const shader, const other = pair(); }',
+            'fn host() void { const data: []align(16) const shader, const other = pair(); }',
+        )
+        metal = 'kernel void selected() {}'
+        for declaration in declarations:
+            with self.subTest(declaration=declaration):
+                source = declaration + 'const Host = struct { const shader = "' + metal + '"; };'
+                self.assertEqual(self.load(source, zig_symbol='shader'), metal)
+                self.assertEqual(load_metal_source(self.path), metal)
 
     def test_explicit_selection_supports_headerless_and_nonmetal_embed_extension(self):
         self.assertEqual(self.load('const body = "out[tid] = in[tid];";', zig_symbol='body'),

@@ -52,6 +52,72 @@ class TestNativeRunner(unittest.TestCase):
             "warmup": 1, "iters": 1, "repeats_per_cb": 1,
         }
 
+    def test_wrapped_mlx_collectives_run_in_controlled_requests(self) -> None:
+        from metal_xray.air_analyzer import wrap_mlx_fast_kernel
+        from metal_xray.measurement import validate_request
+
+        wrapped = wrap_mlx_fast_kernel(
+            "out[thread_position_in_grid.x] = simd_sum(thread_index_in_simdgroup);",
+            kernel_name="candidate", input_names=[], output_names=["out"],
+            output_dtypes={"out": "uint32"},
+        )
+        req = self.request(elements=32)
+        req["source"] = (
+            "#include <metal_stdlib>\nusing namespace metal;\n"
+            "kernel void base(device uint* out [[buffer(0)]], "
+            "uint gid [[thread_position_in_grid]]) { out[gid] = 496u; }\n"
+            + wrapped
+        )
+        for candidate in req["candidates"]:
+            candidate.update(grid=[1, 1, 1], threads=[32, 1, 1])
+        req.update(
+            work={"fixed": True, "operations": 32},
+            execution={"idempotent": True, "reset": "before_sample"},
+        )
+        validate_request(req, 5)
+        result = self.run_request(req)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(all(row["parity_ok"] for row in result["results"]), result)
+
+    def test_wrapped_mlx_matrix_body_keeps_sdk_intrinsics(self) -> None:
+        from metal_xray.air_analyzer import wrap_mlx_fast_kernel
+        from metal_xray.measurement import validate_request
+
+        wrapped = wrap_mlx_fast_kernel(
+            "simdgroup_float8x8 a, b;\n"
+            "auto c = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+            "simdgroup_load(a, x, 8);\n"
+            "simdgroup_load(b, x, 8);\n"
+            "simdgroup_multiply_accumulate(c, a, b, c);\n"
+            "simdgroup_store(c, out, 8);\n",
+            kernel_name="candidate", input_names=["x"], output_names=["out"],
+            input_dtypes={"x": "float32"}, output_dtypes={"out": "float32"},
+        )
+        req = self.request(dtype="f32", metal_type="float", elements=64)
+        req["source"] = (
+            "#include <metal_stdlib>\nusing namespace metal;\n"
+            "kernel void base(device float* out [[buffer(1)]], "
+            "uint gid [[thread_position_in_grid]]) { "
+            "for (uint i = gid; i < 64; i += 32) out[i] = 8.0f; }\n"
+            + wrapped
+        )
+        req["buffers"] = [
+            {"binding_index": 0, "size_bytes": 256, "writable": False,
+             "init": "f32_array", "values": [1.0] * 64},
+            {"binding_index": 1, "size_bytes": 256, "writable": True},
+        ]
+        req["check_buffer_index"] = 1
+        for candidate in req["candidates"]:
+            candidate.update(grid=[1, 1, 1], threads=[32, 1, 1])
+        req.update(
+            work={"fixed": True, "operations": 64},
+            execution={"idempotent": True, "reset": "before_sample"},
+        )
+        validate_request(req, 5)
+        result = self.run_request(req)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(all(row["parity_ok"] for row in result["results"]), result)
+
     def test_invalid_binding_and_extent_fail_closed(self) -> None:
         for value in (-1, 1, 999, 0.5, "0"):
             with self.subTest(index=value):

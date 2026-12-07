@@ -155,8 +155,6 @@ def wrap_mlx_fast_kernel(
     targs = dict(template_args or {})
     lines: list[str] = [
         "#include <metal_stdlib>",
-        "#include <metal_simdgroup>",
-        "#include <metal_simdgroup_matrix>",
         "using namespace metal;",
     ]
     if header_source.strip():

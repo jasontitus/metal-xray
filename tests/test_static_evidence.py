@@ -275,6 +275,18 @@ class StaticEvidenceTests(unittest.TestCase):
         estimate = evaluate_kernel_cost(profile, {"threads": (32,), "grid": (1,)}, [{"N": 64}], "m5_max_40c")
         self.assertTrue(estimate.eligible_for_ranking)
 
+    def test_newer_metal_language_does_not_imply_tensor_hardware(self) -> None:
+        profile = self.compile_profile(standard="metal4.1")
+        estimate = evaluate_kernel_cost(profile, DISPATCH, [{"N": 64}], "m2_max_38c")
+        self.assertTrue(estimate.eligible_for_ranking, estimate.bottleneck_flags)
+        self.assertIn("METAL_LANGUAGE_REQUIRES_RUNTIME_VALIDATION", estimate.bottleneck_flags)
+        self.assertFalse(estimate.measured)
+
+        profile.metal4_tensor_ops = 1
+        tensor_estimate = evaluate_kernel_cost(profile, DISPATCH, [{"N": 64}], "m2_max_38c")
+        self.assertFalse(tensor_estimate.eligible_for_ranking)
+        self.assertIn("UNSUPPORTED_METAL4_TENSOR", tensor_estimate.bottleneck_flags)
+
     def test_cross_chip_dossier_uses_matching_standards_in_either_order(self) -> None:
         for chips in (["m5_max_40c", "m4_pro_14c"], ["m4_pro_14c", "m5_max_40c"]):
             with self.subTest(chips=chips):
@@ -345,6 +357,7 @@ class StaticEvidenceTests(unittest.TestCase):
 
     def test_unsupported_chip_and_unresolved_dispatch_cannot_rank(self) -> None:
         profile = self.compile_profile(standard="metal4.0")
+        profile.metal4_tensor_ops = 1
         self.assertFalse(evaluate_kernel_cost(profile, DISPATCH, [{"N": 64}], "m1_mini_8c").eligible_for_ranking)
         invalid = {"threads": [32], "grid": ["UNKNOWN"]}
         self.assertFalse(evaluate_kernel_cost(profile, invalid, [{"N": 64}], "m5_max_40c").eligible_for_ranking)

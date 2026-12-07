@@ -88,8 +88,9 @@ Supported initializers are Zig multiline strings, escaped quoted strings, and
 `@embedFile("literal/path")` (including a trailing comma), resolved relative to
 the Zig file. Const declarations may have type annotations and
 `align`/`addrspace`/`linksection` attributes; mutable `var` declarations are not
-source candidates. Unicode escapes allow leading zeros; unrelated byte-valued
-Zig identifiers do not prevent source selection.
+source candidates. An initial UTF-8 BOM is accepted. Unicode escapes allow leading
+zeros; byte-valued identifiers and embedded filenames retain Zig's byte semantics.
+Embedded Metal contents must still be UTF-8.
 
 Concatenation, aliases, imports, and computed/comptime expressions are not
 evaluated. Extraction does not validate the host Zig program or infer its
@@ -100,15 +101,16 @@ relative to the target file's directory.
 
 Without `--zig-symbol`, exactly one supported const must contain a Metal kernel
 declaration or embed a `.metal` file. Multiple matches fail rather than guessing.
-Explicit selection uses a const name unique across the file; it also allows
-headerless Metal bodies. `--function` selects the Metal entry point, not the Zig
+Explicit selection uses a const name unique across the file, including unsupported
+destructuring and extern declarations; it also allows headerless Metal bodies.
+`--function` selects the Metal entry point, not the Zig
 const. Differential tests use separate `--baseline-zig-symbol` and
 `--candidate-zig-symbol` options.
 
 Experiment source entries accept `"source": "app.zig", "zig_symbol": "shader"`.
-Bundles retain both the Zig file and any selected embedded file, hash-check them
-through confirmation, and execute only the frozen extracted Metal. A file used
-as both source and buffer data shares one frozen byte snapshot, including aliases
+Bundles retain both the Zig file and any selected embedded file, verify their
+contents and path targets through confirmation, and execute only the frozen Metal.
+A file used as both source and buffer data shares one frozen byte snapshot, including aliases
 to the same canonical path. Existing self-contained Metal include restrictions
 still apply.
 
@@ -145,6 +147,9 @@ metal-xray evaluate-search holdout.json
   Specializing macro/conditional templates requires a local Metal preprocessor
   and matching compiler evidence for the requested standard; unavailable
   preprocessing is an explicit failure, not raw-source substitution.
+- Native dispatch `grid` values count **threadgroups**, unlike MLX's total-thread
+  grid. `threads` gives each threadgroup's dimensions. Convert the dispatch along
+  with the wrapped body; otherwise a valid MLX launch can write out of bounds.
 - Native requests specify `check_buffer_index` as a binding slot,
   `check_elements` as the exact scalar output extent and `check_dtype` as its
   actual type. Sparse bindings use buffer `binding_index` fields. Integer parity

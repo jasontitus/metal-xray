@@ -234,7 +234,7 @@ def controlled_compare(payload: dict, *, host: str = "local", rounds: int = 5) -
         floor = max(1.0, *(inspected[p]["uncertainty"]["upper"] for p in ("before", "after")),
                     *(1 / inspected[p]["uncertainty"]["lower"] for p in ("before", "after")))
         verdict = "GPU_TIMESTAMP_VERIFIED_FASTER" if uncertainty["lower"] > floor else (
-            "REGRESSION" if uncertainty["upper"] < 1 else "INCONCLUSIVE")
+            "REGRESSION" if uncertainty["upper"] < 1 / floor else "INCONCLUSIVE")
         work = payload["work"]
         normalized = []
         for us in info["median_gpu_us"]:
