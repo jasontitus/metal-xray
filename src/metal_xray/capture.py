@@ -1,0 +1,440 @@
+"""Bounded, local backend captures; replay correctness is not served performance."""
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+
+from .autotuner import _ProbeFailure, _run_owned, acquire_local_gpu_lock_if_needed
+
+NATIVE = Path(__file__).resolve().parent / "native"
+BACKENDS = ("mlx", "sushi-cooler")
+DEFAULT_BYTES = 64 * 1024 * 1024
+MAX_BUNDLE_BYTES = 2 * 1024 * 1024 * 1024
+MAX_JSON_BYTES = 16 * 1024 * 1024
+CONSTANT_BYTES = {
+    base + lane: width * (1 if lane == 0 else 2 if lane == 1 else 4)
+    for base, width in ((3, 4), (16, 2), (29, 4), (33, 4), (37, 2),
+                        (41, 2), (45, 1), (49, 1), (53, 1), (81, 8), (85, 8))
+    for lane in range(4)
+}
+
+
+def _owned(command, **kwargs):
+    try:
+        return _run_owned(command, **kwargs)
+    except _ProbeFailure as exc:
+        if exc.result.get("error_kind") == "interrupt":
+            raise KeyboardInterrupt() from exc
+        raise ValueError(str(exc)) from exc
+
+
+def _integer(value, name, low=0, high=2**63 - 1):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"{name} must be an integer in [{low}, {high}]")
+    return value
+
+
+def _text(value, name):
+    if not isinstance(value, str) or not value or "\0" in value:
+        raise ValueError(name + " must be nonempty text without NUL")
+    return value
+
+
+def _object(value, name):
+    if not isinstance(value, dict):
+        raise ValueError(name + " must be an object")
+    return value
+
+
+def _array(value, name, maximum=32768):
+    if not isinstance(value, list) or len(value) > maximum:
+        raise ValueError(name + " must be a bounded array")
+    return value
+
+
+def _json(path):
+    path = Path(path)
+    if path.stat().st_size > MAX_JSON_BYTES:
+        raise ValueError("JSON exceeds capture metadata budget")
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key: " + key)
+            result[key] = value
+        return result
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique,
+                      parse_constant=lambda value: (_ for _ in ()).throw(ValueError("nonfinite JSON: " + value)))
+
+
+def _save(path, value):
+    Path(path).write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    Path(path).chmod(0o600)
+
+
+def _sha(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _contained(root, raw):
+    name = Path(_text(raw, "artifact path"))
+    if name.is_absolute() or ".." in name.parts or not name.parts:
+        raise ValueError("artifact path must remain inside its bundle")
+    path = root
+    for part in name.parts:
+        path = path / part
+        if path.is_symlink():
+            raise ValueError("artifact symlinks are unsupported")
+    if not path.is_file():
+        raise ValueError("artifact is not a regular file: " + raw)
+    return path
+
+
+def _hex(value, name, limit=4096):
+    if not isinstance(value, str) or len(value) % 2 or len(value) > 2 * limit or not re.fullmatch(r"[0-9a-fA-F]*", value):
+        raise ValueError(name + " must be bounded hexadecimal bytes")
+    return len(value) // 2
+
+
+def validate_capture(bundle, *, max_bytes=MAX_BUNDLE_BYTES) -> dict:
+    """Validate complete replay semantics and every immutable artifact before execution."""
+    _integer(max_bytes, "max_bytes", 1, MAX_BUNDLE_BYTES)
+    path = Path(bundle)
+    if path.is_dir():
+        path = path / "capture.json"
+    if path.is_symlink():
+        raise ValueError("capture manifest symlinks are unsupported")
+    path = path.resolve(strict=True)
+    root = path.parent
+    capture = _object(_json(path), "capture")
+    if type(capture.get("version")) is not int or capture["version"] != 1 or capture.get("kind") != "metal_dispatch_capture":
+        raise ValueError("unsupported capture format")
+    if capture.get("complete") is not True or capture.get("backend") not in BACKENDS:
+        raise ValueError("incomplete capture or unsupported backend")
+    scope = _object(capture.get("scope"), "scope")
+    if scope.get("instrumented") is not True or scope.get("scheduling") != "serialized_single_encoder":
+        raise ValueError("unsupported capture scheduling contract")
+    device = _object(capture.get("device"), "device")
+    _text(device.get("name"), "device name")
+    _integer(device.get("registry_id"), "device registry identity", 1, 2**64 - 1)
+    used_bytes = 0
+    artifacts = {}
+
+    def artifact(ref):
+        nonlocal used_bytes
+        ref = _object(ref, "artifact")
+        file = _contained(root, ref.get("path"))
+        size = _integer(ref.get("size_bytes"), "artifact size", 0, max_bytes)
+        digest = ref.get("sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("invalid artifact hash")
+        previous = artifacts.get(str(file))
+        identity = (size, digest)
+        if previous is not None and previous != identity:
+            raise ValueError("conflicting artifact identities")
+        used_bytes += size
+        if used_bytes > max_bytes:
+            raise ValueError("capture exceeds snapshot/provenance byte budget")
+        if previous is None:
+            if file.stat().st_size != size or _sha(file) != digest:
+                raise ValueError("capture artifact changed: " + ref["path"])
+            artifacts[str(file)] = identity
+        return size
+
+    def indexed(name, maximum):
+        rows = _array(capture.get(name), name, maximum)
+        result = {}
+        for row in rows:
+            row = _object(row, name + " entry")
+            ident = _text(row.get("id"), name + " id")
+            if ident in result:
+                raise ValueError("duplicate " + name + " id")
+            result[ident] = row
+        if not result:
+            raise ValueError("empty " + name)
+        return result
+
+    libraries = indexed("libraries", 1024)
+    for library in libraries.values():
+        if library.get("kind") not in ("source", "metallib"):
+            raise ValueError("unsupported library kind")
+        if not artifact(library.get("artifact")):
+            raise ValueError("empty executable artifact")
+        if library["kind"] == "source":
+            _integer(library.get("language_version"), "Metal language version", 1)
+            if library.get("math_mode") not in ("safe", "relaxed", "fast"):
+                raise ValueError("unknown Metal math mode")
+    pipelines = indexed("pipelines", 1024)
+    for pipeline in pipelines.values():
+        library_id = _text(pipeline.get("library"), "pipeline library")
+        if library_id not in libraries or pipeline.get("unsupported"):
+            raise ValueError("unresolved or unsupported pipeline")
+        _text(pipeline.get("function"), "pipeline function")
+        seen = set()
+        for constant in _array(pipeline.get("constants"), "function constants", 4096):
+            constant = _object(constant, "function constant")
+            index = _integer(constant.get("index"), "constant index", 0, 65535)
+            if index in seen:
+                raise ValueError("duplicate function constant")
+            seen.add(index)
+            kind = _integer(constant.get("type"), "Metal constant type", 1, 65535)
+            size = _hex(constant.get("hex"), "function constant", 256)
+            if kind not in CONSTANT_BYTES or size != CONSTANT_BYTES[kind]:
+                raise ValueError("unsupported function constant type or byte width")
+    buffers = indexed("buffers", 32768)
+    for buffer in buffers.values():
+        size = _integer(buffer.get("size_bytes"), "buffer size", 1, max_bytes)
+        if artifact(buffer.get("initial")) != size or artifact(buffer.get("expected")) != size:
+            raise ValueError("allocation snapshot extent mismatch")
+    steps = _array(capture.get("steps"), "steps", 1024)
+    if not steps or _integer(scope.get("dispatches"), "dispatch count", 1, 1024) != len(steps):
+        raise ValueError("incomplete dispatch window")
+    for step in steps:
+        step = _object(step, "step")
+        if set(step) - {"pipeline", "kind", "grid", "threads", "bindings", "threadgroup_memory"}:
+            raise ValueError("unrecognized dispatch semantics")
+        pipeline_id = _text(step.get("pipeline"), "dispatch pipeline")
+        if pipeline_id not in pipelines or step.get("kind") not in ("threads", "threadgroups"):
+            raise ValueError("unsupported dispatch or unknown pipeline")
+        for name in ("grid", "threads"):
+            dimensions = _array(step.get(name), name, 3)
+            if len(dimensions) != 3:
+                raise ValueError(name + " requires three dimensions")
+            for value in dimensions:
+                _integer(value, name + " dimension", 1, 2**32 - 1)
+        slots = set()
+        for binding in _array(step.get("bindings"), "bindings", 31):
+            binding = _object(binding, "binding")
+            index = _integer(binding.get("index"), "binding index", 0, 30)
+            if index in slots:
+                raise ValueError("duplicate binding index")
+            slots.add(index)
+            if set(binding) == {"index", "buffer", "offset"}:
+                buffer_id = _text(binding["buffer"], "backing allocation")
+                if buffer_id not in buffers:
+                    raise ValueError("unknown backing allocation")
+                _integer(binding["offset"], "binding offset", 0, buffers[binding["buffer"]]["size_bytes"] - 1)
+            elif set(binding) == {"index", "hex"}:
+                if not _hex(binding["hex"], "inline bytes"):
+                    raise ValueError("empty inline binding")
+            else:
+                raise ValueError("unsupported binding semantics")
+        indices = set()
+        for memory in _array(step.get("threadgroup_memory"), "threadgroup memory", 32):
+            memory = _object(memory, "threadgroup memory")
+            if set(memory) != {"index", "length"}:
+                raise ValueError("unsupported threadgroup memory semantics")
+            index = _integer(memory["index"], "threadgroup memory index", 0, 30)
+            length = _integer(memory["length"], "threadgroup memory length", 0, 1024 * 1024)
+            if length % 16:
+                raise ValueError("threadgroup memory must be 16-byte aligned")
+            if index in indices:
+                raise ValueError("duplicate threadgroup memory index")
+            indices.add(index)
+    for limitation in _array(capture.get("limitations"), "limitations", 1024):
+        _text(limitation, "limitation")
+    return capture
+
+
+def build_capture_tools(cache_dir=None) -> dict:
+    """Build immutable source/compiler/SDK-keyed tools, verifying cached binaries."""
+    if sys.platform != "darwin":
+        raise ValueError("Metal capture requires macOS")
+    sources = {name: (NATIVE / name).read_bytes() for name in
+               ("capture_runtime.mm", "capture_replay.mm", "capture_hook.h")}
+    compiler = _owned(["xcrun", "--find", "clang++"], timeout=5).stdout.strip()
+    sdk = _owned(["xcrun", "--sdk", "macosx", "--show-sdk-path"], timeout=5).stdout.strip()
+    version = _owned([compiler, "--version"], timeout=5).stdout
+    flags = ["-std=c++17", "-O2", "-fobjc-arc", "-isysroot", sdk,
+             "-framework", "Foundation", "-framework", "Metal"]
+    identity = {"sources": {name: hashlib.sha256(data).hexdigest() for name, data in sources.items()},
+                "compiler": compiler, "compiler_version": version, "sdk": sdk, "flags": flags}
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    cache = Path(cache_dir) if cache_dir is not None else Path(os.environ.get(
+        "METAL_XRAY_CACHE_DIR", str(Path.home() / ".cache" / "metal_xray"))) / "capture"
+    cache.mkdir(parents=True, exist_ok=True)
+    target = cache / key
+    names = {"runtime": "libmetal_xray_capture.dylib", "replay": "metal_xray_capture_replay"}
+    if not target.exists():
+        with tempfile.TemporaryDirectory(prefix="build-", dir=cache) as temporary:
+            stage = Path(temporary) / "published"
+            stage.mkdir(mode=0o700)
+            for name, data in sources.items():
+                (stage / name).write_bytes(data)
+            for kind, source in (("runtime", "capture_runtime.mm"), ("replay", "capture_replay.mm")):
+                command = [compiler, *flags, *(["-dynamiclib"] if kind == "runtime" else []),
+                           str(stage / source), "-o", str(stage / names[kind])]
+                _owned(command, timeout=120)
+            receipt = {"identity": identity, "binaries": {name: _sha(stage / name) for name in names.values()}}
+            _save(stage / "receipt.json", receipt)
+            try:
+                stage.rename(target)
+            except OSError:
+                if not target.is_dir():
+                    raise
+    receipt = _json(target / "receipt.json")
+    if receipt.get("identity") != identity or any(
+        _sha(target / name) != receipt.get("binaries", {}).get(name) for name in names.values()
+    ):
+        raise ValueError("capture tool cache integrity failure")
+    return {kind: target / name for kind, name in names.items()}
+
+
+def prepare_capture(backend, source_root, output, *, engine=None) -> dict:
+    """Produce a source overlay for an isolated diagnostic build; never edit the engine."""
+    if backend not in BACKENDS:
+        raise ValueError("unsupported capture backend")
+    if engine is not None and (engine != "mlx-serve" or backend != "mlx"):
+        raise ValueError("engine overlay supports only mlx-serve with the mlx backend")
+    root = Path(source_root).resolve(strict=True)
+    output = Path(output).resolve()
+    if output == root or root in output.parents:
+        raise ValueError("capture overlay must be outside the engine source tree")
+    if output.exists():
+        raise ValueError("capture overlay must be a new directory")
+    producer = "mlx_serve" if engine == "mlx-serve" else "mlx" if backend == "mlx" else "cooler"
+    module = importlib.import_module(".capture_" + producer, __package__)
+    hook = output / "capture_hook.h"
+    files = module.instrumentation(root, str(hook))
+    if not isinstance(files, dict) or not files:
+        raise ValueError("producer returned no instrumentation")
+    originals = {}
+    for name, text in files.items():
+        relative = Path(name)
+        if relative.is_absolute() or ".." in relative.parts or not isinstance(text, str):
+            raise ValueError("invalid producer overlay path/content")
+        original = root / relative
+        originals[name] = _sha(original) if original.is_file() else None
+    output.mkdir(mode=0o700, parents=True)
+    hook.write_bytes((NATIVE / "capture_hook.h").read_bytes())
+    transformed = {}
+    for name, text in files.items():
+        path = output / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        transformed[name] = _sha(path)
+    report = {"ok": True, "version": 1, "backend": backend, "source_root": str(root),
+              "output": str(output), "originals": originals, "transformed": transformed,
+              "hook_sha256": _sha(hook), "scope": "source overlay for an isolated instrumented build"}
+    if engine is not None:
+        report["engine"] = engine
+    _save(output / "instrumentation.json", report)
+    return report
+
+
+def capture_environment(runtime, directory, *, backend, match="", dispatches=1,
+                        max_bytes=DEFAULT_BYTES, arm_file=None) -> dict:
+    if backend not in BACKENDS or not isinstance(match, str) or "\0" in match:
+        raise ValueError("unsupported capture backend or pipeline selector")
+    _integer(dispatches, "dispatches", 1, 1024)
+    _integer(max_bytes, "max_bytes", 1, MAX_BUNDLE_BYTES)
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("METAL_XRAY_CAPTURE_")}
+    environment.update(METAL_XRAY_CAPTURE_LIBRARY=str(Path(runtime).resolve(strict=True)),
+                       METAL_XRAY_CAPTURE_DIR=str(Path(directory).absolute()),
+                       METAL_XRAY_CAPTURE_MATCH=match, METAL_XRAY_CAPTURE_DISPATCHES=str(dispatches),
+                       METAL_XRAY_CAPTURE_MAX_BYTES=str(max_bytes))
+    if arm_file is not None:
+        environment["METAL_XRAY_CAPTURE_ARM_FILE"] = str(Path(arm_file).absolute())
+    return environment
+
+
+def _command(argv, cwd=None):
+    if not isinstance(argv, list) or not argv or any(not isinstance(arg, str) or "\0" in arg for arg in argv):
+        raise ValueError("workload command must be a nonempty argv array")
+    directory = Path(cwd or Path.cwd()).resolve(strict=True)
+    executable = Path(argv[0])
+    if "/" in argv[0]:
+        executable = (directory / executable).resolve(strict=True)
+    else:
+        found = shutil.which(argv[0])
+        if found is None:
+            raise ValueError("workload executable not found")
+        executable = Path(found).resolve(strict=True)
+    return [str(executable), *argv[1:]], directory, _sha(executable)
+
+
+def capture_command(argv, output, *, backend, match="", dispatches=1,
+                    max_bytes=DEFAULT_BYTES, timeout=30, cwd=None) -> dict:
+    """Run one owned finite diagnostic workload; zero captures and partial failures reject."""
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be positive and finite")
+    command, directory, executable_hash = _command(argv, cwd)
+    tools = build_capture_tools()
+    output = Path(output).absolute()
+    environment = capture_environment(tools["runtime"], output / "capture", backend=backend,
+                                      match=match, dispatches=dispatches, max_bytes=max_bytes)
+    output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    report = {"ok": False, "backend": backend, "command": command, "cwd": str(directory),
+              "executable_sha256": executable_hash, "scope": "instrumented capture, not timing"}
+    # Process ownership and cancellation are shared with the native runner, while
+    # stdout/stderr go to files so an engine cannot exhaust the parent's memory.
+    from .engine_adapter import owned_process, wait_process
+    try:
+        with owned_process(command, directory, environment, output) as process:
+            wait_process(process, timeout)
+            report["returncode"] = process.returncode
+            if process.returncode:
+                raise ValueError("capture workload failed; see stderr.log")
+        if _sha(command[0]) != executable_hash:
+            raise ValueError("workload executable changed during capture")
+        capture = validate_capture(output / "capture", max_bytes=max_bytes)
+        if capture["backend"] != backend:
+            raise ValueError("actual capture backend differs from requested backend")
+        report.update(ok=True, bundle=str(output / "capture" / "capture.json"),
+                      dispatches=len(capture["steps"]))
+    except (OSError, ValueError, TimeoutError) as exc:
+        report["error"] = str(exc)
+    except KeyboardInterrupt:
+        report["error"] = "capture interrupted"
+        _save(output / "run.json", report)
+        raise
+    _save(output / "run.json", report)
+    return report
+
+
+def replay_capture(bundle, *, candidate_source=None, pipeline=None, repeats=1) -> dict:
+    capture = validate_capture(bundle)
+    _integer(repeats, "repeats", 1, 100)
+    path = Path(bundle)
+    if path.is_dir():
+        path = path / "capture.json"
+    request = {"bundle": str(path.resolve(strict=True)), "repeats": repeats}
+    if (candidate_source is None) != (pipeline is None):
+        raise ValueError("candidate source and pipeline must be specified together")
+    if candidate_source is not None:
+        selected = next((p for p in capture["pipelines"] if p["id"] == pipeline), None)
+        if selected is None:
+            raise ValueError("unknown candidate pipeline")
+        if not any(step["pipeline"] == pipeline for step in capture["steps"]):
+            raise ValueError("candidate pipeline is not dispatched")
+        library = next(l for l in capture["libraries"] if l["id"] == selected["library"])
+        if library["kind"] != "source":
+            raise ValueError("source replacement of a metallib pipeline requires explicit compilation provenance")
+        source = Path(candidate_source).resolve(strict=True)
+        request["candidate"] = {"pipeline": pipeline, "source": str(source), "sha256": _sha(source)}
+    tools = build_capture_tools()
+    try:
+        with acquire_local_gpu_lock_if_needed("capture-replay", max_min=2):
+            result = _owned([str(tools["replay"])], input=json.dumps(request), timeout=60)
+    except (ValueError, _ProbeFailure) as exc:
+        if isinstance(exc, _ProbeFailure) and exc.result.get("error_kind") == "interrupt":
+            raise KeyboardInterrupt() from exc
+        return {"ok": False, "correctness_eligible": False, "error": "native replay failed: " + str(exc)}
+    report = json.loads(result.stdout)
+    if not isinstance(report, dict):
+        raise ValueError("invalid native replay report")
+    report["accepted_optimization"] = False
+    report["scope"] = "isolated exact replay correctness; not served performance"
+    return report

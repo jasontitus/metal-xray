@@ -19,4 +19,4 @@ metal-xray = "metal_xray.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-metal_xray = ["native/*.mm"]
+metal_xray = ["native/*.mm", "native/*.h", "native/*.cpp", "native/*.zig", "native/*.metal"]

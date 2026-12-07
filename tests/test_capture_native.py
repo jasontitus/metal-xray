@@ -1,0 +1,644 @@
+"""Bounded real-Metal capture/replay regressions; no installed engine is changed."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import stat
+import struct
+import subprocess
+import tempfile
+import unittest
+
+
+@unittest.skipUnless(platform.system() == "Darwin", "Metal requires macOS")
+class TestCaptureNative(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if shutil.which("xcrun") is None:
+            raise unittest.SkipTest("Xcode command-line tools are absent")
+        from metal_xray.capture import build_capture_tools
+
+        cls.temp = tempfile.TemporaryDirectory(prefix="metal-xray-capture-native-")
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.root = Path(cls.temp.name)
+        cls.tools = build_capture_tools(cls.root / "tools")
+        cls.fixture = cls.root / "capture-fixture"
+        repo = Path(__file__).resolve().parents[1]
+        subprocess.run([
+            "xcrun", "clang++", "-std=c++17", "-fobjc-arc", "-O2",
+            "-framework", "Foundation", "-framework", "Metal",
+            "-I", str(repo / "src" / "metal_xray" / "native"),
+            str(Path(__file__).with_name("capture_native_fixture.mm")),
+            "-o", str(cls.fixture),
+        ], capture_output=True, text=True, check=True, timeout=60)
+        probe = subprocess.run([str(cls.fixture), "device"], capture_output=True, text=True, check=True, timeout=15)
+        result = json.loads(probe.stdout)
+        if result.get("error") == "no Metal device available":
+            raise unittest.SkipTest("Metal device is absent")
+        if not result.get("ok"):
+            raise AssertionError(result)
+
+    def setUp(self) -> None:
+        self.case = Path(tempfile.mkdtemp(dir=self.root, prefix="case-"))
+
+    def capture(self, mode: str = "valid", *, dispatches: int = 2,
+                max_bytes: int = 1 << 20, match: str = "producer",
+                arm: bool = False, extra: list[str] | None = None) -> tuple[Path, dict]:
+        output = self.case / "bundle"
+        environment = {key: value for key, value in os.environ.items()
+                       if not key.startswith("METAL_XRAY_CAPTURE_")}
+        environment.update(
+            METAL_XRAY_CAPTURE_LIBRARY=str(self.tools["runtime"]),
+            METAL_XRAY_CAPTURE_DIR=str(output),
+            METAL_XRAY_CAPTURE_DISPATCHES=str(dispatches),
+            METAL_XRAY_CAPTURE_MAX_BYTES=str(max_bytes),
+            METAL_XRAY_CAPTURE_MATCH=match,
+        )
+        if arm:
+            environment["METAL_XRAY_CAPTURE_ARM_FILE"] = str(self.case / "armed")
+        process = subprocess.run([str(self.fixture), mode, *(extra or [])],
+                                 env=environment, capture_output=True, text=True,
+                                 timeout=30, check=False)
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+        self.assertTrue(json.loads(process.stdout)["ok"], process.stdout + process.stderr)
+        if (output / "failure.json").exists():
+            return output, json.loads((output / "failure.json").read_text())
+        self.assertTrue((output / "capture.json").is_file(), process.stderr)
+        return output, json.loads((output / "capture.json").read_text())
+
+    def replay(self, output: Path, **request: object) -> dict:
+        process = subprocess.run([str(self.tools["replay"])],
+                                 input=json.dumps({"bundle": str(output / "capture.json"), **request}),
+                                 capture_output=True, text=True, check=True, timeout=30)
+        return json.loads(process.stdout)
+
+    def test_dependent_steps_alias_offsets_inline_constants_and_grid_tails(self) -> None:
+        from metal_xray.capture import validate_capture
+
+        output, capture = self.capture()
+        validated = validate_capture(output / "capture.json")
+        self.assertTrue(validated["complete"])
+        self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o700)
+        for path in output.iterdir():
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(capture["scope"]["dispatches"], 2)
+        self.assertEqual(len(capture["buffers"]), 1)
+        first, second = capture["steps"]
+        self.assertNotEqual(first["pipeline"], second["pipeline"])
+        self.assertEqual(first["grid"], [29, 1, 1])
+        self.assertEqual(first["threads"], [8, 1, 1])
+        self.assertEqual(first["kind"], "threads")
+        bindings = {binding["index"]: binding for binding in second["bindings"]}
+        self.assertEqual(bindings[0]["buffer"], bindings[1]["buffer"])
+        self.assertEqual((bindings[0]["offset"], bindings[1]["offset"]), (256, 512))
+        self.assertEqual(bindings[2]["hex"], "07000000")
+        self.assertEqual(first["threadgroup_memory"], [{"index": 3, "length": 32}])
+        self.assertEqual(capture["pipelines"][0]["constants"], [{"index": 7, "type": 33, "hex": "03000000"}])
+        allocation = capture["buffers"][0]
+        initial = struct.unpack("<256I", (output / allocation["initial"]["path"]).read_bytes())
+        expected = struct.unpack("<256I", (output / allocation["expected"]["path"]).read_bytes())
+        self.assertEqual(initial[64:93], (1,) * 29)
+        self.assertEqual(expected[64:93], tuple(8 + 3 * i for i in range(29)))
+        self.assertEqual(expected[128:157], tuple((8 + 3 * i) * 3 + 7 for i in range(29)))
+        self.assertEqual(expected[:64], initial[:64])
+        self.assertEqual(expected[157:], initial[157:])
+        result = self.replay(output, repeats=3)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["correctness_eligible"], result)
+        self.assertEqual(result["steps_replayed"], 6)
+        self.assertEqual(result["bytes_checked"], 3 * 1024)
+        self.assertEqual(result["mismatch_count"], 0)
+
+    def test_candidate_is_specialized_and_compared_against_allocation_oracle(self) -> None:
+        output, capture = self.capture()
+        library = capture["libraries"][0]
+        original = (output / library["artifact"]["path"]).read_text()
+        producer = next(pipeline for pipeline in capture["pipelines"] if pipeline["function"] == "producer")
+        candidate = self.case / "candidate.metal"
+        for correct in (True, False):
+            with self.subTest(correct=correct):
+                body = original if correct else original.replace("a[i] += scratch[lid];", "a[i] += scratch[lid] + 1u;")
+                candidate.write_text(body)
+                result = self.replay(output, candidate={
+                    "pipeline": producer["id"], "source": str(candidate),
+                    "sha256": hashlib.sha256(candidate.read_bytes()).hexdigest(),
+                })
+                self.assertEqual(result["ok"], correct, result)
+                self.assertEqual(result["correctness_eligible"], correct, result)
+                if not correct:
+                    self.assertGreater(result["mismatch_count"], 0)
+                    self.assertEqual(result["bytes_checked"], 1024)
+
+    def test_untouched_padding_is_part_of_bad_candidate_oracle(self) -> None:
+        output, capture = self.capture()
+        source = (output / capture["libraries"][0]["artifact"]["path"]).read_text()
+        candidate = self.case / "padding.metal"
+        candidate.write_text(source.replace("a[i] += scratch[lid];", "a[i] += scratch[lid]; if (i == 0) a[29] = 0;"))
+        producer = next(row for row in capture["pipelines"] if row["function"] == "producer")
+        result = self.replay(output, candidate={"pipeline": producer["id"], "source": str(candidate),
+                                               "sha256": hashlib.sha256(candidate.read_bytes()).hexdigest()})
+        self.assertFalse(result["ok"], result)
+        self.assertGreater(result["mismatch_count"], 0)
+        self.assertEqual(result["mismatches"], [
+            {"repeat": 0, "buffer": capture["buffers"][0]["id"], "offset": 372 + index,
+             "expected": expected, "actual": 0}
+            for index, expected in enumerate((0x40, 0x30, 0x20, 0x10))
+        ])
+
+    def test_engine_owned_quiescence_precedes_host_write_to_shared_arena(self) -> None:
+        output, capture = self.capture("host_quiesce")
+        expected = (output / capture["buffers"][0]["expected"]["path"]).read_bytes()
+        self.assertEqual(struct.unpack_from("<I", expected)[0], 0x10203040)
+        replay = self.replay(output)
+        self.assertTrue(replay["ok"], replay)
+
+    def test_host_quiescence_cannot_publish_an_incomplete_window(self) -> None:
+        output, failure = self.capture("host_quiesce_incomplete", dispatches=3)
+        self.assertIn("capture dispatch window incomplete at encoder end", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_provenance_and_snapshot_tampering_fail_before_replay(self) -> None:
+        output, capture = self.capture()
+        artifacts = [capture["libraries"][0]["artifact"], capture["buffers"][0]["initial"], capture["buffers"][0]["expected"]]
+        for index, artifact in enumerate(artifacts):
+            with self.subTest(artifact=artifact["path"]):
+                changed = self.case / f"tamper-{index}"
+                shutil.copytree(output, changed)
+                path = changed / artifact["path"]
+                data = bytearray(path.read_bytes())
+                data[0] ^= 1
+                path.write_bytes(data)
+                result = self.replay(changed)
+                self.assertFalse(result["ok"], result)
+                self.assertIn("SHA-256", result["error"])
+                self.assertEqual(result["steps_replayed"], 0)
+
+    def test_incomplete_and_escaped_manifests_are_ineligible(self) -> None:
+        output, capture = self.capture()
+        for mutation in ("incomplete", "dispatch_count", "path_escape"):
+            with self.subTest(mutation=mutation):
+                changed = self.case / mutation
+                shutil.copytree(output, changed)
+                bundle = copy.deepcopy(capture)
+                if mutation == "incomplete":
+                    bundle["complete"] = False
+                elif mutation == "dispatch_count":
+                    bundle["scope"]["dispatches"] = 1
+                else:
+                    artifact = bundle["libraries"][0]["artifact"]
+                    artifact["path"] = "../bundle/" + artifact["path"]
+                (changed / "capture.json").write_text(json.dumps(bundle))
+                result = self.replay(changed)
+                self.assertFalse(result["correctness_eligible"], result)
+                self.assertEqual(result["steps_replayed"], 0)
+
+    def test_incomplete_window_never_emits_capture(self) -> None:
+        output, failure = self.capture(dispatches=3)
+        self.assertIn("incomplete", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_unselected_library_provenance_is_bounded_during_registration(self) -> None:
+        source = subprocess.run([str(self.fixture), "source"], capture_output=True, check=True, timeout=10).stdout
+        output, failure = self.capture("provenance_budget", max_bytes=2 * len(source) + 64)
+        self.assertIn("retained source provenance", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_snapshot_budget_never_emits_capture(self) -> None:
+        output, failure = self.capture(max_bytes=2048)
+        self.assertIn("budget", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_zero_buffer_oracle_never_publishes_complete_capture(self) -> None:
+        output, failure = self.capture("zero_oracle")
+        self.assertIn("no buffer allocation oracle", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_native_replay_rejects_empty_allocation_oracle(self) -> None:
+        output, capture = self.capture()
+        capture["buffers"] = []
+        for step in capture["steps"]:
+            step["bindings"] = [binding for binding in step["bindings"] if "buffer" not in binding]
+        (output / "capture.json").write_text(json.dumps(capture))
+        replay = self.replay(output)
+        self.assertFalse(replay["correctness_eligible"], replay)
+        self.assertIn("no buffer allocation oracle", replay["error"])
+        self.assertEqual(replay["steps_replayed"], 0)
+
+    def test_unused_activity_flags_cannot_erase_reflected_resource_abi(self) -> None:
+        output, capture = self.capture("unused_flags")
+        self.assertTrue(capture["buffers"])
+        replay = self.replay(output)
+        self.assertTrue(replay["ok"], replay)
+
+    def test_declared_unused_unhooked_binding_fails_before_capture(self) -> None:
+        output, failure = self.capture("unused_flags_missing", dispatches=1)
+        self.assertIn("missing active buffer binding hook", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_large_inactive_binding_is_not_snapshotted(self) -> None:
+        output, capture = self.capture("inactive_large", max_bytes=8192)
+        self.assertEqual([buffer["size_bytes"] for buffer in capture["buffers"]], [1024])
+        self.assertTrue(all(binding["index"] != 9 for step in capture["steps"] for binding in step["bindings"]))
+        self.assertTrue(all(binding["index"] != 10 for step in capture["steps"] for binding in step["bindings"]))
+        self.assertTrue(all(memory["index"] != 4 for step in capture["steps"] for memory in step["threadgroup_memory"]))
+        replay = self.replay(output)
+        self.assertTrue(replay["ok"], replay)
+
+    def test_later_pipeline_activates_persistent_large_binding(self) -> None:
+        output, failure = self.capture("activate_large", max_bytes=8192)
+        for detail in ("snapshot byte budget", "function=consumer", "slot=9", "buffer_length=4194304",
+                       "snapshot_required=8388608", "spent=", "budget=8192"):
+            self.assertIn(detail, failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+        self.case = Path(tempfile.mkdtemp(dir=self.root, prefix="active-large-"))
+        output, capture = self.capture("activate_large", max_bytes=9 << 20)
+        first, second = capture["steps"]
+        self.assertFalse(any(binding["index"] == 9 for binding in first["bindings"]))
+        binding = next(binding for binding in second["bindings"] if binding["index"] == 9)
+        large = next(buffer for buffer in capture["buffers"] if buffer["id"] == binding["buffer"])
+        self.assertEqual(large["size_bytes"], 4 << 20)
+        initial = (output / large["initial"]["path"]).read_bytes()
+        expected = (output / large["expected"]["path"]).read_bytes()
+        self.assertEqual(struct.unpack_from("<I", expected)[0], 0x5A5A5A5B)
+        self.assertEqual(expected[29 * 4:], initial[29 * 4:])
+        replay = self.replay(output)
+        self.assertTrue(replay["ok"], replay)
+
+    def test_candidate_cannot_activate_unrecorded_binding(self) -> None:
+        output, capture = self.capture("inactive_large", max_bytes=8192)
+        source = (output / capture["libraries"][0]["artifact"]["path"]).read_text()
+        source = source.replace("kernel void producer(device uint *a", "kernel void producer(device uint *large [[buffer(9)]], device uint *a")
+        source = source.replace("a[i] += scratch[lid];", "a[i] += scratch[lid] + large[i];")
+        candidate = self.case / "new-resource.metal"
+        candidate.write_text(source)
+        result = self.replay(output, candidate={"pipeline": capture["steps"][0]["pipeline"], "source": str(candidate),
+                                               "sha256": hashlib.sha256(candidate.read_bytes()).hexdigest()})
+        self.assertFalse(result["ok"], result)
+        self.assertIn("missing active replay buffer binding", result["error"])
+        self.assertEqual(result["steps_replayed"], 0)
+
+    def test_late_unsupported_invalidates_pending_capture(self) -> None:
+        output, failure = self.capture("unsupported")
+        self.assertIn("unsupported indirect resource", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_commandbuffer_wait_before_encoder_fails_closed(self) -> None:
+        output, failure = self.capture("command_wait")
+        self.assertIn("command-buffer wait", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_commandbuffer_signal_after_encoder_fails_closed(self) -> None:
+        output, failure = self.capture("command_signal")
+        self.assertIn("command-buffer signal", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_overlapping_distinct_nocopy_buffers_fail_closed(self) -> None:
+        output, failure = self.capture("overlap")
+        self.assertIn("overlapping", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_private_allocation_preimage_uses_gpu_copy(self) -> None:
+        output, _ = self.capture("private")
+        result = self.replay(output)
+        self.assertTrue(result["correctness_eligible"], result)
+        self.assertEqual(result["bytes_checked"], 1024)
+
+    def test_dispatchthreadgroups_preserves_grid_kind(self) -> None:
+        output, capture = self.capture("threadgroups")
+        self.assertEqual(capture["steps"][0]["kind"], "threadgroups")
+        result = self.replay(output)
+        self.assertTrue(result["ok"], result)
+
+    def test_arming_freezes_gpu_state_after_uncaptured_warmup(self) -> None:
+        output, capture = self.capture("arm", arm=True)
+        initial = (output / capture["buffers"][0]["initial"]["path"]).read_bytes()
+        self.assertEqual(struct.unpack_from("<I", initial, 256)[0], 8)
+        result = self.replay(output)
+        self.assertTrue(result["ok"], result)
+
+    def test_start_match_does_not_filter_later_dispatches(self) -> None:
+        output, capture = self.capture(match="consumer", dispatches=1)
+        self.assertEqual(capture["scope"]["dispatches"], 1)
+        self.assertEqual(capture["pipelines"][0]["function"], "consumer")
+        result = self.replay(output)
+        self.assertTrue(result["ok"], result)
+
+    def test_same_queue_fence_wait_covers_preimages_even_encoded_last(self) -> None:
+        output, capture = self.capture("fence")
+        initial = (output / capture["buffers"][0]["initial"]["path"]).read_bytes()
+        self.assertEqual(struct.unpack_from("<I", initial, 256)[0], 1)
+        result = self.replay(output)
+        self.assertTrue(result["ok"], result)
+
+    def test_later_same_queue_encoders_preserve_captured_postimage(self) -> None:
+        for mode in ("continuation_same", "continuation_committed"):
+            with self.subTest(mode=mode):
+                self.case = Path(tempfile.mkdtemp(dir=self.root, prefix="continuation-"))
+                output, capture = self.capture(mode)
+                self.assertTrue(capture["complete"], capture)
+                expected = (output / capture["buffers"][0]["expected"]["path"]).read_bytes()
+                self.assertEqual(struct.unpack_from("<I", expected, 512)[0], 31)
+                replay = self.replay(output)
+                self.assertTrue(replay["ok"], replay)
+
+    def test_unordered_later_encoders_fail_without_deadlock(self) -> None:
+        for mode, message in (("continuation_uncommitted", "uncommitted capture command"),
+                              ("continuation_crossqueue", "cross-queue"),
+                              ("continuation_preenqueued", "already-enqueued successor")):
+            with self.subTest(mode=mode):
+                self.case = Path(tempfile.mkdtemp(dir=self.root, prefix="unordered-"))
+                output, failure = self.capture(mode)
+                self.assertIn(message, failure["error"])
+                self.assertFalse((output / "capture.json").exists())
+
+    def test_modern_reflection_without_legacy_arguments_replays(self) -> None:
+        output, capture = self.capture("modern_reflection")
+        self.assertTrue(capture["complete"], capture)
+        replay = self.replay(output)
+        self.assertTrue(replay["ok"], replay)
+
+    def test_missing_reflection_reports_exact_pipeline_context(self) -> None:
+        output, failure = self.capture("missing_reflection")
+        for context in ("function=producer", "pipeline=pipeline_0", "library=library_0",
+                        "constants=", "03000000", "NSError=", "arguments=nil", "bindings=nil"):
+            self.assertIn(context, failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_missing_active_binding_fails_without_changing_original_execution(self) -> None:
+        output, failure = self.capture("missing_binding")
+        self.assertIn("missing active buffer binding", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_nonaliasable_automatic_shared_heap_replays(self) -> None:
+        output, _ = self.capture("heap")
+        result = self.replay(output)
+        self.assertTrue(result["ok"], result)
+
+    def test_heap_allocator_reuse_invalidates_capture(self) -> None:
+        output, failure = self.capture("reuse")
+        self.assertIn("allocation reused", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_host_fill_started_before_selection_fails_closed(self) -> None:
+        output, failure = self.capture("host_fill_before")
+        self.assertIn("host fill", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_host_fill_started_during_capture_fails_closed(self) -> None:
+        output, failure = self.capture("host_fill_during")
+        self.assertIn("host fill", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_completed_host_fill_does_not_poison_later_capture(self) -> None:
+        output, _ = self.capture("host_fill_completed")
+        result = self.replay(output)
+        self.assertTrue(result["ok"], result)
+
+    def test_replay_accounts_repeated_artifact_allocation_sizes(self) -> None:
+        output, capture = self.capture()
+        allocation = capture["buffers"][0]
+        repeated = []
+        for index in range(256):
+            row = copy.deepcopy(allocation)
+            row.update(id=f"large_{index}", size_bytes=1 << 24)
+            row["initial"]["size_bytes"] = 1 << 24
+            row["expected"]["size_bytes"] = 1 << 24
+            repeated.append(row)
+        capture["buffers"] = repeated
+        (output / "capture.json").write_text(json.dumps(capture))
+        result = self.replay(output)
+        self.assertFalse(result["ok"], result)
+        self.assertIn("byte budget", result["error"])
+        self.assertEqual(result["steps_replayed"], 0)
+
+    def test_candidate_must_be_executed_not_merely_registered(self) -> None:
+        output, capture = self.capture()
+        unused = copy.deepcopy(capture["pipelines"][0])
+        unused["id"] = "unused_pipeline"
+        capture["pipelines"].append(unused)
+        (output / "capture.json").write_text(json.dumps(capture))
+        artifact = capture["libraries"][0]["artifact"]
+        result = self.replay(output, candidate={"pipeline": unused["id"],
+                                               "source": str(output / artifact["path"]),
+                                               "sha256": artifact["sha256"]})
+        self.assertFalse(result["ok"], result)
+        self.assertIn("not used", result["error"])
+        self.assertEqual(result["steps_replayed"], 0)
+
+    def test_closed_encoder_on_other_queue_is_still_outstanding(self) -> None:
+        output, failure = self.capture("crossqueue")
+        self.assertIn("cross-queue outstanding", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_samequeue_pending_predecessor_requires_explicit_fence(self) -> None:
+        output, failure = self.capture("unordered_samequeue")
+        self.assertIn("predecessor lacks", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_missing_later_binding_preserves_untracked_inactive_slot(self) -> None:
+        output, failure = self.capture("missing_later_binding")
+        self.assertIn("missing active buffer binding", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_preimage_allocation_failure_restores_original_encoder(self) -> None:
+        output, failure = self.capture("fault_preimage")
+        self.assertIn("snapshot arguments", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_postimage_allocation_failure_restores_original_encoder(self) -> None:
+        output, failure = self.capture("fault_postimage")
+        self.assertIn("snapshot arguments", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_process_dependency_after_encoder_creation_is_sticky(self) -> None:
+        output, failure = self.capture("unsafe_process")
+        self.assertIn("process dependency", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_capture_scoped_cpu_access_before_selection_is_allowed(self) -> None:
+        output, _ = self.capture("access_before")
+        self.assertTrue(self.replay(output)["ok"])
+
+    def test_capture_scoped_cpu_access_during_window_fails(self) -> None:
+        output, failure = self.capture("access_during")
+        self.assertIn("synchronous host access", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_completed_external_gpu_command_allows_selection(self) -> None:
+        output, _ = self.capture("external_completed")
+        self.assertTrue(self.replay(output)["ok"])
+
+    def test_pending_external_gpu_command_blocks_selection(self) -> None:
+        output, failure = self.capture("external_pending")
+        self.assertIn("external GPU command", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_external_gpu_command_during_window_invalidates_capture(self) -> None:
+        output, failure = self.capture("external_during")
+        self.assertIn("external GPU command", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_external_gpu_work_on_selected_command_invalidates_capture(self) -> None:
+        output, failure = self.capture("external_same_command")
+        self.assertIn("external GPU command", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_discarded_external_gpu_command_retires_selection_hazard(self) -> None:
+        output, _ = self.capture("external_discard")
+        self.assertTrue(self.replay(output)["ok"])
+
+    def test_completed_cpu_event_dependencies_allow_later_capture(self) -> None:
+        output, _ = self.capture("cpu_dependency_completed")
+        self.assertTrue(self.replay(output)["ok"])
+
+    def test_pending_cpu_event_wait_blocks_capture_selection(self) -> None:
+        output, failure = self.capture("cpu_dependency_before")
+        self.assertIn("CPU dependency", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_cpu_event_signal_during_capture_invalidates_window(self) -> None:
+        output, failure = self.capture("cpu_dependency_during")
+        self.assertIn("CPU dependency", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_cpu_event_wait_during_window_still_requires_provenance(self) -> None:
+        output, failure = self.capture("cpu_dependency_wait_during")
+        self.assertIn("CPU dependency", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_unknown_cpu_wait_after_window_is_not_assumed_observation(self) -> None:
+        output, failure = self.capture("cpu_dependency_unknown_after")
+        self.assertIn("matching terminal GPU signal", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_completed_gpu_shared_event_signal_allows_later_capture(self) -> None:
+        output, _ = self.capture("gpu_signal_completed")
+        self.assertTrue(self.replay(output)["ok"])
+
+    def test_pending_gpu_shared_event_signal_blocks_selection(self) -> None:
+        output, failure = self.capture("gpu_signal_pending")
+        self.assertIn("external GPU command", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_terminal_gpu_signal_permits_matching_cpu_observation(self) -> None:
+        output, _ = self.capture("gpu_terminal")
+        self.assertTrue(self.replay(output)["ok"])
+
+    def test_terminal_gpu_signal_does_not_prove_larger_wait_value(self) -> None:
+        output, failure = self.capture("gpu_terminal_wrong_value")
+        self.assertIn("matching terminal GPU signal", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_bfloat_scalar_and_vector_buffers_capture_and_replay(self) -> None:
+        root = self.case
+        for lanes in (1, 2, 3, 4):
+            mode = "bfloat" if lanes == 1 else f"bfloat{lanes}"
+            with self.subTest(type=mode):
+                self.case = root / mode
+                self.case.mkdir()
+                output, capture = self.capture(mode)
+                self.assertTrue(capture["complete"])
+                allocation = capture["buffers"][0]
+                initial = (output / allocation["initial"]["path"]).read_bytes()
+                self.assertEqual(struct.unpack_from("<29H", initial, 256), (0x3F80,) * 29)
+                expected = (output / allocation["expected"]["path"]).read_bytes()
+                stride = 4 if lanes == 3 else lanes
+                for index in range(29):
+                    bits = struct.unpack("<I", struct.pack("<f", float((8 + 3 * index) * 3 + 7)))[0]
+                    rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
+                    self.assertEqual(struct.unpack_from(f"<{lanes}H", expected, 512 + 2 * stride * index), (rounded,) * lanes)
+                result = self.replay(output)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["bytes_checked"], 1024)
+        self.case = root
+
+    def test_indirect_pointer_rejection_identifies_function_slot_and_type(self) -> None:
+        output, failure = self.capture("indirect")
+        self.assertIn("function 'producer' buffer[0]", failure["error"])
+        self.assertIn("MTLDataType=60", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_success_releases_captured_original_allocation(self) -> None:
+        output, capture = self.capture("release")
+        self.assertTrue(capture["complete"])
+        self.assertTrue(self.replay(output)["ok"])
+
+    def test_repeated_prearm_command_buffers_release_original_allocations(self) -> None:
+        output, capture = self.capture("prearm_release", arm=True)
+        self.assertTrue(capture["complete"])
+        self.assertTrue(self.replay(output)["ok"])
+
+    def test_failure_releases_allocation_after_gpu_completion(self) -> None:
+        output, failure = self.capture("release_failure", dispatches=3)
+        self.assertIn("incomplete", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_discard_releases_uncommitted_capture_after_failure(self) -> None:
+        output, failure = self.capture("release_discard")
+        self.assertIn("discarding", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def compile_metallib(self) -> tuple[Path, Path]:
+        source = self.case / "library.metal"
+        process = subprocess.run([str(self.fixture), "source"], capture_output=True, check=True, timeout=10)
+        source.write_bytes(process.stdout)
+        air = self.case / "library.air"
+        compiled = subprocess.run(["xcrun", "-sdk", "macosx", "metal", "-std=metal3.1", "-fno-fast-math", "-c", str(source), "-o", str(air)],
+                                  capture_output=True, text=True, timeout=30)
+        if compiled.returncode:
+            unavailable = ("cannot find", "unable to find", "not installed", "missing Metal Toolchain")
+            if any(message in compiled.stderr for message in unavailable):
+                self.skipTest("Metal offline compiler is unavailable")
+            self.fail(compiled.stderr)
+        metallib = self.case / "library.metallib"
+        subprocess.run(["xcrun", "-sdk", "macosx", "metallib", str(air), "-o", str(metallib)], capture_output=True, text=True, check=True, timeout=30)
+        return source, metallib
+
+    def test_binary_archive_hit_preserves_frozen_library_reflection(self) -> None:
+        _, metallib = self.compile_metallib()
+        archive = self.case / "pipeline-archive.bin"
+        environment = {key: value for key, value in os.environ.items()
+                       if not key.startswith("METAL_XRAY_CAPTURE_")}
+        seed = subprocess.run([str(self.fixture), "archive_seed", str(metallib), str(archive)],
+                              env=environment, capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(seed.returncode, 0, seed.stdout + seed.stderr)
+        self.assertTrue(json.loads(seed.stdout)["ok"], seed.stdout)
+        output, capture = self.capture("metallib_archive", extra=[str(metallib), str(archive)])
+        self.assertTrue(capture["complete"], capture)
+        self.assertTrue(capture["buffers"])
+        metallib.unlink()
+        archive.unlink()
+        replay = self.replay(output)
+        self.assertTrue(replay["ok"], replay)
+        self.assertEqual(replay["bytes_checked"], 1024)
+
+    def test_metallib_provenance_replays_without_source_guessing(self) -> None:
+        source, metallib = self.compile_metallib()
+        output, capture = self.capture("metallib", extra=[str(metallib)])
+        self.assertEqual(capture["libraries"][0]["kind"], "metallib")
+        metallib.unlink()
+        result = self.replay(output)
+        self.assertTrue(result["ok"], result)
+        candidate = {"pipeline": capture["pipelines"][0]["id"], "source": str(source), "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
+        result = self.replay(output, candidate=candidate)
+        self.assertFalse(result["ok"], result)
+        self.assertIn("compile options", result["error"])
+
+    def test_header_only_disables_capture_when_unconfigured(self) -> None:
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("METAL_XRAY_CAPTURE_")}
+        process = subprocess.run([str(self.fixture), "valid"], env=environment, capture_output=True, text=True, timeout=30)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertTrue(json.loads(process.stdout)["ok"])
+        environment["METAL_XRAY_CAPTURE_LIBRARY"] = str(self.case / "missing.dylib")
+        process = subprocess.run([str(self.fixture), "valid"], env=environment, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn("configured capture library failed", process.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

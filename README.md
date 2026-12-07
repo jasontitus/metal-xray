@@ -116,6 +116,108 @@ still apply.
 
 ---
 
+## Inference-engine dispatch capture
+
+`capture-prepare` generates a **version-checked source overlay**, not a binary
+patch or an attachment to a running server. There are two backend producers:
+MLX (shared by MLX-based engines) and Sushi's separate Cooler Metal backend.
+An unfamiliar source revision is rejected; engine names do not establish backend
+coverage. Custom extensions that bypass the instrumented boundary are not
+automatically supported. Rebuild them against the instrumented headers too.
+
+```bash
+# Keep the original checkout and installed engine untouched.
+metal-xray capture-prepare /path/to/mlx-source --backend mlx --output /tmp/mlx-overlay
+# Or: capture-prepare /path/to/sushi --backend sushi-cooler --output /tmp/cooler-overlay
+# Include mlx-serve's private Metal extensions, not just its MLX dependency:
+metal-xray capture-prepare /path/to/mlx-serve --backend mlx --engine mlx-serve --output /tmp/serve-overlay
+```
+
+Copy the engine source into a separate build tree, apply the overlay there, and
+use that engine's normal build procedure. Keep the overlay directory: generated
+includes reference its capture header. MLX consumers must link the instrumented
+MLX build, not their installed wheel. Cooler includes its generated capture shim.
+`instrumentation.json` records original and transformed source hashes.
+Launch the mlx-serve overlay with `--no-plugins`; separately loaded plugins and
+untracked CPU pointer writes are outside its coverage.
+
+```bash
+# A finite workload must actually use the instrumented backend.
+metal-xray capture-run --backend mlx --output results/capture \
+  --match my_kernel --dispatches 2 --max-bytes 67108864 -- /path/to/instrumented-workload
+metal-xray capture-validate results/capture/capture
+metal-xray capture-replay results/capture/capture --repeats 2
+# Source-library candidates preserve the captured entry point, options and constants.
+metal-xray capture-replay results/capture/capture \
+  --candidate-source candidate.metal --pipeline PIPELINE_ID
+```
+
+The selector starts one contiguous window in one compute encoder; every following
+dispatch counts, regardless of its name. Capture preserves actual allocation
+identity, alias offsets, inline constants, persistent bindings, function constants,
+dynamic threadgroup memory, and thread versus threadgroup launch dimensions.
+Only shader-declared resources are snapshotted; persistent encoder state remains
+intact. GPU-ordered snapshots define initial and final whole-allocation bytes. Replay
+resets only between trials, preserves dependencies between steps, and compares
+every final byte. It does not invent tensor shapes or infer prefill/decode phases.
+
+Capture inserts copies, barriers, and a fence ordering later same-queue encoders.
+Cooler also drains pending captured work before instrumented host-arena access.
+These operations may serialize concurrent dispatches and CPU/GPU work.
+**Its timings are not production timings.** Exact replay parity is neither a
+general proof of candidate correctness nor served-performance acceptance.
+Metallib captures replay their frozen library; source replacement of a metallib
+pipeline is rejected without compilation provenance.
+
+The default snapshot/provenance budget is 64 MiB. Whole allocations may include
+weights, prompts, KV data and padding; outputs are private local files, not
+redacted telemetry. Large arenas may require a larger explicit budget.
+Unsupported dependencies/resources, missing instrumentation, unmatched selectors,
+incomplete windows and GPU errors fail rather than publishing a successful
+capture. Arbitrary unsynchronized CPU pointer writes cannot be recovered by
+instrumenting the Metal API.
+
+### Owned engine requests
+
+`engine-capture` shares the local OpenAI-compatible transport for `mlx-serve`,
+`omlx`, `mtpmlx`, and `sushi`, with an explicit backend. This is a launch adapter,
+not a claim that every release or custom kernel of those engines is supported.
+It launches a **new instrumented process group**, refuses occupied ports, verifies
+listener ownership, warms up before arming capture, retains request/response/log
+evidence and terminates only its owned process group.
+
+```json
+{
+  "version": 1,
+  "engine": "mlx-serve",
+  "backend": "mlx",
+  "launch": {"argv": ["/absolute/path/to/instrumented-server", "--port", "18080"]},
+  "base_url": "http://127.0.0.1:18080/v1",
+  "model": "exact-server-model-id",
+  "request": {
+    "model": "exact-server-model-id",
+    "messages": [{"role": "user", "content": "Say hello."}],
+    "max_tokens": 4,
+    "stream": false
+  },
+  "capture": {"match": "kernel_substring", "dispatches": 2, "max_bytes": 67108864},
+  "timeouts": {"ready": 120, "request": 60, "capture": 10}
+}
+```
+
+```bash
+metal-xray engine-capture engine.json --output results/owned-capture
+```
+
+Launch arguments are engine-specific. Paths in `launch.cwd` and optional
+`artifacts: [{"path": "...", "sha256": "..."}]` resolve against the manifest.
+Artifacts are integrity-checked before and after the run; this list does not
+automatically fingerprint the complete loaded model. Terminal usage reports
+committed completion tokens, not speculative draft/verify work. Cache policy,
+speculation counters and uninstrumented served A/B confirmation still need
+engine-specific measurement contracts; capture never reports an accepted
+optimization or a throughput win.
+
 ## Controlled optimization workflow
 
 ```bash

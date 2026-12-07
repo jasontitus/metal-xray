@@ -202,6 +202,29 @@ def cmd_counters(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") and result.get("counters", {}).get("available") else 2
 
 
+def cmd_capture(args: argparse.Namespace) -> int:
+    from .capture import capture_command, prepare_capture, replay_capture, validate_capture
+    if args.cmd == "capture-prepare":
+        report = prepare_capture(args.backend, args.source, args.output, engine=args.engine)
+    elif args.cmd == "capture-run":
+        command = args.command[1:] if args.command[:1] == ["--"] else args.command
+        report = capture_command(command, args.output, backend=args.backend, match=args.match,
+                                 dispatches=args.dispatches, max_bytes=args.max_bytes,
+                                 timeout=args.timeout, cwd=args.cwd)
+    elif args.cmd == "capture-validate":
+        capture = validate_capture(args.bundle)
+        report = {"ok": True, "backend": capture["backend"], "dispatches": len(capture["steps"]),
+                  "scope": "capture integrity and replay schema; not execution or performance"}
+    elif args.cmd == "capture-replay":
+        report = replay_capture(args.bundle, candidate_source=args.candidate_source,
+                                pipeline=args.pipeline, repeats=args.repeats)
+    else:
+        from .engine_adapter import capture_engine
+        report = capture_engine(args.manifest, args.output)
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0 if report.get("ok") is True and report.get("correctness_eligible", True) is True else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="metal-xray",
@@ -288,6 +311,40 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--host", default="local")
     pc.add_argument("--counter-set", default=None, help="Exact supported Metal counter-set name")
     pc.set_defaults(func=cmd_counters)
+
+    pp = sub.add_parser("capture-prepare", help="Create a version-checked MLX/Cooler source overlay; never modify the engine")
+    pp.add_argument("source", help="Backend checkout, or server checkout with --engine mlx-serve")
+    pp.add_argument("--backend", choices=["mlx", "sushi-cooler"], required=True)
+    pp.add_argument("--engine", choices=["mlx-serve"], help="Include reviewed engine-owned Metal extensions")
+    pp.add_argument("--output", required=True, help="New source-overlay directory outside the engine checkout")
+    pp.set_defaults(func=cmd_capture)
+
+    pr = sub.add_parser("capture-run", help="Capture a bounded window from an owned instrumented finite workload")
+    pr.add_argument("--backend", choices=["mlx", "sushi-cooler"], required=True)
+    pr.add_argument("--output", required=True)
+    pr.add_argument("--match", default="", help="Starting pipeline substring; not an inferred phase")
+    pr.add_argument("--dispatches", type=int, default=1)
+    pr.add_argument("--max-bytes", type=int, default=64 * 1024 * 1024)
+    pr.add_argument("--timeout", type=float, default=30)
+    pr.add_argument("--cwd")
+    pr.add_argument("command", nargs=argparse.REMAINDER, help="-- executable arguments")
+    pr.set_defaults(func=cmd_capture)
+
+    pv = sub.add_parser("capture-validate", help="Verify complete capture metadata and all artifact hashes")
+    pv.add_argument("bundle")
+    pv.set_defaults(func=cmd_capture)
+
+    replay = sub.add_parser("capture-replay", help="Replay captured allocations and dependencies against the captured oracle")
+    replay.add_argument("bundle")
+    replay.add_argument("--candidate-source")
+    replay.add_argument("--pipeline")
+    replay.add_argument("--repeats", type=int, default=1)
+    replay.set_defaults(func=cmd_capture)
+
+    pe = sub.add_parser("engine-capture", help="Warm and capture one request in an owned instrumented HTTP engine")
+    pe.add_argument("manifest")
+    pe.add_argument("--output", required=True)
+    pe.set_defaults(func=cmd_capture)
 
     return p
 
