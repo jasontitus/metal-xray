@@ -312,6 +312,29 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
     return value, raw, source
 
 
+def _prune_replay(directory):
+    """Drop regenerable replay payloads; keep the attempt's search receipt."""
+    search = Path(directory) / "search"
+    freed = 0
+    for attempt in sorted(search.glob("attempt-*")):
+        if attempt.is_symlink() or not attempt.is_dir():
+            raise ValueError("unexpected replay attempt entry")
+        replay = attempt / "replay"
+        if not replay.is_dir():
+            continue
+        for entry in sorted(replay.iterdir()):
+            if entry.name == "search.json" and entry.is_file() and not entry.is_symlink():
+                continue
+            if entry.is_symlink():
+                raise ValueError("unexpected replay payload symlink")
+            freed += _size(entry) if entry.is_dir() else entry.stat().st_size
+            if entry.is_dir():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+    return freed
+
+
 def _inventory(root):
     result = {}
     for path in sorted(root.rglob("*")):
@@ -907,8 +930,10 @@ def _run_search(manifest, candidates, cases, directory, budget, deadline, maximu
         remaining = int(min(deadline, budget.deadline) - time.monotonic())
         if remaining < 1:
             raise TimeoutError("insufficient search deadline")
-        available = min(maximum - _size(directory) - _RESERVE,
+        available = min(maximum - _size(directory) - _RESERVE - 256 * 1024,
                         budget.limits["total_bytes"] - _size(budget.root) - _RESERVE)
+        if available <= 0:
+            raise ValueError("insufficient retained-evidence byte budget for replay")
         request = {"version": 1, "cases": cases, "candidates": candidates, **manifest["search"],
                    "budgets": {"max_seconds": min(3600, remaining), "max_bytes": min(16 * 1024**3, available)}}
         path = attempt / "search-manifest.json"
@@ -1277,6 +1302,7 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                         receipt["search"] = {"ok": result.get("ok") is True, "receipt": str(directory / "search" / "search.json"),
                                              "exploratory_confirmed_candidate": result.get("confirmed_kernel_candidate")}
                         _evidence(attempts, result, runtime_seen)
+                        receipt["search"]["pruned_replay_bytes"] = _prune_replay(directory)
                         receipt["search"]["wall_seconds"] = time.monotonic() - search_started
                         receipt["search"]["resources"] = result.get("resources", {})
                         if not _authoritative(result):
@@ -1287,6 +1313,11 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                         receipt["attempts"] = [{"id": f"r{index:03d}-c{number:02d}", "status": "generation_failed", "errors": [str(exc)[:4096]]}
                                                for number in range(manifest["candidates_per_iteration"])]
                 # Oversized uncommitted output cannot consume the terminal reserve.
+                if (_size(generation) > manifest["budgets"]["generation_bytes"] - _RESERVE
+                        or _size(directory) > manifest["budgets"]["iteration_bytes"] - _RESERVE
+                        or _size(root) > manifest["budgets"]["total_bytes"] - _RESERVE):
+                    if _prune_replay(directory):
+                        receipt["errors"].append("pruned replay artifacts to enforce byte budget")
                 if (_size(generation) > manifest["budgets"]["generation_bytes"] - _RESERVE
                         or _size(directory) > manifest["budgets"]["iteration_bytes"] - _RESERVE
                         or _size(root) > manifest["budgets"]["total_bytes"] - _RESERVE):

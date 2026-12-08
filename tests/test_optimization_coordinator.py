@@ -719,6 +719,33 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertFalse(self.requests)
 
+    def test_replay_payload_is_pruned_and_search_budget_reserves_headroom(self):
+        original = self.search
+
+        def padded(path, output):
+            result = original(path, output)
+            (Path(output) / "captures.bin").write_bytes(b"x" * 4096)
+            return result
+
+        self.search = padded
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        for iteration in range(2):
+            round_dir = self.output / f"round-{iteration:03d}"
+            for replay in (round_dir / "search").glob("attempt-*/replay"):
+                self.assertEqual([entry.name for entry in replay.iterdir()], ["search.json"])
+            self.assertTrue((round_dir / "search" / "search.json").is_file())
+            receipt = json.loads((self.output / f"round-{iteration:03d}.json").read_text())
+            self.assertGreater(receipt["search"]["pruned_replay_bytes"], 0)
+        budget = self.manifest["budgets"]["iteration_bytes"]
+        for request in self.searches:
+            self.assertLess(request["budgets"]["max_bytes"], budget - coordinator._RESERVE)
+        self.requests.clear()
+        self.searches.clear()
+        self.assertEqual(self.run_coordinator(resume=True), report)
+        self.assertFalse(self.requests)
+        self.assertFalse(self.searches)
+
     def test_legacy_manifest_and_partial_body_scope_fail_before_generation(self):
         for legacy in (True, False):
             with self.subTest(legacy=legacy):
