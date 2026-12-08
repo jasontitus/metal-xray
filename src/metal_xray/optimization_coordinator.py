@@ -6,7 +6,7 @@ strict, bounded literal edit description; it never supplies commands or paths.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import http.client
@@ -149,10 +149,12 @@ def _reference(base, ref, maximum, identity_cache=None):
     return {"path": str(path), "sha256": ref["sha256"]}
 
 
-def _load(path, identity_cache=None):
+def _load(path, identity_cache=None, *, elapsed=0, started=None):
+    if started is None:
+        started = time.monotonic()
     if identity_cache is None:
         with _InputIdentities() as identity_cache:
-            return _load(path, identity_cache)
+            return _load(path, identity_cache, elapsed=elapsed, started=started)
     path = Path(path).resolve(strict=True)
     if path.stat().st_size > _RESERVE:
         raise ValueError("optimization manifest exceeds 1 MiB")
@@ -173,7 +175,8 @@ def _load(path, identity_cache=None):
         raise ValueError("generation/iteration/total deadlines must be nested")
     if not 2 * _RESERVE <= limits["generation_bytes"] <= limits["iteration_bytes"] <= limits["total_bytes"]:
         raise ValueError("byte budgets must be nested and reserve terminal evidence")
-    identity_cache.deadline = time.monotonic() + limits["total_seconds"]
+    identity_cache.deadline = started + limits["total_seconds"] - elapsed
+    identity_cache.check()
     proposer = _fields(value["proposer"], ("base_url", "model", "launch", "request"), ("concurrency", "artifacts"), "proposer")
     proposer["concurrency"] = _integer(proposer.get("concurrency", 4), "proposer concurrency", maximum=4)
     artifacts = proposer.get("artifacts", [])
@@ -410,6 +413,47 @@ def _atomic(path, value):
         os.close(descriptor)
 
 
+@contextmanager
+def _active_elapsed(root, identity, started, resume):
+    """Checkpoint active invocation time, never the wall time between invocations."""
+    pending = root / "active-elapsed.json"
+    if pending.exists():
+        raise ValueError("unfinished elapsed accounting cannot be resumed")
+    checkpoints = sorted(root.glob("elapsed-*.json"))
+    elapsed = 0
+    completed = 0
+    for index, path in enumerate(checkpoints):
+        record = _fields(_json(path.read_bytes()), ("identity", "elapsed_seconds", "completed_rounds"),
+                         name="elapsed accounting")
+        seconds = record["elapsed_seconds"]
+        count = record["completed_rounds"]
+        if (path.name != f"elapsed-{index:03d}.json" or record["identity"] != identity
+                or type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < elapsed
+                or type(count) is not int or count < completed):
+            raise ValueError("elapsed accounting drift")
+        elapsed, completed = seconds, count
+    if resume and not checkpoints:
+        raise ValueError("partial optimization lacks cumulative elapsed accounting")
+    if completed != len(list(root.glob("round-*.json"))):
+        raise ValueError("round receipts lack completed elapsed accounting")
+    _atomic(pending, {"identity": identity})
+    try:
+        yield elapsed
+    finally:
+        # This runs even if receipt publication succeeded and its caller was
+        # interrupted before registering the round in memory. A killed process
+        # or failed checkpoint leaves the pending marker and fails closed.
+        _atomic(root / f"elapsed-{len(checkpoints):03d}.json",
+                {"identity": identity, "elapsed_seconds": elapsed + time.monotonic() - started,
+                 "completed_rounds": len(list(root.glob("round-*.json")))})
+        pending.unlink()
+        descriptor = os.open(root, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
 class _Budget:
     def __init__(self, root, limits, elapsed=0):
         self.root, self.limits = root, limits
@@ -535,13 +579,39 @@ class _OwnedServer:
     def __enter__(self):
         adapter._port_free(self.endpoint)
         launch = self.proposer["launch"]
-        with (self.directory / "server.log").open("xb") as log:
-            os.chmod(log.name, 0o600)
-            self.process = subprocess.Popen(launch["argv"], cwd=launch["cwd"], env=launch["environment"],
-                                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                            start_new_session=True)
-        self.started = time.monotonic()
-        return self
+        try:
+            with (self.directory / "server.log").open("xb") as log:
+                os.chmod(log.name, 0o600)
+                # Defer parent Python handlers, not the thread signal mask:
+                # a blocked mask would be inherited by the exec'd engine.
+                pending = set()
+
+                def defer(signum, frame):
+                    pending.add(signum)
+
+                alarm_handler = signal.getsignal(signal.SIGALRM)
+                interrupt_handler = signal.getsignal(signal.SIGINT)
+                try:
+                    if alarm_handler != signal.SIG_IGN:
+                        signal.signal(signal.SIGALRM, defer)
+                    try:
+                        if interrupt_handler != signal.SIG_IGN:
+                            signal.signal(signal.SIGINT, defer)
+                        self.process = subprocess.Popen(launch["argv"], cwd=launch["cwd"], env=launch["environment"],
+                                                        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                                        start_new_session=True)
+                    finally:
+                        signal.signal(signal.SIGINT, interrupt_handler)
+                finally:
+                    signal.signal(signal.SIGALRM, alarm_handler)
+                for signum in pending:
+                    signal.raise_signal(signum)
+            self.started = time.monotonic()
+            return self
+        except BaseException:
+            if self.process is not None:
+                self.__exit__(None, None, None)
+            raise
 
     def ready(self, deadline, maximum):
         warmup_index = 0
@@ -563,6 +633,8 @@ class _OwnedServer:
                             stream.write(_bytes(request))
                         response = _http(self.endpoint, "POST", "/chat/completions", request, deadline, maximum,
                                          self.directory / (prefix + "-response.json"))
+                        if not isinstance(response, dict):
+                            raise ValueError("warmup response must be an object")
                         adapter._completion(response, self.proposer["model"])
                         self.timings["startup_seconds"] = time.monotonic() - self.started
                         return
@@ -991,18 +1063,18 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache):
     An interrupted, unreceipted round is refused rather than silently retimed.
     """
     started = time.monotonic()
-    manifest, raw, source = _load(manifest_path, identity_cache)
-    inputs = _inputs(manifest, identity_cache)
-    identity = {"manifest_sha256": _sha(raw), "source_sha256": manifest["target"]["source"]["sha256"], "inputs": inputs}
     root = Path(output).absolute()
     if root.is_symlink():
         raise ValueError("output must not be a symlink")
     if not resume:
+        manifest, raw, source = _load(manifest_path, identity_cache, started=started)
+        inputs = _inputs(manifest, identity_cache)
+        identity = {"manifest_sha256": _sha(raw), "source_sha256": manifest["target"]["source"]["sha256"], "inputs": inputs}
         root.mkdir(mode=0o700, parents=True, exist_ok=False)
     elif not root.is_dir():
         raise ValueError("resume requires an existing output directory")
     root.chmod(0o700)
-    with (root / "coordinator.lock").open("a+b") as lock:
+    with (root / "coordinator.lock").open("a+b") as lock, ExitStack() as accounting:
         os.chmod(lock.name, 0o600)
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1010,6 +1082,13 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache):
             raise ValueError("optimization output is already in use") from exc
         state_path = root / "identity.json"
         if resume:
+            identity = _json(state_path.read_bytes())
+        elapsed = (0 if (root / "optimization.json").exists() else
+                   accounting.enter_context(_active_elapsed(root, identity["manifest_sha256"], started, resume)))
+        if resume:
+            manifest, raw, source = _load(manifest_path, identity_cache, elapsed=elapsed, started=started)
+            inputs = _inputs(manifest, identity_cache)
+            identity = {"manifest_sha256": _sha(raw), "source_sha256": manifest["target"]["source"]["sha256"], "inputs": inputs}
             if _json(state_path.read_bytes()) != identity:
                 raise ValueError("optimization manifest/source/input identity drift")
             if (root / "manifest.json").read_bytes() != raw or (root / "baseline.metal").read_bytes() != source.encode():
@@ -1046,7 +1125,6 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache):
             return report
         if (root / "final").exists():
             raise ValueError("unfinished final confirmation cannot be resumed or retimed")
-        elapsed = sum(receipt["elapsed_seconds"] for receipt in rounds)
         budget = _Budget(root, manifest["budgets"], elapsed + time.monotonic() - started)
         report = {"version": 1, "kind": "local_optimization_coordinator", "ok": False, "identity": identity,
                   "accepted_optimization": False, "accepted_engine_improvement": False,
@@ -1117,9 +1195,10 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache):
                     shutil.rmtree(directory)
                     directory.mkdir(mode=0o700)
                     receipt["errors"].append("uncommitted oversized artifacts removed to enforce byte budget")
+                    receipt.pop("search", None)
                     for attempt in receipt["attempts"]:
-                        attempt.pop("screening_speedup", None)
-                        attempt.pop("candidate", None)
+                        for key in ("evidence", "artifact_sha256", "repeated_runtime_identity", "screening_speedup", "candidate"):
+                            attempt.pop(key, None)
                 attempts = receipt["attempts"]
                 receipt["counts"] = {
                     "proposed": sum("source_sha256" in attempt for attempt in attempts),

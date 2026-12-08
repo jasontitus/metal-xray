@@ -4,6 +4,7 @@ from contextlib import ExitStack, nullcontext
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import sys
 import tempfile
@@ -58,6 +59,9 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.result_override = None
         self.network_delay = 0
         self.host_state = lambda: {"thermal": "nominal", "low_power": False}
+        host = patch.object(coordinator.engine_benchmark, "host_state", side_effect=lambda: self.host_state())
+        host.start()
+        self.addCleanup(host.stop)
         outer = self
 
         class Server:
@@ -152,7 +156,6 @@ class OptimizationCoordinatorTests(unittest.TestCase):
             stack.enter_context(patch.object(coordinator, "_OwnedServer", self.server))
             stack.enter_context(patch.object(coordinator, "_http", side_effect=self.response))
             stack.enter_context(patch.object(coordinator.capture_search, "run_capture_search", side_effect=self.search))
-            stack.enter_context(patch.object(coordinator.engine_benchmark, "host_state", side_effect=lambda: self.host_state()))
             return coordinator.run_optimization(self.path, self.output, resume=resume)
 
     def test_all_generation_finishes_and_process_exits_before_batched_search(self):
@@ -282,6 +285,124 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertEqual({request["iteration"] for request in self.requests}, {1})
         self.assertEqual(len(self.searches), 2)  # remaining training round plus final held-out
 
+    def test_resume_charges_preflight_inventory_and_receipt_publication_not_downtime(self):
+        self.manifest["budgets"]["total_seconds"] = 30
+        now = [100.0]
+        clock = SimpleNamespace(monotonic=lambda: now[0], sleep=lambda seconds: None)
+        original_load, original_inventory, original_atomic = coordinator._load, coordinator._inventory, coordinator._atomic
+
+        loads = iter((12, 7))
+
+        def load(*args, **kwargs):
+            result = original_load(*args, **kwargs)
+            now[0] += next(loads)
+            return result
+
+        def inventory(path):
+            result = original_inventory(path)
+            if path.name == "round-000":
+                now[0] += 3
+            return result
+
+        def publish(path, value):
+            original_atomic(path, value)
+            if path.name == "round-000.json":
+                now[0] += 7
+                raise KeyboardInterrupt()
+            if path.name == "optimization.json":
+                now[0] += 5
+
+        with patch.object(coordinator, "time", clock), patch.object(coordinator, "_load", side_effect=load), \
+                patch.object(coordinator, "_atomic", side_effect=publish), \
+                patch.object(coordinator, "_inventory", side_effect=inventory):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_coordinator()
+            first = json.loads((self.output / "elapsed-000.json").read_text())
+            self.assertEqual(first["elapsed_seconds"], 22)
+            self.assertEqual(first["completed_rounds"], 1)
+            now[0] += 10000  # Suspended wall time must not consume active budget.
+            self.requests.clear()
+            self.searches.clear()
+            report = self.run_coordinator(resume=True)
+        self.assertFalse(report["ok"])
+        self.assertIn("time budget exhausted", json.dumps(report))
+        self.assertEqual(report["elapsed_seconds"], 32)
+        self.assertEqual(len(report["rounds"]), 1)
+        self.assertFalse(self.requests)
+        self.assertFalse(self.searches)
+        last = json.loads((self.output / "elapsed-001.json").read_text())
+        self.assertEqual(last["elapsed_seconds"], 37)  # Includes terminal publication.
+
+    def test_partial_resume_refuses_missing_or_unfinished_elapsed_accounting(self):
+        original_atomic = coordinator._atomic
+        for unfinished in (False, True):
+            with self.subTest(unfinished=unfinished):
+                self.output = self.root / ("unfinished-accounting" if unfinished else "legacy-partial")
+
+                def publish(path, value):
+                    if unfinished and path.name == "elapsed-000.json":
+                        raise OSError("checkpoint interrupted")
+                    original_atomic(path, value)
+                    if path.name == "round-000.json":
+                        raise KeyboardInterrupt()
+
+                with patch.object(coordinator, "_atomic", side_effect=publish):
+                    with self.assertRaises(OSError if unfinished else KeyboardInterrupt):
+                        self.run_coordinator()
+                if not unfinished:
+                    (self.output / "elapsed-000.json").unlink()
+                self.requests.clear()
+                self.searches.clear()
+                with self.assertRaisesRegex(ValueError, "elapsed accounting"):
+                    self.run_coordinator(resume=True)
+                self.assertFalse(self.requests)
+                self.assertFalse(self.searches)
+
+    def test_completed_legacy_terminal_needs_no_elapsed_credit(self):
+        report = self.run_coordinator()
+        for path in self.output.glob("elapsed-*.json"):
+            path.unlink()
+        self.requests.clear()
+        self.searches.clear()
+        self.assertEqual(self.run_coordinator(resume=True), report)
+        self.assertFalse(self.requests)
+        self.assertFalse(self.searches)
+
+    def test_interrupted_resume_preflight_keeps_its_active_time_charge(self):
+        self.manifest["budgets"]["total_seconds"] = 20
+        now = [0.0]
+        clock = SimpleNamespace(monotonic=lambda: now[0], sleep=lambda seconds: None)
+        original_atomic, original_load = coordinator._atomic, coordinator._load
+
+        def publish(path, value):
+            original_atomic(path, value)
+            if path.name == "round-000.json":
+                now[0] += 9
+                raise KeyboardInterrupt()
+
+        def interrupted_preflight(*args, **kwargs):
+            original_load(*args, **kwargs)
+            now[0] += 12
+            raise KeyboardInterrupt()
+
+        with patch.object(coordinator, "time", clock):
+            with patch.object(coordinator, "_atomic", side_effect=publish), self.assertRaises(KeyboardInterrupt):
+                self.run_coordinator()
+            now[0] += 10000
+            self.requests.clear()
+            self.searches.clear()
+            with patch.object(coordinator, "_load", side_effect=interrupted_preflight), self.assertRaises(KeyboardInterrupt):
+                self.run_coordinator(resume=True)
+            checkpoint = json.loads((self.output / "elapsed-001.json").read_text())
+            self.assertEqual(checkpoint["elapsed_seconds"], 21)
+            with patch.object(coordinator._InputIdentities, "digest", side_effect=AssertionError("expired resume must not hash inputs")):
+                with self.assertRaisesRegex(TimeoutError, "input identity verification exceeded"):
+                    self.run_coordinator(resume=True)
+            checkpoint = json.loads((self.output / "elapsed-002.json").read_text())
+            self.assertEqual(checkpoint["elapsed_seconds"], 21)
+        self.assertFalse(self.requests)
+        self.assertFalse(self.searches)
+
     def test_resume_refuses_manifest_source_and_artifact_drift(self):
         self.run_coordinator()
         frozen = self.output / "round-000" / "r000-c00.metal"
@@ -355,6 +476,46 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertIn("byte budget", json.dumps(report))
         self.assertLessEqual(coordinator._size(self.output), self.manifest["budgets"]["total_bytes"])
         self.assertEqual(report["rounds"][0]["counts"]["attempted"], 2)
+        self.assertEqual(len(self.searches), 1, "the byte-budget path must reach replay, not host thermal failure")
+
+    def test_pruned_round_summaries_resume_as_failure_without_replay(self):
+        self.manifest.update(iterations=1)
+        self.manifest["budgets"].update(generation_bytes=2 * 1024**2, iteration_bytes=2 * 1024**2,
+                                       total_bytes=8 * 1024**2)
+
+        def padded(request, result):
+            result["resources"]["retained_detail"] = "x" * 600000
+            for candidate in result["candidates"]:
+                candidate["artifact_sha256"] = "a" * 64
+            return result
+
+        self.result_override = padded
+        original_search = self.search
+
+        def fitting_search(path, output):
+            result = original_search(path, output)
+            self.assertLess(coordinator._size(Path(output).parent.parent.parent),
+                            self.manifest["budgets"]["iteration_bytes"] - coordinator._RESERVE)
+            return result
+
+        self.search = fitting_search
+        report = self.run_coordinator()
+        self.assertEqual(len(self.searches), 1)
+        self.assertFalse(report["ok"])
+        self.assertIn("uncommitted oversized artifacts removed", json.dumps(report))
+        receipt = report["rounds"][0]
+        self.assertNotIn("search", receipt)
+        self.assertEqual(receipt["artifacts"], {})
+        for attempt in receipt["attempts"]:
+            for key in ("candidate", "evidence", "artifact_sha256", "repeated_runtime_identity", "screening_speedup"):
+                self.assertNotIn(key, attempt)
+        self.assertEqual(receipt["counts"]["compiled"], 0)
+        self.assertEqual(receipt["counts"]["ranked"], 0)
+        self.requests.clear()
+        self.searches.clear()
+        self.assertEqual(self.run_coordinator(resume=True), report)
+        self.assertFalse(self.requests)
+        self.assertFalse(self.searches)
 
     def test_expired_total_deadline_never_starts_model(self):
         self.save_manifest()
@@ -404,6 +565,68 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertIsNotNone(server.process.returncode)
         with self.assertRaises(ProcessLookupError):
             os.killpg(pid, 0)
+
+    def test_enter_interruption_after_process_assignment_reaps_owned_group(self):
+        for exception in (KeyboardInterrupt, TimeoutError):
+            with self.subTest(exception=exception):
+                directory = self.root / exception.__name__
+                directory.mkdir()
+
+                class InterruptedServer(coordinator._OwnedServer):
+                    def __setattr__(self, name, value):
+                        super().__setattr__(name, value)
+                        if name == "process" and value is not None:
+                            raise exception("interrupted immediately after registration")
+
+                server = InterruptedServer(self.manifest["proposer"], directory)
+                with patch.object(coordinator.adapter, "_port_free"), self.assertRaises(exception):
+                    with server:
+                        self.fail("interrupted enter must not reach the body")
+                self.assertTrue(server.stopped)
+                self.assertIsNotNone(server.process.returncode)
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(server.process.pid, 0)
+
+    def test_pending_watchdog_during_spawn_waits_for_process_registration(self):
+        directory = self.root / "pending-watchdog"
+        directory.mkdir()
+        server = coordinator._OwnedServer(self.manifest["proposer"], directory)
+        original_popen = coordinator.subprocess.Popen
+
+        def launch(*args, **kwargs):
+            child = original_popen(*args, **kwargs)
+            os.kill(os.getpid(), signal.SIGALRM)
+            return child
+
+        def alarm(signum, frame):
+            raise TimeoutError("pending spawn watchdog")
+
+        previous = signal.signal(signal.SIGALRM, alarm)
+        try:
+            with patch.object(coordinator.adapter, "_port_free"), \
+                    patch.object(coordinator.subprocess, "Popen", side_effect=launch):
+                with self.assertRaisesRegex(TimeoutError, "pending spawn watchdog"):
+                    with server:
+                        self.fail("pending watchdog must interrupt context entry")
+        finally:
+            signal.signal(signal.SIGALRM, previous)
+        self.assertTrue(server.stopped)
+        self.assertIsNotNone(server.process.returncode)
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(server.process.pid, 0)
+
+    def test_owned_child_inherits_original_signal_mask(self):
+        directory = self.root / "child-signal-mask"
+        directory.mkdir()
+        proposer = copy.deepcopy(self.manifest["proposer"])
+        proposer["launch"]["argv"] = [sys.executable, "-c",
+            "import json, signal; print(json.dumps(sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK, []))))"]
+        expected = sorted(int(sig) for sig in signal.pthread_sigmask(signal.SIG_BLOCK, []))
+        with patch.object(coordinator.adapter, "_port_free"):
+            with coordinator._OwnedServer(proposer, directory) as server:
+                self.assertEqual(server.process.wait(timeout=2), 0)
+        self.assertTrue(server.stopped)
+        self.assertEqual(json.loads((directory / "server.log").read_text()), expected)
 
     def test_endpoint_appearing_after_owned_shutdown_prevents_gpu_transition(self):
         proposer = copy.deepcopy(self.manifest["proposer"])
@@ -661,6 +884,44 @@ class OptimizationCoordinatorTests(unittest.TestCase):
                     patch.object(coordinator, "_http", side_effect=error) as http, self.assertRaises(ValueError):
                 server.ready(time.monotonic() + 1, 4096)
             self.assertEqual(http.call_count, 1)
+
+    def test_nonobject_warmup_retains_failure_and_reaps_real_owned_group(self):
+        self.manifest["iterations"] = 1
+        original_server = coordinator._OwnedServer
+        servers = []
+
+        class Server(original_server):
+            def __init__(self, *args):
+                super().__init__(*args)
+                servers.append(self)
+
+        def connection(payload):
+            response = SimpleNamespace(status=200, read=lambda maximum: json.dumps(payload).encode())
+            return nullcontext(SimpleNamespace(request=lambda *args, **kwargs: None, getresponse=lambda: response))
+
+        for payload in (None, []):
+            with self.subTest(payload=payload):
+                self.output = self.root / ("null-warmup" if payload is None else "list-warmup")
+                self.save_manifest()
+                with patch.object(coordinator, "_OwnedServer", Server), \
+                        patch.object(coordinator.adapter, "_port_free"), \
+                        patch.object(coordinator.adapter, "_owned_listener", return_value=True), \
+                        patch.object(coordinator.adapter, "http_transport", side_effect=[
+                            connection({"data": [{"id": "local-inkling"}]}), connection(payload)]), \
+                        patch.object(coordinator.capture_search, "run_capture_search") as gpu:
+                    report = coordinator.run_optimization(self.path, self.output)
+                gpu.assert_not_called()
+                self.assertFalse(report["ok"])
+                self.assertIn("warmup response must be an object", json.dumps(report))
+                self.assertTrue(report["rounds"][0]["generation"]["owned_process_exited"])
+                retained = self.output / "round-000" / "generation" / "warmup-000-response.json"
+                self.assertEqual(json.loads(retained.read_text()), payload)
+                server = servers[-1]
+                self.assertTrue(server.stopped)
+                self.assertIsNotNone(server.process.returncode)
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(server.process.pid, 0)
+                self.assertEqual(self.run_coordinator(resume=True), report)
 
     def test_http_preserves_typed_503_and_bounded_response_evidence(self):
         response = SimpleNamespace(status=503, read=lambda maximum: b"warming")

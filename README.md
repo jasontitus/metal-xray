@@ -445,7 +445,10 @@ failure evidence: use at least 2 MiB (4 MiB is a useful starting point).
 
 Each round retains generation responses, rejected proposals and real replay
 evidence. Duplicate source proposals do not get another timing draw. Completed
-rounds can resume only against matching identities. Training feedback never
+rounds can resume only against matching identities. Resume does not reset the
+total active-time budget: input verification and evidence publication count too.
+An interrupted round without a completed receipt, or incomplete time accounting,
+is refused rather than silently repeating measurements. Training feedback never
 contains held-out results. One final candidate is selected for fresh held-out
 confirmation; exploratory rankings and repeated round confirmations do not prove
 an engine improvement.
