@@ -51,6 +51,7 @@ class OptimizationPromptTests(unittest.TestCase):
         contract = messages[0]["content"]
         for phrase in ("one complete replacement function", "Comments inside the function are allowed",
                        "explicit Metal address-space qualifier", "reinterpret_cast<const device float4*>",
+                       "guard lanes beyond the participating SIMD groups",
                        "exact signature", "ABI", "launch geometry", "generic bounds/tails",
                        "exact numerical results", "all code outside the function", "memory safety"):
             self.assertIn(phrase, contract)
