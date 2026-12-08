@@ -105,6 +105,40 @@ class StreamingTests(unittest.TestCase):
             self.assertEqual(bench.stream_completion(endpoint, self.request, 1)["usage"]["completion_tokens"], 2)
 
 
+class ServedRetryTests(unittest.TestCase):
+    def test_single_work_mismatch_is_retried_once(self):
+        calls = []
+
+        def run(arm, case, location):
+            calls.append(location.name)
+            if len(calls) == 1:
+                raise ValueError("served comparison did not perform declared fixed token work")
+            return {"ok": True}
+
+        sample, retried = bench._sample_with_retry(run, "arm", {}, Path("/tmp/sample"))
+        self.assertEqual(sample, {"ok": True})
+        self.assertTrue(retried)
+        self.assertEqual(calls, ["sample", "sample-retry"])
+
+    def test_consistent_work_mismatch_still_fails(self):
+        def run(arm, case, location):
+            raise ValueError("served comparison did not perform declared fixed token work")
+
+        with self.assertRaisesRegex(ValueError, "declared fixed token work"):
+            bench._sample_with_retry(run, "arm", {}, Path("/tmp/sample"))
+
+    def test_other_sample_failures_are_not_retried(self):
+        calls = []
+
+        def run(arm, case, location):
+            calls.append(location)
+            raise ValueError("served endpoint ownership changed")
+
+        with self.assertRaisesRegex(ValueError, "ownership"):
+            bench._sample_with_retry(run, "arm", {}, Path("/tmp/sample"))
+        self.assertEqual(len(calls), 1)
+
+
 class ServedPreflightTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
