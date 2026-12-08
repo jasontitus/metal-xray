@@ -99,8 +99,13 @@ def _port_free(endpoint):
 
 def _owned_listener(endpoint, process):
     """Check the actual listener, not just that a health URL answers."""
-    result = subprocess.run(["lsof", "-nP", "-a", "-iTCP:" + str(endpoint.port),
-                             "-sTCP:LISTEN", "-t"], capture_output=True, text=True, timeout=3)
+    try:
+        result = subprocess.run(["lsof", "-nP", "-a", "-iTCP:" + str(endpoint.port),
+                                 "-sTCP:LISTEN", "-t"], capture_output=True, text=True, timeout=10)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("port listener probe timed out; refusing to infer ownership") from exc
+    except OSError as exc:
+        raise ValueError("port listener probe unavailable: " + str(exc)) from exc
     pids = result.stdout.split()
     if result.returncode not in (0, 1) or not pids:
         return False

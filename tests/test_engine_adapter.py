@@ -188,6 +188,14 @@ class EngineAdapterTests(unittest.TestCase):
                 pid = os.getpid() + 1000000
             self.assertFalse(adapter._owned_listener(adapter._endpoint(self.manifest["base_url"]), Child()))
 
+    def test_listener_probe_timeout_is_a_clear_error(self):
+        class Child:
+            pid = os.getpid()
+        with patch.object(adapter.subprocess, "run",
+                          side_effect=subprocess.TimeoutExpired(["lsof"], 10)):
+            with self.assertRaisesRegex(ValueError, "listener probe timed out"):
+                adapter._owned_listener(adapter._endpoint(self.manifest["base_url"]), Child())
+
     def test_invalid_capabilities_and_manifest_types_fail_before_launch(self):
         original = copy.deepcopy(self.manifest)
         mutations = [lambda m: m.update(engine={}), lambda m: m.update(backend=[]),
