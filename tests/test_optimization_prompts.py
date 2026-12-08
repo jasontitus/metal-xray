@@ -163,6 +163,20 @@ class OptimizationPromptTests(unittest.TestCase):
         self.assertNotIn("direction-995", summary)
         self.assertNotIn("\n", summary)
 
+    def test_feedback_categorizes_compile_and_correctness_failures(self):
+        attempts = [
+            {"hypothesis": "cast loads", "evidence": {"ok": False,
+                                                      "errors": ["offline Metal compilation failed: log"],
+                                                      "cases": []}},
+            {"hypothesis": "drop barrier", "evidence": {"ok": False, "errors": [],
+                                                        "cases": [{"case_id": "x", "ok": False,
+                                                                   "errors": ["candidate correctness or timing failed"]}]}},
+        ]
+        summary = compact_feedback([{"attempts": attempts}])
+        self.assertIn("cast loads: failed compile", summary)
+        self.assertIn("drop barrier: failed correctness", summary)
+        self.assertNotIn("log", summary)
+
     def test_feedback_distinguishes_outcomes_without_raw_measurements(self):
         attempts = [{"hypothesis": "reuse loads", "screening_speedup": speedup}
                     for speedup in (1.1, 1.2, 0.9, 0.8)]

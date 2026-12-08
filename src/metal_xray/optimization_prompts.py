@@ -125,6 +125,14 @@ def fit_messages(
 def _outcome(attempt: Mapping) -> str:
     evidence = attempt.get("evidence")
     if isinstance(evidence, Mapping) and evidence.get("ok") is False:
+        errors = " ".join(str(error) for error in evidence.get("errors", []))
+        cases = evidence.get("cases") or []
+        case_errors = " ".join(str(error) for case in cases if isinstance(case, Mapping)
+                               for error in case.get("errors", []))
+        if "compilation failed" in errors or "compilation failed" in case_errors:
+            return "failed compile"
+        if "correctness" in case_errors or "correctness" in errors:
+            return "failed correctness"
         return "failed validation"
     speedup = attempt.get("screening_speedup")
     if (isinstance(speedup, (int, float)) and not isinstance(speedup, bool)
