@@ -87,6 +87,15 @@ def _evaluate(raw, *, rounds, coverage, provenance, candidate_supplied):
 def controlled_compare_capture(bundle, candidate_source=None, pipeline=None, rounds=5, *,
                                provenance_manifest=None, candidate_output=None,
                                candidate_manifest=None, timeout=120):
+    """Fresh controlled comparison; public callers always independently verify proofs."""
+    return _controlled_compare_capture(
+        bundle, candidate_source, pipeline, rounds, provenance_manifest=provenance_manifest,
+        candidate_output=candidate_output, candidate_manifest=candidate_manifest, timeout=timeout)
+
+
+def _controlled_compare_capture(bundle, candidate_source=None, pipeline=None, rounds=5, *,
+                                provenance_manifest=None, candidate_output=None,
+                                candidate_manifest=None, timeout=120, _candidate_verifier=None):
     """Reset each sample; benchmark baseline A/A, candidate ABBA, baseline A/A.
 
     Source-backed metallib replacements require ``provenance_manifest`` and a
@@ -96,13 +105,13 @@ def controlled_compare_capture(bundle, candidate_source=None, pipeline=None, rou
     capture_api._integer(rounds, "rounds", 5, 100)
     capture_api._integer(timeout, "timeout", 1, 600)
     deadline = capture_api._deadline(timeout)
-    captured = capture_api.validate_capture(bundle)
+    captured = capture_api.validate_capture(bundle, deadline=deadline)
     capture_api._remaining(deadline)
     path = Path(bundle)
     if path.is_dir():
         path /= "capture.json"
     path = path.resolve(strict=True)
-    request = {"bundle": str(path), "bundle_sha256": capture_api._sha(path), "benchmark": {"rounds": rounds}}
+    request = {"bundle": str(path), "bundle_sha256": capture_api._sha(path, deadline=deadline), "benchmark": {"rounds": rounds}}
     supplied = candidate_source is not None or candidate_manifest is not None
     if candidate_source is not None and candidate_manifest is not None:
         raise ValueError("candidate source and prepared manifest are mutually exclusive")
@@ -118,7 +127,8 @@ def controlled_compare_capture(bundle, candidate_source=None, pipeline=None, rou
         if library["kind"] == "metallib":
             from .capture_provenance import prepare_candidate, verify_candidate
             if candidate_manifest is not None:
-                candidate = verify_candidate(candidate_manifest, timeout=capture_api._remaining(deadline))
+                verifier = verify_candidate if _candidate_verifier is None else _candidate_verifier
+                candidate = verifier(candidate_manifest, timeout=capture_api._remaining(deadline))
             else:
                 if provenance_manifest is None or candidate_output is None:
                     raise ValueError("metallib candidate requires sealed provenance and candidate output")
@@ -137,7 +147,7 @@ def controlled_compare_capture(bundle, candidate_source=None, pipeline=None, rou
     tools = capture_api.build_capture_tools(timeout=capture_api._remaining(deadline))
     receipt = capture_api._json(tools["replay"].parent / "receipt.json")
     identity = receipt["identity"]
-    provenance = {"runner_sha256": capture_api._sha(tools["replay"]),
+    provenance = {"runner_sha256": capture_api._sha(tools["replay"], deadline=deadline),
                   "runner_source_sha256": identity["sources"]["capture_replay.mm"],
                   "compiler": identity["compiler_version"], "sdk": identity["sdk"]}
     coverage = {row["step"]: sum(image["expected"]["size_bytes"] for image in row["buffers"])
@@ -163,7 +173,7 @@ def controlled_compare_capture(bundle, candidate_source=None, pipeline=None, rou
                         raise ValueError("candidate source exceeds byte budget")
                     outgoing.write(view[:size])
             frozen.chmod(0o600)
-            request["candidate"] = {"pipeline": pipeline, "source": str(frozen), "sha256": capture_api._sha(frozen)}
+            request["candidate"] = {"pipeline": pipeline, "source": str(frozen), "sha256": capture_api._sha(frozen, deadline=deadline)}
         try:
             with capture_api.acquire_local_gpu_lock_if_needed("capture-benchmark", max_min=2, deadline=deadline):
                 process = capture_api._owned([str(tools["replay"])], input=json.dumps(request),

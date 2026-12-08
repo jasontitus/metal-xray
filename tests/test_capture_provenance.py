@@ -234,6 +234,103 @@ class MetalProvenanceTests(unittest.TestCase):
                             provenance.verify_candidate(candidate, timeout=3.5)
         self.assertFalse((self.root / "expired/candidate.json").exists())
 
+    def test_run_cache_builds_baseline_once_and_locally_prepared_candidates_once(self):
+        manifest = self.seal()
+        cache = provenance._RunCompilationCache(self.root / "run-cache", time.monotonic() + 60)
+        original = (self.source / "unit.metal").read_text()
+        candidates = []
+        with patch.object(provenance, "_compile", wraps=provenance._compile) as compiler:
+            for number in (2, 3):
+                source = self.root / ("replacement-%d.metal" % number)
+                source.write_text(original.replace("+= VALUE", "+= VALUE * %d.0f" % number))
+                candidate = cache.prepare(manifest, source, self.root / ("candidate-%d" % number))
+                self.assertEqual(cache.verify(candidate), candidate)
+                candidates.append(candidate)
+        self.assertEqual(compiler.call_count, 3)
+        self.assertEqual(cache.counters["baseline_build_attempts"], 1)
+        self.assertEqual(cache.counters["baseline_cache_hits"], 1)
+        self.assertEqual(cache.counters["candidate_build_attempts"], 2)
+        self.assertEqual(cache.counters["local_candidate_verification_hits"], 2)
+        self.assertNotEqual(candidates[0]["sha256"], candidates[1]["sha256"])
+        proofs = [provenance._load_sealed(candidate["metadata"]["provenance_manifest"]) for candidate in candidates]
+        self.assertEqual(proofs[0]["baseline_rebuild"], proofs[1]["baseline_rebuild"])
+
+    def test_run_cache_rebuilds_external_resealed_forgery_and_rejects_it(self):
+        manifest = self.seal()
+        source = self.root / "replacement.metal"
+        source.write_text((self.source / "unit.metal").read_text().replace("+= VALUE", "+= VALUE * 2.0f"))
+        candidate = provenance.prepare_candidate(manifest, source, self.root / "external")
+        proof_path = Path(candidate["metadata"]["provenance_manifest"])
+        proof = provenance._load_sealed(proof_path)
+        proof.pop("seal_sha256")
+        proof["artifact"] = provenance._fingerprint(self.captured)
+        provenance._write_sealed(proof_path, proof)
+        candidate["artifact"] = str(self.captured)
+        candidate["sha256"] = provenance._sha256(self.captured)
+        candidate["metadata"]["provenance_sha256"] = provenance._sha256(proof_path)
+        cache = provenance._RunCompilationCache(self.root / "run-cache", time.monotonic() + 60)
+        with self.assertRaisesRegex(ValueError, "candidate rebuild does not match"):
+            cache.verify(candidate)
+        self.assertEqual(cache.counters["external_candidate_rebuilds"], 1)
+        self.assertEqual(cache.counters["candidate_build_attempts"], 1)
+        self.assertEqual(cache.local_candidates, set())
+
+    def test_run_cache_rejects_locally_compiled_artifact_tamper(self):
+        manifest = self.seal()
+        cache = provenance._RunCompilationCache(self.root / "run-cache", time.monotonic() + 60)
+        candidate = cache.prepare(manifest, self.source / "unit.metal", self.root / "candidate")
+        Path(candidate["artifact"]).write_bytes(b"tampered locally compiled artifact")
+        with self.assertRaisesRegex(ValueError, "fingerprint mismatch"):
+            cache.verify(candidate)
+        self.assertEqual(cache.counters["local_candidate_verification_hits"], 0)
+
+    def test_run_cache_rejects_cached_baseline_artifact_tamper(self):
+        manifest = self.seal()
+        cache = provenance._RunCompilationCache(self.root / "run-cache", time.monotonic() + 60)
+        cache.prepare(manifest, self.source / "unit.metal", self.root / "first")
+        baseline = next(iter(cache.baselines.values()))["artifact"]
+        Path(baseline["path"]).write_bytes(b"tampered cached baseline")
+        with self.assertRaisesRegex(ValueError, "fingerprint mismatch"):
+            cache.prepare(manifest, self.source / "unit.metal", self.root / "second")
+        self.assertEqual(cache.counters["candidate_build_attempts"], 1)
+
+    def test_run_cache_dependency_change_invalidates_reuse(self):
+        manifest = self.seal()
+        cache = provenance._RunCompilationCache(self.root / "run-cache", time.monotonic() + 60)
+        cache.prepare(manifest, self.source / "unit.metal", self.root / "first")
+        dependency = provenance._read_json(manifest)["files"]["value.h"]["path"]
+        Path(dependency).write_text("#define VALUE 99.0f\n")
+        with self.assertRaisesRegex(ValueError, "fingerprint mismatch"):
+            cache.prepare(manifest, self.source / "unit.metal", self.root / "second")
+        self.assertEqual(cache.counters["baseline_build_attempts"], 1)
+        self.assertEqual(cache.counters["candidate_build_attempts"], 1)
+
+    def test_failed_candidate_does_not_poison_verified_baseline_or_authorize_bad_build(self):
+        manifest = self.seal()
+        cache = provenance._RunCompilationCache(self.root / "run-cache", time.monotonic() + 60)
+        bad = self.root / "invalid.metal"
+        bad.write_text("this is not valid Metal source")
+        with self.assertRaisesRegex(ValueError, "compilation failed"):
+            cache.prepare(manifest, bad, self.root / "bad")
+        self.assertEqual(cache.local_candidates, set())
+        valid = cache.prepare(manifest, self.source / "unit.metal", self.root / "good")
+        self.assertEqual(cache.verify(valid)["sha256"], provenance._sha256(self.captured))
+        self.assertEqual(cache.counters["baseline_build_attempts"], 1)
+        self.assertEqual(cache.counters["baseline_cache_hits"], 1)
+
+    def test_failed_baseline_never_enters_authorized_artifact_cache(self):
+        manifest = self.seal()
+        cache = provenance._RunCompilationCache(self.root / "run-cache", time.monotonic() + 60)
+        wrong = self.root / "wrong-baseline.metallib"
+        wrong.write_bytes(b"unrelated baseline")
+        with patch.object(provenance, "_compile", return_value=(wrong, set(), [])) as compiler:
+            for name in ("first", "second"):
+                with self.assertRaisesRegex(ValueError, "baseline rebuild does not match"):
+                    cache.prepare(manifest, self.source / "unit.metal", self.root / name)
+        self.assertEqual(compiler.call_count, 1)
+        self.assertTrue(all("artifact" not in entry for entry in cache.baselines.values()))
+        self.assertEqual(cache.local_candidates, set())
+
 
 class ProvenanceInputTests(unittest.TestCase):
     def test_escaping_source_and_output_flags_rejected(self):
@@ -273,6 +370,21 @@ class ProvenanceInputTests(unittest.TestCase):
             provenance._write_sealed(path, {"version": 1, "kind": "metal-compilation"})
             with self.assertRaises(ValueError):
                 provenance.verify_compilation(path)
+
+    def test_run_cache_tool_alias_change_rejects_identical_target_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first, second, alias = (root / name for name in ("compiler-first", "compiler-second", "compiler"))
+            first.write_bytes(b"same tool bytes")
+            second.write_bytes(first.read_bytes())
+            alias.symlink_to(first)
+            manifest = {"compiler": {"path": str(alias)}, "linker": {"path": str(alias)}}
+            cache = provenance._RunCompilationCache(root / "cache", time.monotonic() + 5)
+            cache.check_tools(manifest)
+            alias.unlink()
+            alias.symlink_to(second)
+            with self.assertRaisesRegex(ValueError, "tool invocation alias changed"):
+                cache.check_tools(manifest)
 
 
 class CompilerProcessTests(unittest.TestCase):

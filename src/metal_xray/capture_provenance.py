@@ -19,11 +19,18 @@ import tempfile
 import time
 
 
-def _sha256(path):
+def _sha256(path, *, deadline=None):
     digest = hashlib.sha256()
     with Path(path).open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        while True:
+            if deadline is not None:
+                _remaining(deadline)
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
             digest.update(chunk)
+    if deadline is not None:
+        _remaining(deadline)
     return digest.hexdigest()
 
 
@@ -87,14 +94,14 @@ def _load_sealed(path):
     return value
 
 
-def _fingerprint(path):
+def _fingerprint(path, *, deadline=None):
     path = _absolute_file_name(path)
     if not path.is_file():
         raise ValueError("expected regular file: " + str(path))
-    return {"path": str(path), "sha256": _sha256(path), "bytes": path.stat().st_size}
+    return {"path": str(path), "sha256": _sha256(path, deadline=deadline), "bytes": path.stat().st_size}
 
 
-def _verify_file(record):
+def _verify_file(record, *, deadline=None):
     _object(record, ("path", "sha256", "bytes"), "file fingerprint")
     _path_string(record["path"], "fingerprint path")
     if (not Path(record["path"]).is_absolute() or type(record["bytes"]) is not int or record["bytes"] < 0 or
@@ -102,7 +109,7 @@ def _verify_file(record):
             any(character not in "0123456789abcdef" for character in record["sha256"])):
         raise ValueError("invalid file fingerprint")
     path = Path(record["path"])
-    if not path.is_file() or path.stat().st_size != record["bytes"] or _sha256(path) != record["sha256"]:
+    if not path.is_file() or path.stat().st_size != record["bytes"] or _sha256(path, deadline=deadline) != record["sha256"]:
         raise ValueError("file fingerprint mismatch: " + str(path))
     return path
 
@@ -151,12 +158,23 @@ def _remaining(deadline):
     return remaining
 
 
-def _run(argv, cwd, environment, log, timeout=60):
+def _run(argv, cwd, environment, log, timeout=60, budget=None):
     with Path(log).open("wb") as output:
         process = subprocess.Popen(argv, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
                                    stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            status = process.wait(timeout=timeout)
+            if budget is None:
+                status = process.wait(timeout=timeout)
+            else:
+                deadline = time.monotonic() + timeout
+                while True:
+                    budget.check()
+                    try:
+                        status = process.wait(timeout=min(0.05, _remaining(deadline)))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                budget.check()
         except BaseException as exc:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -179,7 +197,7 @@ def _dependencies(depfile, cwd):
     return {str((cwd / item).resolve(strict=True)) for item in shlex.split(text.split(":", 1)[1])}
 
 
-def _compile(manifest, workspace, destination, deadline=None):
+def _compile(manifest, workspace, destination, deadline=None, budget=None):
     deadline = _deadline(60) if deadline is None else deadline
     _remaining(deadline)
     destination.mkdir()
@@ -193,13 +211,15 @@ def _compile(manifest, workspace, destination, deadline=None):
     # Keep the translation-unit identity stable across frozen working trees.
     # This does not rewrite absolute paths embedded by an incompatible capture.
     argv += [manifest["source"], "-o", str(unit)]
-    _run(argv, workspace, manifest["environment"], destination / "compile.log", timeout=_remaining(deadline))
+    _run(argv, workspace, manifest["environment"], destination / "compile.log",
+         timeout=_remaining(deadline), **({"budget": budget} if budget is not None else {}))
     actual_dependencies = _dependencies(deps, workspace)
     inputs = [item["path"] for item in manifest["library_inputs"]]
     inputs.insert(manifest["unit_index"], str(unit))
     library = destination / "library.metallib"
     link_argv = [manifest["linker"]["path"], *manifest["link_flags"], *inputs, "-o", str(library)]
-    _run(link_argv, workspace, manifest["environment"], destination / "link.log", timeout=_remaining(deadline))
+    _run(link_argv, workspace, manifest["environment"], destination / "link.log",
+         timeout=_remaining(deadline), **({"budget": budget} if budget is not None else {}))
     if not library.is_file() or not library.stat().st_size:
         raise ValueError("compiler produced no library")
     _remaining(deadline)
@@ -326,8 +346,10 @@ def seal_from_manifest(recipe_path, output):
     return seal_compilation(**recipe, output=output)
 
 
-def verify_compilation(manifest_path):
+def verify_compilation(manifest_path, *, deadline=None):
     """Validate all frozen inputs and compiler/SDK identities without compiling."""
+    if deadline is not None:
+        _remaining(deadline)
     manifest = _load_sealed(manifest_path)
     if manifest.get("version") != 1 or manifest.get("kind") != "metal-compilation":
         raise ValueError("unsupported compilation provenance")
@@ -355,7 +377,7 @@ def verify_compilation(manifest_path):
     for record in [manifest["compiler"], manifest["linker"], manifest["sdk"]["settings"],
                    manifest["captured_library"], manifest["baseline"], *manifest["files"].values(),
                    *manifest["library_inputs"], *manifest["system_dependencies"]]:
-        _verify_file(record)
+        _verify_file(record, deadline=deadline)
     return manifest
 
 
@@ -370,56 +392,145 @@ def prepare_candidate(manifest_path, candidate_source, output, *, timeout=60):
     return _prepare_candidate(manifest_path, candidate_source, output, _deadline(timeout))
 
 
-def _prepare_candidate(manifest_path, candidate_source, output, deadline):
+class _RunCompilationCache:
+    """Private causal build records, never authorization supplied by a receipt."""
+    def __init__(self, root, deadline, *, budget=None):
+        self.root, self.deadline, self.budget = Path(root), deadline, budget
+        self.baselines = {}
+        self.tools = {}
+        self.local_candidates = set()
+        self.counters = {"baseline_build_attempts": 0, "baseline_cache_hits": 0,
+                         "candidate_build_attempts": 0, "local_candidate_verification_hits": 0,
+                         "external_candidate_rebuilds": 0}
+
+    def check_tools(self, manifest):
+        identities = []
+        for record in (manifest["compiler"], manifest["linker"]):
+            _remaining(self.deadline)
+            path = Path(record["path"])
+            identity = (str(path.resolve(strict=True)), str(path.readlink()) if path.is_symlink() else None)
+            previous = self.tools.setdefault(str(path), identity)
+            if previous != identity:
+                raise ValueError("compilation tool invocation alias changed: " + str(path))
+            identities.append(identity)
+        return identities
+
+    def baseline(self, manifest, workspace, deadline):
+        tools = self.check_tools(manifest)
+        key = hashlib.sha256(_json_bytes({"compilation": manifest, "tool_invocations": tools})).hexdigest()
+        if key in self.baselines:
+            entry = self.baselines[key]
+            if "error" in entry:
+                raise ValueError(entry["error"])
+            baseline = _verify_file(entry["artifact"], deadline=deadline)
+            self.counters["baseline_cache_hits"] += 1
+            return baseline, None, entry["argv"]
+        directory = self.root / key
+        directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+        if self.budget is not None:
+            self.budget.add(self.root)
+        self.counters["baseline_build_attempts"] += 1
+        try:
+            baseline, dependencies, argv = _compile(
+                manifest, workspace, directory / "baseline", deadline,
+                **({"budget": self.budget} if self.budget is not None else {}))
+            artifact = _fingerprint(baseline, deadline=deadline)
+            if artifact["sha256"] != manifest["captured_library"]["sha256"]:
+                raise ValueError("baseline rebuild does not match captured metallib")
+            allowed = {str(workspace / name) for name in manifest["files"]}
+            allowed.update(item["path"] for item in manifest["system_dependencies"])
+            if dependencies - allowed:
+                raise ValueError("baseline has unsealed dependencies")
+            self.check_tools(manifest)
+            self.baselines[key] = {"artifact": artifact, "argv": argv}
+            return baseline, dependencies, argv
+        except (ValueError, OSError) as exc:
+            self.baselines[key] = {"error": str(exc)}
+            raise
+
+    def prepare(self, manifest, source, output):
+        candidate = _prepare_candidate(manifest, source, output, self.deadline,
+                                       budget=self.budget, compilation_cache=self)
+        # Only a completed invocation of our actual compilation path creates this
+        # witness. A loaded/resealed external receipt can never add an entry.
+        self.local_candidates.add(_json_bytes(candidate))
+        return candidate
+
+    def verify(self, candidate, *, timeout=None):
+        remaining = _remaining(self.deadline)
+        return _verify_candidate(candidate, timeout=min(remaining, timeout) if timeout is not None else remaining,
+                                 budget=self.budget, compilation_cache=self)
+
+
+def _prepare_candidate(manifest_path, candidate_source, output, deadline, budget=None, compilation_cache=None):
     manifest_path = Path(manifest_path).resolve(strict=True)
-    manifest = verify_compilation(manifest_path)
+    manifest = verify_compilation(manifest_path, deadline=deadline)
     _remaining(deadline)
     output = Path(output).resolve()
     if output.is_relative_to(manifest_path.parent):
         raise ValueError("candidate output must not modify the sealed provenance tree")
     candidate = Path(candidate_source).resolve(strict=True)
-    candidate_record = _fingerprint(candidate)
+    candidate_record = _fingerprint(candidate, deadline=deadline)
     output.mkdir(parents=True, exist_ok=False)
     workspace = output / "source"
     workspace.mkdir()
+    if budget is not None:
+        budget.add(output)
     for name, record in manifest["files"].items():
         target = workspace / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(record["path"], target)
-    baseline, baseline_deps, baseline_argv = _compile(manifest, workspace, output / "baseline", deadline)
+        if budget is None:
+            shutil.copyfile(record["path"], target)
+        else:
+            budget.copy(record["path"], target)
+    if compilation_cache is None:
+        baseline, baseline_deps, baseline_argv = _compile(
+            manifest, workspace, output / "baseline", deadline, **({"budget": budget} if budget is not None else {}))
+    else:
+        baseline, baseline_deps, baseline_argv = compilation_cache.baseline(manifest, workspace, deadline)
     baseline_hash = manifest["captured_library"]["sha256"]
-    if _sha256(baseline) != baseline_hash:
+    if compilation_cache is None and _sha256(baseline, deadline=deadline) != baseline_hash:
         raise ValueError("baseline rebuild does not match captured metallib")
     allowed = {str(workspace / name) for name in manifest["files"]}
     allowed.update(item["path"] for item in manifest["system_dependencies"])
-    if baseline_deps - allowed:
+    if baseline_deps is not None and baseline_deps - allowed:
         raise ValueError("baseline has unsealed dependencies")
-    shutil.copyfile(candidate, workspace / manifest["source"])
-    if _sha256(workspace / manifest["source"]) != candidate_record["sha256"]:
+    if budget is None:
+        shutil.copyfile(candidate, workspace / manifest["source"])
+    else:
+        budget.copy(candidate, workspace / manifest["source"])
+    if _sha256(workspace / manifest["source"], deadline=deadline) != candidate_record["sha256"]:
         raise ValueError("candidate source changed while freezing")
-    library, deps, argv = _compile(manifest, workspace, output / "candidate", deadline)
+    if compilation_cache is not None:
+        compilation_cache.counters["candidate_build_attempts"] += 1
+    library, deps, argv = _compile(manifest, workspace, output / "candidate", deadline,
+                                  **({"budget": budget} if budget is not None else {}))
     if deps - allowed:
         raise ValueError("candidate has unsealed dependencies")
     # Detect concurrent edits during either compiler invocation before issuing proof.
-    verify_compilation(manifest_path)
+    verify_compilation(manifest_path, deadline=deadline)
+    if compilation_cache is not None:
+        compilation_cache.check_tools(manifest)
     for name, record in manifest["files"].items():
         expected = candidate_record["sha256"] if name == manifest["source"] else record["sha256"]
-        if _sha256(workspace / name) != expected:
+        if _sha256(workspace / name, deadline=deadline) != expected:
             raise ValueError("candidate build inputs changed during compilation")
-    artifact = _fingerprint(library)
+    artifact = _fingerprint(library, deadline=deadline)
     proof_path = output / "candidate-provenance.json"
-    proof = {"version": 1, "kind": "metal-candidate", "compilation_manifest": _fingerprint(manifest_path),
-             "baseline_sha256": baseline_hash, "baseline_rebuild": _fingerprint(baseline),
-             "candidate_source": _fingerprint(workspace / manifest["source"]),
+    proof = {"version": 1, "kind": "metal-candidate", "compilation_manifest": _fingerprint(manifest_path, deadline=deadline),
+             "baseline_sha256": baseline_hash, "baseline_rebuild": _fingerprint(baseline, deadline=deadline),
+             "candidate_source": _fingerprint(workspace / manifest["source"], deadline=deadline),
              "artifact": artifact, "entrypoint": manifest["entrypoint"], "constants": manifest["constants"],
              "baseline_argv": baseline_argv, "candidate_argv": argv}
     _remaining(deadline)
     _write_sealed(proof_path, proof)
     candidate = {"library_kind": "metallib", "artifact": artifact["path"], "sha256": artifact["sha256"],
-                 "metadata": {"provenance_manifest": str(proof_path), "provenance_sha256": _sha256(proof_path),
+                 "metadata": {"provenance_manifest": str(proof_path), "provenance_sha256": _sha256(proof_path, deadline=deadline),
                               "baseline_sha256": baseline_hash, "entrypoint": manifest["entrypoint"],
                               "constants": manifest["constants"]}}
     (output / "candidate.json").write_text(json.dumps(candidate, sort_keys=True, indent=2) + "\n")
+    if budget is not None:
+        budget.check()
     _remaining(deadline)
     return candidate
 
@@ -431,6 +542,10 @@ def verify_candidate(candidate, *, timeout=60):
     Independently rebuilding both arms establishes correspondence under the
     explicitly supplied compiler/toolchain; no compiler publisher is authenticated.
     """
+    return _verify_candidate(candidate, timeout=timeout)
+
+
+def _verify_candidate(candidate, *, timeout=60, budget=None, compilation_cache=None):
     deadline = _deadline(timeout)
     if isinstance(candidate, (str, Path)):
         candidate = _read_json(candidate)
@@ -442,17 +557,17 @@ def verify_candidate(candidate, *, timeout=60):
     _object(metadata, ("provenance_manifest", "provenance_sha256", "baseline_sha256", "entrypoint", "constants"), "candidate metadata")
     _path_string(metadata["provenance_manifest"], "candidate proof path")
     proof_path = Path(metadata["provenance_manifest"])
-    if _sha256(proof_path) != metadata["provenance_sha256"]:
+    if _sha256(proof_path, deadline=deadline) != metadata["provenance_sha256"]:
         raise ValueError("candidate proof fingerprint mismatch")
     proof = _load_sealed(proof_path)
     if proof.get("version") != 1 or proof.get("kind") != "metal-candidate":
         raise ValueError("unsupported candidate proof")
     _object(proof, ("compilation_manifest", "baseline_rebuild", "candidate_source", "artifact",
                     "baseline_sha256", "entrypoint", "constants"), "candidate proof")
-    compilation_path = _verify_file(proof["compilation_manifest"])
-    compilation = verify_compilation(compilation_path)
+    compilation_path = _verify_file(proof["compilation_manifest"], deadline=deadline)
+    compilation = verify_compilation(compilation_path, deadline=deadline)
     for key in ("artifact", "candidate_source", "baseline_rebuild"):
-        _verify_file(proof[key])
+        _verify_file(proof[key], deadline=deadline)
     if (candidate["artifact"] != proof["artifact"]["path"] or
             candidate["sha256"] != proof["artifact"]["sha256"] or
             metadata["baseline_sha256"] != proof["baseline_rebuild"]["sha256"] or
@@ -468,15 +583,30 @@ def verify_candidate(candidate, *, timeout=60):
         raise ValueError("candidate metadata contradicts proof: constants")
     if _constant_identity(proof["constants"]) != _constant_identity(compilation["constants"]):
         raise ValueError("candidate proof contradicts compilation: constants")
-    with tempfile.TemporaryDirectory(prefix="metal-xray-verify-candidate-") as temporary:
-        rebuilt = _prepare_candidate(compilation_path, proof["candidate_source"]["path"],
-                                     Path(temporary) / "build", deadline)
-        if rebuilt["sha256"] != candidate["sha256"]:
-            raise ValueError("candidate rebuild does not match claimed metallib")
+    if compilation_cache is not None:
+        compilation_cache.check_tools(compilation)
+    locally_built = compilation_cache is not None and _json_bytes(candidate) in compilation_cache.local_candidates
+    if locally_built:
+        compilation_cache.counters["local_candidate_verification_hits"] += 1
+    else:
+        if compilation_cache is not None:
+            compilation_cache.counters["external_candidate_rebuilds"] += 1
+        with tempfile.TemporaryDirectory(prefix="metal-xray-verify-candidate-") as temporary:
+            options = {}
+            if budget is not None:
+                options["budget"] = budget
+            if compilation_cache is not None:
+                options["compilation_cache"] = compilation_cache
+            rebuilt = _prepare_candidate(compilation_path, proof["candidate_source"]["path"],
+                                         Path(temporary) / "build", deadline, **options)
+            if rebuilt["sha256"] != candidate["sha256"]:
+                raise ValueError("candidate rebuild does not match claimed metallib")
     # Compilation can take time: do not authorize artifacts changed meanwhile.
     for key in ("compilation_manifest", "artifact", "candidate_source", "baseline_rebuild"):
-        _verify_file(proof[key])
-    if _sha256(proof_path) != metadata["provenance_sha256"]:
+        _verify_file(proof[key], deadline=deadline)
+    if _sha256(proof_path, deadline=deadline) != metadata["provenance_sha256"]:
         raise ValueError("candidate proof changed during verification")
+    if compilation_cache is not None:
+        compilation_cache.check_tools(compilation)
     _remaining(deadline)
     return candidate

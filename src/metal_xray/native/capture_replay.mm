@@ -153,6 +153,16 @@ static bool constants_equal(id left_value, id right_value) {
 struct Constant { NSUInteger index; MTLDataType type; NSData *bytes; };
 struct Library { NSDictionary *description; NSData *bytes; id<MTLLibrary> object; };
 struct Pipeline { NSDictionary *description; std::vector<Constant> constants; id<MTLComputePipelineState> object[2]; NSArray *arguments[2]; };
+struct Candidate {
+    std::string pipeline;
+    NSData *bytes = nil;
+    NSString *digest = nil;
+    NSString *kind = @"source";
+    id<MTLComputePipelineState> object = nil;
+    NSArray *arguments = nil;
+    NSMutableDictionary *result = nil;
+};
+struct CandidateArtifact { NSData *bytes; size_t pending; };
 struct Buffer { NSData *initial; NSData *expected; id<MTLBuffer> object; };
 struct Binding { NSUInteger index; std::string buffer; NSUInteger offset; NSData *bytes; };
 struct Step {
@@ -214,6 +224,30 @@ static id<MTLLibrary> compile_source(id<MTLDevice> device, NSData *bytes, NSDict
     return library;
 }
 static NSDictionary *replay(NSDictionary *request) {
+    NSDictionary *search = request[@"search"] ? object(request[@"search"]) : nil;
+    uint64_t search_rounds = 0;
+    NSArray *candidate_requests = nil;
+    if (search) {
+        require(!request[@"candidate"] && !request[@"benchmark"] && !request[@"repeats"],
+                "search is mutually exclusive with candidate, benchmark and repeats");
+        search_rounds = number(search[@"rounds"], 5);
+        require(!CFNumberIsFloatType((__bridge CFNumberRef)search[@"rounds"]), "search rounds must be an integer");
+        require(search_rounds > 0, "search requires 1..5 rounds");
+        candidate_requests = array(search[@"candidates"]);
+        require(candidate_requests.count > 0 && candidate_requests.count <= 64, "search requires 1..64 candidates");
+        std::set<std::string> ids;
+        for (id value in candidate_requests) {
+            NSString *identifier = string(object(value)[@"id"]);
+            require(identifier.length <= 64 &&
+                    [identifier rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:
+                        @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"] invertedSet]].location == NSNotFound,
+                    "search candidate id must be safe ASCII");
+            require(ids.insert(str(identifier)).second, "duplicate search candidate id");
+        }
+    }
+    uint64_t capture_loads = 0, buffer_allocations = 0, baseline_compilations = 0;
+    uint64_t candidate_compilations = 0, candidate_cache_hits = 0;
+    uint64_t candidate_artifact_cache_hits = 0, retained_candidate_bytes = 0, retained_candidate_bytes_peak = 0;
     NSString *bundle_path = string(request[@"bundle"]); require(bundle_path.isAbsolutePath, "bundle path must be absolute");
     std::string resolved = canonical(bundle_path);
     std::string root = resolved.substr(0, resolved.find_last_of('/'));
@@ -221,6 +255,7 @@ static NSDictionary *replay(NSDictionary *request) {
     require(stat(bundle_path.fileSystemRepresentation, &bundle_info) == 0 && bundle_info.st_size >= 0 &&
             bundle_info.st_size <= 16 * 1024 * 1024, "capture manifest exceeds JSON byte budget");
     NSData *bundle_data = load_file(text(resolved));
+    ++capture_loads;
     if (request[@"bundle_sha256"])
         require([sha256(bundle_data) isEqual:string(request[@"bundle_sha256"])], "capture manifest SHA-256 mismatch");
     NSDictionary *bundle = object([NSJSONSerialization JSONObjectWithData:bundle_data options:0 error:nil]);
@@ -355,9 +390,13 @@ static NSDictionary *replay(NSDictionary *request) {
         }
         require(checkpoints.back().size() == buffers.size(), "final checkpoint must cover every declared allocation");
     }
-    std::string candidate_pipeline; NSData *candidate_bytes = nil; NSString *candidate_kind = @"source";
-    if (request[@"candidate"]) {
-        NSDictionary *candidate = object(request[@"candidate"]);
+    if (search) require(!checkpoints.empty(), "search requires per-step checkpoints");
+    auto load_candidate = [&](NSDictionary *candidate) -> Candidate {
+        uint64_t retained_before = resident_bytes;
+        Candidate admitted;
+        std::string &candidate_pipeline = admitted.pipeline;
+        NSData *__strong &candidate_bytes = admitted.bytes;
+        NSString *__strong &candidate_kind = admitted.kind;
         candidate_pipeline = str(string(candidate[@"pipeline"])); require(pipelines.count(candidate_pipeline) == 1, "candidate references missing pipeline");
         require(std::any_of(steps.begin(), steps.end(), [&](const Step &step) { return step.pipeline == candidate_pipeline; }), "candidate pipeline is not used by any captured step");
         if (candidate[@"library_kind"]) candidate_kind = string(candidate[@"library_kind"]);
@@ -369,7 +408,8 @@ static NSDictionary *replay(NSDictionary *request) {
         account_bytes(resident_bytes, (uint64_t)info.st_size);
         candidate_bytes = load_file(path);
         NSString *digest = string(candidate[@"sha256"]);
-        require(digest.length == 64 && [sha256(candidate_bytes) isEqual:digest.lowercaseString], "candidate SHA-256 mismatch");
+        admitted.digest = sha256(candidate_bytes);
+        require(digest.length == 64 && [admitted.digest isEqual:digest.lowercaseString], "candidate SHA-256 mismatch");
         Pipeline &pipeline = pipelines.at(candidate_pipeline);
         Library &original = libraries.at(str(pipeline.description[@"library"]));
         if ([candidate_kind isEqual:@"source"])
@@ -416,8 +456,49 @@ static NSDictionary *replay(NSDictionary *request) {
             for (NSString *key in @[@"system_dependencies", @"library_inputs"])
                 for (id record in array(compilation[key])) verify_fingerprint(record);
         }
-    }
-    // No Metal work occurs until every referenced blob, candidate and step is verified.
+        // Proof documents are temporary; only the verified candidate artifact is
+        // retained after this admission's autorelease pool drains.
+        resident_bytes = retained_before + admitted.bytes.length;
+        return admitted;
+    };
+    std::vector<Candidate> candidates;
+    std::map<std::string, CandidateArtifact> candidate_artifacts;
+    NSMutableArray *candidate_results = [NSMutableArray array];
+    if (search) {
+        for (NSDictionary *row in candidate_requests) {
+            @autoreleasepool {
+                Candidate candidate;
+                NSMutableDictionary *result = [@{@"id":row[@"id"], @"ok":@NO,
+                    @"correctness":[NSNull null], @"ordered_samples":[NSMutableArray array]} mutableCopy];
+                uint64_t before = resident_bytes;
+                try {
+                    candidate = load_candidate(object(row[@"candidate"]));
+                    // Intern only after this path's bytes and complete provenance
+                    // have independently passed. Admission still budgets the
+                    // transient duplicate image before the old image is reused.
+                    auto retained = candidate_artifacts.find(str(candidate.digest));
+                    if (retained == candidate_artifacts.end()) {
+                        candidate_artifacts.emplace(str(candidate.digest), CandidateArtifact{candidate.bytes, 1});
+                        retained_candidate_bytes += candidate.bytes.length;
+                        retained_candidate_bytes_peak = std::max(retained_candidate_bytes_peak, retained_candidate_bytes);
+                    } else {
+                        resident_bytes -= candidate.bytes.length;
+                        candidate.bytes = retained->second.bytes;
+                        ++retained->second.pending;
+                        ++candidate_artifact_cache_hits;
+                    }
+                }
+                catch (const std::exception &error) {
+                    resident_bytes = before;
+                    result[@"error"] = text(error.what());
+                }
+                candidate.result = result;
+                candidates.push_back(std::move(candidate));
+                [candidate_results addObject:result];
+            }
+        }
+    } else if (request[@"candidate"]) candidates.push_back(load_candidate(object(request[@"candidate"])));
+    // No Metal work occurs until every admitted candidate and capture blob is verified.
     id<MTLDevice> device = nil;
     for (id<MTLDevice> available in MTLCopyAllDevices()) if (available.registryID == registry_id) { device = available; break; }
     require(device != nil, "captured Metal device is unavailable");
@@ -431,55 +512,47 @@ static NSDictionary *replay(NSDictionary *request) {
             if (!library.object) throw Failure("Metal library loading failed: " + str(error.localizedDescription));
         }
     }
-    id<MTLLibrary> replacement = nil;
-    if (candidate_bytes) {
-        Library &original = libraries.at(str(pipelines.at(candidate_pipeline).description[@"library"]));
-        if ([candidate_kind isEqual:@"source"]) replacement = compile_source(device, candidate_bytes, original.description);
-        else {
-            NSData *owner = candidate_bytes;
-            dispatch_data_t data = dispatch_data_create(owner.bytes, owner.length, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ (void)owner; });
-            NSError *error = nil; replacement = [device newLibraryWithData:data error:&error];
-            if (!replacement) throw Failure("candidate Metal library loading failed: " + str(error.localizedDescription));
-        }
-    }
-    for (auto &entry : pipelines) {
-        Pipeline &pipeline = entry.second; Library &original = libraries.at(str(pipeline.description[@"library"]));
-        for (unsigned variant = 0; variant < 2; ++variant) {
-        if (variant && entry.first != candidate_pipeline) {
-            pipeline.object[1] = pipeline.object[0]; pipeline.arguments[1] = pipeline.arguments[0]; continue;
-        }
-        id<MTLLibrary> library = variant ? replacement : original.object;
+    auto compile_pipeline = [&](Pipeline &pipeline, const std::string &identifier, id<MTLLibrary> library,
+                                id<MTLComputePipelineState> __strong &state, NSArray *__strong &arguments,
+                                uint64_t &compilations) {
         MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
         for (const Constant &c : pipeline.constants) [values setConstantValue:c.bytes.bytes type:c.type atIndex:c.index];
         NSError *error = nil;
         id<MTLFunction> function = [library newFunctionWithName:pipeline.description[@"function"] constantValues:values error:&error];
         auto context = [&]() {
             return str([NSString stringWithFormat:@"function=%@ pipeline=%@ library=%@ constants=%@ NSError=%@/%ld: %@",
-                pipeline.description[@"function"], text(entry.first), pipeline.description[@"library"],
+                pipeline.description[@"function"], text(identifier), pipeline.description[@"library"],
                 pipeline.description[@"constants"], error.domain, (long)error.code, error.localizedDescription]);
         };
         if (!function) throw Failure("Metal function specialization failed: " + context());
         MTLComputePipelineReflection *reflection = nil;
         error = nil;
-        pipeline.object[variant] = [device newComputePipelineStateWithFunction:function options:MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo reflection:&reflection error:&error];
+        ++compilations;
+        state = [device newComputePipelineStateWithFunction:function options:MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo reflection:&reflection error:&error];
         NSArray *modern = nil;
         if (@available(macOS 13.0, *)) modern = reflection.bindings;
         NSArray *legacy = reflection.arguments;
-        if (!pipeline.object[variant] || (!modern && !legacy))
+        if (!state || (!modern && !legacy))
             throw Failure("pipeline resource reflection unavailable: " + context() +
                 str([NSString stringWithFormat:@" PSO=%d reflection=%d arguments=%@ bindings=%@",
-                    pipeline.object[variant] != nil, reflection != nil, legacy ? @(legacy.count) : @"nil", modern ? @(modern.count) : @"nil"]));
-        pipeline.arguments[variant] = modern ?: legacy;
-        }
+                    state != nil, reflection != nil, legacy ? @(legacy.count) : @"nil", modern ? @(modern.count) : @"nil"]));
+        arguments = modern ?: legacy;
+    };
+    for (auto &entry : pipelines) {
+        Pipeline &pipeline = entry.second;
+        compile_pipeline(pipeline, entry.first, libraries.at(str(pipeline.description[@"library"])).object,
+                         pipeline.object[0], pipeline.arguments[0], baseline_compilations);
+        pipeline.object[1] = pipeline.object[0]; pipeline.arguments[1] = pipeline.arguments[0];
     }
     for (auto &entry : buffers) {
         Buffer &b = entry.second; b.object = [device newBufferWithLength:b.initial.length options:MTLResourceStorageModeShared];
         require(b.object != nil, "cannot allocate replay buffer");
+        ++buffer_allocations;
     }
-    for (const Step &step : steps) {
-        for (unsigned variant = 0; variant < 2; ++variant) {
-        id<MTLComputePipelineState> pipeline = pipelines.at(step.pipeline).object[variant];
-        for (id<MTLBufferBinding, MTLThreadgroupBinding> argument in pipelines.at(step.pipeline).arguments[variant]) {
+    auto validate_pipeline = [&](const std::string &identifier, id<MTLComputePipelineState> pipeline, NSArray *arguments) {
+        for (const Step &step : steps) {
+        if (step.pipeline != identifier) continue;
+        for (id<MTLBufferBinding, MTLThreadgroupBinding> argument in arguments) {
             // Match capture's conservative reflected resource ABI, including unused declarations.
             if (argument.type == MTLBindingTypeBuffer) {
                 auto binding = std::find_if(step.bindings.begin(), step.bindings.end(), [&](const Binding &b) { return b.index == argument.index; });
@@ -504,17 +577,86 @@ static NSDictionary *replay(NSDictionary *request) {
         for (const auto &entry : step.memory) { require(entry.second <= device.maxThreadgroupMemoryLength - std::min<uint64_t>(memory, device.maxThreadgroupMemoryLength), "threadgroup memory exceeds device limit"); memory += entry.second; }
         require(memory <= device.maxThreadgroupMemoryLength, "threadgroup memory exceeds device limit");
         }
+    };
+    for (const auto &entry : pipelines)
+        validate_pipeline(entry.first, entry.second.object[0], entry.second.arguments[0]);
+    // Cache only successfully compiled/reflected states. Every row still undergoes
+    // independent artifact/proof verification and validation against its captured steps.
+    std::map<std::string, size_t> candidate_cache;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        Candidate &candidate = candidates[i];
+        if (!candidate.bytes) continue;
+        @autoreleasepool {
+            try {
+                Pipeline &pipeline = pipelines.at(candidate.pipeline);
+                Library &original = libraries.at(str(pipeline.description[@"library"]));
+                NSMutableArray *constants = [NSMutableArray array];
+                std::map<NSUInteger, const Constant *> indexed;
+                for (const Constant &constant : pipeline.constants) indexed.emplace(constant.index, &constant);
+                for (const auto &entry : indexed) {
+                    const Constant &constant = *entry.second;
+                    [constants addObject:@{@"index":@(constant.index), @"type":@(constant.type),
+                        @"hex":hex(constant.bytes.bytes, constant.bytes.length)}];
+                }
+                NSDictionary *identity = @{@"kind":candidate.kind, @"sha256":candidate.digest,
+                    @"device":@(device.registryID), @"function":pipeline.description[@"function"],
+                    @"constants":constants,
+                    @"language_version":original.description[@"language_version"] ?: [NSNull null],
+                    @"math_mode":original.description[@"math_mode"] ?: [NSNull null]};
+                std::string key = str(sha256([NSJSONSerialization dataWithJSONObject:identity options:NSJSONWritingSortedKeys error:nil]));
+                auto cached = candidate_cache.find(key);
+                if (cached != candidate_cache.end()) {
+                    const Candidate &previous = candidates[cached->second];
+                    candidate.object = previous.object; candidate.arguments = previous.arguments;
+                    ++candidate_cache_hits;
+                } else {
+                    id<MTLLibrary> replacement;
+                    if ([candidate.kind isEqual:@"source"]) replacement = compile_source(device, candidate.bytes, original.description);
+                    else {
+                        NSData *owner = candidate.bytes;
+                        dispatch_data_t data = dispatch_data_create(owner.bytes, owner.length, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ (void)owner; });
+                        NSError *error = nil; replacement = [device newLibraryWithData:data error:&error];
+                        if (!replacement) throw Failure("candidate Metal library loading failed: " + str(error.localizedDescription));
+                    }
+                    compile_pipeline(pipeline, candidate.pipeline, replacement, candidate.object, candidate.arguments, candidate_compilations);
+                    candidate_cache.emplace(key, i);
+                }
+                validate_pipeline(candidate.pipeline, candidate.object, candidate.arguments);
+            } catch (const std::exception &error) {
+                if (!search) throw;
+                candidate.result[@"error"] = text(error.what());
+            }
+        }
+        if (search) {
+            auto retained = candidate_artifacts.find(str(candidate.digest));
+            candidate.bytes = nil;
+            if (--retained->second.pending == 0) {
+                resident_bytes -= retained->second.bytes.length;
+                retained_candidate_bytes -= retained->second.bytes.length;
+                candidate_artifacts.erase(retained);
+            }
+        }
     }
+    auto select_candidate = [&](const Candidate &candidate) {
+        for (auto &entry : pipelines) {
+            Pipeline &pipeline = entry.second;
+            pipeline.object[1] = entry.first == candidate.pipeline ? candidate.object : pipeline.object[0];
+        }
+    };
+    if (!search && !candidates.empty()) select_candidate(candidates.front());
     id<MTLCommandQueue> queue = [device newCommandQueue]; require(queue != nil, "cannot create replay command queue");
     uint64_t mismatch_count = 0, steps_replayed = 0, total_checked = 0;
     NSMutableArray *mismatches = [NSMutableArray array], *executions = [NSMutableArray array];
     auto execute = [&](unsigned variant, uint64_t repeat) -> NSDictionary * {
         for (auto &entry : buffers) memcpy(entry.second.object.contents, entry.second.initial.bytes, entry.second.initial.length);
         uint64_t sample_mismatches = 0, checked = 0;
+        uint64_t executed_steps = 0;
         double gpu_us = 0;
+        double previous_gpu_end = 0;
         bool timing_ok = true;
         NSString *thermal_before = thermal_state();
         NSMutableArray *step_results = [NSMutableArray array];
+        NSMutableArray *command_times = [NSMutableArray array];
         auto compare = [&](const Checkpoint &oracle, NSUInteger step) {
             uint64_t errors = 0, extent = 0;
             for (const auto &entry : oracle) {
@@ -561,11 +703,19 @@ static NSDictionary *replay(NSDictionary *request) {
             if (!checkpoints.empty() || i + 1 == steps.size()) {
                 [encoder endEncoding]; [command commit]; [command waitUntilCompleted];
                 if (command.status != MTLCommandBufferStatusCompleted) throw Failure("replay command buffer failed: " + str(command.error.localizedDescription));
-                double duration = (command.GPUEndTime - command.GPUStartTime) * 1e6;
-                timing_ok = timing_ok && std::isfinite(duration) && duration > 0 && command.GPUStartTime > 0;
+                double start = command.GPUStartTime, end = command.GPUEndTime;
+                [command_times addObject:@{@"step":@(i),
+                    @"gpu_start_time":std::isfinite(start) ? (id)@(start) : (id)[NSNull null],
+                    @"gpu_end_time":std::isfinite(end) ? (id)@(end) : (id)[NSNull null]}];
+                double duration = (end - start) * 1e6;
+                timing_ok = timing_ok && std::isfinite(start) && std::isfinite(end) &&
+                    std::isfinite(duration) && duration > 0 && start > 0 && start >= previous_gpu_end;
+                previous_gpu_end = end;
                 if (std::isfinite(duration) && duration > 0) gpu_us += duration;
                 encoder = nil;
                 if (!checkpoints.empty()) compare(checkpoints[i], i);
+                executed_steps = i + 1;
+                if (search && (sample_mismatches || !timing_ok)) break;
             }
         }
         if (checkpoints.empty()) {
@@ -573,14 +723,66 @@ static NSDictionary *replay(NSDictionary *request) {
             for (const auto &entry : buffers) oracle.emplace(entry.first, entry.second.expected);
             compare(oracle, steps.size() - 1);
         }
-        steps_replayed += steps.size(); mismatch_count += sample_mismatches; total_checked += checked;
+        steps_replayed += executed_steps; mismatch_count += sample_mismatches; total_checked += checked;
         return @{@"ok":@(sample_mismatches == 0), @"correctness_eligible":@(sample_mismatches == 0),
             @"timing_ok":@(timing_ok), @"gpu_us":@(gpu_us), @"bytes_checked":@(checked),
             @"mismatch_count":@(sample_mismatches), @"step_results":step_results,
+            @"reset_before_execute":@YES, @"command_times":command_times,
             @"thermal_state_before":thermal_before, @"thermal_state_after":thermal_state()};
     };
     NSMutableDictionary *phases = [NSMutableDictionary dictionary];
-    if (rounds) {
+    NSDictionary *baseline_correctness = nil;
+    NSString *session_error = nil;
+    NSString *search_thermal_before = search ? thermal_state() : nil;
+    bool search_low_power_before = search && NSProcessInfo.processInfo.lowPowerModeEnabled;
+    if (search) {
+        try {
+            baseline_correctness = execute(0, 0);
+            if (![baseline_correctness[@"ok"] boolValue] || ![baseline_correctness[@"timing_ok"] boolValue])
+                session_error = @"baseline correctness or timing failed";
+        } catch (const std::exception &error) { session_error = text(error.what()); }
+        for (Candidate &candidate : candidates) {
+            NSMutableDictionary *row = candidate.result;
+            if (row[@"error"]) continue;
+            if (session_error) { row[@"error"] = session_error; continue; }
+            select_candidate(candidate);
+            @autoreleasepool {
+                try {
+                    NSDictionary *correctness = execute(1, 0);
+                    row[@"correctness"] = correctness;
+                    if (![correctness[@"ok"] boolValue] || ![correctness[@"timing_ok"] boolValue]) {
+                        row[@"error"] = @"candidate correctness or timing failed";
+                        continue;
+                    }
+                    NSMutableArray *ordered = row[@"ordered_samples"];
+                    bool eligible = true;
+                    for (uint64_t round = 0; round < search_rounds && eligible; ++round) {
+                        for (unsigned position = 0; position < 4; ++position) {
+                            unsigned index = (position == 1 || position == 2) ^ (round % 2);
+                            NSMutableDictionary *sample = [execute(index, ordered.count) mutableCopy];
+                            sample[@"round"] = @(round); sample[@"position"] = @(position);
+                            sample[@"candidate_index"] = @(index); sample[@"phase"] = @"measurement";
+                            [ordered addObject:sample];
+                            if (![sample[@"ok"] boolValue] || ![sample[@"timing_ok"] boolValue]) {
+                                eligible = false;
+                                if (index == 0) {
+                                    session_error = @"screening baseline correctness or timing failed";
+                                    row[@"error"] = session_error;
+                                } else row[@"error"] = @"screening correctness or timing failed";
+                                break;
+                            }
+                        }
+                    }
+                    row[@"ok"] = @(eligible);
+                } catch (const std::exception &error) {
+                    // An execution exception can mean a poisoned GPU session: never
+                    // run subsequent candidates on a queue whose completion failed.
+                    session_error = text(error.what());
+                    row[@"error"] = session_error;
+                }
+            }
+        }
+    } else if (rounds) {
         for (NSString *phase in @[@"before", @"measurement", @"after"]) {
             NSMutableArray *ordered = [NSMutableArray array];
             NSString *thermal_before = thermal_state();
@@ -602,10 +804,27 @@ static NSDictionary *replay(NSDictionary *request) {
         @"bytes_checked":@(total_checked), @"mismatch_count":@(mismatch_count), @"limitations":limitations,
         @"oracle":checkpoints.empty() ? @"final-window" : @"per-step-known-allocations",
         @"executions":executions, @"timing_scope":checkpoints.empty() ? @"whole-window-command-buffer" : @"sum-of-per-step-command-buffers"} mutableCopy];
-    if (rounds) result[@"benchmark"] = @{@"rounds":@(rounds), @"phases":phases, @"candidate_supplied":@(candidate_bytes != nil)};
+    if (rounds) result[@"benchmark"] = @{@"rounds":@(rounds), @"phases":phases, @"candidate_supplied":@(!candidates.empty())};
     if (mismatch_count) {
         result[@"error"] = @"allocation bytes differ from capture oracle";
         result[@"mismatches"] = mismatches;
+    }
+    if (search) {
+        result[@"device"] = @{@"name":device.name, @"registry_id":@(device.registryID),
+            @"thermal_state_before":search_thermal_before, @"thermal_state_after":thermal_state(),
+            @"low_power_mode":@(search_low_power_before || NSProcessInfo.processInfo.lowPowerModeEnabled)};
+        result[@"ok"] = @(session_error == nil);
+        result[@"correctness_eligible"] = @(session_error == nil);
+        if (session_error) result[@"error"] = session_error;
+        else [result removeObjectForKey:@"error"];
+        result[@"search"] = @{@"rounds":@(search_rounds), @"candidates":candidate_results,
+            @"baseline_correctness":baseline_correctness ?: (id)[NSNull null],
+            @"resources":@{@"capture_loads":@(capture_loads), @"buffer_allocations":@(buffer_allocations),
+                @"baseline_pipeline_compilations":@(baseline_compilations),
+                @"candidate_pipeline_compilations":@(candidate_compilations),
+                @"candidate_cache_hits":@(candidate_cache_hits),
+                @"candidate_artifact_cache_hits":@(candidate_artifact_cache_hits),
+                @"retained_candidate_artifact_bytes_peak":@(retained_candidate_bytes_peak)}};
     }
     return result;
 }

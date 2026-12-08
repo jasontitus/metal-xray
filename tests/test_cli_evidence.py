@@ -67,6 +67,28 @@ class EvidenceCommandTests(unittest.TestCase):
         self.assertIsNone(result.get("accepted_candidate"))
         self.assertFalse(result.get("ok", False))
 
+    def test_capture_search_rejects_unknown_manifest_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = root / "search.json"
+            manifest.write_text(json.dumps({
+                "version": 99,
+                "cases": [{"id": "case", "pipeline": "pipeline_0",
+                           "capture": {"path": "capture.json", "sha256": "0" * 64}}],
+                "candidates": [{"id": "candidate", "hypothesis": "Reduce redundant work",
+                                "source": {"path": "candidate.metal", "sha256": "1" * 64}}],
+            }))
+            database = root / "history.sqlite"
+            code, output, error = self.invoke([
+                "capture-search", str(manifest), "--output", str(root / "run"),
+                "--database", str(database),
+            ])
+            self.assertEqual(code, 2)
+            result = json.loads(error or output)
+            self.assertFalse(result["ok"])
+            self.assertIn("version", result["error"])
+            self.assertFalse(database.exists())
+
     def test_zig_selection_failures_never_reach_analysis_or_execution(self):
         sources = [
             (

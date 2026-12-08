@@ -329,6 +329,79 @@ is a post-batch process-group RSS sum, not peak GPU residency. A completed run
 may correctly report no verified gain; neither a fast isolated kernel nor a
 caller-declared model identity alone establishes an engine improvement.
 
+### Search many kernel candidates from one recording
+
+`capture-search` screens a declared candidate set across a fixed capture corpus.
+Each case loads its allocation images and baseline GPU resources once, retains
+them across candidates, and restores initial bytes before every execution.
+Cases are processed one at a time rather than keeping an entire model resident.
+Each sealed baseline is rebuilt once per run and reused only while its source and
+toolchain identities remain valid. Locally compiled candidates are not compiled
+again merely to verify the same build; imported candidate receipts still require
+independent compilation. Source-library GPU pipeline compilation is cached within
+each resident case. No compilation trust is carried across runs.
+
+```bash
+metal-xray capture-search search.json --output results/search-001 \
+  --database results/search-history.sqlite
+```
+
+The version-1 search manifest names every required case and candidate up front:
+
+```json
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "decode",
+      "capture": {"path": "decode/capture.json", "sha256": "CAPTURE_MANIFEST_SHA256"},
+      "pipeline": "pipeline_0"
+    }
+  ],
+  "candidates": [
+    {
+      "id": "single-simd",
+      "hypothesis": "Remove inter-SIMD barriers when one SIMD group covers the row.",
+      "prepared": {"path": "candidate/candidate.json", "sha256": "CANDIDATE_RECEIPT_SHA256"}
+    }
+  ],
+  "screen_rounds": 2,
+  "confirm_rounds": 5,
+  "budgets": {"max_seconds": 600, "max_bytes": 2147483648}
+}
+```
+
+Paths resolve against the manifest. Cases require intermediate checkpoints.
+Instead of `prepared`, a candidate may provide `source: {path, sha256}`; replacing
+a captured metallib also requires `provenance: {path, sha256}` from `capture-seal`.
+Every candidate must cover every case's selected pipeline. Source-only candidates
+retain the captured compilation options; changing dispatch geometry or resource
+layout is not part of this interface.
+
+Candidates with identical compiled code share one canonical trial. Other names
+remain recorded as aliases, but cannot get extra timing draws or ranking slots.
+
+Compilation failures and incorrect candidates are retained, not silently dropped.
+The SQLite history stores run identities, candidate outcomes, case evidence, and
+rankings; the default database lives in the output directory. Separate runs can
+append to an explicit shared database without overwriting earlier experiments.
+History rows are non-authoritative evidence, not acceptance decisions. Their
+`receipt` identifies the private `search.json` by path and SHA-256. Verify that
+identity and inspect the final receipt's `publication_complete`, `ok`, and
+`confirmed_kernel_candidate`; a matching hash alone is not acceptance. Interrupted
+publication can leave a provisional row or stale receipt hash, never a successful
+history-row verdict. Existing SQLite database and journal files are secured before
+private evidence is appended.
+
+Screening rankings are exploratory, not statistically verified speedups. Only one
+top-ranked candidate is selected for fresh A/A-controlled confirmation across all
+required cases. Failed confirmation does not trigger trying the next ranked
+candidate. A confirmed kernel candidate still has `accepted_optimization: false`:
+build and test it with `engine-benchmark` before claiming an inference improvement.
+Repeated identical recordings do not establish broader correctness. These bundles
+contain private input/weight bytes and require their recorded toolchain for
+source-backed recompilation.
+
 ## Controlled optimization workflow
 
 ```bash

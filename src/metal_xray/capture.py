@@ -82,11 +82,22 @@ def _save(path, value):
     Path(path).chmod(0o600)
 
 
-def _sha(path):
-    digest = hashlib.sha256()
+def _sha(path, *, deadline=None):
     with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
+        return _sha_stream(stream, deadline=deadline)
+
+
+def _sha_stream(stream, *, deadline=None):
+    digest = hashlib.sha256()
+    while True:
+        if deadline is not None:
+            _remaining(deadline)
+        block = stream.read(1024 * 1024)
+        if not block:
+            break
+        digest.update(block)
+    if deadline is not None:
+        _remaining(deadline)
     return digest.hexdigest()
 
 
@@ -110,8 +121,10 @@ def _hex(value, name, limit=4096):
     return len(value) // 2
 
 
-def validate_capture(bundle, *, max_bytes=MAX_BUNDLE_BYTES) -> dict:
+def validate_capture(bundle, *, max_bytes=MAX_BUNDLE_BYTES, deadline=None) -> dict:
     """Validate complete replay semantics and every immutable artifact before execution."""
+    if deadline is not None:
+        _remaining(deadline)
     _integer(max_bytes, "max_bytes", 1, MAX_BUNDLE_BYTES)
     path = Path(bundle)
     if path.is_dir():
@@ -159,7 +172,7 @@ def validate_capture(bundle, *, max_bytes=MAX_BUNDLE_BYTES) -> dict:
         if used_bytes > max_bytes:
             raise ValueError("capture exceeds snapshot/provenance byte budget")
         if previous is None:
-            if file.stat().st_size != size or _sha(file) != digest:
+            if file.stat().st_size != size or _sha(file, deadline=deadline) != digest:
                 raise ValueError("capture artifact changed: " + ref["path"])
             artifacts[str(file)] = identity
         return size
@@ -343,7 +356,7 @@ def build_capture_tools(cache_dir=None, *, timeout=255) -> dict:
                 command = [compiler, *flags, *(["-dynamiclib"] if kind == "runtime" else []),
                            str(stage / source), "-o", str(stage / names[kind])]
                 _owned(command, timeout=_remaining(deadline, 120))
-            receipt = {"identity": identity, "binaries": {name: _sha(stage / name) for name in names.values()}}
+            receipt = {"identity": identity, "binaries": {name: _sha(stage / name, deadline=deadline) for name in names.values()}}
             _save(stage / "receipt.json", receipt)
             try:
                 stage.rename(target)
@@ -352,7 +365,7 @@ def build_capture_tools(cache_dir=None, *, timeout=255) -> dict:
                     raise
     receipt = _json(target / "receipt.json")
     if receipt.get("identity") != identity or any(
-        _sha(target / name) != receipt.get("binaries", {}).get(name) for name in names.values()
+        _sha(target / name, deadline=deadline) != receipt.get("binaries", {}).get(name) for name in names.values()
     ):
         raise ValueError("capture tool cache integrity failure")
     _remaining(deadline)

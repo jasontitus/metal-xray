@@ -39,7 +39,7 @@ def _fingerprint(value):
                                      allow_nan=False).encode("utf-8")).hexdigest()
 
 
-def _reference(base, ref, max_bytes=MAX_BUNDLE_BYTES, *, tool_alias=False):
+def _reference(base, ref, max_bytes=MAX_BUNDLE_BYTES, *, tool_alias=False, deadline=None):
     ref = _object(ref, "file identity")
     raw = _text(ref.get("path"), "file path")
     path = base / raw
@@ -51,7 +51,7 @@ def _reference(base, ref, max_bytes=MAX_BUNDLE_BYTES, *, tool_alias=False):
     digest = ref.get("sha256")
     if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError("file identity requires a SHA-256 hash")
-    if not path.is_file() or _sha(path) != digest:
+    if not path.is_file() or _sha(path, deadline=deadline) != digest:
         raise ValueError("stale artifact identity: " + raw)
     return path
 
@@ -185,14 +185,19 @@ class _Retention:
 
 def _retain_candidate(path, destination, retention):
     """Archive absolute-path receipts unchanged, plus all inputs and a location index."""
+    deadline = getattr(retention, "deadline", None)
+    incremental_bytes = getattr(retention, "incremental_bytes", None)
+    # Search retention deduplicates by independently checked content identity.
+    # Ordinary corpus retention retains its existing gross-byte admission rule.
+    reference_limit = retention.maximum if incremental_bytes is not None else retention.maximum - retention.used
     candidate = _object(_json(path), "candidate receipt")
     metadata = _object(candidate.get("metadata"), "candidate metadata")
     proof_path = _reference(path.parent, {
         "path": metadata.get("provenance_manifest"), "sha256": metadata.get("provenance_sha256")},
-        retention.maximum - retention.used)
+        reference_limit, deadline=deadline)
     proof = _object(_json(proof_path), "candidate proof")
     compilation_path = _reference(proof_path.parent, proof.get("compilation_manifest"),
-                                  retention.maximum - retention.used)
+                                  reference_limit, deadline=deadline)
     compilation = _object(_json(compilation_path), "compilation receipt")
     files = _object(compilation.get("files"), "compilation files")
     sdk = _object(compilation.get("sdk"), "compilation SDK")
@@ -204,22 +209,25 @@ def _retain_candidate(path, destination, retention):
                sdk["settings"], compilation["captured_library"], compilation["baseline"],
                *files.values(), *compilation["library_inputs"],
                *compilation["system_dependencies"]]
-    sources = {path: _sha(path), proof_path: metadata["provenance_sha256"]}
+    sources = {path: _sha(path, deadline=deadline), proof_path: metadata["provenance_sha256"]}
     tools = (compilation["compiler"], compilation["linker"])
     for record in records:
         is_tool = any(record is tool for tool in tools)
-        source = _reference(path.parent, record, retention.maximum - retention.used, tool_alias=is_tool)
+        source = _reference(path.parent, record, reference_limit,
+                            tool_alias=is_tool, deadline=deadline)
         if is_tool:
             retention.track_tool(source)
         if source in sources and sources[source] != record["sha256"]:
             raise ValueError("conflicting candidate provenance identities")
         sources[source] = record["sha256"]
-    if sum(source.stat().st_size for source in sources) > retention.maximum - retention.used:
+    required_bytes = (incremental_bytes(sources) if incremental_bytes is not None else
+                      sum(source.stat().st_size for source in sources))
+    if required_bytes > retention.maximum - retention.used:
         raise ValueError("candidate provenance exceeds remaining corpus byte budget")
     if proof.get("seal_sha256") != _fingerprint({key: value for key, value in proof.items()
                                               if key != "seal_sha256"}):
         raise ValueError("candidate proof seal mismatch")
-    verify_compilation(compilation_path)
+    verify_compilation(compilation_path, deadline=deadline)
     destination.mkdir(mode=0o700)
     index = []
     for number, (source, digest) in enumerate(sources.items()):
@@ -249,7 +257,8 @@ def _artifacts(value):
 
 
 def _retain_capture(path, destination, retention):
-    capture = validate_capture(path, max_bytes=min(MAX_BUNDLE_BYTES, retention.maximum))
+    deadline = getattr(retention, "deadline", None)
+    capture = validate_capture(path, max_bytes=min(MAX_BUNDLE_BYTES, retention.maximum), deadline=deadline)
     _finite(capture)
     destination.mkdir(mode=0o700)
     retention.copy(path, destination / "capture.json")
@@ -259,7 +268,7 @@ def _retain_capture(path, destination, retention):
         if source not in seen:
             retention.copy(source, destination / ref["path"])
             seen.add(source)
-    validate_capture(destination)
+    validate_capture(destination, deadline=deadline)
     return destination / "capture.json", capture
 
 

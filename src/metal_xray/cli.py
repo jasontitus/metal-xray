@@ -243,6 +243,9 @@ def cmd_engine_workflow(args: argparse.Namespace) -> int:
     elif args.cmd == "capture-corpus":
         from .capture_corpus import run_corpus
         report = run_corpus(args.manifest, args.output)
+    elif args.cmd == "capture-search":
+        from .capture_search import run_capture_search
+        report = run_capture_search(args.manifest, args.output, database=args.database)
     elif args.cmd == "engine-build":
         from .engine_build import run_recipe
         report = run_recipe(args.manifest, args.output)
@@ -394,6 +397,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("engine-benchmark", "Uninstrumented served A/A, ABBA, and independent confirmation"),
         ("engine-profile", "Profile an owned production engine without capture injection"),
         ("capture-corpus", "Check a frozen representative capture and candidate corpus"),
+        ("capture-search", "Screen kernel candidates with resident replay resources and confirm one finalist"),
         ("engine-build", "Execute a reproducible isolated engine build recipe"),
         ("capture-seal", "Prove offline source compilation matches a captured metallib"),
         ("capture-candidate", "Compile a candidate against sealed baseline provenance"),
@@ -402,6 +406,8 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("manifest")
         if name == "capture-candidate":
             command.add_argument("source")
+        if name == "capture-search":
+            command.add_argument("--database", help="Append search outcomes to this SQLite database")
         if name == "engine-profile":
             command.add_argument("--seconds", type=int, default=2)
             command.add_argument("--native-metal", action="store_true")
