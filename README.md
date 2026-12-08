@@ -422,13 +422,38 @@ An occupied endpoint is an error, not permission to stop another process. Model
 responses cannot supply shell commands, build recipes, output paths, or acceptance
 decisions.
 
-The version-1 manifest supplies `proposer` (endpoint, model, explicit launch and
-generation settings), a hashed `target.source` and optional sealed
-`target.provenance`, allowed function-body character spans in `scope`, fixed
-training `cases`, separate `held_out_cases`, iteration/candidate counts, time and
-storage `budgets`, and capture `search` controls. Proposals contain a hypothesis
-and bounded literal `before`/`after` edits to the frozen source. Unsupported
-interface, preprocessing, dispatch and resource-layout changes are rejected.
+The version-2 optimizer manifest supplies `proposer` (endpoint, model, explicit
+launch, local `tokenizer` directory and generation settings), a hashed
+`target.source` and optional sealed `target.provenance`, exactly one complete
+function-body span in `scope`, fixed training `cases`, separate `held_out_cases`,
+iteration/candidate counts, time/storage `budgets`, capture `search` controls,
+and a required compact `context` digest whose first nonblank line is the concrete
+target diagnostic.
+`scope` contains `spans` and `max_source_bytes`; literal-edit `max_edits` is removed.
+Version-1 literal-edit optimizer manifests are rejected rather than silently
+reinterpreted; earlier receipts remain separate evidence.
+
+The model emits a complete target function in one fenced `metal` block. Comments
+are removed with a lexer before checking the frozen signature, attributes, ABI,
+function boundary and unchanged surrounding source. Balanced body rewrites are
+allowed; preprocessing, added entrypoints, launch changes and unsafe lexical
+escapes are not. Compilation and exact replay checks remain mandatory.
+
+Install local token-counting support with `pip install --isolated -e '.[proposals]'`.
+Defaults match the trained Inkling Metal-Loop interface: `reasoning_effort: low`,
+`temperature: 0.45`, `top_p: 0.95`, `max_tokens: 9216`, and distinct candidate seeds.
+A length-truncated response without a valid function gets at most one rescue
+within the original budgets: assistant prefill `` ```metal\n ``, continuation
+enabled, reasoning disabled, temperature 0.2, and 3072 output tokens.
+
+Prompts contain the current best training function, at most ten trusted diagnostic
+lines from `context`, one compact tried-hypothesis summary, and a distinct assigned
+hypothesis for each group of four candidates. Put the essential target diagnostic
+on the first context line. Local chat-template token counts enforce
+`proposer.max_prompt_tokens` (at most 3500 for t=9, 4400 for t=6), with room for
+server generation markers and a check of actual response usage. Functions and
+safety constraints are never truncated to fit. Tokenizer files are identity-bound;
+an Inkling loop pack must declare its pass count and contain its loop override.
 
 `candidates_per_iteration` sets the evaluation batch size (1–64); `iterations`
 sets the number of batches. `proposer.concurrency` separately limits active model
@@ -459,6 +484,62 @@ a served benchmark. Only the served benchmark can establish an accepted engine
 improvement. Without a confirmed candidate, a completed ten-round search can
 correctly report no verified gain. Recorded windows still cover only their
 captured kernels, not arbitrary full-model execution.
+
+### Repeatable multi-engine campaigns
+
+`optimize-engines` runs saved optimizer manifests sequentially on the local GPU,
+with flushed JSONL progress after each published batch. Configure the batch count
+and size once, rather than manually launching each engine:
+
+```json
+{
+  "version": 1,
+  "iterations": 10,
+  "batch_size": 10,
+  "engines": [
+    {"id": "sushi", "manifest": "sushi-optimizer.json"},
+    {"id": "mlx-serve", "manifest": "mlx-optimizer.json"}
+  ]
+}
+```
+
+```bash
+metal-xray optimize-engines campaign.json --output results/campaign-001
+metal-xray optimize-engines campaign.json --output results/campaign-001 --resume
+```
+
+Optimizer paths resolve relative to the campaign file. Each optimizer still
+supplies its trusted launch, frozen recordings, edit scope, model identities,
+cooldown budgets, held-out cases, and optional served acceptance configuration.
+Campaign overrides change counts, **not time or storage budgets**; size those
+budgets in each optimizer for the intended run. Omit either override to retain
+that optimizer's count. Duplicate proposals remain recorded but are not retimed.
+
+Progress includes engine identity, attempted/compiled/ranked candidate counts,
+exploratory screening speedups, elapsed batch time, and errors. A batch is not an
+engine-speedup verdict. The final per-engine receipt distinguishes held-out replay
+confirmation from verified served improvement. Any failed engine stops the
+campaign; remaining engines are listed as skipped. Unexpected execution or
+publication exceptions abort without synthesizing a successful receipt.
+
+Resume verifies the campaign definition and child evidence, preserves completed
+batches without remeasurement, and refuses interrupted unreceipted work rather
+than silently retrying it. It does not reset active-time budgets. The command
+never takes over an existing server; configure a free proposer endpoint. Keep the
+input recordings, model artifacts and toolchains available for future runs.
+Engine IDs must be distinct even ignoring case. Interrupted campaign-summary
+publication can resume from verified child evidence without remeasurement;
+missing previously started engine evidence is an error, never a fresh run.
+Progress callbacks receive isolated data. A failed CLI output pipe disables
+progress with a warning while retained evidence continues; programmatic callback
+errors abort without being recorded as GPU failures. Ctrl-C still cancels owned
+work. An aborted command may have no `campaign_completed` event or campaign
+summary; retained child evidence remains authoritative.
+Resume verifies terminal failures but does not retry them or run skipped engines;
+use a new output directory for a new experiment. A start record with missing
+child evidence is deliberately refused, including interruptions before the child
+published its identity: missing work cannot safely be distinguished from deleted
+completed work.
 
 ## Controlled optimization workflow
 

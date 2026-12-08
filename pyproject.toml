@@ -12,6 +12,9 @@ license = {text = "MIT"}
 authors = [{name = "Jason Titus"}]
 dependencies = []
 
+[project.optional-dependencies]
+proposals = ["transformers>=4.55"]
+
 [project.scripts]
 metal-xray = "metal_xray.cli:main"
 

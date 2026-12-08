@@ -4,6 +4,7 @@ from contextlib import ExitStack, nullcontext
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import sys
@@ -30,16 +31,22 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         train.write_text(json.dumps(self.capture_identity("training")))
         held = self.root / "held.json"
         held.write_text(json.dumps(self.capture_identity("secret-held-out")))
+        tokenizer = self.root / "tokenizer"
+        tokenizer.mkdir()
+        for name in ("config.json", "tokenizer_config.json", "tokenizer.json"):
+            (tokenizer / name).write_text("{}")
+        (tokenizer / "chat_template.jinja").write_text("{{ messages }}")
         self.manifest = {
-            "version": 1, "iterations": 2, "candidates_per_iteration": 2,
+            "version": 2, "iterations": 2, "candidates_per_iteration": 2,
             "context": "M2 Max captured scale entrypoint; not a proven whole-engine hotspot.",
             "proposer": {"base_url": "http://127.0.0.1:32127/v1", "model": "local-inkling", "concurrency": 2,
+                         "tokenizer": str(tokenizer),
                          "launch": {"argv": [sys.executable, "-c", "import time; time.sleep(20)"],
                                     "cwd": str(self.root), "environment": {}},
-                         "request": {"max_tokens": 1536, "temperature": 0.7}},
+                         "request": {}},
             "target": {"source": self.ref(source_path)},
             "scope": {"spans": [{"start": self.source.index("{") + 1, "end": self.source.rindex("}")}],
-                      "max_edits": 4, "max_source_bytes": 65536},
+                      "max_source_bytes": 65536},
             "cases": [{"id": "train", "capture": self.ref(train), "pipeline": "scale"}],
             "held_out_cases": [{"id": "secret-held-out", "capture": self.ref(held), "pipeline": "scale"}],
             "budgets": {"generation_seconds": 10, "iteration_seconds": 20, "total_seconds": 60,
@@ -57,6 +64,17 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.request_lock = threading.Lock()
         self.response_override = None
         self.result_override = None
+        self.token_counts = []
+
+        def count_tokens(messages, *, reasoning_effort="low", continue_final_message=False):
+            count = 32 + sum(4 + len(message["content"].split()) for message in messages)
+            self.token_counts.append((copy.deepcopy(messages), reasoning_effort, continue_final_message, count))
+            return count
+
+        self.count_tokens = count_tokens
+        tokenizer_patch = patch.object(coordinator, "_token_counter", return_value=count_tokens)
+        tokenizer_patch.start()
+        self.addCleanup(tokenizer_patch.stop)
         self.network_delay = 0
         self.host_state = lambda: {"thermal": "nominal", "low_power": False}
         host = patch.object(coordinator.engine_benchmark, "host_state", side_effect=lambda: self.host_state())
@@ -104,7 +122,11 @@ class OptimizationCoordinatorTests(unittest.TestCase):
 
     def response(self, endpoint, method, suffix, body, deadline, maximum, destination=None):
         self.assertTrue(self.alive, "generation requires the owned server")
-        prompt = json.loads(body["messages"][0]["content"])
+        match = re.search(r"r(\d+)-c(\d+)", Path(destination).name)
+        self.assertIsNotNone(match)
+        prompt = {"iteration": int(match[1]), "proposal": int(match[2]),
+                  "messages": copy.deepcopy(body["messages"]), "body": copy.deepcopy(body),
+                  "rescue": "-rescue" in Path(destination).name}
         with self.request_lock:
             self.requests.append(prompt)
             self.active += 1
@@ -113,10 +135,9 @@ class OptimizationCoordinatorTests(unittest.TestCase):
             if self.network_delay:
                 time.sleep(self.network_delay)
             index = prompt["iteration"] * self.manifest["candidates_per_iteration"] + prompt["proposal"]
-            proposal = {"hypothesis": "eliminate multiplication " + str(index),
-                        "edits": [{"before": "x * 2.0f", "after": f"(x + x) + {index}.0f * 0.0f"}]}
+            function = self.source.replace("x * 2.0f", f"(x + x) + {index}.0f * 0.0f")
             result = {"model": "local-inkling", "usage": {"prompt_tokens": 100, "completion_tokens": 20},
-                      "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(proposal)}}]}
+                      "choices": [{"finish_reason": "stop", "message": {"content": "```metal\n" + function + "\n```"}}]}
             if self.response_override:
                 result = self.response_override(prompt, result)
             if destination:
@@ -149,14 +170,66 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         (Path(output) / "search.json").write_text(json.dumps(result))
         return result
 
-    def run_coordinator(self, resume=False):
+    def run_coordinator(self, resume=False, on_progress=None):
         if not resume:
             self.save_manifest()
         with ExitStack() as stack:
             stack.enter_context(patch.object(coordinator, "_OwnedServer", self.server))
             stack.enter_context(patch.object(coordinator, "_http", side_effect=self.response))
             stack.enter_context(patch.object(coordinator.capture_search, "run_capture_search", side_effect=self.search))
-            return coordinator.run_optimization(self.path, self.output, resume=resume)
+            return coordinator.run_optimization(self.path, self.output, resume=resume,
+                                                on_progress=on_progress)
+
+    def test_watchdog_slow_storage_check_cannot_reenter_signal_handler(self):
+        budget = coordinator._Budget(self.root, self.manifest["budgets"])
+        original = budget.check
+        active = 0
+        calls = 0
+
+        def slow_check(*args, **kwargs):
+            nonlocal active, calls
+            if active:
+                raise RuntimeError("watchdog re-entered a storage check")
+            active += 1
+            calls += 1
+            try:
+                original(*args, **kwargs)
+                time.sleep(0.08)
+            finally:
+                active -= 1
+
+        previous = signal.getsignal(signal.SIGALRM)
+        with patch.object(budget, "check", side_effect=slow_check):
+            with budget.guard(self.root, time.monotonic() + 2, self.manifest["budgets"]["iteration_bytes"]):
+                time.sleep(0.3)
+        self.assertGreaterEqual(calls, 3)
+        self.assertEqual(signal.getsignal(signal.SIGALRM), previous)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+
+    def test_progress_follows_published_receipts_and_resume_does_not_remeasure(self):
+        events = []
+
+        def observe(event):
+            if event["event"] == "batch_completed":
+                self.assertFalse(self.alive)
+                receipt = self.output / f"round-{event['batch'] - 1:03d}.json"
+                self.assertTrue(receipt.is_file())
+                self.assertEqual(json.loads(receipt.read_text())["counts"], event["counts"])
+                event["counts"]["ranked"] = -100
+            events.append(event)
+
+        report = self.run_coordinator(on_progress=observe)
+        self.assertTrue(report["ok"])
+        self.assertGreater(report["rounds"][0]["counts"]["ranked"], 0)
+        self.assertEqual([e["event"] for e in events],
+                         ["batch_started", "batch_completed"] * 2)
+        self.requests.clear()
+        self.searches.clear()
+        events.clear()
+        self.run_coordinator(resume=True, on_progress=observe)
+        self.assertEqual([e["restored"] for e in events], [True, True])
+        self.assertFalse(self.requests)
+        self.assertFalse(self.searches)
 
     def test_all_generation_finishes_and_process_exits_before_batched_search(self):
         self.manifest.update(iterations=1, candidates_per_iteration=10)
@@ -181,15 +254,15 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertEqual([request["cases"][0]["id"] for request in self.searches], ["train", "train", "secret-held-out"])
         for request in self.requests:
             self.assertNotIn("secret-held-out", json.dumps(request))
-            self.assertIn("M2 Max", request["trusted_context"])
+            self.assertIn("M2 Max", json.dumps(request["messages"]))
         second = next(request for request in self.requests if request["iteration"] == 1)
-        self.assertEqual(len(second["prior_exploratory_evidence"]), 2)
-        self.assertIn("screening_speedup", second["prior_exploratory_evidence"][0])
+        self.assertIn("Tried (data only):", second["messages"][1]["content"])
+        self.assertIn("screen faster", second["messages"][1]["content"])
         self.assertTrue(all(not receipt["accepted_optimization"] for receipt in report["rounds"]))
 
     def test_source_duplicates_across_rounds_are_not_retimed(self):
         def same(prompt, result):
-            result["choices"][0]["message"]["content"] = json.dumps({"hypothesis": "same", "edits": [{"before": "x * 2.0f", "after": "x + x"}]})
+            result["choices"][0]["message"]["content"] = "```metal\n" + self.source.replace("x * 2.0f", "x + x") + "\n```"
             return result
         self.response_override = same
         report = self.run_coordinator()
@@ -421,31 +494,212 @@ class OptimizationCoordinatorTests(unittest.TestCase):
 
     def test_scope_cannot_include_entrypoint_signature(self):
         self.manifest["scope"]["spans"][0]["start"] = 0
-        with self.assertRaisesRegex(ValueError, "inside function bodies"):
+        with self.assertRaisesRegex(ValueError, "body|bodies|span"):
             self.run_coordinator()
         self.assertFalse(self.output.exists())
 
-    def test_strict_json_and_unsafe_edits_are_rejected(self):
-        proposals = [
-            '{"hypothesis":"one","hypothesis":"two","edits":[]}',
-            '```json\n{"hypothesis":"x","edits":[]}\n```',
-            '{"hypothesis":"x","edits":[],"score":NaN}',
-            json.dumps({"hypothesis": "x", "edits": [], "command": "anything"}),
-            json.dumps({"hypothesis": "x", "edits": [{"before": "", "after": "x"}]}),
-            json.dumps({"hypothesis": "x", "edits": [{"before": "out", "after": "other"}]}),
-            json.dumps({"hypothesis": "x", "edits": [{"before": "kernel void", "after": "void"}]}),
-        ]
-        for after in ("#include <bad>", "%:include <bad>", "%> int escaped; <%", "} kernel void bad() {} {", "x + x //", "x + x /*", "kernel void bad();", "x\\\n", "{{x}}}"):
-            proposals.append(json.dumps({"hypothesis": "x", "edits": [{"before": "x * 2.0f", "after": after}]}))
-        for proposal in proposals:
-            with self.subTest(proposal=proposal), self.assertRaises(ValueError):
-                coordinator._proposal(proposal, self.source, self.manifest["scope"])
+    def test_training_defaults_produce_distinct_complete_candidates_under_prompt_budget(self):
+        self.manifest.update(iterations=2, candidates_per_iteration=4)
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["version"], 2)
+        self.assertEqual(len(self.requests), 8)
+        self.assertEqual({request["body"]["seed"] for request in self.requests}, set(range(8)))
+        self.assertEqual([len(search["candidates"]) for search in self.searches], [4, 4, 1])
+        best = max(report["rounds"][0]["attempts"], key=lambda attempt: attempt["screening_speedup"])
+        best_source = Path(best["candidate"]["source"]["path"]).read_text().strip()
+        for request in self.requests:
+            body = request["body"]
+            self.assertEqual(body["reasoning_effort"], "low")
+            self.assertEqual(body["temperature"], 0.45)
+            self.assertEqual(body["top_p"], 0.95)
+            self.assertEqual(body["max_tokens"], 9216)
+            expected = self.source.strip() if request["iteration"] == 0 else best_source
+            self.assertIn(expected, body["messages"][1]["content"])
+            self.assertLessEqual(self.count_tokens(body["messages"]), 3500)
+        for receipt in report["rounds"]:
+            self.assertEqual(len({attempt["hypothesis"] for attempt in receipt["attempts"]}), 4)
+            for attempt in receipt["attempts"]:
+                candidate = self.output / f"round-{receipt['attempts'][0]['id'][1:4]}" / (attempt["id"] + ".metal")
+                self.assertTrue(candidate.read_text().startswith("kernel void scale("))
+                self.assertNotIn("```", candidate.read_text())
 
-    def test_overlapping_baseline_edits_are_rejected(self):
-        proposal = {"hypothesis": "x", "edits": [{"before": "x * 2.0f", "after": "x+x"},
-                                                  {"before": "2.0f", "after": "2.f"}]}
-        with self.assertRaisesRegex(ValueError, "overlapping"):
-            coordinator._proposal(json.dumps(proposal), self.source, self.manifest["scope"])
+    def test_irreducible_token_budget_fails_before_model_request_or_replay(self):
+        self.count_tokens = lambda messages, **kwargs: 3501
+        with patch.object(coordinator, "_token_counter", return_value=self.count_tokens):
+            report = self.run_coordinator()
+        self.assertFalse(self.requests)
+        self.assertFalse(self.searches)
+        self.assertIn("budget", json.dumps(report).lower())
+
+    def test_length_with_complete_valid_function_is_accepted_without_rescue(self):
+        def complete(prompt, result):
+            result["choices"][0]["finish_reason"] = "length"
+            return result
+
+        self.response_override = complete
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(len(self.requests), 4)
+        self.assertTrue(all(not request["rescue"] for request in self.requests))
+        self.assertEqual(len(self.searches), 3)
+        self.assertIsNotNone(report["selected_finalist"])
+
+    def test_length_rescue_continues_prefix_once_with_independent_seed_and_retains_evidence(self):
+        def truncated(prompt, result):
+            choice = result["choices"][0]
+            if not prompt["rescue"]:
+                choice.update(finish_reason="length", message={"content": "analysis without a complete function"})
+            else:
+                choice["message"]["content"] = choice["message"]["content"].removeprefix("```metal\n")
+            return result
+
+        self.response_override = truncated
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertIsNotNone(report["selected_finalist"])
+        self.assertEqual(len(self.requests), 8)
+        self.assertEqual({request["body"]["seed"] for request in self.requests}, set(range(8)))
+        rescued = [request for request in self.requests if request["rescue"]]
+        self.assertEqual(len(rescued), 4)
+        for request in rescued:
+            body = request["body"]
+            self.assertEqual(body["reasoning_effort"], "none")
+            self.assertEqual(body["temperature"], 0.2)
+            self.assertLessEqual(body["max_tokens"], 3072)
+            self.assertTrue(body["continue_final_message"])
+            self.assertEqual(body["messages"][-1], {"role": "assistant", "content": "```metal\n"})
+            self.assertEqual(body["seed"], 4 + request["iteration"] * 2 + request["proposal"])
+        self.assertTrue(any(continuation and effort == "none"
+                            for _, effort, continuation, _ in self.token_counts))
+        for iteration in range(2):
+            directory = self.output / f"round-{iteration:03d}" / "generation"
+            for index in range(2):
+                artifacts = list(directory.glob(f"r{iteration:03d}-c{index:02d}*rescue*.json"))
+                records = [json.loads(artifact.read_text()) for artifact in artifacts]
+                self.assertTrue(any(record.get("continue_final_message") is True for record in records))
+                self.assertTrue(any(record.get("choices", [{}])[0].get("finish_reason") == "stop"
+                                    for record in records))
+        self.requests.clear()
+        self.searches.clear()
+        self.assertEqual(self.run_coordinator(resume=True), report)
+        self.assertFalse(self.requests)
+        self.assertFalse(self.searches)
+
+    def test_length_rescue_failure_never_retries_or_replays_invalid_source(self):
+        def incomplete(prompt, result):
+            result["choices"][0].update(finish_reason="length",
+                                       message={"content": "```metal\nkernel void scale("})
+            return result
+
+        self.response_override = incomplete
+        report = self.run_coordinator()
+        self.assertEqual(len(self.requests), 8)
+        self.assertEqual(sum(request["rescue"] for request in self.requests), 4)
+        self.assertFalse(self.searches)
+        self.assertIsNone(report["selected_finalist"])
+        self.assertTrue(all(attempt["status"] == "rejected"
+                            for receipt in report["rounds"] for attempt in receipt["attempts"]))
+
+    def test_stop_with_obsolete_literal_json_is_rejected_without_rescue(self):
+        def obsolete(prompt, result):
+            result["choices"][0]["message"]["content"] = json.dumps({
+                "hypothesis": "old protocol", "edits": [{"before": "x * 2.0f", "after": "x + x"}]})
+            return result
+
+        self.response_override = obsolete
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(len(self.requests), 4)
+        self.assertTrue(all(not request["rescue"] for request in self.requests))
+        self.assertFalse(self.searches)
+        self.assertTrue(all(attempt["status"] == "rejected"
+                            for receipt in report["rounds"] for attempt in receipt["attempts"]))
+
+    def test_comments_in_complete_function_are_accepted_and_not_sent_back_as_history(self):
+        def commented(prompt, result):
+            choice = result["choices"][0]
+            choice["message"]["content"] = choice["message"]["content"].replace(
+                "    float x", "    // MODEL_COMMENT_MARKER\n    float x")
+            return result
+
+        self.response_override = commented
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertIsNotNone(report["selected_finalist"])
+        for request in self.requests:
+            self.assertNotIn("MODEL_COMMENT_MARKER", json.dumps(request["messages"]))
+
+    def test_tokenizer_template_drift_refuses_resume_without_generation(self):
+        self.run_coordinator()
+        template = Path(self.manifest["proposer"]["tokenizer"]) / "chat_template.jinja"
+        template.write_text("different chat template")
+        self.requests.clear()
+        self.searches.clear()
+        with self.assertRaisesRegex(ValueError, "identity drift"):
+            self.run_coordinator(resume=True)
+        self.assertFalse(self.requests)
+        self.assertFalse(self.searches)
+
+    def test_tokenizer_companion_file_drift_refuses_resume_without_generation(self):
+        self.run_coordinator()
+        (Path(self.manifest["proposer"]["tokenizer"]) / "special_tokens_map.json").write_text("{}")
+        self.requests.clear()
+        self.searches.clear()
+        with self.assertRaisesRegex(ValueError, "identity drift"):
+            self.run_coordinator(resume=True)
+        self.assertFalse(self.requests)
+        self.assertFalse(self.searches)
+
+    def test_unusable_tokenizer_fails_before_owned_server_starts(self):
+        def broken(proposer):
+            raise ValueError("proposer tokenizer could not be loaded locally: incompatible tokenizer.json")
+
+        with patch.object(coordinator, "_token_counter", broken):
+            with self.assertRaisesRegex(ValueError, "could not be loaded locally"):
+                self.run_coordinator()
+        self.assertFalse(self.output.exists())
+        self.assertFalse(self.requests)
+        self.assertNotIn("start", self.events)
+
+    def test_baseline_raw_strings_and_spliced_comments_outside_scope_load(self):
+        prefix = '// continued \\\n ignored {\nconst char* note = R"tag(" // {)tag";\n'
+        self.source = prefix + self.source
+        source_path = self.root / "baseline.metal"
+        source_path.write_text(self.source)
+        self.manifest["target"]["source"] = self.ref(source_path)
+        opening = self.source.rindex("{")
+        self.manifest["scope"]["spans"][0] = {"start": opening + 1, "end": self.source.rindex("}")}
+
+        def only_function(prompt, result):
+            function = coordinator.target_function(self.source, self.manifest["scope"])
+            function = function.replace("x * 2.0f", "(x + x) + 0.0f * 0.0f")
+            result["choices"][0]["message"]["content"] = "```metal\n" + function + "\n```"
+            return result
+
+        self.response_override = only_function
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertTrue(self.requests)
+
+    def test_missing_diagnostic_context_fails_before_generation(self):
+        del self.manifest["context"]
+        with self.assertRaisesRegex(ValueError, "context"):
+            self.run_coordinator()
+        self.assertFalse(self.output.exists())
+        self.assertFalse(self.requests)
+
+    def test_legacy_manifest_and_partial_body_scope_fail_before_generation(self):
+        for legacy in (True, False):
+            with self.subTest(legacy=legacy):
+                self.manifest["version"] = 1 if legacy else 2
+                if not legacy:
+                    self.manifest["scope"]["spans"][0]["start"] += 1
+                with self.assertRaises(ValueError):
+                    self.run_coordinator()
+                self.assertFalse(self.output.exists())
+                self.assertFalse(self.requests)
+                self.assertFalse(self.searches)
 
     def test_generation_time_failure_stops_model_and_skips_gpu(self):
         def timed_out(*args, **kwargs):
@@ -752,14 +1006,6 @@ class OptimizationCoordinatorTests(unittest.TestCase):
             self.run_coordinator()
         self.assertFalse(self.output.exists())
 
-    def test_overlapping_preimage_occurrences_are_ambiguous(self):
-        source = "kernel void f() { int aaaa = 1; }"
-        scope = {"spans": [{"start": source.index("{") + 1, "end": source.rindex("}")}],
-                 "max_edits": 1, "max_source_bytes": 1024}
-        proposal = {"hypothesis": "x", "edits": [{"before": "aaa", "after": "b"}]}
-        with self.assertRaisesRegex(ValueError, "exactly once"):
-            coordinator._proposal(json.dumps(proposal), source, scope)
-
     def finalization_fixture(self):
         source_root = self.root / "engine-source"
         source_root.mkdir()
@@ -945,31 +1191,6 @@ class OptimizationCoordinatorTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "path binding drift"):
                 cache.check()
 
-    def test_literal_preimage_is_unique_within_scope_not_unrelated_functions(self):
-        first = "kernel void first(){ int x=1; int y=x*2; }"
-        second = "kernel void second(){ int x=1; int y=x*2; }"
-        source = first + "\n" + second
-        scope = {"spans": [{"start": first.index("{") + 1, "end": first.rindex("}")}],
-                 "max_edits": 1, "max_source_bytes": 1024}
-        proposal = {"hypothesis": "equivalent addition", "edits": [{"before": "x*2", "after": "x+x"}]}
-        _, candidate = coordinator._proposal(json.dumps(proposal), source, scope)
-        self.assertEqual(candidate, first.replace("x*2", "x+x") + "\n" + second)
-        first = first.replace("int y=x*2;", "int y=x*2; int z=x*2;")
-        source = first + "\n" + second
-        scope["spans"][0]["end"] = first.rindex("}")
-        with self.assertRaisesRegex(ValueError, "exactly once"):
-            coordinator._proposal(json.dumps(proposal), source, scope)
-
-    def test_assembled_edit_cannot_form_comments_across_replacement_edges(self):
-        for expression, before, after in (("1*2", "1", "/"), ("2/1", "1", "*"),
-                                           ("2/1", "1", "/"), ("1/2", "1", "/")):
-            source = "kernel void first(){ int x=" + expression + "; }\nkernel void second(){ /* marker */ 0; }"
-            scope = {"spans": [{"start": source.index("{") + 1, "end": source.index("}")}],
-                     "max_edits": 1, "max_source_bytes": 1024}
-            proposal = {"hypothesis": "escape attempt", "edits": [{"before": before, "after": after}]}
-            with self.subTest(expression=expression, after=after), self.assertRaisesRegex(ValueError, "assembled edit"):
-                coordinator._proposal(json.dumps(proposal), source, scope)
-
     def test_operational_search_failure_is_not_reported_as_completed_no_gain(self):
         def failed(request, result):
             result.update(ok=False, confirmed_kernel_candidate=None, errors=["GPU lock timed out"])
@@ -1138,13 +1359,13 @@ class OptimizationCoordinatorTests(unittest.TestCase):
                 self.assertEqual(len(self.searches), 2 if mixed else 0)
                 self.assertEqual(self.run_coordinator(resume=True), report)
 
-    def test_invalid_generated_edit_is_rejection_not_operational_failure(self):
-        def invalid_edit(prompt, result):
-            result["choices"][0]["message"]["content"] = json.dumps({
-                "hypothesis": "unsafe", "edits": [{"before": "x * 2.0f", "after": "#include <bad>"}]})
+    def test_invalid_generated_function_is_rejection_not_operational_failure(self):
+        def invalid_function(prompt, result):
+            function = self.source.replace("x * 2.0f", "#include <bad>")
+            result["choices"][0]["message"]["content"] = "```metal\n" + function + "\n```"
             return result
 
-        self.response_override = invalid_edit
+        self.response_override = invalid_function
         report = self.run_coordinator()
         self.assertTrue(report["ok"], report)
         self.assertEqual(report["verdict"], "NO_VERIFIED_GAIN")
@@ -1300,6 +1521,62 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertEqual(self.run_coordinator(resume=True), report)
         self.assertFalse(self.requests)
         self.assertFalse(self.searches)
+
+
+class LocalTokenizerCountTests(unittest.TestCase):
+    def test_token_count_is_ids_not_mapping_keys(self):
+        class Tokenizer:
+            chat_template = "local template"
+
+            def __init__(self):
+                self.calls = []
+
+            def apply_chat_template(self, messages, **kwargs):
+                self.calls.append((messages, kwargs))
+                ids = list(range(42))
+                return ids if kwargs.get("return_dict") is False else {"input_ids": ids, "attention_mask": [1] * len(ids)}
+
+            def encode(self, text, add_special_tokens=False):
+                self.calls.append((text, add_special_tokens))
+                return [42, 43, 44]
+
+        tokenizer = Tokenizer()
+        factory = SimpleNamespace(from_pretrained=lambda *args, **kwargs: tokenizer)
+        with patch.dict(sys.modules, {"transformers": SimpleNamespace(AutoTokenizer=factory)}):
+            counter = coordinator._token_counter({"tokenizer": "/local/model"})
+            self.assertEqual(counter([{"role": "user", "content": "kernel"}]), 42)
+            self.assertEqual(counter([{"role": "user", "content": "kernel"},
+                                      {"role": "assistant", "content": "```metal\n"}],
+                                     reasoning_effort="none", continue_final_message=True), 45)
+        template_calls = [call for call in tokenizer.calls if isinstance(call[0], list)]
+        self.assertTrue(all(call[1]["add_generation_prompt"] is True for call in template_calls))
+        self.assertEqual(template_calls[-1][0], [{"role": "user", "content": "kernel"}])
+        self.assertIn(("```metal", False), tokenizer.calls)
+
+    def test_empty_token_sequence_cannot_bypass_prompt_budget(self):
+        tokenizer = SimpleNamespace(chat_template="local", apply_chat_template=lambda *args, **kwargs: [])
+        factory = SimpleNamespace(from_pretrained=lambda *args, **kwargs: tokenizer)
+        with patch.dict(sys.modules, {"transformers": SimpleNamespace(AutoTokenizer=factory)}):
+            counter = coordinator._token_counter({"tokenizer": "/local/model"})
+            with self.assertRaisesRegex(ValueError, "nonempty flat token-ID"):
+                counter([{"role": "user", "content": "kernel"}])
+
+    def test_unexpected_tokenizer_shape_cannot_underestimate_prompt(self):
+        tokenizer = SimpleNamespace(chat_template="local", apply_chat_template=lambda *args, **kwargs: {"input_ids": [1, 2, 3]})
+        factory = SimpleNamespace(from_pretrained=lambda *args, **kwargs: tokenizer)
+        with patch.dict(sys.modules, {"transformers": SimpleNamespace(AutoTokenizer=factory)}):
+            counter = coordinator._token_counter({"tokenizer": "/local/model"})
+            with self.assertRaisesRegex(ValueError, "flat token-ID"):
+                counter([{"role": "user", "content": "kernel"}])
+
+    def test_tokenizer_load_failure_is_reported_as_retained_value_error(self):
+        def fail(*args, **kwargs):
+            raise OSError("data did not match any variant of untagged enum ModelWrapper")
+
+        factory = SimpleNamespace(from_pretrained=fail)
+        with patch.dict(sys.modules, {"transformers": SimpleNamespace(AutoTokenizer=factory)}):
+            with self.assertRaisesRegex(ValueError, "could not be loaded locally"):
+                coordinator._token_counter({"tokenizer": "/local/model"})
 
 
 if __name__ == "__main__":

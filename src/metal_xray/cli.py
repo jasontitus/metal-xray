@@ -226,6 +226,25 @@ def cmd_capture(args: argparse.Namespace) -> int:
 
 
 def cmd_engine_workflow(args: argparse.Namespace) -> int:
+    if args.cmd == "optimize-engines":
+        from .optimization_campaign import run_campaign
+        import warnings
+        output_available = True
+
+        def progress(event):
+            nonlocal output_available
+            if not output_available:
+                return
+            line = json.dumps(event, allow_nan=False)
+            try:
+                print(line, flush=True)
+            except (OSError, ValueError):
+                output_available = False
+                warnings.warn("Progress output unavailable; execution continues with retained evidence.",
+                              RuntimeWarning)
+
+        report = run_campaign(args.manifest, args.output, resume=args.resume, on_progress=progress)
+        return 0 if report["ok"] else 2
     if args.cmd == "optimize-engine":
         from .optimization_coordinator import run_optimization
         report = run_optimization(args.manifest, args.output, resume=args.resume)
@@ -404,6 +423,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("capture-corpus", "Check a frozen representative capture and candidate corpus"),
         ("capture-search", "Screen kernel candidates with resident replay resources and confirm one finalist"),
         ("optimize-engine", "Iterate local model proposals against recorded GPU workloads"),
+        ("optimize-engines", "Run serial multi-engine candidate batches with live JSONL progress"),
         ("engine-build", "Execute a reproducible isolated engine build recipe"),
         ("capture-seal", "Prove offline source compilation matches a captured metallib"),
         ("capture-candidate", "Compile a candidate against sealed baseline provenance"),
@@ -414,7 +434,7 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("source")
         if name == "capture-search":
             command.add_argument("--database", help="Append search outcomes to this SQLite database")
-        if name == "optimize-engine":
+        if name in ("optimize-engine", "optimize-engines"):
             command.add_argument("--resume", action="store_true", help="Resume matching retained optimization evidence")
         if name == "engine-profile":
             command.add_argument("--seconds", type=int, default=2)

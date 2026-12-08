@@ -1,12 +1,13 @@
 """Local, owned-model proposal rounds followed by independent replay/served gates.
 
 The manifest is trusted configuration, not a sandbox. Model output is only a
-strict, bounded literal edit description; it never supplies commands or paths.
+complete fenced Metal function; it never supplies commands, paths, or launch geometry.
 """
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 import fcntl
 import hashlib
 import http.client
@@ -23,6 +24,8 @@ import time
 
 from . import capture_search, capture_provenance as provenance, engine_adapter as adapter
 from . import engine_build, engine_benchmark
+from .function_proposals import apply_function, strip_comments, target_function
+from .optimization_prompts import compact_feedback, fit_messages, hypothesis_for
 
 _ERRORS = (ValueError, OSError, TimeoutError, http.client.HTTPException)
 _RESERVE = 1024 * 1024
@@ -118,8 +121,13 @@ def _json(data):
 
 
 def _fields(value, required, optional=(), name="object"):
-    if not isinstance(value, dict) or set(required) - value.keys() or value.keys() - set(required) - set(optional):
+    if not isinstance(value, dict):
         raise ValueError("invalid " + name + " fields")
+    missing = sorted(set(required) - value.keys())
+    unexpected = sorted(value.keys() - set(required) - set(optional))
+    if missing or unexpected:
+        raise ValueError("invalid " + name + " fields: missing " + repr(missing) +
+                         ", unexpected " + repr(unexpected))
     return value
 
 
@@ -159,13 +167,13 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
     if path.stat().st_size > _RESERVE:
         raise ValueError("optimization manifest exceeds 1 MiB")
     raw = path.read_bytes()
-    value = _fields(_json(raw), ("version", "proposer", "target", "scope", "cases", "held_out_cases", "budgets"),
-                    ("iterations", "candidates_per_iteration", "search", "finalization", "context"), "optimization manifest")
-    if type(value["version"]) is not int or value["version"] != 1:
+    value = _fields(_json(raw), ("version", "proposer", "target", "scope", "cases", "held_out_cases", "budgets", "context"),
+                    ("iterations", "candidates_per_iteration", "search", "finalization"), "optimization manifest")
+    if type(value["version"]) is not int or value["version"] != 2:
         raise ValueError("unsupported optimization version")
     value["iterations"] = _integer(value.get("iterations", 10), "iterations", maximum=100)
     value["candidates_per_iteration"] = _integer(value.get("candidates_per_iteration", 4), "candidates_per_iteration", maximum=64)
-    if "context" in value and (not isinstance(value["context"], str) or len(value["context"]) > 65536):
+    if not isinstance(value["context"], str) or len(value["context"]) > 65536:
         raise ValueError("context must be at most 65536 characters")
     limits = _fields(value["budgets"], ("generation_seconds", "iteration_seconds", "total_seconds",
                                             "generation_bytes", "iteration_bytes", "total_bytes"), name="budgets")
@@ -177,8 +185,29 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
         raise ValueError("byte budgets must be nested and reserve terminal evidence")
     identity_cache.deadline = started + limits["total_seconds"] - elapsed
     identity_cache.check()
-    proposer = _fields(value["proposer"], ("base_url", "model", "launch", "request"), ("concurrency", "artifacts"), "proposer")
+    proposer = _fields(value["proposer"], ("base_url", "model", "launch", "request", "tokenizer"),
+                       ("concurrency", "artifacts", "max_prompt_tokens"), "proposer")
     proposer["concurrency"] = _integer(proposer.get("concurrency", 4), "proposer concurrency", maximum=4)
+    proposer["tokenizer"] = str((path.parent / _text(proposer["tokenizer"], "tokenizer directory")).resolve(strict=True))
+    pack = Path(proposer["tokenizer"])
+    if not pack.is_dir():
+        raise ValueError("tokenizer must be a local directory")
+    config = _json((pack / "config.json").read_bytes())
+    passes = config.get("text_config", {}).get("loop_config", {}).get("num_passes")
+    maximum_prompt = 4400 if passes == 6 else 3500
+    proposer["max_prompt_tokens"] = _integer(proposer.get("max_prompt_tokens", maximum_prompt),
+                                             "max prompt tokens", minimum=128, maximum=maximum_prompt)
+    if config.get("model_type") == "inkling2_loop":
+        if type(passes) is not int or passes < 1:
+            raise ValueError("loop pack has no valid num_passes")
+        if not (pack / "model-loop-override.safetensors").is_file():
+            raise ValueError("loop pack is missing model-loop-override.safetensors")
+    # Load the exact local chat template now: a tokenizer failure must not wait
+    # until an owned model server has already been launched and warmed.
+    counter = _token_counter(proposer)
+    counter([{"role": "user", "content": "kernel"}])
+    counter([{"role": "user", "content": "kernel"}, {"role": "assistant", "content": "```metal\n"}],
+            reasoning_effort="none", continue_final_message=True)
     artifacts = proposer.get("artifacts", [])
     if not isinstance(artifacts, list) or len(artifacts) > 256:
         raise ValueError("proposer artifacts must be a bounded identity array")
@@ -198,8 +227,13 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
     if not Path(launch["argv"][0]).is_file():
         raise ValueError("launch executable must be an explicit file")
     launch["environment"] = provenance._environment(launch["environment"])
-    request = _fields(proposer["request"], ("max_tokens",), ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty", "reasoning_effort"), "generation request")
+    request = _fields(proposer["request"], (), ("max_tokens", "temperature", "top_p", "top_k", "min_p",
+                                               "seed", "repetition_penalty", "reasoning_effort"), "generation request")
+    proposer["request"] = request = {"max_tokens": 9216, "temperature": 0.45, "top_p": 0.95,
+                                     "reasoning_effort": "low", "seed": 0, **request}
     _integer(request["max_tokens"], "max_tokens", maximum=32768)
+    _integer(request["seed"], "seed", minimum=0,
+             maximum=2**31 - 1 - 2 * value["iterations"] * value["candidates_per_iteration"])
     for key, number in request.items():
         if key == "reasoning_effort":
             if number not in ("none", "low", "medium", "high"):
@@ -209,11 +243,10 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
     target = _fields(value["target"], ("source",), ("provenance",), "target")
     for key in target:
         target[key] = _reference(path.parent, target[key], _MAX_EXTERNAL_ARTIFACT_BYTES, identity_cache)
-    scope = _fields(value["scope"], ("spans", "max_edits", "max_source_bytes"), name="source scope")
-    _integer(scope["max_edits"], "max_edits", maximum=32)
+    scope = _fields(value["scope"], ("spans", "max_source_bytes"), name="source scope")
     _integer(scope["max_source_bytes"], "max_source_bytes", maximum=limits["generation_bytes"] // 2)
-    if not isinstance(scope["spans"], list) or not 1 <= len(scope["spans"]) <= 32:
-        raise ValueError("scope needs 1..32 source spans")
+    if not isinstance(scope["spans"], list) or len(scope["spans"]) != 1:
+        raise ValueError("scope needs exactly one complete function body")
     if Path(target["source"]["path"]).stat().st_size > scope["max_source_bytes"]:
         raise ValueError("baseline exceeds source budget")
     source = Path(target["source"]["path"]).read_bytes().decode("utf-8")
@@ -221,7 +254,7 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
         raise ValueError("target source changed while reading")
     if len(source.encode()) > scope["max_source_bytes"]:
         raise ValueError("baseline exceeds source budget")
-    _scopes(source, scope["spans"])
+    target_function(source, scope)
     search = _fields(value.get("search", {}), (), ("screen_rounds", "confirm_rounds"), "search controls")
     value["search"] = {"screen_rounds": _integer(search.get("screen_rounds", 2), "screen rounds", maximum=5),
                        "confirm_rounds": _integer(search.get("confirm_rounds", 5), "confirmation rounds", minimum=5, maximum=100)}
@@ -257,120 +290,6 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
         if final["preimage_sha256"] != target["source"]["sha256"]:
             raise ValueError("engine overlay preimage must equal the frozen target source")
     return value, raw, source
-
-
-def _mask(source):
-    # Preserve offsets while excluding strings/comments from brace analysis.
-    token = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', re.S)
-    return token.sub(lambda match: " " * len(match.group()), source)
-
-
-def _scopes(source, spans):
-    masked = _mask(source)
-    stack, bodies = [], []
-    boundary = 0
-    for index, char in enumerate(masked):
-        if char == "{":
-            header = masked[boundary:index]
-            function = bool(re.search(r"\b[A-Za-z_]\w*\s*\([^;{}]*\)\s*(?:\[\[[^;{}]*\]\]\s*)?$", header))
-            function = function and not re.search(r"\b(if|for|while|switch|catch)\s*\(", header)
-            stack.append((index, function))
-            boundary = index + 1
-        elif char == "}":
-            if not stack:
-                raise ValueError("unbalanced baseline braces")
-            start, function = stack.pop()
-            if function:
-                bodies.append((start + 1, index))
-            boundary = index + 1
-        elif char == ";":
-            boundary = index + 1
-    if stack:
-        raise ValueError("unbalanced baseline braces")
-    previous = -1
-    for span in spans:
-        _fields(span, ("start", "end"), name="source span")
-        start = _integer(span["start"], "span start", minimum=0, maximum=len(source))
-        end = _integer(span["end"], "span end", maximum=len(source))
-        if start < previous or start >= end or not any(lo <= start < end <= hi for lo, hi in bodies):
-            raise ValueError("allowlisted spans must be ordered, disjoint and inside function bodies")
-        previous = end
-
-
-def _proposal(text, source, scope):
-    value = _fields(_json(text), ("hypothesis", "edits"), name="proposal")
-    hypothesis = _text(value["hypothesis"], "hypothesis")
-    if len(hypothesis) > 4096:
-        raise ValueError("hypothesis exceeds 4096 characters")
-    edits = value["edits"]
-    if not isinstance(edits, list) or not 1 <= len(edits) <= scope["max_edits"]:
-        raise ValueError("proposal edit count exceeds scope")
-    replacements = []
-    for edit in edits:
-        _fields(edit, ("before", "after"), name="literal edit")
-        before = _text(edit["before"], "edit before")
-        after = edit["after"]
-        if not isinstance(after, str) or "\x00" in after:
-            raise ValueError("edit after must be text")
-        start = None
-        position = source.find(before)
-        while position >= 0:
-            if any(span["start"] <= position and position + len(before) <= span["end"] for span in scope["spans"]):
-                if start is not None:
-                    raise ValueError("edit preimage must occur exactly once inside allowlisted spans")
-                start = position
-            position = source.find(before, position + 1)
-        if start is None:
-            raise ValueError("edit preimage must occur exactly once inside allowlisted spans")
-        end = start + len(before)
-        # No directives, lexical escapes, comments that swallow following code,
-        # declarations of entrypoints, or unmatched blocks across a scope edge.
-        if any(token in after for token in ("#", "\\", "??", "%:", "<%", "%>", "/*", "*/", "//", '"', "'")):
-            raise ValueError("preprocessor/string/comment edits are not permitted")
-        if any(token in before for token in ("#", "\\", "??", "%:", "<%", "%>")):
-            raise ValueError("preprocessor edits are not permitted")
-        if _mask(source)[start:end] != before:
-            raise ValueError("edits to comments or string literals are not permitted")
-        if re.search(r"\b(kernel|vertex|fragment|extern|namespace|template|typedef|using)\b", after):
-            raise ValueError("entrypoint/interface declarations are not permitted")
-        for fragment in (before, after):
-            depth = 0
-            for char in _mask(fragment):
-                depth += (char == "{") - (char == "}")
-                if depth < 0:
-                    raise ValueError("edit crosses a block boundary")
-            if depth:
-                raise ValueError("edit changes block boundaries")
-        replacements.append((start, end, after))
-    replacements.sort()
-    if any(left[1] > right[0] for left, right in zip(replacements, replacements[1:])):
-        raise ValueError("overlapping literal edits")
-    result, position = [], 0
-    for start, end, after in replacements:
-        result.extend((source[position:start], after))
-        position = end
-    result.append(source[position:])
-    result = "".join(result)
-    # Literal pieces can form comment/directive tokens across an edit boundary.
-    # Every unchanged character must retain its original lexical interpretation.
-    original_mask, candidate_mask = _mask(source), _mask(result)
-    cursor = shift = 0
-    for start, end, after in replacements:
-        if candidate_mask[cursor + shift:start + shift] != original_mask[cursor:start]:
-            raise ValueError("assembled edit changes lexical structure outside replacement")
-        position = start + shift
-        if candidate_mask[position:position + len(after)] != after:
-            raise ValueError("assembled edit forms a comment or string")
-        boundary = result[max(0, position - 1):position + len(after) + 1]
-        if any(token in boundary for token in ("#", "\\", "??", "%:", "<%", "%>", "/*", "*/", "//")):
-            raise ValueError("assembled edit forms a directive or alternative brace token")
-        shift += len(after) - (end - start)
-        cursor = end
-    if candidate_mask[cursor + shift:] != original_mask[cursor:]:
-        raise ValueError("assembled edit changes lexical structure outside replacement")
-    if len(result.encode()) > scope["max_source_bytes"]:
-        raise ValueError("candidate source exceeds byte budget")
-    return hypothesis, result
 
 
 def _inventory(root):
@@ -490,17 +409,19 @@ class _Budget:
         previous = signal.getsignal(signal.SIGALRM)
 
         def alarm(signum, frame):
-            try:
-                self.check(directory, deadline, maximum)
-            except BaseException:
-                signal.setitimer(signal.ITIMER_REAL, 0)
-                raise
+            # A filesystem scan can exceed the tick interval as evidence grows.
+            # Rearm only after it returns: periodic alarms can recursively enter
+            # this handler until Python's stack is exhausted.
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            self.check(directory, deadline, maximum)
+            signal.setitimer(signal.ITIMER_REAL, 0.05)
 
         self.check(directory, deadline, maximum)
         signal.signal(signal.SIGALRM, alarm)
-        signal.setitimer(signal.ITIMER_REAL, 0.05, 0.05)
+        signal.setitimer(signal.ITIMER_REAL, 0.05)
         try:
             yield
+            signal.setitimer(signal.ITIMER_REAL, 0)
             self.check(directory, deadline, maximum)
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -539,6 +460,22 @@ def _inputs(manifest, identity_cache=None):
 
     for ref in refs:
         visit(ref, Path("/"), _MAX_EXTERNAL_ARTIFACT_BYTES)
+    pack = Path(manifest["proposer"]["tokenizer"])
+    names = ("config.json", "tokenizer_config.json", "tokenizer.json", "tokenizer.model",
+             "special_tokens_map.json", "added_tokens.json", "vocab.json", "merges.txt",
+             "chat_template.jinja", "chat_template.json")
+    files = [pack / name for name in names if (pack / name).is_file()]
+    for directory in ("chat_templates", "additional_chat_templates"):
+        if (pack / directory).is_dir():
+            files.extend(sorted(path for path in (pack / directory).iterdir() if path.is_file()))
+    if len(files) > 64:
+        raise ValueError("tokenizer identity has too many files")
+    for path in files:
+        if path.stat().st_size > _MAX_EXTERNAL_ARTIFACT_BYTES:
+            raise ValueError("tokenizer identity file exceeds size budget")
+        records[str(path)] = identity_cache.digest(path)
+    if (pack / "model-loop-override.safetensors").is_file():
+        records[str(pack / "model-loop-override.safetensors")] = identity_cache.digest(pack / "model-loop-override.safetensors")
     for ref in manifest["proposer"]["artifacts"]:
         visit(ref, Path("/"), _MAX_EXTERNAL_ARTIFACT_BYTES)
     launcher = manifest["proposer"]["launch"]["argv"][0]
@@ -690,15 +627,78 @@ class _OwnedServer:
                     signal.setitimer(signal.ITIMER_REAL, *timer)
 
 
-def _prompt(source, scope, history, iteration, index, context):
-    snippets = [{"start": span["start"], "end": span["end"],
-                 "read_only_preceding_signature": source[max(0, span["start"] - 512):span["start"]],
-                 "editable_body": source[span["start"]:span["end"]]} for span in scope["spans"]]
-    return {"role": "user", "content": _bytes({
-        "task": "Optimize the allowlisted Metal bodies without changing interfaces, numerical results or memory safety. Return ONLY strict JSON {hypothesis:string,edits:[{before:string,after:string}]}. Each nonempty before must match exactly once wholly inside the editable spans; identical text outside those spans is ignored. Example syntax: {\"hypothesis\":\"reduce equivalent arithmetic\",\"edits\":[{\"before\":\"x * 2.0f\",\"after\":\"x + x\"}]}. Use actual source text, not the example unless applicable. No commands, markdown, directives, includes, declarations, strings or comments. Edits apply independently to the frozen baseline, not prior candidates. Do not reprint the whole function. Explore a distinct falsifiable optimization; measured rejection is evidence, not permission to loosen correctness.",
-        "iteration": iteration, "proposal": index, "source_snippets": snippets, "scope": scope,
-        "prior_exploratory_evidence": history, "trusted_context": context,
-    }).decode()}
+def _token_counter(proposer):
+    try:
+        from transformers import AutoTokenizer
+    except ImportError as exc:
+        raise ValueError("proposal generation requires metal-xray[proposals] for local token counting") from exc
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(proposer["tokenizer"], local_files_only=True, trust_remote_code=False)
+    except Exception as exc:
+        raise ValueError("proposer tokenizer could not be loaded locally: %s" % str(exc)[:512]) from exc
+    if not tokenizer.chat_template:
+        raise ValueError("proposer tokenizer has no chat template")
+
+    def count(messages, *, reasoning_effort="low", continue_final_message=False):
+        # mlx-serve renders with add_generation_prompt always on, then appends
+        # the trimmed trailing-assistant prefill for a continuation. Count the
+        # same shape so the budget check cannot undercount either mode.
+        prefill = None
+        rendered = messages
+        if continue_final_message:
+            if not messages or messages[-1].get("role") != "assistant" or not isinstance(messages[-1].get("content"), str):
+                raise ValueError("continuation requires a trailing assistant message")
+            prefill = messages[-1]["content"].rstrip(" \t\r\n")
+            if not prefill:
+                raise ValueError("continuation prefill must not be empty")
+            rendered = messages[:-1]
+        try:
+            tokens = tokenizer.apply_chat_template(
+                rendered, tokenize=True, return_dict=False,
+                add_generation_prompt=True, reasoning_effort=reasoning_effort)
+            if prefill is not None:
+                tokens = list(tokens) + list(tokenizer.encode(prefill, add_special_tokens=False))
+        except Exception as exc:
+            raise ValueError("proposer chat template rejected the request: %s" % str(exc)[:512]) from exc
+        if not isinstance(tokens, list) or not tokens or any(type(token) is not int for token in tokens):
+            raise ValueError("tokenizer must return one nonempty flat token-ID sequence")
+        return len(tokens)
+
+    return count
+
+
+def _generation_text(response, proposer):
+    if not isinstance(response, dict):
+        raise ValueError("generation response must be an object")
+    usage = adapter._completion(response, proposer["model"])
+    if usage["prompt_tokens"] > proposer["max_prompt_tokens"]:
+        raise ValueError("server prompt token count exceeds the calibrated limit")
+    choice = response["choices"][0]
+    if choice["finish_reason"] not in ("stop", "length"):
+        raise ValueError("proposal did not terminate with text")
+    message = choice["message"]
+    if message.get("tool_calls") or message.get("function_call"):
+        raise ValueError("model tool calls are forbidden")
+    text = message.get("content") or ""
+    if not isinstance(text, str):
+        raise ValueError("model content must be text")
+    return usage, text, choice["finish_reason"]
+
+
+def _best_function(source, scope, rounds):
+    chosen = _selected(rounds)
+    if chosen is None or chosen.get("screening_speedup", 0) <= 1:
+        return strip_comments(target_function(source, scope))
+    reference = chosen["candidate"]["source"]
+    candidate = Path(reference["path"]).read_bytes()
+    if _sha(candidate) != reference["sha256"]:
+        raise ValueError("best training candidate source identity drift")
+    candidate = candidate.decode("utf-8")
+    span = scope["spans"][0]
+    current_scope = {**scope, "spans": [{"start": span["start"], "end": span["end"] + len(candidate) - len(source)}]}
+    function = target_function(candidate, current_scope)
+    apply_function("```metal\n" + function + "\n```", source, scope)
+    return strip_comments(function)
 
 
 
@@ -706,30 +706,51 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline)
     proposer = manifest["proposer"]
     count = manifest["candidates_per_iteration"]
     maximum = manifest["budgets"]["generation_bytes"]
-    response_maximum = min(2 * 1024**2, (maximum - _RESERVE) // (2 * count + 4))
-    attempts = [{"id": f"r{iteration:03d}-c{index:02d}", "status": "generation_failed", "errors": []} for index in range(count)]
+    response_maximum = min(2 * 1024**2, (maximum - _RESERVE) // (4 * count + 4))
+    attempts = [{"id": f"r{iteration:03d}-c{index:02d}", "status": "generation_failed", "errors": []}
+                for index in range(count)]
     requests = []
     server = _OwnedServer(proposer, directory)
     started = time.monotonic()
     failure = None
+    counter = _token_counter(proposer)
+    function = _best_function(source, manifest["scope"], history)
+    tried = compact_feedback(history)
+    # Reserve engine-added generation markers; verify actual reported usage too.
+    prompt_limit = proposer["max_prompt_tokens"] - 32
 
     def generate(index):
         attempt = attempts[index]
         try:
             response = _http(server.endpoint, "POST", "/chat/completions", requests[index], deadline, response_maximum,
                              directory / (attempt["id"] + "-response.json"))
-            if not isinstance(response, dict):
-                raise ValueError("generation response must be an object")
-            attempt["usage"] = adapter._completion(response, proposer["model"])
-            if response["choices"][0].get("finish_reason") != "stop":
-                raise ValueError("proposal did not terminate normally")
-            message = response["choices"][0]["message"]
-            if message.get("tool_calls") or message.get("function_call"):
-                raise ValueError("model tool calls are forbidden")
-            text = _text(message.get("content"), "model content")
+            usage, text, finish = _generation_text(response, proposer)
+            attempt["usage"] = usage
             attempt["status"] = "rejected"
-            hypothesis, candidate = _proposal(text, source, manifest["scope"])
-            attempt.update(status="proposed", hypothesis=hypothesis, source_sha256=_sha(candidate.encode()))
+            try:
+                candidate = apply_function(text, source, manifest["scope"])
+            except ValueError as exc:
+                if finish != "length":
+                    raise
+                attempt["primary_rejection"] = str(exc)[:4096]
+                rescue = {**requests[index], "reasoning_effort": "none", "temperature": 0.2,
+                          "max_tokens": 3072, "continue_final_message": True,
+                          "seed": requests[index]["seed"] + manifest["iterations"] * count,
+                          "messages": requests[index]["messages"] + [{"role": "assistant", "content": "```metal\n"}]}
+                rescue_tokens = counter(rescue["messages"], reasoning_effort="none", continue_final_message=True)
+                if rescue_tokens > prompt_limit:
+                    raise ValueError("rescue prompt exceeds calibrated token budget")
+                attempt["rescue_prompt_tokens"] = rescue_tokens
+                budget.save(directory / (attempt["id"] + "-rescue-request.json"), rescue)
+                response = _http(server.endpoint, "POST", "/chat/completions", rescue, deadline, response_maximum,
+                                 directory / (attempt["id"] + "-rescue-response.json"))
+                rescue_usage, text, _ = _generation_text(response, proposer)
+                attempt["rescue_usage"] = rescue_usage
+                if not text.lstrip().startswith("```metal"):
+                    text = "```metal\n" + text
+                candidate = apply_function(text, source, manifest["scope"])
+                attempt["rescued"] = True
+            attempt.update(status="proposed", source_sha256=_sha(candidate.encode()))
             return candidate
         except _ERRORS as exc:
             attempt["errors"].append(str(exc)[:4096])
@@ -739,12 +760,17 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline)
     try:
         with budget.guard(directory, deadline, maximum):
             for index, attempt in enumerate(attempts):
+                hypothesis = hypothesis_for(iteration, index)
+                messages, tokens = fit_messages(
+                    function, manifest.get("context", ""), tried, hypothesis,
+                    lambda messages: counter(messages, reasoning_effort=proposer["request"]["reasoning_effort"]),
+                    prompt_limit)
+                seed = proposer["request"]["seed"] + iteration * count + index
                 request = {**proposer["request"], "model": proposer["model"], "stream": False,
-                           "messages": [_prompt(source, manifest["scope"], history, iteration, index, manifest.get("context", ""))]}
+                           "seed": seed, "messages": messages}
+                attempt.update(hypothesis=hypothesis, seed=seed, prompt_tokens=tokens)
                 budget.save(directory / (attempt["id"] + "-request.json"), request)
                 requests.append(request)
-            # Stop/reap the server before joining workers on cancellation. This
-            # also closes their sockets instead of leaving GPU memory resident.
             with ThreadPoolExecutor(max_workers=proposer["concurrency"]) as pool:
                 with server:
                     server.ready(deadline, response_maximum)
@@ -892,12 +918,6 @@ def _evidence(attempts, result, runtime_seen):
                 attempt["screening_speedup"] = ranking[attempt["id"]]
 
 
-def _compact(rounds):
-    # Every hypothesis survives; full compiler/native evidence remains in files.
-    return [{"id": attempt["id"], "status": attempt["status"], "hypothesis": attempt.get("hypothesis", "")[:512],
-             "errors": [str(error)[:512] for error in attempt.get("errors", [])[:2]],
-             "evidence": attempt.get("evidence"), "screening_speedup": attempt.get("screening_speedup")}
-            for receipt in rounds for attempt in receipt["attempts"]]
 
 
 def _finalize(manifest, finalist, directory, budget):
@@ -1055,13 +1075,41 @@ def _verify_terminal(report, rounds, manifest, root):
 
 
 
-def run_optimization(manifest_path, output, *, resume=False):
+class _ProgressCallbackError(Exception):
+    """A broken observer must not be converted into failed GPU evidence."""
+
+
+class _Progress:
+    def __init__(self, callback):
+        self.callback = callback
+
+    def __call__(self, event):
+        if self.callback is None:
+            return
+        try:
+            self.callback(deepcopy(event))
+        except (*_ERRORS, RuntimeError) as exc:
+            raise _ProgressCallbackError("progress callback failed") from exc
+
+
+def _round_progress(receipt, *, restored=False):
+    return {"event": "batch_completed", "batch": receipt["iteration"] + 1,
+            "restored": restored, "counts": dict(receipt["counts"]),
+            "seconds": receipt["elapsed_seconds"], "errors": list(receipt["errors"]),
+            "screening_speedups": [
+                {"id": attempt["id"], "speedup": attempt["screening_speedup"]}
+                for attempt in receipt["attempts"] if "screening_speedup" in attempt],
+            "accepted_engine_improvement": False}
+
+
+def run_optimization(manifest_path, output, *, resume=False, on_progress=None):
     """Run bounded local optimization with fresh, run-private input identities."""
     with _InputIdentities() as identity_cache:
-        return _run_optimization(manifest_path, output, resume=resume, identity_cache=identity_cache)
+        return _run_optimization(manifest_path, output, resume=resume, identity_cache=identity_cache,
+                                 on_progress=_Progress(on_progress) if on_progress else None)
 
 
-def _run_optimization(manifest_path, output, *, resume, identity_cache):
+def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progress=None):
     """Run trusted local proposals; return a private, JSON-safe terminal report.
 
     Syntax/identity failures raise ValueError. Operational failures are recorded.
@@ -1116,6 +1164,8 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache):
                     raise ValueError("round receipt identity drift")
                 _verify_receipt(receipt, directory, manifest, resume_runtime)
                 rounds.append(receipt)
+                if on_progress:
+                    on_progress(_round_progress(receipt, restored=True))
             elif directory.exists():
                 raise ValueError("unfinished round cannot be resumed without repeating work")
             else:
@@ -1132,7 +1182,7 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache):
         if (root / "final").exists():
             raise ValueError("unfinished final confirmation cannot be resumed or retimed")
         budget = _Budget(root, manifest["budgets"], elapsed + time.monotonic() - started)
-        report = {"version": 1, "kind": "local_optimization_coordinator", "ok": False, "identity": identity,
+        report = {"version": 2, "kind": "local_optimization_coordinator", "ok": False, "identity": identity,
                   "accepted_optimization": False, "accepted_engine_improvement": False,
                   "confirmed_kernel_candidate": None, "selected_finalist": None, "rounds": rounds,
                   "errors": [], "verdict": "NO_VERIFIED_GAIN", "limitations": [
@@ -1147,6 +1197,9 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache):
         try:
             for index in range(len(rounds), manifest["iterations"]):
                 budget.check()
+                if on_progress:
+                    on_progress({"event": "batch_started", "batch": index + 1,
+                                 "candidates": manifest["candidates_per_iteration"]})
                 if _inputs(manifest, identity_cache) != inputs:
                     raise ValueError("input identity drift before round")
                 directory = root / f"round-{index:03d}"
@@ -1159,7 +1212,7 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache):
                 try:
                     generation = directory / "generation"
                     generation.mkdir(mode=0o700)
-                    attempts, candidates, lifecycle = _generate(manifest, source, _compact(rounds), index, generation, budget,
+                    attempts, candidates, lifecycle = _generate(manifest, source, rounds, index, generation, budget,
                         min(deadline, time.monotonic() + manifest["budgets"]["generation_seconds"]))
                     receipt.update(attempts=attempts, generation=lifecycle)
                     receipt["errors"].extend(lifecycle["errors"])
@@ -1223,6 +1276,8 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache):
                     raise ValueError("round receipt exceeds reserved byte budget")
                 _atomic(root / f"round-{index:03d}.json", receipt)
                 rounds.append(receipt)
+                if on_progress:
+                    on_progress(_round_progress(receipt))
             budget.check()
             chosen = _selected(rounds)
             if chosen is not None:
