@@ -57,6 +57,10 @@ class OptimizationPromptTests(unittest.TestCase):
             self.assertIn(phrase, contract)
         self.assertNotIn('"before"', str(messages))
         self.assertNotIn('"after"', str(messages))
+        user = messages[1]["content"]
+        self.assertIn("Contract: Metal has no std namespace", user)
+        self.assertIn("never invent identifiers such as threadgroup_size", user)
+        self.assertLess(user.index("Contract:"), user.index("Current complete function:"))
 
     def test_function_is_opaque_even_with_comments_unicode_and_blank_lines(self):
         function = FUNCTION.replace("    out", "    // Keep opaque source: λ\n\n    out") + "\n"
