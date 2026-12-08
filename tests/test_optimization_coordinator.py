@@ -689,6 +689,36 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertFalse(self.requests)
 
+    def test_air_diagnostics_are_embedded_and_saved(self):
+        self.manifest["diagnostics"] = {"include_dirs": [str(self.root)], "function": "scale",
+                                        "metal_std": "metal3.1"}
+        air = SimpleNamespace(
+            barriers_total=3, barriers_in_loop=0, device_barriers=0, est_live_regs_32b=32,
+            bank_conflict_arrays=[], max_loop_depth=1, loop_vec_coalesced_loads=0,
+            loop_scalar_coalesced_loads=2, loop_strided_or_gather_loads=2,
+            loop_uniform_bytes_per_iter=0, loop_coalesced_bytes_per_iter=4,
+            loop_gather_bytes_per_iter=4, loop_store_bytes_per_iter=4,
+            loop_fp32_ops=6, loop_fp16_bf16_ops=2, loop_tg_loads=0, loop_tg_stores=0)
+        with patch.object(coordinator.engine_diagnostics, "air_evidence",
+                          return_value={"ok": True, "air": air}):
+            report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        for request in self.requests:
+            prompt = request["messages"][1]["content"]
+            self.assertIn("Barriers: total=3 in_loop=0 device=0", prompt)
+            self.assertIn("Live registers: est_32b=32", prompt)
+        evidence = json.loads((self.output / "round-000" / "air-evidence.json").read_text())
+        self.assertTrue(evidence["ok"])
+        self.assertIn("Barriers: total=3", "\n".join(evidence["lines"]))
+
+    def test_invalid_diagnostics_path_fails_before_generation(self):
+        self.manifest["diagnostics"] = {"include_dirs": [str(self.root / "missing")],
+                                        "function": "scale", "metal_std": "metal3.1"}
+        with self.assertRaises(ValueError):
+            self.run_coordinator()
+        self.assertFalse(self.output.exists())
+        self.assertFalse(self.requests)
+
     def test_legacy_manifest_and_partial_body_scope_fail_before_generation(self):
         for legacy in (True, False):
             with self.subTest(legacy=legacy):

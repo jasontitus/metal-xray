@@ -23,7 +23,7 @@ import threading
 import time
 
 from . import capture_search, capture_provenance as provenance, engine_adapter as adapter
-from . import engine_build, engine_benchmark
+from . import engine_build, engine_benchmark, engine_diagnostics
 from .function_proposals import apply_function, strip_comments, target_function
 from .optimization_prompts import compact_feedback, fit_messages, hypothesis_for
 
@@ -168,7 +168,7 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
         raise ValueError("optimization manifest exceeds 1 MiB")
     raw = path.read_bytes()
     value = _fields(_json(raw), ("version", "proposer", "target", "scope", "cases", "held_out_cases", "budgets", "context"),
-                    ("iterations", "candidates_per_iteration", "search", "finalization"), "optimization manifest")
+                    ("iterations", "candidates_per_iteration", "search", "finalization", "diagnostics"), "optimization manifest")
     if type(value["version"]) is not int or value["version"] != 2:
         raise ValueError("unsupported optimization version")
     value["iterations"] = _integer(value.get("iterations", 10), "iterations", maximum=100)
@@ -254,6 +254,26 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
         raise ValueError("target source changed while reading")
     if len(source.encode()) > scope["max_source_bytes"]:
         raise ValueError("baseline exceeds source budget")
+    diagnostics = value.get("diagnostics")
+    if diagnostics is not None:
+        diagnostics = _fields(diagnostics, ("include_dirs", "function", "metal_std"), name="diagnostics")
+        roots = diagnostics["include_dirs"]
+        if not isinstance(roots, list) or not 1 <= len(roots) <= 16:
+            raise ValueError("diagnostics.include_dirs must contain 1..16 directories")
+        resolved = []
+        for root in roots:
+            try:
+                directory = Path(_text(root, "diagnostics include directory")).resolve(strict=True)
+            except OSError as exc:
+                raise ValueError("diagnostics include directory is unavailable: " + str(exc)) from exc
+            if not directory.is_dir():
+                raise ValueError("diagnostics include path must be a directory")
+            resolved.append(str(directory))
+        _text(diagnostics["function"], "diagnostics function")
+        if not re.fullmatch(r"metal[0-9]+\.[0-9]+", _text(diagnostics["metal_std"], "diagnostics metal_std")):
+            raise ValueError("invalid diagnostics metal_std")
+        diagnostics["include_dirs"] = resolved
+        value["diagnostics"] = diagnostics
     target_function(source, scope)
     search = _fields(value.get("search", {}), (), ("screen_rounds", "confirm_rounds"), "search controls")
     value["search"] = {"screen_rounds": _integer(search.get("screen_rounds", 2), "screen rounds", maximum=5),
@@ -702,6 +722,14 @@ def _best_function(source, scope, rounds):
 
 
 
+def _best_source(manifest, rounds):
+    """Frozen source file whose function the next prompt actually contains."""
+    chosen = _selected(rounds)
+    if chosen is None or chosen.get("screening_speedup", 0) <= 1:
+        return Path(manifest["target"]["source"]["path"])
+    return Path(chosen["candidate"]["source"]["path"])
+
+
 def _generate(manifest, source, history, iteration, directory, budget, deadline):
     proposer = manifest["proposer"]
     count = manifest["candidates_per_iteration"]
@@ -715,6 +743,17 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline)
     failure = None
     counter = _token_counter(proposer)
     function = _best_function(source, manifest["scope"], history)
+    digest = manifest["context"]
+    if "diagnostics" in manifest:
+        evidence_path = _best_source(manifest, history)
+        evidence = engine_diagnostics.air_evidence(evidence_path, **manifest["diagnostics"])
+        lines = engine_diagnostics.digest_lines(evidence)
+        first = next((line.strip() for line in digest.splitlines() if line.strip()), "")
+        digest = "\n".join([first, *lines])
+        budget.save(directory.parent / "air-evidence.json", json.dumps({
+            "source": str(evidence_path), "sha256": _sha(evidence_path.read_bytes()),
+            "ok": evidence.get("ok") is True, "lines": lines,
+            "error": evidence.get("error")}, sort_keys=True).encode())
     tried = compact_feedback(history)
     # Reserve engine-added generation markers; verify actual reported usage too.
     prompt_limit = proposer["max_prompt_tokens"] - 32
@@ -762,7 +801,7 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline)
             for index, attempt in enumerate(attempts):
                 hypothesis = hypothesis_for(iteration, index)
                 messages, tokens = fit_messages(
-                    function, manifest.get("context", ""), tried, hypothesis,
+                    function, digest, tried, hypothesis,
                     lambda messages: counter(messages, reasoning_effort=proposer["request"]["reasoning_effort"]),
                     prompt_limit)
                 seed = proposer["request"]["seed"] + iteration * count + index
