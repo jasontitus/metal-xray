@@ -50,8 +50,9 @@ class OptimizationPromptTests(unittest.TestCase):
         self.assertIn("```metal\n" + FUNCTION + "\n```", messages[1]["content"])
         contract = messages[0]["content"]
         for phrase in ("one complete replacement function", "Comments inside the function are allowed",
-                       "exact signature", "ABI", "launch geometry", "generic bounds/tails",
-                       "exact numerical results", "all code outside the function", "memory safety"):
+                       "explicit Metal address-space qualifier", "exact signature", "ABI", "launch geometry",
+                       "generic bounds/tails", "exact numerical results", "all code outside the function",
+                       "memory safety"):
             self.assertIn(phrase, contract)
         self.assertNotIn('"before"', str(messages))
         self.assertNotIn('"after"', str(messages))
