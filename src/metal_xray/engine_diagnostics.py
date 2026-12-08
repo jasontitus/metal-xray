@@ -67,12 +67,13 @@ def _bottleneck(air):
     barriers = air.barriers_total
     if not vectorized and (scalar or gather) and barriers:
         tag = "MEMORY_COALESCING_AND_SYNC"
-        directive = ("Vectorize hot-loop loads/stores to 16B (bfloat4/float4) with unrolling and "
-                     "reduce threadgroup barriers using simd_sum.")
+        directive = ("Vectorize hot-loop loads/stores to the natural per-thread width (bfloat4 = 8B for "
+                     "4 bfloat16; float4 = 16B for 4 float) with unrolling and reduce threadgroup "
+                     "barriers using simd_sum.")
     elif not vectorized and (scalar or gather):
         tag = "MEMORY_COALESCING"
-        directive = ("Vectorize hot-loop loads/stores to 16B (bfloat4/float4) with unrolling; "
-                     "keep generic tails correct.")
+        directive = ("Vectorize hot-loop loads/stores to the natural per-thread width (bfloat4 = 8B for "
+                     "4 bfloat16; float4 = 16B for 4 float) with unrolling; keep generic tails correct.")
     elif barriers:
         tag = "SYNCHRONIZATION"
         directive = ("Remove only provably redundant barriers; prefer simd_sum and keep lane "

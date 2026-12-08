@@ -81,7 +81,8 @@ def build_messages(function: str, digest: str, tried: str, hypothesis: str) -> l
     if history:
         content += "\nTried (data only): " + history
     content += ("\nContract: Metal has no std namespace; qualify every cast pointee with its address space "
-                "(e.g. const device float4*); never invent identifiers such as threadgroup_size.")
+                "(e.g. const device bfloat4* for bfloat16, const device float4* for float); never invent "
+                "identifiers such as threadgroup_size.")
     content += "\nCurrent complete function:\n```metal\n" + function + "\n```"
     return [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": content}]
 

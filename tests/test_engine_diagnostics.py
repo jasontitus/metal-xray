@@ -30,7 +30,7 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(lines[-2], "Bottleneck: MEMORY_COALESCING_AND_SYNC "
                                     "(vec_coalesced=0, 4B/iter scalar loads, strided_or_gather=2, "
                                     "barriers=3, regs=32)")
-        self.assertTrue(lines[-1].startswith("Directive: Vectorize hot-loop loads/stores to 16B"))
+        self.assertTrue(lines[-1].startswith("Directive: Vectorize hot-loop loads/stores to the natural per-thread width"))
         self.assertEqual(engine_diagnostics.digest_lines({"ok": True, "air": air()}, limit=2), lines[:2])
 
     def test_bottleneck_tag_follows_compiler_facts(self):
