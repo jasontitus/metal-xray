@@ -23,10 +23,11 @@ def air(**overrides):
 class DigestTests(unittest.TestCase):
     def test_digest_reports_compiler_counts_and_is_bounded(self):
         lines = engine_diagnostics.digest_lines({"ok": True, "air": air()})
-        self.assertEqual(len(lines), 7)
+        self.assertEqual(len(lines), 8)
         self.assertIn("total=3", lines[1])
         self.assertIn("est_32b=32", lines[2])
         self.assertIn("arrays=0", lines[3])
+        self.assertIn("Bottleneck class: straight-line synchronization, 2 strided/gather loads", lines[-1])
         self.assertEqual(engine_diagnostics.digest_lines({"ok": True, "air": air()}, limit=2), lines[:2])
 
     def test_unavailable_evidence_is_one_honest_line(self):

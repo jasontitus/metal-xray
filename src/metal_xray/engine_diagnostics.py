@@ -80,4 +80,13 @@ def digest_lines(evidence: dict, *, limit: int = 9) -> list[str]:
         "Loop ops: fp32=%s half_bf16=%s tg_loads=%s tg_stores=%s" % (
             air.loop_fp32_ops, air.loop_fp16_bf16_ops, air.loop_tg_loads, air.loop_tg_stores),
     ]
+    classes = []
+    if air.barriers_total and air.max_loop_depth <= 1:
+        classes.append("straight-line synchronization")
+    if air.loop_strided_or_gather_loads:
+        classes.append("%d strided/gather loads" % air.loop_strided_or_gather_loads)
+    if air.est_live_regs_32b >= 40:
+        classes.append("register pressure")
+    lines.append("Bottleneck class: %s; apply the assigned hypothesis to one concrete rewrite."
+                 % (", ".join(classes) or "loop instruction mix"))
     return lines[:limit]
