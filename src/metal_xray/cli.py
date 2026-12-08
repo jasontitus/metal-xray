@@ -286,8 +286,9 @@ def cmd_engine_workflow(args: argparse.Namespace) -> int:
 
 def cmd_optimize_report(args: argparse.Namespace) -> int:
     from .optimization_report import summarize
-    print(json.dumps(summarize(args.path), indent=2, allow_nan=False))
-    return 0
+    summary = summarize(args.path)
+    print(json.dumps(summary, indent=2, allow_nan=False))
+    return 2 if summary.get("ok") is False else 0
 
 
 def build_parser() -> argparse.ArgumentParser:

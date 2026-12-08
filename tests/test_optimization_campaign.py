@@ -35,6 +35,35 @@ class CampaignTests(unittest.TestCase):
     def save(self):
         self.path.write_text(json.dumps(self.spec))
 
+    def test_interrupted_start_marker_is_recovered_on_resume(self):
+        definition = campaign._prepare(self.path)
+        self.output.mkdir()
+        coordinator._atomic(self.output / "campaign.json", definition)
+        manifests = self.output / ".manifests"
+        manifests.mkdir()
+        starts = self.output / ".started"
+        starts.mkdir()
+        for entry in definition["engines"]:
+            (manifests / (entry["id"] + ".json")).write_bytes(coordinator._bytes(entry["manifest"]))
+        (starts / "sushi.json.pending").write_text("partial")
+        report = campaign.run_campaign(self.path, self.output, resume=True)
+        self.assertTrue(report["ok"])
+        self.assertEqual(len(self.fixture.requests), 4)
+        self.assertFalse((starts / "sushi.json.pending").exists())
+
+    def test_summary_carries_served_inconclusive_error(self):
+        def fake(manifest_path, output, *, resume=False, on_progress=None):
+            return {"ok": True, "verdict": "SERVED_INCONCLUSIVE", "rounds": [], "errors": [],
+                    "confirmed_kernel_candidate": None, "accepted_engine_improvement": False,
+                    "served_inconclusive": True,
+                    "engine": {"error": "served benchmark failed: served A/A interval is outside [0.98,1.02]"}}
+
+        with patch.object(coordinator, "run_optimization", side_effect=fake):
+            report = campaign.run_campaign(self.path, self.output)
+        self.assertTrue(report["engines"][0]["served_inconclusive"])
+        self.assertEqual(report["engines"][0]["served_error"],
+                         "served benchmark failed: served A/A interval is outside [0.98,1.02]")
+
     def test_effective_seed_bound_is_checked_before_publication(self):
         self.fixture.manifest["proposer"]["request"] = {"seed": 2**31 - 1 - 2 * 2 * 2}
         self.fixture.save_manifest()

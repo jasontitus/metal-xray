@@ -26,6 +26,9 @@ class HypothesisTests(unittest.TestCase):
         self.assertIn("bank conflicts", hypothesis_for(0, 2, {**facts, "bank_conflicts": 2}))
         elementwise = {"bank_conflicts": 0, "barriers_total": 0, "barriers_in_loop": 0}
         self.assertIn("Coalescing/access width", hypothesis_for(0, 2, elementwise))
+        device_only = {"bank_conflicts": 0, "barriers_total": 1, "barriers_in_loop": 0,
+                       "device_barriers": 1, "threadgroup_barriers": 0}
+        self.assertIn("Coalescing/access width", hypothesis_for(0, 2, device_only))
 
     def test_without_diagnostics_the_trained_directions_are_unchanged(self):
         self.assertEqual(hypothesis_for(0, 2, None), hypothesis_for(0, 2))

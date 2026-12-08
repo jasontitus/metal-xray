@@ -54,9 +54,12 @@ def air_facts(evidence: dict) -> dict | None:
     if not evidence.get("ok"):
         return None
     air = evidence["air"]
+    device = getattr(air, "device_barriers", 0) or 0
     return {"bank_conflicts": len(getattr(air, "bank_conflict_arrays", None) or []),
             "barriers_total": air.barriers_total,
-            "barriers_in_loop": air.barriers_in_loop}
+            "barriers_in_loop": air.barriers_in_loop,
+            "device_barriers": device,
+            "threadgroup_barriers": max(0, air.barriers_total - device)}
 
 
 def _bottleneck(air):

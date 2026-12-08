@@ -13,12 +13,21 @@ def _number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _failed(attempt, compile_failure):
+def _failure_kind(attempt):
     evidence = attempt.get("evidence")
     if not isinstance(evidence, dict) or evidence.get("ok") is not False:
-        return False
-    errors = " ".join(str(error) for error in evidence.get("errors", []))
-    return ("compilation failed" in errors) is compile_failure
+        return None
+    errors = list(evidence.get("errors", []))
+    for case in evidence.get("cases") or []:
+        if isinstance(case, dict):
+            errors.extend(case.get("errors", []))
+    text = " ".join(str(error) for error in errors)
+    if any(token in text for token in ("compilation failed", "compile error",
+                                       "Metal source compilation failed")):
+        return "compile"
+    if "correctness" in text:
+        return "correctness"
+    return "validation"
 
 
 def _engine(directory: Path) -> dict:
@@ -38,8 +47,9 @@ def _engine(directory: Path) -> dict:
             "elapsed_seconds": receipt.get("elapsed_seconds"),
             "errors": receipt.get("errors", []),
             "rejected": sum(1 for attempt in attempts if attempt.get("status") == "rejected"),
-            "failed_compile": sum(1 for attempt in attempts if _failed(attempt, True)),
-            "failed_correctness": sum(1 for attempt in attempts if _failed(attempt, False)),
+            "failed_compile": sum(1 for attempt in attempts if _failure_kind(attempt) == "compile"),
+            "failed_correctness": sum(1 for attempt in attempts if _failure_kind(attempt) == "correctness"),
+            "failed_validation": sum(1 for attempt in attempts if _failure_kind(attempt) == "validation"),
             "best_screening_speedup": best["screening_speedup"] if best else None,
             "best_case_range": [min(case_speedups), max(case_speedups)] if case_speedups else None,
             "best_hypothesis": best.get("hypothesis") if best else None,
@@ -54,6 +64,7 @@ def _engine(directory: Path) -> dict:
         "selected_finalist": terminal.get("selected_finalist"),
         "confirmed_kernel_candidate": terminal.get("confirmed_kernel_candidate"),
         "accepted_engine_improvement": terminal.get("accepted_engine_improvement"),
+        "errors": terminal.get("errors", []),
         "totals": totals,
         "rounds": rounds,
     }
@@ -72,6 +83,9 @@ def summarize(path) -> dict:
                 "ok": campaign.get("ok") if campaign is not None else None,
                 "skipped_engines": campaign.get("skipped_engines", []) if campaign is not None else [],
                 "engines": [_engine(child) for child in engines]}
+    if (root / "campaign.json.pending").exists() or (root / "campaign.lock").exists():
+        return {"kind": "campaign", "path": str(root), "ok": None,
+                "skipped_engines": [], "engines": []}
     if (root / "optimization.json").is_file() or any(root.glob("round-*.json")):
         engine = _engine(root)
         return {"kind": "engine", "path": str(root), "ok": engine["ok"], "engines": [engine]}

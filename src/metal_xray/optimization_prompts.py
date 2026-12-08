@@ -53,7 +53,7 @@ def hypothesis_for(iteration: int, index: int, facts: dict | None = None) -> str
         raise ValueError("iteration and candidate index must be nonnegative")
     variants = _HYPOTHESES[index % 4]
     if facts is not None and index % 4 == 2 and not facts.get("bank_conflicts"):
-        variants = (_REDUCTION if facts.get("barriers_total") or facts.get("barriers_in_loop")
+        variants = (_REDUCTION if facts.get("threadgroup_barriers", facts.get("barriers_total"))
                     else _COALESCING)
     return variants[(iteration + index // 4) % len(variants)]
 

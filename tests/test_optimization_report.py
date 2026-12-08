@@ -40,8 +40,9 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(engine["rounds"][0]["best_screening_speedup"], 1.02)
         self.assertEqual(engine["rounds"][0]["best_case_range"], [0.99, 1.05])
         self.assertEqual(engine["rounds"][0]["rejected"], 1)
-        self.assertEqual(engine["rounds"][0]["failed_correctness"], 1)
+        self.assertEqual(engine["rounds"][0]["failed_correctness"], 0)
         self.assertEqual(engine["rounds"][0]["failed_compile"], 1)
+        self.assertEqual(engine["rounds"][0]["failed_validation"], 1)
         self.assertEqual(engine["verdict"], "HELD_OUT_REPLAY_CONFIRMED")
 
     def test_partial_engine_without_terminal_receipt_is_readable(self):
@@ -77,6 +78,45 @@ class ReportTests(unittest.TestCase):
             summary = summarize(root)
         self.assertIsNone(summary["ok"])
         self.assertEqual([engine["engine"] for engine in summary["engines"]], ["mlx-serve"])
+
+    def test_case_level_compile_failure_is_not_correctness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "round-000.json").write_text(json.dumps(receipt(0, [
+                {"status": "evaluated", "source_sha256": "a",
+                 "evidence": {"ok": False, "errors": [], "cases": [
+                     {"case_id": "x", "ok": False, "errors": ["Metal source compilation failed: boom"]}]}}])))
+            engine = summarize(root)["engines"][0]
+        self.assertEqual(engine["rounds"][0]["failed_compile"], 1)
+        self.assertEqual(engine["rounds"][0]["failed_correctness"], 0)
+        self.assertEqual(engine["rounds"][0]["failed_validation"], 0)
+
+    def test_terminal_errors_and_interrupted_campaign_markers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "optimization.json").write_text(json.dumps({"ok": False, "errors": ["held-out failed"]}))
+            engine = summarize(root)["engines"][0]
+            self.assertEqual(engine["errors"], ["held-out failed"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "campaign.lock").touch()
+            (root / "campaign.json.pending").write_text("x")
+            summary = summarize(root)
+        self.assertEqual(summary["kind"], "campaign")
+        self.assertIsNone(summary["ok"])
+        self.assertEqual(summary["engines"], [])
+
+    def test_cli_exit_code_reflects_failed_evidence(self):
+        from contextlib import redirect_stdout
+        import io
+        from metal_xray.cli import main
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "optimization.json").write_text(json.dumps({"ok": False, "verdict": "EVIDENCE_FAILED"}))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main(["optimize-report", str(root)])
+        self.assertEqual(code, 2)
 
     def test_failed_engine_report_is_not_ok(self):
         with tempfile.TemporaryDirectory() as directory:

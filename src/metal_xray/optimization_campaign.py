@@ -142,6 +142,11 @@ def run_campaign(manifest_path, output, *, resume=False, on_progress=None):
             if not marker.exists():
                 if resume and (root / "result.json").exists():
                     raise ValueError("completed campaign cannot start missing engine evidence")
+                pending = marker.with_name(marker.name + ".pending")
+                if resume and (pending.exists() or pending.is_symlink()):
+                    if pending.is_symlink() or not pending.is_file():
+                        raise ValueError("unsafe pending start record")
+                    pending.unlink()
                 coordinator._atomic(marker, entry["manifest"])
             emit({"event": "engine_started", "iterations": entry["manifest"]["iterations"],
                   "batch_size": entry["manifest"]["candidates_per_iteration"]})
@@ -152,6 +157,12 @@ def run_campaign(manifest_path, output, *, resume=False, on_progress=None):
                        "confirmed_kernel_candidate": result["confirmed_kernel_candidate"],
                        "accepted_engine_improvement": result["accepted_engine_improvement"],
                        "errors": result["errors"], "receipt": str(destination / "optimization.json")}
+            if result.get("served_inconclusive"):
+                summary["served_inconclusive"] = True
+            if isinstance(result.get("engine"), dict) and result["engine"].get("error"):
+                summary["served_error"] = result["engine"]["error"]
+            if isinstance(result.get("held_out"), dict) and result["held_out"].get("noise_limited"):
+                summary["held_out_noise_limited"] = True
             results.append(summary)
             emit({"event": "engine_completed", **summary})
             # A failed report may mean owned-process teardown was not proven.
