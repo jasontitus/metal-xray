@@ -14,6 +14,21 @@ DIGEST = "Target scale: device-memory loads dominate."
 HYPOTHESIS = hypothesis_for(0, 0)
 
 
+class HypothesisTests(unittest.TestCase):
+    def test_each_group_of_four_has_distinct_directions(self):
+        hypotheses = [hypothesis_for(0, index) for index in range(4)]
+        self.assertEqual(len(set(hypotheses)), 4)
+
+    def test_zero_bank_conflicts_replace_the_inapplicable_direction(self):
+        facts = {"bank_conflicts": 0, "barriers_total": 3, "barriers_in_loop": 0}
+        self.assertIn("Reduction restructuring", hypothesis_for(0, 2, facts))
+        self.assertNotIn("Reduction restructuring", hypothesis_for(0, 1, facts))
+        self.assertIn("bank conflicts", hypothesis_for(0, 2, {**facts, "bank_conflicts": 2}))
+
+    def test_without_diagnostics_the_trained_directions_are_unchanged(self):
+        self.assertEqual(hypothesis_for(0, 2, None), hypothesis_for(0, 2))
+
+
 class TemplateCounter:
     """Deterministic fake tokenizer with explicit chat and generation overhead."""
 

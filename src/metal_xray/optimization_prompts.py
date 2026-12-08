@@ -1,4 +1,6 @@
 """Training-aligned complete-function prompts with tokenizer-enforced budgets."""
+from __future__ import annotations
+
 from collections.abc import Callable, Iterable, Mapping
 import math
 import re
@@ -31,11 +33,20 @@ _HYPOTHESES = (
 )
 
 
-def hypothesis_for(iteration: int, index: int) -> str:
+_REDUCTION = (
+    "Reduction restructuring: cut synchronization or shared-memory round-trips while preserving the exact reduction order and lane participation.",
+    "Reduction restructuring: replace a provably equivalent shared-memory step with SIMD-local exchange; keep cross-thread ordering identical.",
+    "Reduction restructuring: remove one redundant synchronization stage after proving identical memory ordering for every active-lane pattern.",
+)
+
+
+def hypothesis_for(iteration: int, index: int, facts: dict | None = None) -> str:
     """Assign distinct directions to each group of four zero-based candidates."""
     if iteration < 0 or index < 0:
         raise ValueError("iteration and candidate index must be nonnegative")
     variants = _HYPOTHESES[index % 4]
+    if facts is not None and index % 4 == 2 and not facts.get("bank_conflicts"):
+        variants = _REDUCTION
     return variants[(iteration + index // 4) % len(variants)]
 
 

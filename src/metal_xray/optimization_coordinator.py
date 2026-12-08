@@ -767,9 +767,11 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline)
     counter = _token_counter(proposer)
     function = _best_function(source, manifest["scope"], history)
     digest = manifest["context"]
+    facts = None
     if "diagnostics" in manifest:
         evidence_path = _best_source(manifest, history)
         evidence = engine_diagnostics.air_evidence(evidence_path, **manifest["diagnostics"])
+        facts = engine_diagnostics.air_facts(evidence)
         lines = engine_diagnostics.digest_lines(evidence)
         first = next((line.strip() for line in digest.splitlines() if line.strip()), "")
         digest = "\n".join([first, *lines])
@@ -822,7 +824,7 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline)
     try:
         with budget.guard(directory, deadline, maximum):
             for index, attempt in enumerate(attempts):
-                hypothesis = hypothesis_for(iteration, index)
+                hypothesis = hypothesis_for(iteration, index, facts)
                 messages, tokens = fit_messages(
                     function, digest, tried, hypothesis,
                     lambda messages: counter(messages, reasoning_effort=proposer["request"]["reasoning_effort"]),

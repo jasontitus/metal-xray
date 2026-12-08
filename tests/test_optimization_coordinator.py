@@ -690,6 +690,7 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertFalse(self.requests)
 
     def test_air_diagnostics_are_embedded_and_saved(self):
+        self.manifest.update(iterations=1, candidates_per_iteration=4)
         self.manifest["diagnostics"] = {"include_dirs": [str(self.root)], "function": "scale",
                                         "metal_std": "metal3.1"}
         air = SimpleNamespace(
@@ -710,6 +711,8 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         evidence = json.loads((self.output / "round-000" / "air-evidence.json").read_text())
         self.assertTrue(evidence["ok"])
         self.assertIn("Barriers: total=3", "\n".join(evidence["lines"]))
+        third = next(request for request in self.requests if request["proposal"] == 2)
+        self.assertIn("Reduction restructuring", third["messages"][1]["content"])
 
     def test_invalid_diagnostics_path_fails_before_generation(self):
         self.manifest["diagnostics"] = {"include_dirs": [str(self.root / "missing")],

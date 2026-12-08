@@ -36,6 +36,9 @@ class DigestTests(unittest.TestCase):
     def test_bank_conflict_arrays_are_counted_not_claimed(self):
         lines = engine_diagnostics.digest_lines({"ok": True, "air": air(bank_conflict_arrays=[1, 2])})
         self.assertIn("arrays=2", lines[3])
+        self.assertEqual(engine_diagnostics.air_facts({"ok": True, "air": air(bank_conflict_arrays=[1, 2])}),
+                         {"bank_conflicts": 2, "barriers_total": 3, "barriers_in_loop": 0})
+        self.assertIsNone(engine_diagnostics.air_facts({"ok": False, "error": "boom"}))
 
 
 class CompileTests(unittest.TestCase):

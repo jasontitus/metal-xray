@@ -49,6 +49,16 @@ def air_evidence(source_path: Any, *, include_dirs: list, function: str, metal_s
     return {"ok": True, "air": air}
 
 
+def air_facts(evidence: dict) -> dict | None:
+    """Concrete facts that decide whether a hypothesis direction applies."""
+    if not evidence.get("ok"):
+        return None
+    air = evidence["air"]
+    return {"bank_conflicts": len(getattr(air, "bank_conflict_arrays", None) or []),
+            "barriers_total": air.barriers_total,
+            "barriers_in_loop": air.barriers_in_loop}
+
+
 def digest_lines(evidence: dict, *, limit: int = 9) -> list[str]:
     """Render bounded compiler facts; no invented register, occupancy or speedup claim."""
     if not evidence.get("ok"):
