@@ -108,6 +108,23 @@ class FunctionProposalTests(unittest.TestCase):
         self.assertEqual(self.apply(self.header + "{" + body + "}"),
                          self.prefix + self.header + "{" + body + "}" + self.suffix)
 
+    def test_digit_separators_do_not_start_character_literals(self):
+        self.assertEqual(strip_comments("x = 1'000; // c"), "x = 1'000; " + " " * 4)
+        self.assertEqual(strip_comments("a = 1'000; /* c */ b = 2'000;"),
+                         "a = 1'000; " + " " * 7 + " b = 2'000;")
+        self.assertEqual(strip_comments("x = 0xFFFF'FFFFu + 1'000.0f;"),
+                         "x = 0xFFFF'FFFFu + 1'000.0f;")
+
+    def test_target_with_directives_or_local_types_is_rejected(self):
+        function = self.header + "{\n#if 1\n out[i] = 1;\n#endif\n}"
+        source = self.prefix + function + self.suffix
+        with self.assertRaisesRegex(ValueError, "directives"):
+            target_function(source, _scope(source, function))
+        local = self.header + "{\n struct S { float f(int x) const { return x; } };\n out[i] = 1;\n}"
+        source = self.prefix + local + self.suffix
+        with self.assertRaisesRegex(ValueError, "local type"):
+            target_function(source, _scope(source, local))
+
     def test_comments_are_removed_before_safety_checks(self):
         comment = "/* #include <x> kernel namespace \\\\ \" } */"
         body = "\n" + comment + "\nout[i] += out[i]; // memory access\n"

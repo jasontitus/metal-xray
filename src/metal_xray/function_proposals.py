@@ -63,6 +63,22 @@ def strip_comments(source: str) -> str:
     return _remove_comments(source)
 
 
+def _pp_number_end(source, index):
+    """Consume a preprocessing number, including C++14 digit separators."""
+    while index < len(source):
+        char = source[index]
+        if char.isalnum() or char in "._":
+            index += 1
+        elif (char == "'" and index > 0 and (source[index - 1].isalnum() or source[index - 1] in "._")
+              and index + 1 < len(source) and (source[index + 1].isalnum() or source[index + 1] == "_")):
+            index += 1
+        elif char in "+-" and index > 0 and source[index - 1] in "eEpP":
+            index += 1
+        else:
+            break
+    return index
+
+
 def _remove_comments(source, *, trusted=False):
     pieces = []
     index = untouched = 0
@@ -81,6 +97,9 @@ def _remove_comments(source, *, trusted=False):
                 if not trusted:
                     raise ValueError("raw string literals are not supported")
                 index = _raw_end(source, index)
+            elif source[index].isdigit() or (source[index] == "." and index + 1 < len(source)
+                                             and source[index + 1].isdigit()):
+                index = _pp_number_end(source, index)
             elif source[index] in "\"'":
                 index = _literal_end(source, index)
             else:
@@ -228,6 +247,14 @@ def _scope(source, scope):
     pairs = _pairs(function_tokens)
     if pairs[opening - first] != len(function_tokens) - 1:
         raise ValueError("span must cover exactly one complete function body")
+    if any(not token.literal and token.value in _FORBIDDEN for token in function_tokens):
+        raise ValueError("target function contains preprocessing directives or lexical escapes")
+    raw_function = source[tokens[first].start:end + 1]
+    if re.search(r"(?m)^[ \t]*(?:#|%:)", _remove_comments(raw_function, trusted=True)):
+        raise ValueError("target function contains preprocessing directives or lexical escapes")
+    body = function_tokens[opening - first + 1:-1]
+    if any(token.value in ("struct", "class", "union") for token in body):
+        raise ValueError("local type definitions are not permitted in the function body")
     strip_comments(source[tokens[first].start:end + 1])
     return start, end, header, tokens[first].start
 

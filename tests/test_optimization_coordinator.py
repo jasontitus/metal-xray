@@ -682,6 +682,12 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertTrue(report["ok"], report)
         self.assertTrue(self.requests)
 
+    def test_whitespace_context_fails_before_generation(self):
+        self.manifest["context"] = "   \n"
+        with self.assertRaisesRegex(ValueError, "concrete target diagnostic"):
+            self.run_coordinator()
+        self.assertFalse(self.output.exists())
+
     def test_missing_diagnostic_context_fails_before_generation(self):
         del self.manifest["context"]
         with self.assertRaisesRegex(ValueError, "context"):
@@ -709,7 +715,7 @@ class OptimizationCoordinatorTests(unittest.TestCase):
             self.assertIn("Barriers: total=3 in_loop=0 device=0", prompt)
             self.assertIn("Live registers: est_32b=32", prompt)
             self.assertIn("Bottleneck: MEMORY_COALESCING_AND_SYNC", prompt)
-            self.assertIn("Directive: Vectorize hot-loop loads/stores to 16B", prompt)
+            self.assertIn("Directive: Vectorize hot-loop loads/stores to the natural per-thread width", prompt)
         evidence = json.loads((self.output / "round-000" / "air-evidence.json").read_text())
         self.assertTrue(evidence["ok"])
         self.assertIn("Barriers: total=3", "\n".join(evidence["lines"]))
@@ -753,14 +759,31 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertFalse(self.requests)
         self.assertFalse(self.searches)
 
+    def test_prune_keeps_large_replay_receipts(self):
+        round_dir = self.root / "round-x"
+        replay = round_dir / "search" / "attempt-000" / "replay"
+        replay.mkdir(parents=True)
+        (replay / "search.json").write_bytes(b"x" * (600 * 1024))
+        (replay / "confirmation.json").write_bytes(b"x" * (600 * 1024))
+        (replay / "captures.bin").write_bytes(b"x" * 1024)
+        freed = coordinator._prune_replay(round_dir)
+        self.assertEqual(freed, 1024)
+        self.assertTrue((replay / "search.json").is_file())
+        self.assertTrue((replay / "confirmation.json").is_file())
+        self.assertFalse((replay / "captures.bin").exists())
+
     def test_build_symlinks_do_not_break_size_or_final_inventory(self):
         build = self.root / "final" / "engine" / "build"
         build.mkdir(parents=True)
         (build / "object.o").write_bytes(b"x" * 10)
         (build / "link").symlink_to(build / "object.o")
         self.assertGreaterEqual(coordinator._size(self.root), 10)
+        outside = self.root / "outside"
+        outside.mkdir()
+        (self.root / "final" / "linked").symlink_to(outside, target_is_directory=True)
         self.assertEqual(coordinator._inventory(self.root / "final",
-                                                skip={self.root / "final" / "engine" / "build"}), {})
+                                                skip={self.root / "final" / "engine" / "build",
+                                                      self.root / "final" / "linked"}), {})
         with self.assertRaisesRegex(ValueError, "symlinks are not permitted"):
             coordinator._inventory(self.root / "final")
 

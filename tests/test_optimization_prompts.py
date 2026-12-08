@@ -24,6 +24,8 @@ class HypothesisTests(unittest.TestCase):
         self.assertIn("Reduction restructuring", hypothesis_for(0, 2, facts))
         self.assertNotIn("Reduction restructuring", hypothesis_for(0, 1, facts))
         self.assertIn("bank conflicts", hypothesis_for(0, 2, {**facts, "bank_conflicts": 2}))
+        elementwise = {"bank_conflicts": 0, "barriers_total": 0, "barriers_in_loop": 0}
+        self.assertIn("Coalescing/access width", hypothesis_for(0, 2, elementwise))
 
     def test_without_diagnostics_the_trained_directions_are_unchanged(self):
         self.assertEqual(hypothesis_for(0, 2, None), hypothesis_for(0, 2))
@@ -51,7 +53,7 @@ class OptimizationPromptTests(unittest.TestCase):
         contract = messages[0]["content"]
         for phrase in ("one complete replacement function", "Comments inside the function are allowed",
                        "explicit Metal address-space qualifier", "reinterpret_cast<const device float4*>",
-                       "guard lanes beyond the participating SIMD groups",
+                       "guard lanes beyond the participating SIMD groups", "string or character literals",
                        "exact signature", "ABI", "launch geometry", "generic bounds/tails",
                        "exact numerical results", "all code outside the function", "memory safety"):
             self.assertIn(phrase, contract)
@@ -167,6 +169,19 @@ class OptimizationPromptTests(unittest.TestCase):
         self.assertIn("direction-999", summary)
         self.assertNotIn("direction-995", summary)
         self.assertNotIn("\n", summary)
+
+    def test_budget_pressure_drops_facts_before_the_directive(self):
+        digest = ("Target: scale\n" + "\n".join("Fact %d" % index for index in range(5))
+                  + "\nBottleneck: B\nDirective: D")
+
+        def count(messages):
+            return 900 + 20 * messages[1]["content"].count("\nFact")
+
+        messages, _ = fit_messages(FUNCTION, digest, "", HYPOTHESIS, count, 980)
+        content = messages[1]["content"]
+        self.assertIn("Directive: D", content)
+        self.assertIn("Bottleneck: B", content)
+        self.assertNotIn("Fact 4", content)
 
     def test_feedback_categorizes_compile_and_correctness_failures(self):
         attempts = [

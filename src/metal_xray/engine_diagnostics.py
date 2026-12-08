@@ -65,7 +65,9 @@ def _bottleneck(air):
     scalar = air.loop_scalar_coalesced_loads
     gather = air.loop_strided_or_gather_loads
     barriers = air.barriers_total
-    if not vectorized and (scalar or gather) and barriers:
+    device = getattr(air, "device_barriers", 0) or 0
+    threadgroup = max(0, barriers - device)
+    if not vectorized and (scalar or gather) and threadgroup:
         tag = "MEMORY_COALESCING_AND_SYNC"
         directive = ("Vectorize hot-loop loads/stores to the natural per-thread width (bfloat4 = 8B for "
                      "4 bfloat16; float4 = 16B for 4 float) with unrolling and reduce threadgroup "
@@ -74,10 +76,14 @@ def _bottleneck(air):
         tag = "MEMORY_COALESCING"
         directive = ("Vectorize hot-loop loads/stores to the natural per-thread width (bfloat4 = 8B for "
                      "4 bfloat16; float4 = 16B for 4 float) with unrolling; keep generic tails correct.")
-    elif barriers:
+    elif threadgroup:
         tag = "SYNCHRONIZATION"
         directive = ("Remove only provably redundant barriers; prefer simd_sum and keep lane "
                      "participation uniform.")
+    elif device:
+        tag = "DEVICE_SYNCHRONIZATION"
+        directive = ("Preserve device-scope memory ordering; reduce only threadgroup synchronization "
+                     "that is provably redundant.")
     elif air.est_live_regs_32b >= 48:
         tag = "REGISTER_PRESSURE"
         directive = ("Shorten live ranges and avoid oversized vector temporaries; keep exact "
@@ -86,8 +92,10 @@ def _bottleneck(air):
         tag = "INSTRUCTION_MIX"
         directive = ("Simplify invariant indexing and unroll small constant loops without changing "
                      "launch geometry.")
-    facts = "vec_coalesced=%d, %dB/iter scalar loads, strided_or_gather=%d, barriers=%d, regs=%d" % (
-        vectorized, air.loop_coalesced_bytes_per_iter, gather, barriers, air.est_live_regs_32b)
+    load_label = "scalar loads" if scalar else "coalesced loads"
+    facts = "vec_coalesced=%d, %dB/iter %s, strided_or_gather=%d, barriers=%d, regs=%d" % (
+        vectorized, air.loop_coalesced_bytes_per_iter, load_label, gather, barriers,
+        air.est_live_regs_32b)
     return ["Bottleneck: %s (%s)" % (tag, facts), "Directive: " + directive]
 
 

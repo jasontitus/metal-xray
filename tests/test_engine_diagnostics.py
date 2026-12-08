@@ -42,6 +42,12 @@ class DigestTests(unittest.TestCase):
             loop_vec_coalesced_loads=4, loop_scalar_coalesced_loads=0,
             loop_strided_or_gather_loads=0, barriers_total=2, est_live_regs_32b=24)})
         self.assertTrue(sync[-2].startswith("Bottleneck: SYNCHRONIZATION"))
+        device = engine_diagnostics.digest_lines({"ok": True, "air": air(
+            loop_vec_coalesced_loads=4, loop_scalar_coalesced_loads=0,
+            loop_strided_or_gather_loads=0, barriers_total=1, device_barriers=1)})
+        self.assertTrue(device[-2].startswith("Bottleneck: DEVICE_SYNCHRONIZATION"))
+        self.assertNotIn("simd_sum", device[-1])
+        self.assertIn("coalesced loads", device[-2])
 
     def test_unavailable_evidence_is_one_honest_line(self):
         self.assertEqual(engine_diagnostics.digest_lines({"ok": False, "error": "boom"}),

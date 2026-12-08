@@ -13,6 +13,14 @@ def _number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _failed(attempt, compile_failure):
+    evidence = attempt.get("evidence")
+    if not isinstance(evidence, dict) or evidence.get("ok") is not False:
+        return False
+    errors = " ".join(str(error) for error in evidence.get("errors", []))
+    return ("compilation failed" in errors) is compile_failure
+
+
 def _engine(directory: Path) -> dict:
     terminal_path = directory / "optimization.json"
     terminal = _json(terminal_path) if terminal_path.is_file() else {}
@@ -30,9 +38,8 @@ def _engine(directory: Path) -> dict:
             "elapsed_seconds": receipt.get("elapsed_seconds"),
             "errors": receipt.get("errors", []),
             "rejected": sum(1 for attempt in attempts if attempt.get("status") == "rejected"),
-            "failed_correctness": sum(1 for attempt in attempts
-                                      if isinstance(attempt.get("evidence"), dict)
-                                      and attempt["evidence"].get("ok") is False),
+            "failed_compile": sum(1 for attempt in attempts if _failed(attempt, True)),
+            "failed_correctness": sum(1 for attempt in attempts if _failed(attempt, False)),
             "best_screening_speedup": best["screening_speedup"] if best else None,
             "best_case_range": [min(case_speedups), max(case_speedups)] if case_speedups else None,
             "best_hypothesis": best.get("hypothesis") if best else None,
@@ -66,5 +73,6 @@ def summarize(path) -> dict:
                 "skipped_engines": campaign.get("skipped_engines", []) if campaign is not None else [],
                 "engines": [_engine(child) for child in engines]}
     if (root / "optimization.json").is_file() or any(root.glob("round-*.json")):
-        return {"kind": "engine", "path": str(root), "ok": True, "engines": [_engine(root)]}
+        engine = _engine(root)
+        return {"kind": "engine", "path": str(root), "ok": engine["ok"], "engines": [engine]}
     raise ValueError("no optimization or campaign receipts in " + str(root))

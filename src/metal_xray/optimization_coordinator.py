@@ -175,6 +175,8 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
     value["candidates_per_iteration"] = _integer(value.get("candidates_per_iteration", 4), "candidates_per_iteration", maximum=64)
     if not isinstance(value["context"], str) or len(value["context"]) > 65536:
         raise ValueError("context must be at most 65536 characters")
+    if not any(line.strip() for line in value["context"].splitlines()):
+        raise ValueError("context requires a concrete target diagnostic")
     limits = _fields(value["budgets"], ("generation_seconds", "iteration_seconds", "total_seconds",
                                             "generation_bytes", "iteration_bytes", "total_bytes"), name="budgets")
     for key in limits:
@@ -325,8 +327,9 @@ def _prune_replay(directory):
         for entry in sorted(replay.iterdir()):
             if entry.is_symlink():
                 raise ValueError("unexpected replay payload symlink")
-            if (entry.is_file() and entry.name.endswith(".json")
-                    and entry.stat().st_size <= 512 * 1024):
+            if entry.is_file() and (entry.name in ("search.json", "confirmation.json")
+                                    or (entry.name.endswith(".json")
+                                        and entry.stat().st_size <= 512 * 1024)):
                 continue
             freed += _size(entry) if entry.is_dir() else entry.stat().st_size
             if entry.is_dir():
@@ -342,7 +345,15 @@ def _inventory(root, skip=()):
     result = {}
     for directory, dirnames, filenames in os.walk(root):
         base = Path(directory)
-        dirnames[:] = [name for name in dirnames if (base / name) not in skip]
+        kept = []
+        for name in dirnames:
+            path = base / name
+            if path in skip:
+                continue
+            if path.is_symlink():
+                raise ValueError("symlinks are not permitted in coordinator evidence")
+            kept.append(name)
+        dirnames[:] = kept
         for name in filenames:
             path = base / name
             if path.is_symlink():

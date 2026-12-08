@@ -26,7 +26,9 @@ class ReportTests(unittest.TestCase):
                  "evidence": {"ok": True, "cases": [{"screening_speedup": 0.99}, {"screening_speedup": 1.05}]}},
                 {"status": "rejected", "source_sha256": "c"},
                 {"status": "evaluated", "source_sha256": "d", "artifact_sha256": "e",
-                 "evidence": {"ok": False, "cases": []}},
+                 "evidence": {"ok": False, "errors": [], "cases": []}},
+                {"status": "evaluated", "source_sha256": "f",
+                 "evidence": {"ok": False, "errors": ["offline Metal compilation failed: log"], "cases": []}},
             ])))
             (root / "optimization.json").write_text(json.dumps({
                 "ok": True, "verdict": "HELD_OUT_REPLAY_CONFIRMED", "selected_finalist": "r000-c00",
@@ -34,11 +36,12 @@ class ReportTests(unittest.TestCase):
             summary = summarize(root)
         engine = summary["engines"][0]
         self.assertEqual(summary["kind"], "engine")
-        self.assertEqual(engine["totals"], {"attempted": 3, "valid": 3, "compiled": 2, "ranked": 1, "unique_runtime": 2})
+        self.assertEqual(engine["totals"], {"attempted": 4, "valid": 4, "compiled": 2, "ranked": 1, "unique_runtime": 2})
         self.assertEqual(engine["rounds"][0]["best_screening_speedup"], 1.02)
         self.assertEqual(engine["rounds"][0]["best_case_range"], [0.99, 1.05])
         self.assertEqual(engine["rounds"][0]["rejected"], 1)
         self.assertEqual(engine["rounds"][0]["failed_correctness"], 1)
+        self.assertEqual(engine["rounds"][0]["failed_compile"], 1)
         self.assertEqual(engine["verdict"], "HELD_OUT_REPLAY_CONFIRMED")
 
     def test_partial_engine_without_terminal_receipt_is_readable(self):
@@ -74,6 +77,14 @@ class ReportTests(unittest.TestCase):
             summary = summarize(root)
         self.assertIsNone(summary["ok"])
         self.assertEqual([engine["engine"] for engine in summary["engines"]], ["mlx-serve"])
+
+    def test_failed_engine_report_is_not_ok(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "optimization.json").write_text(json.dumps({"ok": False, "verdict": "EVIDENCE_FAILED"}))
+            summary = summarize(root)
+        self.assertFalse(summary["ok"])
+        self.assertFalse(summary["engines"][0]["ok"])
 
     def test_missing_evidence_is_an_error(self):
         with tempfile.TemporaryDirectory() as directory:
