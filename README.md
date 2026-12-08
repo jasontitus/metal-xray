@@ -455,6 +455,25 @@ server generation markers and a check of actual response usage. Functions and
 safety constraints are never truncated to fit. Tokenizer files are identity-bound;
 an Inkling loop pack must declare its pass count and contain its loop override.
 
+Optional `diagnostics` replaces static guesses with compiler evidence:
+
+```json
+"diagnostics": {
+  "include_dirs": ["/absolute/mlx-source-root"],
+  "function": "rmsbfloat16",
+  "metal_std": "metal3.1"
+}
+```
+
+The coordinator compiles the frozen source file locally with `xcrun metal`, parses
+the selected AIR entrypoint, and appends bounded barrier, live-register,
+bank-conflict, loop-access and bottleneck-class lines to the prompt. Evidence is
+compiler-derived static fact, never measured occupancy or speedup. When AIR reports
+no conflicting threadgroup arrays, the inapplicable bank-conflict direction is
+replaced by reduction restructuring; without diagnostics the trained directions
+are unchanged. Compilation failure is reported honestly in the prompt and never
+invents facts.
+
 `candidates_per_iteration` sets the evaluation batch size (1–64); `iterations`
 sets the number of batches. `proposer.concurrency` separately limits active model
 requests (1–4). For a quick first run use two iterations of five candidates;
@@ -481,9 +500,18 @@ an engine improvement.
 Optional trusted `finalization` inputs bind an isolated engine build recipe,
 the candidate's source-overlay target/preimage, a candidate launch manifest and
 a served benchmark. Only the served benchmark can establish an accepted engine
-improvement. Without a confirmed candidate, a completed ten-round search can
-correctly report no verified gain. Recorded windows still cover only their
-captured kernels, not arbitrary full-model execution.
+improvement. When held-out replay is completed but every confirmation fails only
+on GPU timestamp variability, that finalist is escalated to the served gate with
+`held_out.noise_limited` set and replay confirmation left null; correctness or
+publication failures are never escalated. Without a confirmed candidate, a
+completed ten-round search can correctly report no verified gain. Recorded
+windows still cover only their captured kernels, not arbitrary full-model
+execution.
+
+Replay payloads (buffers, metallibs, compilation caches) are regenerable and are
+pruned after `search.json` is published, keeping bounded JSON receipts and thermal
+evidence. The round inventory is taken after pruning, so resume still verifies
+retained evidence; phase and total byte budgets bound the transient peak.
 
 ### Repeatable multi-engine campaigns
 
@@ -506,7 +534,13 @@ and size once, rather than manually launching each engine:
 ```bash
 metal-xray optimize-engines campaign.json --output results/campaign-001
 metal-xray optimize-engines campaign.json --output results/campaign-001 --resume
+metal-xray optimize-report results/campaign-001
 ```
+
+`optimize-report` summarizes a campaign (including one still running) or a single
+engine directory: per-batch validity, compile, ranking and correctness-failure
+counts, the best screening attempt with its per-case range, and the terminal
+verdict. It never promotes exploratory speedups into an accepted improvement.
 
 Optimizer paths resolve relative to the campaign file. Each optimizer still
 supplies its trusted launch, frozen recordings, edit scope, model identities,
