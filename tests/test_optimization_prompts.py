@@ -66,6 +66,7 @@ class OptimizationPromptTests(unittest.TestCase):
         self.assertIn("Contract: Metal has no std namespace", user)
         self.assertIn("never invent identifiers such as threadgroup_size", user)
         self.assertIn("const device bfloat4* for bfloat16", user)
+        self.assertIn("never qualify a local automatic variable with device/threadgroup", user)
         self.assertLess(user.index("Contract:"), user.index("Current complete function:"))
 
     def test_function_is_opaque_even_with_comments_unicode_and_blank_lines(self):
