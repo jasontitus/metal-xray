@@ -226,6 +226,11 @@ def cmd_capture(args: argparse.Namespace) -> int:
 
 
 def cmd_engine_workflow(args: argparse.Namespace) -> int:
+    if args.cmd == "optimize-engine":
+        from .optimization_coordinator import run_optimization
+        report = run_optimization(args.manifest, args.output, resume=args.resume)
+        print(json.dumps(report, indent=2, allow_nan=False))
+        return 0 if report["ok"] else 2
     if args.cmd == "capture-benchmark":
         from .capture_benchmark import controlled_compare_capture
         report = controlled_compare_capture(args.bundle, candidate_source=args.candidate_source,
@@ -398,6 +403,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("engine-profile", "Profile an owned production engine without capture injection"),
         ("capture-corpus", "Check a frozen representative capture and candidate corpus"),
         ("capture-search", "Screen kernel candidates with resident replay resources and confirm one finalist"),
+        ("optimize-engine", "Iterate local model proposals against recorded GPU workloads"),
         ("engine-build", "Execute a reproducible isolated engine build recipe"),
         ("capture-seal", "Prove offline source compilation matches a captured metallib"),
         ("capture-candidate", "Compile a candidate against sealed baseline provenance"),
@@ -408,6 +414,8 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("source")
         if name == "capture-search":
             command.add_argument("--database", help="Append search outcomes to this SQLite database")
+        if name == "optimize-engine":
+            command.add_argument("--resume", action="store_true", help="Resume matching retained optimization evidence")
         if name == "engine-profile":
             command.add_argument("--seconds", type=int, default=2)
             command.add_argument("--native-metal", action="store_true")

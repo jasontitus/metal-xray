@@ -1,0 +1,1185 @@
+"""Local, owned-model proposal rounds followed by independent replay/served gates.
+
+The manifest is trusted configuration, not a sandbox. Model output is only a
+strict, bounded literal edit description; it never supplies commands or paths.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import http.client
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import threading
+import time
+
+from . import capture_search, capture_provenance as provenance, engine_adapter as adapter
+from . import engine_build, engine_benchmark
+
+_ERRORS = (ValueError, OSError, TimeoutError, http.client.HTTPException)
+_RESERVE = 1024 * 1024
+_MAX_EXTERNAL_ARTIFACT_BYTES = 128 * 1024**3
+
+
+class _InputIdentities:
+    """Run-private digests pinned to open files and their original path bindings."""
+
+    def __init__(self):
+        self.files = {}
+        self.aliases = {}
+        self.deadline = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        for stream, _, _ in self.files.values():
+            stream.close()
+
+    @staticmethod
+    def _signature(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def _check_file(self, path, stream, signature):
+        if (self._signature(os.fstat(stream.fileno())) != signature
+                or self._signature(path.stat()) != signature):
+            raise ValueError("reference identity drift: " + str(path))
+
+    def check(self):
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise TimeoutError("input identity verification exceeded optimization deadline")
+        for alias, resolved in self.aliases.items():
+            if alias.resolve(strict=True) != resolved:
+                raise ValueError("reference path binding drift: " + str(alias))
+        for path, (stream, signature, _) in self.files.items():
+            self._check_file(path, stream, signature)
+
+    def digest(self, path):
+        alias = Path(path).absolute()
+        resolved = alias.resolve(strict=True)
+        previous = self.aliases.setdefault(alias, resolved)
+        if previous != resolved:
+            raise ValueError("reference path binding drift: " + str(alias))
+        if resolved not in self.files:
+            stream = resolved.open("rb")
+            try:
+                signature = self._signature(os.fstat(stream.fileno()))
+                digest = hashlib.sha256()
+                while True:
+                    if self.deadline is not None and time.monotonic() >= self.deadline:
+                        raise TimeoutError("input identity verification exceeded optimization deadline")
+                    block = stream.read(1024 * 1024)
+                    if not block:
+                        break
+                    digest.update(block)
+                self._check_file(resolved, stream, signature)
+                if alias.resolve(strict=True) != resolved:
+                    raise ValueError("reference path binding drift while hashing")
+                self.files[resolved] = (stream, signature, digest.hexdigest())
+            except BaseException:
+                stream.close()
+                raise
+        stream, signature, digest = self.files[resolved]
+        self._check_file(resolved, stream, signature)
+        return digest
+
+
+def _bytes(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _json(data):
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("duplicate JSON field: " + key)
+            result[key] = value
+        return result
+
+    def constant(value):
+        raise ValueError("nonfinite JSON number: " + value)
+
+    value = json.loads(data, object_pairs_hook=pairs, parse_constant=constant)
+    _bytes(value)  # Reject overflowed floats as well as named nonfinite values.
+    return value
+
+
+def _fields(value, required, optional=(), name="object"):
+    if not isinstance(value, dict) or set(required) - value.keys() or value.keys() - set(required) - set(optional):
+        raise ValueError("invalid " + name + " fields")
+    return value
+
+
+def _integer(value, name, minimum=1, maximum=2**40):
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ValueError("invalid " + name)
+    return value
+
+
+def _text(value, name):
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise ValueError("invalid " + name)
+    return value
+
+
+def _reference(base, ref, maximum, identity_cache=None):
+    _fields(ref, ("path", "sha256"), name="reference")
+    if not isinstance(ref["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", ref["sha256"]):
+        raise ValueError("invalid reference digest")
+    original = base / _text(ref["path"], "reference path")
+    path = original.resolve(strict=True)
+    if not path.is_file() or path.stat().st_size > maximum:
+        raise ValueError("reference exceeds byte budget")
+    digest = identity_cache.digest(original) if identity_cache is not None else provenance._sha256(path)
+    if digest != ref["sha256"]:
+        raise ValueError("reference identity drift: " + str(path))
+    return {"path": str(path), "sha256": ref["sha256"]}
+
+
+def _load(path, identity_cache=None):
+    if identity_cache is None:
+        with _InputIdentities() as identity_cache:
+            return _load(path, identity_cache)
+    path = Path(path).resolve(strict=True)
+    if path.stat().st_size > _RESERVE:
+        raise ValueError("optimization manifest exceeds 1 MiB")
+    raw = path.read_bytes()
+    value = _fields(_json(raw), ("version", "proposer", "target", "scope", "cases", "held_out_cases", "budgets"),
+                    ("iterations", "candidates_per_iteration", "search", "finalization", "context"), "optimization manifest")
+    if type(value["version"]) is not int or value["version"] != 1:
+        raise ValueError("unsupported optimization version")
+    value["iterations"] = _integer(value.get("iterations", 10), "iterations", maximum=100)
+    value["candidates_per_iteration"] = _integer(value.get("candidates_per_iteration", 4), "candidates_per_iteration", maximum=64)
+    if "context" in value and (not isinstance(value["context"], str) or len(value["context"]) > 65536):
+        raise ValueError("context must be at most 65536 characters")
+    limits = _fields(value["budgets"], ("generation_seconds", "iteration_seconds", "total_seconds",
+                                            "generation_bytes", "iteration_bytes", "total_bytes"), name="budgets")
+    for key in limits:
+        _integer(limits[key], key, maximum=86400 if key.endswith("seconds") else 128 * 1024**3)
+    if not limits["generation_seconds"] <= limits["iteration_seconds"] <= limits["total_seconds"]:
+        raise ValueError("generation/iteration/total deadlines must be nested")
+    if not 2 * _RESERVE <= limits["generation_bytes"] <= limits["iteration_bytes"] <= limits["total_bytes"]:
+        raise ValueError("byte budgets must be nested and reserve terminal evidence")
+    identity_cache.deadline = time.monotonic() + limits["total_seconds"]
+    proposer = _fields(value["proposer"], ("base_url", "model", "launch", "request"), ("concurrency", "artifacts"), "proposer")
+    proposer["concurrency"] = _integer(proposer.get("concurrency", 4), "proposer concurrency", maximum=4)
+    artifacts = proposer.get("artifacts", [])
+    if not isinstance(artifacts, list) or len(artifacts) > 256:
+        raise ValueError("proposer artifacts must be a bounded identity array")
+    proposer["artifacts"] = [_reference(path.parent, ref, _MAX_EXTERNAL_ARTIFACT_BYTES, identity_cache) for ref in artifacts]
+    adapter._endpoint(proposer["base_url"])
+    _text(proposer["model"], "model")
+    launch = _fields(proposer["launch"], ("argv", "cwd", "environment"), name="launch")
+    if not isinstance(launch["argv"], list) or not launch["argv"]:
+        raise ValueError("launch requires an argv array")
+    for arg in launch["argv"]:
+        _text(arg, "launch argument")
+    launch["cwd"] = str((path.parent / _text(launch["cwd"], "launch cwd")).resolve(strict=True))
+    if not Path(launch["cwd"]).is_dir():
+        raise ValueError("launch cwd must be a directory")
+    # No PATH search: the explicitly declared launcher is part of run identity.
+    launch["argv"][0] = str((path.parent / launch["argv"][0]).absolute())
+    if not Path(launch["argv"][0]).is_file():
+        raise ValueError("launch executable must be an explicit file")
+    launch["environment"] = provenance._environment(launch["environment"])
+    request = _fields(proposer["request"], ("max_tokens",), ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty", "reasoning_effort"), "generation request")
+    _integer(request["max_tokens"], "max_tokens", maximum=32768)
+    for key, number in request.items():
+        if key == "reasoning_effort":
+            if number not in ("none", "low", "medium", "high"):
+                raise ValueError("invalid reasoning_effort")
+        elif type(number) not in (int, float) or not math.isfinite(number):
+            raise ValueError("invalid generation parameter: " + key)
+    target = _fields(value["target"], ("source",), ("provenance",), "target")
+    for key in target:
+        target[key] = _reference(path.parent, target[key], _MAX_EXTERNAL_ARTIFACT_BYTES, identity_cache)
+    scope = _fields(value["scope"], ("spans", "max_edits", "max_source_bytes"), name="source scope")
+    _integer(scope["max_edits"], "max_edits", maximum=32)
+    _integer(scope["max_source_bytes"], "max_source_bytes", maximum=limits["generation_bytes"] // 2)
+    if not isinstance(scope["spans"], list) or not 1 <= len(scope["spans"]) <= 32:
+        raise ValueError("scope needs 1..32 source spans")
+    if Path(target["source"]["path"]).stat().st_size > scope["max_source_bytes"]:
+        raise ValueError("baseline exceeds source budget")
+    source = Path(target["source"]["path"]).read_bytes().decode("utf-8")
+    if _sha(source.encode()) != target["source"]["sha256"]:
+        raise ValueError("target source changed while reading")
+    if len(source.encode()) > scope["max_source_bytes"]:
+        raise ValueError("baseline exceeds source budget")
+    _scopes(source, scope["spans"])
+    search = _fields(value.get("search", {}), (), ("screen_rounds", "confirm_rounds"), "search controls")
+    value["search"] = {"screen_rounds": _integer(search.get("screen_rounds", 2), "screen rounds", maximum=5),
+                       "confirm_rounds": _integer(search.get("confirm_rounds", 5), "confirmation rounds", minimum=5, maximum=100)}
+    case_identities = []
+    for name in ("cases", "held_out_cases"):
+        cases = value[name]
+        if not isinstance(cases, list) or not 1 <= len(cases) <= 16:
+            raise ValueError(name + " must contain 1..16 cases")
+        ids = set()
+        identities = set()
+        for case in cases:
+            _fields(case, ("id", "capture", "pipeline"), name="capture case")
+            if not isinstance(case["id"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", case["id"]) or case["id"] in ids:
+                raise ValueError("invalid or duplicate case id")
+            ids.add(case["id"])
+            _text(case["pipeline"], "pipeline")
+            case["capture"] = _reference(path.parent, case["capture"], _MAX_EXTERNAL_ARTIFACT_BYTES, identity_cache)
+            try:
+                identity = capture_search._fingerprints(_json(Path(case["capture"]["path"]).read_bytes()))
+            except (KeyError, TypeError, IndexError) as exc:
+                raise ValueError("capture is missing workload identity fields") from exc
+            if identity in identities:
+                raise ValueError("duplicate capture case")
+            identities.add(identity)
+        case_identities.append(identities)
+    if case_identities[0] & case_identities[1]:
+        raise ValueError("held-out input/workload identities must be distinct from training captures")
+    if "finalization" in value:
+        final = _fields(value["finalization"], ("recipe", "overlay_target", "preimage_sha256", "benchmark", "candidate_manifest"), name="finalization")
+        for key in ("recipe", "benchmark", "candidate_manifest"):
+            final[key] = _reference(path.parent, final[key], _MAX_EXTERNAL_ARTIFACT_BYTES, identity_cache)
+        provenance._relative(final["overlay_target"])
+        if final["preimage_sha256"] != target["source"]["sha256"]:
+            raise ValueError("engine overlay preimage must equal the frozen target source")
+    return value, raw, source
+
+
+def _mask(source):
+    # Preserve offsets while excluding strings/comments from brace analysis.
+    token = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', re.S)
+    return token.sub(lambda match: " " * len(match.group()), source)
+
+
+def _scopes(source, spans):
+    masked = _mask(source)
+    stack, bodies = [], []
+    boundary = 0
+    for index, char in enumerate(masked):
+        if char == "{":
+            header = masked[boundary:index]
+            function = bool(re.search(r"\b[A-Za-z_]\w*\s*\([^;{}]*\)\s*(?:\[\[[^;{}]*\]\]\s*)?$", header))
+            function = function and not re.search(r"\b(if|for|while|switch|catch)\s*\(", header)
+            stack.append((index, function))
+            boundary = index + 1
+        elif char == "}":
+            if not stack:
+                raise ValueError("unbalanced baseline braces")
+            start, function = stack.pop()
+            if function:
+                bodies.append((start + 1, index))
+            boundary = index + 1
+        elif char == ";":
+            boundary = index + 1
+    if stack:
+        raise ValueError("unbalanced baseline braces")
+    previous = -1
+    for span in spans:
+        _fields(span, ("start", "end"), name="source span")
+        start = _integer(span["start"], "span start", minimum=0, maximum=len(source))
+        end = _integer(span["end"], "span end", maximum=len(source))
+        if start < previous or start >= end or not any(lo <= start < end <= hi for lo, hi in bodies):
+            raise ValueError("allowlisted spans must be ordered, disjoint and inside function bodies")
+        previous = end
+
+
+def _proposal(text, source, scope):
+    value = _fields(_json(text), ("hypothesis", "edits"), name="proposal")
+    hypothesis = _text(value["hypothesis"], "hypothesis")
+    if len(hypothesis) > 4096:
+        raise ValueError("hypothesis exceeds 4096 characters")
+    edits = value["edits"]
+    if not isinstance(edits, list) or not 1 <= len(edits) <= scope["max_edits"]:
+        raise ValueError("proposal edit count exceeds scope")
+    replacements = []
+    for edit in edits:
+        _fields(edit, ("before", "after"), name="literal edit")
+        before = _text(edit["before"], "edit before")
+        after = edit["after"]
+        if not isinstance(after, str) or "\x00" in after:
+            raise ValueError("edit after must be text")
+        start = None
+        position = source.find(before)
+        while position >= 0:
+            if any(span["start"] <= position and position + len(before) <= span["end"] for span in scope["spans"]):
+                if start is not None:
+                    raise ValueError("edit preimage must occur exactly once inside allowlisted spans")
+                start = position
+            position = source.find(before, position + 1)
+        if start is None:
+            raise ValueError("edit preimage must occur exactly once inside allowlisted spans")
+        end = start + len(before)
+        # No directives, lexical escapes, comments that swallow following code,
+        # declarations of entrypoints, or unmatched blocks across a scope edge.
+        if any(token in after for token in ("#", "\\", "??", "%:", "<%", "%>", "/*", "*/", "//", '"', "'")):
+            raise ValueError("preprocessor/string/comment edits are not permitted")
+        if any(token in before for token in ("#", "\\", "??", "%:", "<%", "%>")):
+            raise ValueError("preprocessor edits are not permitted")
+        if _mask(source)[start:end] != before:
+            raise ValueError("edits to comments or string literals are not permitted")
+        if re.search(r"\b(kernel|vertex|fragment|extern|namespace|template|typedef|using)\b", after):
+            raise ValueError("entrypoint/interface declarations are not permitted")
+        for fragment in (before, after):
+            depth = 0
+            for char in _mask(fragment):
+                depth += (char == "{") - (char == "}")
+                if depth < 0:
+                    raise ValueError("edit crosses a block boundary")
+            if depth:
+                raise ValueError("edit changes block boundaries")
+        replacements.append((start, end, after))
+    replacements.sort()
+    if any(left[1] > right[0] for left, right in zip(replacements, replacements[1:])):
+        raise ValueError("overlapping literal edits")
+    result, position = [], 0
+    for start, end, after in replacements:
+        result.extend((source[position:start], after))
+        position = end
+    result.append(source[position:])
+    result = "".join(result)
+    # Literal pieces can form comment/directive tokens across an edit boundary.
+    # Every unchanged character must retain its original lexical interpretation.
+    original_mask, candidate_mask = _mask(source), _mask(result)
+    cursor = shift = 0
+    for start, end, after in replacements:
+        if candidate_mask[cursor + shift:start + shift] != original_mask[cursor:start]:
+            raise ValueError("assembled edit changes lexical structure outside replacement")
+        position = start + shift
+        if candidate_mask[position:position + len(after)] != after:
+            raise ValueError("assembled edit forms a comment or string")
+        boundary = result[max(0, position - 1):position + len(after) + 1]
+        if any(token in boundary for token in ("#", "\\", "??", "%:", "<%", "%>", "/*", "*/", "//")):
+            raise ValueError("assembled edit forms a directive or alternative brace token")
+        shift += len(after) - (end - start)
+        cursor = end
+    if candidate_mask[cursor + shift:] != original_mask[cursor:]:
+        raise ValueError("assembled edit changes lexical structure outside replacement")
+    if len(result.encode()) > scope["max_source_bytes"]:
+        raise ValueError("candidate source exceeds byte budget")
+    return hypothesis, result
+
+
+def _inventory(root):
+    result = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise ValueError("symlinks are not permitted in coordinator evidence")
+        if path.is_file():
+            result[str(path.relative_to(root))] = provenance._sha256(path)
+    return result
+
+
+def _size(root):
+    total = 0
+    for directory, _, files in os.walk(root):
+        for name in files:
+            path = Path(directory) / name
+            if path.is_symlink():
+                raise ValueError("symlink in output evidence")
+            total += path.stat().st_size
+    return total
+
+
+def _atomic(path, value):
+    data = _bytes(value)
+    temporary = path.with_name(path.name + ".pending")
+    with temporary.open("xb") as stream:
+        os.chmod(temporary, 0o600)
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    if path.exists():
+        temporary.unlink()
+        raise ValueError("immutable receipt already exists: " + str(path))
+    os.replace(temporary, path)
+    descriptor = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+class _Budget:
+    def __init__(self, root, limits, elapsed=0):
+        self.root, self.limits = root, limits
+        self.deadline = time.monotonic() + max(0, limits["total_seconds"] - elapsed)
+        self.lock = threading.Lock()
+
+    def check(self, directory=None, deadline=None, maximum=None):
+        if time.monotonic() >= min(self.deadline, deadline or self.deadline):
+            raise TimeoutError("optimization time budget exhausted")
+        if _size(self.root) > self.limits["total_bytes"] - _RESERVE:
+            raise ValueError("optimization total byte budget exhausted")
+        if directory is not None and _size(directory) > maximum - _RESERVE:
+            raise ValueError("optimization phase byte budget exhausted")
+
+    def save(self, path, data):
+        if not isinstance(data, bytes):
+            data = _bytes(data)
+        with self.lock:
+            self.check()
+            if _size(self.root) + len(data) > self.limits["total_bytes"] - _RESERVE:
+                raise ValueError("optimization artifact exceeds total byte budget")
+            with path.open("xb") as stream:
+                os.chmod(path, 0o600)
+                stream.write(data)
+
+    @contextmanager
+    def guard(self, directory, deadline, maximum):
+        # POSIX main-thread alarms interrupt blocking native/build APIs. Their
+        # owned-process finally blocks run before the exception reaches us.
+        if threading.current_thread() is not threading.main_thread():
+            raise ValueError("optimization must run on the main thread")
+        if signal.getitimer(signal.ITIMER_REAL)[0]:
+            raise ValueError("optimization cannot replace an active process alarm")
+        previous = signal.getsignal(signal.SIGALRM)
+
+        def alarm(signum, frame):
+            try:
+                self.check(directory, deadline, maximum)
+            except BaseException:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                raise
+
+        self.check(directory, deadline, maximum)
+        signal.signal(signal.SIGALRM, alarm)
+        signal.setitimer(signal.ITIMER_REAL, 0.05, 0.05)
+        try:
+            yield
+            self.check(directory, deadline, maximum)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
+
+def _inputs(manifest, identity_cache=None):
+    if identity_cache is None:
+        with _InputIdentities() as identity_cache:
+            return _inputs(manifest, identity_cache)
+    identity_cache.check()
+    refs = [manifest["target"]["source"], *[case["capture"] for case in manifest["cases"] + manifest["held_out_cases"]]]
+    if "provenance" in manifest["target"]:
+        refs.append(manifest["target"]["provenance"])
+    refs.extend(manifest.get("finalization", {}).get(key) for key in ("recipe", "benchmark", "candidate_manifest") if key in manifest.get("finalization", {}))
+    records = {}
+
+    def visit(ref, base, maximum):
+        checked = _reference(base, {"path": ref["path"], "sha256": ref["sha256"]}, maximum, identity_cache)
+        path = Path(checked["path"])
+        if str(path) in records:
+            return
+        records[str(path)] = checked["sha256"]
+        if path.suffix == ".json":
+            def walk(item):
+                if isinstance(item, dict):
+                    if "path" in item and "sha256" in item:
+                        visit(item, path.parent, maximum)
+                    else:
+                        for child in item.values():
+                            walk(child)
+                elif isinstance(item, list):
+                    for child in item:
+                        walk(child)
+            walk(_json(path.read_bytes()))
+
+    for ref in refs:
+        visit(ref, Path("/"), _MAX_EXTERNAL_ARTIFACT_BYTES)
+    for ref in manifest["proposer"]["artifacts"]:
+        visit(ref, Path("/"), _MAX_EXTERNAL_ARTIFACT_BYTES)
+    launcher = manifest["proposer"]["launch"]["argv"][0]
+    records[launcher] = identity_cache.digest(launcher)
+    identity_cache.check()
+    return records
+
+
+def _http(endpoint, method, suffix, body, deadline, maximum, destination=None):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("generation deadline exhausted")
+    with adapter.http_transport(endpoint, remaining) as connection:
+        connection.request(method, (endpoint.path.rstrip("/") or "/v1") + suffix,
+                           body=None if body is None else _bytes(body), headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        data = response.read(maximum + 1)
+        if destination is not None:
+            # Retain even malformed/error bodies, bounded to the declared cap.
+            with destination.open("xb") as stream:
+                os.chmod(destination, 0o600)
+                stream.write(data[:maximum])
+        if len(data) > maximum:
+            raise ValueError("generation response byte budget exceeded (retained prefix)")
+        if response.status != 200:
+            raise adapter._HTTPStatusError(response.status, data)
+        return _json(data)
+
+
+class _OwnedServer:
+    def __init__(self, proposer, directory):
+        self.proposer, self.directory = proposer, directory
+        self.endpoint = adapter._endpoint(proposer["base_url"])
+        self.process = None
+        self.stopped = False
+        self.timings = {}
+
+    def __enter__(self):
+        adapter._port_free(self.endpoint)
+        launch = self.proposer["launch"]
+        with (self.directory / "server.log").open("xb") as log:
+            os.chmod(log.name, 0o600)
+            self.process = subprocess.Popen(launch["argv"], cwd=launch["cwd"], env=launch["environment"],
+                                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                            start_new_session=True)
+        self.started = time.monotonic()
+        return self
+
+    def ready(self, deadline, maximum):
+        warmup_index = 0
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise ValueError("owned proposer exited before model readiness")
+            if adapter._owned_listener(self.endpoint, self.process):
+                try:
+                    models = _http(self.endpoint, "GET", "/models", None, min(deadline, time.monotonic() + 2), maximum)
+                    if not isinstance(models, dict) or not isinstance(models.get("data"), list):
+                        raise ValueError("invalid model readiness response")
+                    rows = models["data"]
+                    if any(isinstance(row, dict) and row.get("id") == self.proposer["model"] for row in rows):
+                        request = {"model": self.proposer["model"], "messages": [{"role": "user", "content": "Reply with one word."}], "max_tokens": 1, "stream": False}
+                        prefix = "warmup-%03d" % warmup_index
+                        warmup_index += 1
+                        with (self.directory / (prefix + "-request.json")).open("xb") as stream:
+                            os.chmod(stream.name, 0o600)
+                            stream.write(_bytes(request))
+                        response = _http(self.endpoint, "POST", "/chat/completions", request, deadline, maximum,
+                                         self.directory / (prefix + "-response.json"))
+                        adapter._completion(response, self.proposer["model"])
+                        self.timings["startup_seconds"] = time.monotonic() - self.started
+                        return
+                except adapter._HTTPStatusError as exc:
+                    if exc.status != 503:
+                        raise
+                except (OSError, http.client.HTTPException):
+                    pass
+            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+        raise TimeoutError("owned proposer did not become model-ready")
+
+
+    def __exit__(self, kind, value, traceback):
+        # Cleanup must not be interrupted by the phase watchdog it is enforcing.
+        shutdown_started = time.monotonic()
+        timer = signal.setitimer(signal.ITIMER_REAL, 0)
+        try:
+            try:
+                os.killpg(self.process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                self.process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            self.process.wait(timeout=2)
+            end = time.monotonic() + 2
+            while True:
+                try:
+                    os.killpg(self.process.pid, 0)
+                except ProcessLookupError:
+                    # Refuse an external listener that appeared during shutdown;
+                    # never signal or adopt it.
+                    adapter._port_free(self.endpoint)
+                    self.stopped = True
+                    self.timings["shutdown_seconds"] = time.monotonic() - shutdown_started
+                    break
+                if time.monotonic() >= end:
+                    raise RuntimeError("owned proposer process group did not exit; GPU work prohibited")
+                time.sleep(0.01)
+        finally:
+            if timer[0]:
+                signal.setitimer(signal.ITIMER_REAL, *timer)
+
+
+def _prompt(source, scope, history, iteration, index, context):
+    snippets = [{"start": span["start"], "end": span["end"],
+                 "read_only_preceding_signature": source[max(0, span["start"] - 512):span["start"]],
+                 "editable_body": source[span["start"]:span["end"]]} for span in scope["spans"]]
+    return {"role": "user", "content": _bytes({
+        "task": "Optimize the allowlisted Metal bodies without changing interfaces, numerical results or memory safety. Return ONLY strict JSON {hypothesis:string,edits:[{before:string,after:string}]}. Each nonempty before must match exactly once wholly inside the editable spans; identical text outside those spans is ignored. Example syntax: {\"hypothesis\":\"reduce equivalent arithmetic\",\"edits\":[{\"before\":\"x * 2.0f\",\"after\":\"x + x\"}]}. Use actual source text, not the example unless applicable. No commands, markdown, directives, includes, declarations, strings or comments. Edits apply independently to the frozen baseline, not prior candidates. Do not reprint the whole function. Explore a distinct falsifiable optimization; measured rejection is evidence, not permission to loosen correctness.",
+        "iteration": iteration, "proposal": index, "source_snippets": snippets, "scope": scope,
+        "prior_exploratory_evidence": history, "trusted_context": context,
+    }).decode()}
+
+
+
+def _generate(manifest, source, history, iteration, directory, budget, deadline):
+    proposer = manifest["proposer"]
+    count = manifest["candidates_per_iteration"]
+    maximum = manifest["budgets"]["generation_bytes"]
+    response_maximum = min(2 * 1024**2, (maximum - _RESERVE) // (2 * count + 4))
+    attempts = [{"id": f"r{iteration:03d}-c{index:02d}", "status": "generation_failed", "errors": []} for index in range(count)]
+    requests = []
+    server = _OwnedServer(proposer, directory)
+    started = time.monotonic()
+    failure = None
+
+    def generate(index):
+        attempt = attempts[index]
+        try:
+            response = _http(server.endpoint, "POST", "/chat/completions", requests[index], deadline, response_maximum,
+                             directory / (attempt["id"] + "-response.json"))
+            if not isinstance(response, dict):
+                raise ValueError("generation response must be an object")
+            attempt["usage"] = adapter._completion(response, proposer["model"])
+            if response["choices"][0].get("finish_reason") != "stop":
+                raise ValueError("proposal did not terminate normally")
+            message = response["choices"][0]["message"]
+            if message.get("tool_calls") or message.get("function_call"):
+                raise ValueError("model tool calls are forbidden")
+            text = _text(message.get("content"), "model content")
+            attempt["status"] = "rejected"
+            hypothesis, candidate = _proposal(text, source, manifest["scope"])
+            attempt.update(status="proposed", hypothesis=hypothesis, source_sha256=_sha(candidate.encode()))
+            return candidate
+        except _ERRORS as exc:
+            attempt["errors"].append(str(exc)[:4096])
+            return None
+
+    candidates = [None] * count
+    try:
+        with budget.guard(directory, deadline, maximum):
+            for index, attempt in enumerate(attempts):
+                request = {**proposer["request"], "model": proposer["model"], "stream": False,
+                           "messages": [_prompt(source, manifest["scope"], history, iteration, index, manifest.get("context", ""))]}
+                budget.save(directory / (attempt["id"] + "-request.json"), request)
+                requests.append(request)
+            # Stop/reap the server before joining workers on cancellation. This
+            # also closes their sockets instead of leaving GPU memory resident.
+            with ThreadPoolExecutor(max_workers=proposer["concurrency"]) as pool:
+                with server:
+                    server.ready(deadline, response_maximum)
+                    requests_started = time.monotonic()
+                    futures = [pool.submit(generate, index) for index in range(count)]
+                    candidates = [future.result() for future in futures]
+                    server.timings["requests_seconds"] = time.monotonic() - requests_started
+    except _ERRORS as exc:
+        failure = str(exc)[:4096]
+        for attempt in attempts:
+            attempt["errors"].append(str(exc)[:4096])
+            attempt["status"] = "generation_failed"
+        candidates = [None] * count
+    if server.process is not None and not server.stopped:
+        raise RuntimeError("proposer exit not proven; GPU work prohibited")
+    failures = [failure] if failure else [
+        "generation request failed: " + attempt["id"] + ": " + "; ".join(attempt["errors"])
+        for attempt in attempts if attempt["status"] == "generation_failed"]
+    return attempts, candidates, {"owned_process_started": server.process is not None,
+                                  "owned_process_exited": server.stopped, **server.timings,
+                                  "generation_seconds": time.monotonic() - started,
+                                  "errors": failures}
+
+
+
+def _await_nominal(directory, budget, deadline):
+    """Do not benchmark a chip still warm from local proposal generation."""
+    started = time.monotonic()
+    evidence = {"ready": False, "initial": None, "last": None}
+    try:
+        while True:
+            budget.check()
+            remaining = min(deadline, budget.deadline) - time.monotonic()
+            if remaining <= 1:
+                raise TimeoutError("thermal readiness exhausted search deadline")
+            state = engine_benchmark.host_state()
+            if evidence["initial"] is None:
+                evidence["initial"] = state
+            evidence["last"] = state
+            if state == {"thermal": "nominal", "low_power": False}:
+                evidence["ready"] = True
+                return
+            if state.get("low_power") is not False or state.get("thermal") not in ("fair", "serious", "critical"):
+                raise ValueError("thermal/power state unavailable or unsuitable for replay")
+            time.sleep(min(1.0, remaining - 1))
+    finally:
+        evidence["elapsed_seconds"] = time.monotonic() - started
+        budget.save(directory / "thermal-readiness.json", evidence)
+
+
+def _thermal_retryable(result):
+    if not _authoritative(result) or result.get("errors"):
+        return False
+    failures = [row for candidate in result.get("candidates", [])
+                for row in candidate.get("cases", []) if row.get("ok") is not True]
+    failures.extend(row for row in result.get("confirmation", []) if row.get("ok") is not True)
+    return bool(failures) and all(row.get("retryable_thermal") is True for row in failures)
+
+
+def _search_result(directory):
+    root = directory / "search"
+    path = root / "search.json"
+    if not path.is_file():
+        return None
+    result = _json(path.read_bytes())
+    request = _json((directory / "search-manifest.json").read_bytes())
+    attempts = sorted(root.glob("attempt-*"))
+    if attempts:
+        if len(attempts) > 3:
+            raise ValueError("thermal retry count drift")
+        for index, attempt in enumerate(attempts):
+            if attempt.name != f"attempt-{index:03d}":
+                raise ValueError("thermal retry sequence drift")
+            observed = _json((attempt / "replay" / "search.json").read_bytes())
+            attempted_request = _json((attempt / "search-manifest.json").read_bytes())
+            if ({key: value for key, value in attempted_request.items() if key != "budgets"}
+                    != {key: value for key, value in request.items() if key != "budgets"}):
+                raise ValueError("thermal retry changed the frozen search request")
+            if index < len(attempts) - 1:
+                if not _thermal_retryable(observed):
+                    raise ValueError("non-thermal measurement was retried")
+            elif observed != result or _thermal_retryable(result):
+                raise ValueError("selected thermal retry receipt drift")
+    return result
+
+
+def _run_search(manifest, candidates, cases, directory, budget, deadline, maximum):
+    search = directory / "search"
+    search.mkdir(mode=0o700)
+    for index in range(3):
+        budget.check()
+        attempt = search / f"attempt-{index:03d}"
+        attempt.mkdir(mode=0o700)
+        _await_nominal(attempt, budget, deadline)
+        remaining = int(min(deadline, budget.deadline) - time.monotonic())
+        if remaining < 1:
+            raise TimeoutError("insufficient search deadline")
+        available = min(maximum - _size(directory) - _RESERVE,
+                        budget.limits["total_bytes"] - _size(budget.root) - _RESERVE)
+        request = {"version": 1, "cases": cases, "candidates": candidates, **manifest["search"],
+                   "budgets": {"max_seconds": min(3600, remaining), "max_bytes": min(16 * 1024**3, available)}}
+        path = attempt / "search-manifest.json"
+        budget.save(path, request)
+        with budget.guard(directory, deadline, maximum):
+            result = capture_search.run_capture_search(path, attempt / "replay")
+        receipt = attempt / "replay" / "search.json"
+        if not receipt.is_file() or _json(receipt.read_bytes()) != result:
+            raise ValueError("capture search did not publish its actual result")
+        # Discard the entire thermal-invalid attempt, never cherry-pick its
+        # favorable samples or retry a valid-but-slow measurement.
+        if _thermal_retryable(result):
+            continue
+        budget.save(directory / "search-manifest.json", request)
+        budget.save(search / "search.json", result)
+        return result
+    raise ValueError("thermal-invalid replay exhausted three measurement attempts")
+
+
+def _authoritative(result):
+    return (result.get("kind") == "capture_candidate_search" and result.get("ok") is True
+            and result.get("publication_complete") is True
+            and result.get("database_authority") == "evidence_only")
+
+
+def _evidence(attempts, result, runtime_seen):
+    by_id = {row["id"]: row for row in result.get("candidates", [])} if result else {}
+    ranking = {row["id"]: row["screening_speedup"] for row in result.get("ranking", [])} if result else {}
+    for attempt in attempts:
+        observed = by_id.get(attempt["id"])
+        if observed is not None:
+            attempt["evidence"] = {"ok": observed.get("ok") is True, "errors": observed.get("errors", []),
+                                   "cases": [{key: row[key] for key in ("case_id", "ok", "errors", "screening_speedup") if key in row}
+                                             for row in observed.get("cases", [])]}
+            artifact = observed.get("artifact_sha256")
+            if artifact:
+                attempt["artifact_sha256"] = artifact
+                if artifact in runtime_seen:
+                    attempt["repeated_runtime_identity"] = True
+                    attempt["errors"].append("runtime identity was already evaluated; this timing is not an independent ranking draw")
+                runtime_seen.add(artifact)
+            if observed.get("alias_of"):
+                attempt["evidence"]["alias_of"] = observed["alias_of"]
+            if (result and _authoritative(result) and observed.get("ok") is True and not observed.get("control_only")
+                    and not attempt.get("repeated_runtime_identity") and not observed.get("alias_of") and attempt["id"] in ranking):
+                attempt["screening_speedup"] = ranking[attempt["id"]]
+
+
+def _compact(rounds):
+    # Every hypothesis survives; full compiler/native evidence remains in files.
+    return [{"id": attempt["id"], "status": attempt["status"], "hypothesis": attempt.get("hypothesis", "")[:512],
+             "errors": [str(error)[:512] for error in attempt.get("errors", [])[:2]],
+             "evidence": attempt.get("evidence"), "screening_speedup": attempt.get("screening_speedup")}
+            for receipt in rounds for attempt in receipt["attempts"]]
+
+
+def _finalize(manifest, finalist, directory, budget):
+    config = manifest["finalization"]
+    directory.mkdir(mode=0o700)
+    recipe_path = Path(config["recipe"]["path"])
+    recipe = engine_build._resolve_recipe(provenance._read_json(recipe_path), recipe_path.parent)
+    overlay = recipe.setdefault("overlay", {})
+    target = config["overlay_target"]
+    if target in overlay or recipe.get("generated_overlay"):
+        raise ValueError("candidate overlay conflicts with configured build overlays")
+    original = provenance._inside(Path(recipe["source_root"]), target)
+    if provenance._sha256(original) != config["preimage_sha256"]:
+        raise ValueError("engine source overlay preimage drift")
+    overlay[target] = {"source": finalist["source"]["path"], "before_sha256": config["preimage_sha256"]}
+    candidate_recipe = directory / "candidate-recipe.json"
+    budget.save(candidate_recipe, recipe)
+    build = directory / "build"
+    with budget.guard(directory, budget.deadline, manifest["budgets"]["total_bytes"]):
+        engine_build.run_recipe(candidate_recipe, build)
+        template_path = Path(config["candidate_manifest"]["path"])
+        template = provenance._read_json(template_path)
+
+        def expand(item):
+            if isinstance(item, str):
+                return item.replace("{build}", str(build))
+            if isinstance(item, list):
+                return [expand(child) for child in item]
+            if isinstance(item, dict):
+                return {key: expand(child) for key, child in item.items()}
+            return item
+
+        template = expand(template)
+        # Adapter templates must use absolute paths (or {build}); changing their
+        # base directory must not silently change executable/workload identities.
+        launch = template["launch"]
+        launch["cwd"] = str((template_path.parent / launch.get("cwd", ".")).resolve())
+        for artifact in template.get("artifacts", []):
+            artifact["path"] = str((template_path.parent / artifact["path"]).resolve(strict=True))
+        candidate_manifest = directory / "candidate-engine.json"
+        budget.save(candidate_manifest, template)
+        benchmark_path = Path(config["benchmark"]["path"])
+        benchmark = provenance._read_json(benchmark_path)
+        baseline = benchmark["baseline"]
+        for key in ("manifest", "build_receipt"):
+            baseline[key] = str((benchmark_path.parent / baseline[key]).resolve(strict=True))
+        for artifact in benchmark.get("model_artifacts", []):
+            artifact["path"] = str((benchmark_path.parent / artifact["path"]).resolve(strict=True))
+        benchmark["candidate"] = {"manifest": str(candidate_manifest), "build_receipt": str(build / "build-receipt.json")}
+        comparison = directory / "served-manifest.json"
+        budget.save(comparison, benchmark)
+        result = engine_benchmark.run_served_experiment(comparison, directory / "served")
+        if _json((directory / "served" / "result.json").read_bytes()) != result:
+            raise ValueError("served benchmark receipt differs from actual result")
+    if result.get("ok") is not True:
+        raise ValueError("served benchmark failed: " + str(result.get("error", result.get("verdict", "missing result"))))
+    return {"accepted_engine_improvement": _served_gate(result),
+            "verdict": result.get("verdict"), "receipt": str(directory / "served" / "result.json")}
+
+
+def _served_gate(result):
+    return (result.get("ok") is True and result.get("accepted_optimization") is True
+            and result.get("verdict") == "SERVED_VERIFIED_FASTER"
+            and result.get("evidence_kind") == "owned_uninstrumented_http")
+
+
+def _selected(rounds):
+    if any(receipt["errors"] for receipt in rounds):
+        return None
+    valid = [attempt for receipt in rounds for attempt in receipt["attempts"]
+             if "candidate" in attempt and type(attempt.get("screening_speedup")) in (int, float)
+             and math.isfinite(attempt["screening_speedup"]) and attempt["screening_speedup"] > 1]
+    return min(valid, key=lambda attempt: (-attempt["screening_speedup"], attempt["id"]), default=None)
+
+
+def _verify_receipt(receipt, directory, manifest, runtime_seen):
+    if receipt.get("accepted_optimization") is not False:
+        raise ValueError("exploratory acceptance decision drift")
+    if _inventory(directory) != receipt["artifacts"]:
+        raise ValueError("completed optimization evidence content drift")
+    request_path = directory / "search-manifest.json"
+    result = _search_result(directory)
+    candidates = [attempt["candidate"] for attempt in receipt["attempts"] if "candidate" in attempt]
+    if request_path.is_file():
+        request = _json(request_path.read_bytes())
+        if request["candidates"] != candidates or request["cases"] != manifest["cases"]:
+            raise ValueError("round candidate/case decision drift")
+    elif result is not None:
+        raise ValueError("search receipt has no retained request")
+    for attempt in receipt["attempts"]:
+        if "candidate" in attempt and attempt.get("source_sha256") != attempt["candidate"]["source"]["sha256"]:
+            raise ValueError("round candidate source identity drift")
+    derived = ("evidence", "artifact_sha256", "repeated_runtime_identity", "screening_speedup")
+    expected = _json(_bytes(receipt["attempts"]))
+    for attempt in expected:
+        for key in derived:
+            attempt.pop(key, None)
+    _evidence(expected, result, runtime_seen)
+    for stored, actual in zip(receipt["attempts"], expected):
+        if any(stored.get(key) != actual.get(key) for key in derived):
+            raise ValueError("round ranking/evidence decision drift")
+    if result is not None:
+        summary = receipt.get("search", {})
+        if (summary.get("ok") != (result.get("ok") is True)
+                or summary.get("exploratory_confirmed_candidate") != result.get("confirmed_kernel_candidate")
+                or (not _authoritative(result) and not receipt["errors"])):
+            raise ValueError("round search status decision drift")
+
+
+def _verify_terminal(report, rounds, manifest, root):
+    """Receipt metadata cannot promote evidence or choose a different finalist."""
+    chosen = _selected(rounds)
+    ident = chosen["id"] if chosen else None
+    selected = report.get("selected_finalist")
+    if selected is not None and selected != ident:
+        raise ValueError("terminal finalist decision drift")
+    search_path = root / "final" / "search" / "search.json"
+    held = _search_result(root / "final")
+    if held is not None:
+        request = _json((root / "final" / "search-manifest.json").read_bytes())
+        if (chosen is None or request["candidates"] != [chosen["candidate"]]
+                or request["cases"] != manifest["held_out_cases"] or selected != ident):
+            raise ValueError("terminal held-out selection drift")
+    replay = held is not None and _authoritative(held) and held.get("confirmed_kernel_candidate") == ident
+    served_path = root / "final" / "engine" / "served" / "result.json"
+    served = _json(served_path.read_bytes()) if served_path.is_file() else None
+    if "engine" in report:
+        expected_engine = ({"accepted_engine_improvement": _served_gate(served),
+                            "verdict": served.get("verdict"), "receipt": str(served_path)}
+                           if served is not None else None)
+        if report["engine"] != expected_engine:
+            raise ValueError("terminal engine decision drift")
+    if "held_out" in report:
+        expected_held = ({"receipt": str(search_path), "ok": held.get("ok") is True}
+                         if held is not None else None)
+        if report["held_out"] != expected_held:
+            raise ValueError("terminal held-out status decision drift")
+    if report.get("ok") is True:
+        if (len(rounds) != manifest["iterations"] or any(receipt["errors"] for receipt in rounds)
+                or report["errors"] or (ident is not None and held is None)
+                or (held is not None and not _authoritative(held))
+                or (replay and "finalization" in manifest and served is None)
+                or (served is not None and served.get("ok") is not True)):
+            raise ValueError("terminal operational status decision drift")
+        confirmed = ident if replay else None
+        accepted = bool(replay and served is not None and _served_gate(served))
+        verdict = served.get("verdict") if replay and served is not None else ("HELD_OUT_REPLAY_CONFIRMED" if replay else "NO_VERIFIED_GAIN")
+    else:
+        confirmed, accepted, verdict = None, False, "EVIDENCE_FAILED"
+    if (report.get("confirmed_kernel_candidate") != confirmed
+            or report.get("accepted_optimization") is not accepted
+            or report.get("accepted_engine_improvement") is not accepted
+            or report.get("verdict") != verdict):
+        raise ValueError("terminal acceptance decision drift")
+
+
+
+def run_optimization(manifest_path, output, *, resume=False):
+    """Run bounded local optimization with fresh, run-private input identities."""
+    with _InputIdentities() as identity_cache:
+        return _run_optimization(manifest_path, output, resume=resume, identity_cache=identity_cache)
+
+
+def _run_optimization(manifest_path, output, *, resume, identity_cache):
+    """Run trusted local proposals; return a private, JSON-safe terminal report.
+
+    Syntax/identity failures raise ValueError. Operational failures are recorded.
+    Completed round receipts are never regenerated or re-evaluated on resume.
+    An interrupted, unreceipted round is refused rather than silently retimed.
+    """
+    started = time.monotonic()
+    manifest, raw, source = _load(manifest_path, identity_cache)
+    inputs = _inputs(manifest, identity_cache)
+    identity = {"manifest_sha256": _sha(raw), "source_sha256": manifest["target"]["source"]["sha256"], "inputs": inputs}
+    root = Path(output).absolute()
+    if root.is_symlink():
+        raise ValueError("output must not be a symlink")
+    if not resume:
+        root.mkdir(mode=0o700, parents=True, exist_ok=False)
+    elif not root.is_dir():
+        raise ValueError("resume requires an existing output directory")
+    root.chmod(0o700)
+    with (root / "coordinator.lock").open("a+b") as lock:
+        os.chmod(lock.name, 0o600)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("optimization output is already in use") from exc
+        state_path = root / "identity.json"
+        if resume:
+            if _json(state_path.read_bytes()) != identity:
+                raise ValueError("optimization manifest/source/input identity drift")
+            if (root / "manifest.json").read_bytes() != raw or (root / "baseline.metal").read_bytes() != source.encode():
+                raise ValueError("frozen optimization input content drift")
+        else:
+            _atomic(state_path, identity)
+            for name, data in (("manifest.json", raw), ("baseline.metal", source.encode())):
+                with (root / name).open("xb") as stream:
+                    os.chmod(stream.name, 0o600)
+                    stream.write(data)
+        rounds = []
+        resume_runtime = set()
+        for index in range(manifest["iterations"]):
+            receipt_path = root / f"round-{index:03d}.json"
+            directory = root / f"round-{index:03d}"
+            if receipt_path.exists():
+                receipt = _json(receipt_path.read_bytes())
+                if receipt["iteration"] != index or receipt["identity"] != identity["manifest_sha256"]:
+                    raise ValueError("round receipt identity drift")
+                _verify_receipt(receipt, directory, manifest, resume_runtime)
+                rounds.append(receipt)
+            elif directory.exists():
+                raise ValueError("unfinished round cannot be resumed without repeating work")
+            else:
+                break
+        final_path = root / "optimization.json"
+        if final_path.exists():
+            report = _json(final_path.read_bytes())
+            if report["identity"] != identity or report["rounds"] != rounds:
+                raise ValueError("terminal receipt identity drift")
+            if report.get("final_artifacts") != _inventory(root / "final"):
+                raise ValueError("final evidence content drift")
+            _verify_terminal(report, rounds, manifest, root)
+            return report
+        if (root / "final").exists():
+            raise ValueError("unfinished final confirmation cannot be resumed or retimed")
+        elapsed = sum(receipt["elapsed_seconds"] for receipt in rounds)
+        budget = _Budget(root, manifest["budgets"], elapsed + time.monotonic() - started)
+        report = {"version": 1, "kind": "local_optimization_coordinator", "ok": False, "identity": identity,
+                  "accepted_optimization": False, "accepted_engine_improvement": False,
+                  "confirmed_kernel_candidate": None, "selected_finalist": None, "rounds": rounds,
+                  "errors": [], "verdict": "NO_VERIFIED_GAIN", "limitations": [
+                      "Exploratory round confirmations are not aggregate acceptance evidence.",
+                      "Held-out confirmation concerns captured GPU replay, never served performance.",
+                      "Trusted launch/build recipes are not sandboxed; model output never supplies commands."]}
+        seen = {identity["source_sha256"]}
+        runtime_seen = set()
+        for receipt in rounds:
+            seen.update(attempt["source_sha256"] for attempt in receipt["attempts"] if "source_sha256" in attempt)
+            runtime_seen.update(attempt["artifact_sha256"] for attempt in receipt["attempts"] if "artifact_sha256" in attempt)
+        try:
+            for index in range(len(rounds), manifest["iterations"]):
+                budget.check()
+                if _inputs(manifest, identity_cache) != inputs:
+                    raise ValueError("input identity drift before round")
+                directory = root / f"round-{index:03d}"
+                directory.mkdir(mode=0o700)
+                round_started = time.monotonic()
+                deadline = min(budget.deadline, round_started + manifest["budgets"]["iteration_seconds"])
+                receipt = {"iteration": index, "identity": identity["manifest_sha256"], "attempts": [],
+                           "accepted_optimization": False, "errors": []}
+                result = None
+                try:
+                    generation = directory / "generation"
+                    generation.mkdir(mode=0o700)
+                    attempts, candidates, lifecycle = _generate(manifest, source, _compact(rounds), index, generation, budget,
+                        min(deadline, time.monotonic() + manifest["budgets"]["generation_seconds"]))
+                    receipt.update(attempts=attempts, generation=lifecycle)
+                    receipt["errors"].extend(lifecycle["errors"])
+                    admitted = []
+                    for attempt, candidate in zip(attempts, candidates):
+                        if candidate is None:
+                            continue
+                        digest = attempt["source_sha256"]
+                        if digest in seen:
+                            attempt.update(status="duplicate", errors=attempt["errors"] + ["source identity already attempted; no repeat timing"])
+                            continue
+                        seen.add(digest)
+                        path = directory / (attempt["id"] + ".metal")
+                        budget.save(path, candidate.encode())
+                        spec = {"id": attempt["id"], "hypothesis": attempt["hypothesis"], "source": {"path": str(path), "sha256": digest}}
+                        if "provenance" in manifest["target"]:
+                            spec["provenance"] = manifest["target"]["provenance"]
+                        attempt.update(status="evaluated", candidate=spec)
+                        admitted.append(spec)
+                    if admitted:
+                        search_started = time.monotonic()
+                        result = _run_search(manifest, admitted, manifest["cases"], directory, budget, deadline, manifest["budgets"]["iteration_bytes"])
+                        receipt["search"] = {"ok": result.get("ok") is True, "receipt": str(directory / "search" / "search.json"),
+                                             "exploratory_confirmed_candidate": result.get("confirmed_kernel_candidate")}
+                        _evidence(attempts, result, runtime_seen)
+                        receipt["search"]["wall_seconds"] = time.monotonic() - search_started
+                        receipt["search"]["resources"] = result.get("resources", {})
+                        if not _authoritative(result):
+                            receipt["errors"].append("training capture search failed: " + str(result.get("errors", []))[:4096])
+                except _ERRORS as exc:
+                    receipt["errors"].append(str(exc)[:4096])
+                    if not receipt["attempts"]:
+                        receipt["attempts"] = [{"id": f"r{index:03d}-c{number:02d}", "status": "generation_failed", "errors": [str(exc)[:4096]]}
+                                               for number in range(manifest["candidates_per_iteration"])]
+                # Oversized uncommitted output cannot consume the terminal reserve.
+                if (_size(generation) > manifest["budgets"]["generation_bytes"] - _RESERVE
+                        or _size(directory) > manifest["budgets"]["iteration_bytes"] - _RESERVE
+                        or _size(root) > manifest["budgets"]["total_bytes"] - _RESERVE):
+                    shutil.rmtree(directory)
+                    directory.mkdir(mode=0o700)
+                    receipt["errors"].append("uncommitted oversized artifacts removed to enforce byte budget")
+                    for attempt in receipt["attempts"]:
+                        attempt.pop("screening_speedup", None)
+                        attempt.pop("candidate", None)
+                attempts = receipt["attempts"]
+                receipt["counts"] = {
+                    "proposed": sum("source_sha256" in attempt for attempt in attempts),
+                    "valid": sum("source_sha256" in attempt for attempt in attempts),
+                    "unique_source": sum("candidate" in attempt for attempt in attempts),
+                    "compiled": sum("artifact_sha256" in attempt for attempt in attempts),
+                    "unique_runtime": sum("artifact_sha256" in attempt and not attempt.get("repeated_runtime_identity") for attempt in attempts),
+                    "ranked": sum("screening_speedup" in attempt for attempt in attempts),
+                    "attempted": len(attempts),
+                }
+                receipt["elapsed_seconds"] = time.monotonic() - round_started
+                receipt["artifacts"] = _inventory(directory)
+                if len(_bytes(receipt)) > _RESERVE // 2:
+                    raise ValueError("round receipt exceeds reserved byte budget")
+                _atomic(root / f"round-{index:03d}.json", receipt)
+                rounds.append(receipt)
+            budget.check()
+            chosen = _selected(rounds)
+            if chosen is not None:
+                finalist = chosen["candidate"]
+                report["selected_finalist"] = finalist["id"]
+                final = root / "final"
+                final.mkdir(mode=0o700)
+                confirmation = _run_search(manifest, [finalist], manifest["held_out_cases"], final, budget,
+                    min(budget.deadline, time.monotonic() + manifest["budgets"]["iteration_seconds"]), manifest["budgets"]["iteration_bytes"])
+                report["held_out"] = {"receipt": str(final / "search" / "search.json"), "ok": confirmation.get("ok") is True}
+                if not _authoritative(confirmation):
+                    raise ValueError("held-out capture search failed: " + str(confirmation.get("errors", []))[:4096])
+                if _authoritative(confirmation) and confirmation.get("confirmed_kernel_candidate") == finalist["id"]:
+                    report["confirmed_kernel_candidate"] = finalist["id"]
+                    report["verdict"] = "HELD_OUT_REPLAY_CONFIRMED"
+                    if "finalization" in manifest:
+                        served = _finalize(manifest, finalist, final / "engine", budget)
+                        report["engine"] = served
+                        report["accepted_engine_improvement"] = served["accepted_engine_improvement"]
+                        report["accepted_optimization"] = served["accepted_engine_improvement"]
+                        report["verdict"] = served["verdict"]
+            budget.check()
+            if _inputs(manifest, identity_cache) != inputs:
+                raise ValueError("input identity drift before publication")
+            report["ok"] = all(not receipt["errors"] for receipt in rounds)
+            if not report["ok"]:
+                report.update(confirmed_kernel_candidate=None, accepted_engine_improvement=False,
+                              accepted_optimization=False, verdict="EVIDENCE_FAILED")
+                report["errors"].append("one or more optimization rounds failed operationally")
+        except (*_ERRORS, RuntimeError) as exc:
+            report.update(confirmed_kernel_candidate=None, accepted_engine_improvement=False, accepted_optimization=False, verdict="EVIDENCE_FAILED")
+            report["errors"].append(str(exc)[:4096])
+        report["elapsed_seconds"] = elapsed + time.monotonic() - started
+        final = root / "final"
+        if final.exists() and _size(root) > manifest["budgets"]["total_bytes"] - _RESERVE:
+            shutil.rmtree(final)
+            report.update(ok=False, confirmed_kernel_candidate=None, accepted_engine_improvement=False,
+                          accepted_optimization=False, verdict="EVIDENCE_FAILED")
+            report.pop("held_out", None)
+            report.pop("engine", None)
+            report["errors"].append("uncommitted final artifacts removed to enforce total byte budget")
+        report["final_artifacts"] = _inventory(root / "final")
+        report["retained_bytes_before_report"] = _size(root)
+        if _size(root) + len(_bytes(report)) > manifest["budgets"]["total_bytes"]:
+            raise ValueError("terminal report exceeds total byte budget; no acceptance published")
+        _atomic(final_path, report)
+        return report

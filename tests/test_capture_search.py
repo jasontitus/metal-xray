@@ -79,9 +79,10 @@ class CaptureSearchTests(unittest.TestCase):
             "rounds": rounds, "candidate_supplied": True, "phases": {phase: {
                 "device": self.device(), "ordered_samples": self.ordered(rounds, 1.2 if phase == "measurement" else 1)}
                 for phase in ("before", "measurement", "after")}}}
-        return _evaluate(raw, rounds=rounds, coverage={0: 4}, candidate_supplied=True,
-                         provenance={"runner_sha256": "a" * 64, "runner_source_sha256": "b" * 64,
-                                     "compiler": "fixture", "sdk": "fixture"})
+        provenance = {"runner_sha256": "a" * 64, "runner_source_sha256": "b" * 64,
+                      "compiler": "fixture", "sdk": "fixture"}
+        result = _evaluate(raw, rounds=rounds, coverage={0: 4}, candidate_supplied=True, provenance=provenance)
+        return {**result, "provenance": provenance}
 
     def run_search(self, *, native=None, confirmation=None, database=None, changes=None):
         self.serial += 1
@@ -147,6 +148,50 @@ class CaptureSearchTests(unittest.TestCase):
                 report = self.run_search(native=native)
                 self.assertEqual(report["selected_finalist"], "second")
                 self.assertFalse(report["candidates"][0]["ok"])
+
+    def test_only_known_thermal_invalidity_is_retryable(self):
+        for defect in ("thermal", "unavailable", "timestamp", "correctness", "later_correctness"):
+            with self.subTest(defect=defect):
+                def native(*args):
+                    result = self.native(*args)
+                    sample = result["search"]["candidates"][0]["ordered_samples"][0]
+                    sample["thermal_state_after"] = "fair"
+                    if defect == "unavailable":
+                        sample["thermal_state_before"] = "unknown"
+                    elif defect == "timestamp":
+                        sample["command_times"][0]["gpu_end_time"] = 0
+                    elif defect == "correctness":
+                        sample["mismatch_count"] = 1
+                    elif defect == "later_correctness":
+                        result["search"]["candidates"][0]["ordered_samples"][1]["mismatch_count"] = 1
+                    return result
+
+                report = self.run_search(native=native)
+                case = report["candidates"][0]["cases"][0]
+                self.assertEqual(case.get("retryable_thermal", False), defect == "thermal")
+                self.assertFalse(case["ok"])
+
+    def test_confirmation_thermal_failure_is_retryable_not_accepted(self):
+        for defect in ("thermal", "later_correctness", "missing_phase", "order", "timeout"):
+            with self.subTest(defect=defect):
+                def confirmation(*args, **kwargs):
+                    result = self.confirmation(*args, **kwargs)
+                    result.update(eligible=False, error="sample thermal state unavailable or non-nominal")
+                    phases = result["raw"]["benchmark"]["phases"]
+                    phases["before"]["ordered_samples"][0]["thermal_state_after"] = "fair"
+                    if defect == "later_correctness":
+                        phases["after"]["ordered_samples"][0]["mismatch_count"] = 1
+                    elif defect == "missing_phase":
+                        del phases["after"]
+                    elif defect == "order":
+                        phases["after"]["ordered_samples"][0]["position"] = 3
+                    elif defect == "timeout":
+                        result["error"] = "deadline exceeded"
+                    return result
+
+                report = self.run_search(confirmation=confirmation)
+                self.assertIsNone(report["confirmed_kernel_candidate"])
+                self.assertEqual(report["confirmation"][0].get("retryable_thermal", False), defect == "thermal")
 
     def test_missing_native_candidate_invalidates_case_not_just_candidate(self):
         def native(*args):

@@ -402,6 +402,61 @@ Repeated identical recordings do not establish broader correctness. These bundle
 contain private input/weight bytes and require their recorded toolchain for
 source-backed recompilation.
 
+### Drive recorded searches with a local model
+
+```bash
+metal-xray optimize-engine optimizer.json --output results/optimization-001
+metal-xray optimize-engine optimizer.json --output results/optimization-001 --resume
+```
+
+The coordinator owns a local OpenAI-compatible proposal server. It waits for
+HTTP/model readiness, requests a bounded batch of kernel edits, then stops its
+server before GPU evaluation. Replay waits for nominal thermal state with low
+power mode off, within the existing round/run deadline; readiness evidence is
+retained, and an exhausted deadline fails rather than admitting warm timings.
+If a measurement becomes thermally invalid, the entire batch is retried after
+cooldown (at most three attempts, sharing the original time/storage budgets).
+Every attempt is retained. Valid-but-slow results and correctness failures do not
+trigger retries.
+An occupied endpoint is an error, not permission to stop another process. Model
+responses cannot supply shell commands, build recipes, output paths, or acceptance
+decisions.
+
+The version-1 manifest supplies `proposer` (endpoint, model, explicit launch and
+generation settings), a hashed `target.source` and optional sealed
+`target.provenance`, allowed function-body character spans in `scope`, fixed
+training `cases`, separate `held_out_cases`, iteration/candidate counts, time and
+storage `budgets`, and capture `search` controls. Proposals contain a hypothesis
+and bounded literal `before`/`after` edits to the frozen source. Unsupported
+interface, preprocessing, dispatch and resource-layout changes are rejected.
+
+`candidates_per_iteration` sets the evaluation batch size (1–64); `iterations`
+sets the number of batches. `proposer.concurrency` separately limits active model
+requests (1–4). For a quick first run use two iterations of five candidates;
+larger searches can use batches of 10 or 20 without restarting replay for each
+candidate. Every valid candidate is screened before ranking; the first correct
+proposal does not end the batch.
+
+Bind the proposer executable and all loaded model/tokenizer files with
+`proposer.artifacts: [{path, sha256}]`; hashing only a model's manifest does not
+verify its weight files. These external identity inputs are not copied into the
+generated-artifact storage budget. Generation byte budgets must reserve terminal
+failure evidence: use at least 2 MiB (4 MiB is a useful starting point).
+
+Each round retains generation responses, rejected proposals and real replay
+evidence. Duplicate source proposals do not get another timing draw. Completed
+rounds can resume only against matching identities. Training feedback never
+contains held-out results. One final candidate is selected for fresh held-out
+confirmation; exploratory rankings and repeated round confirmations do not prove
+an engine improvement.
+
+Optional trusted `finalization` inputs bind an isolated engine build recipe,
+the candidate's source-overlay target/preimage, a candidate launch manifest and
+a served benchmark. Only the served benchmark can establish an accepted engine
+improvement. Without a confirmed candidate, a completed ten-round search can
+correctly report no verified gain. Recorded windows still cover only their
+captured kernels, not arbitrary full-model execution.
+
 ## Controlled optimization workflow
 
 ```bash

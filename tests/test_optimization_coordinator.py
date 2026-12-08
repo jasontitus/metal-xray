@@ -1,0 +1,889 @@
+"""Isolated coordinator regressions: no model weights, compiler, or GPU required."""
+import copy
+from contextlib import ExitStack, nullcontext
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from metal_xray import optimization_coordinator as coordinator
+
+
+class OptimizationCoordinatorTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.source = ("kernel void scale(device float* out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+                       "    float x = out[i];\n    out[i] = x * 2.0f;\n}\n")
+        source_path = self.root / "baseline.metal"
+        source_path.write_text(self.source)
+        train = self.root / "train.json"
+        train.write_text(json.dumps(self.capture_identity("training")))
+        held = self.root / "held.json"
+        held.write_text(json.dumps(self.capture_identity("secret-held-out")))
+        self.manifest = {
+            "version": 1, "iterations": 2, "candidates_per_iteration": 2,
+            "context": "M2 Max captured scale entrypoint; not a proven whole-engine hotspot.",
+            "proposer": {"base_url": "http://127.0.0.1:32127/v1", "model": "local-inkling", "concurrency": 2,
+                         "launch": {"argv": [sys.executable, "-c", "import time; time.sleep(20)"],
+                                    "cwd": str(self.root), "environment": {}},
+                         "request": {"max_tokens": 1536, "temperature": 0.7}},
+            "target": {"source": self.ref(source_path)},
+            "scope": {"spans": [{"start": self.source.index("{") + 1, "end": self.source.rindex("}")}],
+                      "max_edits": 4, "max_source_bytes": 65536},
+            "cases": [{"id": "train", "capture": self.ref(train), "pipeline": "scale"}],
+            "held_out_cases": [{"id": "secret-held-out", "capture": self.ref(held), "pipeline": "scale"}],
+            "budgets": {"generation_seconds": 10, "iteration_seconds": 20, "total_seconds": 60,
+                        "generation_bytes": 4 * 1024**2, "iteration_bytes": 8 * 1024**2, "total_bytes": 32 * 1024**2},
+            "search": {"screen_rounds": 2, "confirm_rounds": 5},
+        }
+        self.path = self.root / "manifest.json"
+        self.output = self.root / "result"
+        self.alive = False
+        self.events = []
+        self.requests = []
+        self.searches = []
+        self.active = 0
+        self.peak = 0
+        self.request_lock = threading.Lock()
+        self.response_override = None
+        self.result_override = None
+        self.network_delay = 0
+        self.host_state = lambda: {"thermal": "nominal", "low_power": False}
+        outer = self
+
+        class Server:
+            def __init__(self, proposer, directory):
+                self.endpoint = coordinator.adapter._endpoint(proposer["base_url"])
+                self.directory = directory
+                self.process = None
+                self.stopped = False
+                self.timings = {}
+
+            def __enter__(self):
+                self.process = SimpleNamespace(pid=123456)
+                outer.alive = True
+                outer.events.append("start")
+                return self
+
+            def ready(self, deadline, maximum):
+                outer.events.append("model-ready")
+
+            def __exit__(self, *args):
+                outer.alive = False
+                self.stopped = True
+                outer.events.append("stopped")
+
+        self.server = Server
+
+    @staticmethod
+    def ref(path):
+        return {"path": str(path), "sha256": coordinator.provenance._sha256(path)}
+
+    @staticmethod
+    def capture_identity(label):
+        return {"buffers": [{"id": "x", "size_bytes": 4, "initial": {"sha256": coordinator._sha(label.encode())}}],
+                "pipelines": [{"id": "scale", "function": "scale", "constants": []}],
+                "steps": [{"pipeline": "scale", "bindings": [{"index": 0, "buffer": "x", "offset": 0}],
+                           "kind": "threads", "grid": [1, 1, 1], "threads": [1, 1, 1], "threadgroup_memory": []}]}
+
+    def save_manifest(self):
+        self.path.write_text(json.dumps(self.manifest))
+
+    def response(self, endpoint, method, suffix, body, deadline, maximum, destination=None):
+        self.assertTrue(self.alive, "generation requires the owned server")
+        prompt = json.loads(body["messages"][0]["content"])
+        with self.request_lock:
+            self.requests.append(prompt)
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        try:
+            if self.network_delay:
+                time.sleep(self.network_delay)
+            index = prompt["iteration"] * self.manifest["candidates_per_iteration"] + prompt["proposal"]
+            proposal = {"hypothesis": "eliminate multiplication " + str(index),
+                        "edits": [{"before": "x * 2.0f", "after": f"(x + x) + {index}.0f * 0.0f"}]}
+            result = {"model": "local-inkling", "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+                      "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(proposal)}}]}
+            if self.response_override:
+                result = self.response_override(prompt, result)
+            if destination:
+                destination.write_text(json.dumps(result))
+            return result
+        finally:
+            with self.request_lock:
+                self.active -= 1
+
+    def search(self, manifest_path, output):
+        self.assertFalse(self.alive, "GPU search must follow proven owned-server exit")
+        request = json.loads(Path(manifest_path).read_text())
+        self.searches.append(request)
+        self.events.append("search:" + request["cases"][0]["id"])
+        ranking = [{"id": spec["id"], "screening_speedup": 1.1 + index / 100}
+                   for index, spec in enumerate(request["candidates"])]
+        ranking.sort(key=lambda row: (-row["screening_speedup"], row["id"]))
+        result = {"version": 1, "kind": "capture_candidate_search", "ok": True,
+                  "publication_complete": True, "database_authority": "evidence_only",
+                  "confirmed_kernel_candidate": ranking[0]["id"], "accepted_optimization": False,
+                  "ranking": ranking, "resources": {"preparation_seconds": 0.01, "native_batches": 1},
+                  "candidates": [{"id": spec["id"], "ok": True, "errors": [], "control_only": False,
+                                  "artifact_sha256": spec["source"]["sha256"],
+                                  "cases": [{"case_id": case["id"], "ok": True, "screening_speedup": ranking[0]["screening_speedup"]}
+                                            for case in request["cases"]]}
+                                 for spec in request["candidates"]]}
+        if self.result_override:
+            result = self.result_override(request, result)
+        Path(output).mkdir()
+        (Path(output) / "search.json").write_text(json.dumps(result))
+        return result
+
+    def run_coordinator(self, resume=False):
+        if not resume:
+            self.save_manifest()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(coordinator, "_OwnedServer", self.server))
+            stack.enter_context(patch.object(coordinator, "_http", side_effect=self.response))
+            stack.enter_context(patch.object(coordinator.capture_search, "run_capture_search", side_effect=self.search))
+            stack.enter_context(patch.object(coordinator.engine_benchmark, "host_state", side_effect=lambda: self.host_state()))
+            return coordinator.run_optimization(self.path, self.output, resume=resume)
+
+    def test_all_generation_finishes_and_process_exits_before_batched_search(self):
+        self.manifest.update(iterations=1, candidates_per_iteration=10)
+        self.manifest["proposer"]["concurrency"] = 4
+        self.network_delay = 0.01
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(len(self.requests), 10)
+        self.assertLessEqual(self.peak, 4)
+        self.assertGreater(self.peak, 1)
+        self.assertEqual([len(request["candidates"]) for request in self.searches], [10, 1])
+        self.assertEqual(self.events[:4], ["start", "model-ready", "stopped", "search:train"])
+        self.assertEqual(report["rounds"][0]["counts"]["ranked"], 10)
+        self.assertEqual(report["selected_finalist"], "r000-c09")
+        self.assertEqual(report["confirmed_kernel_candidate"], "r000-c09")
+        self.assertFalse(report["accepted_engine_improvement"])
+        self.assertFalse(report["accepted_optimization"])
+
+    def test_final_held_out_evidence_is_never_fed_back_to_model(self):
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"])
+        self.assertEqual([request["cases"][0]["id"] for request in self.searches], ["train", "train", "secret-held-out"])
+        for request in self.requests:
+            self.assertNotIn("secret-held-out", json.dumps(request))
+            self.assertIn("M2 Max", request["trusted_context"])
+        second = next(request for request in self.requests if request["iteration"] == 1)
+        self.assertEqual(len(second["prior_exploratory_evidence"]), 2)
+        self.assertIn("screening_speedup", second["prior_exploratory_evidence"][0])
+        self.assertTrue(all(not receipt["accepted_optimization"] for receipt in report["rounds"]))
+
+    def test_source_duplicates_across_rounds_are_not_retimed(self):
+        def same(prompt, result):
+            result["choices"][0]["message"]["content"] = json.dumps({"hypothesis": "same", "edits": [{"before": "x * 2.0f", "after": "x + x"}]})
+            return result
+        self.response_override = same
+        report = self.run_coordinator()
+        self.assertEqual([len(request["candidates"]) for request in self.searches], [1, 1])
+        self.assertEqual([attempt["status"] for receipt in report["rounds"] for attempt in receipt["attempts"]],
+                         ["evaluated", "duplicate", "duplicate", "duplicate"])
+
+    def test_repeated_compiled_artifact_is_not_another_ranking_draw(self):
+        def same_artifact(request, result):
+            for candidate in result["candidates"]:
+                candidate["artifact_sha256"] = "a" * 64
+            if request["candidates"][0]["id"].startswith("r001"):
+                for row in result["ranking"]:
+                    row["screening_speedup"] = 9000
+            return result
+        self.result_override = same_artifact
+        report = self.run_coordinator()
+        self.assertEqual(report["selected_finalist"], "r000-c00")
+        self.assertTrue(all(attempt["repeated_runtime_identity"] for attempt in report["rounds"][1]["attempts"]))
+        self.assertEqual(report["rounds"][1]["counts"]["ranked"], 0)
+
+    def test_all_incorrect_or_compile_failed_preserves_attempts_without_finalist(self):
+        def failed(request, result):
+            result["ranking"] = []
+            result["confirmed_kernel_candidate"] = None
+            for index, row in enumerate(result["candidates"]):
+                row.update(ok=False, errors=["Metal compile failure" if index else "output mismatch"])
+            return result
+        self.result_override = failed
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"])
+        self.assertIsNone(report["selected_finalist"])
+        self.assertEqual(len(self.searches), 2)
+        self.assertEqual(report["verdict"], "NO_VERIFIED_GAIN")
+        self.assertIn("Metal compile failure", json.dumps(report))
+        self.assertIn("output mismatch", json.dumps(report))
+
+    def test_generation_protocol_failure_records_every_attempt(self):
+        self.response_override = lambda prompt, result: {"model": "wrong-model"}
+        report = self.run_coordinator()
+        self.assertFalse(self.searches)
+        self.assertEqual(len([a for r in report["rounds"] for a in r["attempts"]]), 4)
+        self.assertTrue(all(a["status"] == "generation_failed" for r in report["rounds"] for a in r["attempts"]))
+        self.assertTrue(all(r["generation"]["owned_process_exited"] for r in report["rounds"]))
+
+    def test_nonauthoritative_exploration_cannot_promote(self):
+        def archived(request, result):
+            result["publication_complete"] = False
+            result["accepted_optimization"] = True
+            return result
+        self.result_override = archived
+        report = self.run_coordinator()
+        self.assertIsNone(report["selected_finalist"])
+        self.assertFalse(report["accepted_optimization"])
+        self.assertEqual(len(self.searches), 2)
+
+    def test_exploration_confirmation_does_not_override_failed_held_out(self):
+        def failed_held_out(request, result):
+            if request["cases"][0]["id"] == "secret-held-out":
+                result.update(ok=False, confirmed_kernel_candidate=None)
+            return result
+        self.result_override = failed_held_out
+        report = self.run_coordinator()
+        self.assertIsNotNone(report["selected_finalist"])
+        self.assertIsNone(report["confirmed_kernel_candidate"])
+        self.assertFalse(report["accepted_engine_improvement"])
+
+    def test_terminal_resume_has_no_model_or_gpu_calls(self):
+        original = self.run_coordinator()
+        self.requests.clear()
+        self.searches.clear()
+        resumed = self.run_coordinator(resume=True)
+        self.assertEqual(original, resumed)
+        self.assertFalse(self.requests)
+        self.assertFalse(self.searches)
+
+    def test_completed_round_resume_does_not_repeat_generation_or_search(self):
+        self.save_manifest()
+        original_atomic = coordinator._atomic
+
+        def interrupt(path, value):
+            original_atomic(path, value)
+            if path.name == "round-000.json":
+                raise KeyboardInterrupt()
+
+        with patch.object(coordinator, "_atomic", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_coordinator()
+        self.requests.clear()
+        self.searches.clear()
+        report = self.run_coordinator(resume=True)
+        self.assertEqual(len(report["rounds"]), 2)
+        self.assertEqual({request["iteration"] for request in self.requests}, {1})
+        self.assertEqual(len(self.searches), 2)  # remaining training round plus final held-out
+
+    def test_resume_refuses_manifest_source_and_artifact_drift(self):
+        self.run_coordinator()
+        frozen = self.output / "round-000" / "r000-c00.metal"
+        frozen.write_text(frozen.read_text() + "\n")
+        with self.assertRaisesRegex(ValueError, "content drift"):
+            self.run_coordinator(resume=True)
+        Path(self.manifest["target"]["source"]["path"]).write_text(self.source + "\n")
+        with self.assertRaisesRegex(ValueError, "identity drift"):
+            self.run_coordinator(resume=True)
+
+    def test_unknown_manifest_fields_fail_before_output_creation(self):
+        self.manifest["allow_shell_from_model"] = True
+        with self.assertRaisesRegex(ValueError, "invalid optimization manifest"):
+            self.run_coordinator()
+        self.assertFalse(self.output.exists())
+
+    def test_scope_cannot_include_entrypoint_signature(self):
+        self.manifest["scope"]["spans"][0]["start"] = 0
+        with self.assertRaisesRegex(ValueError, "inside function bodies"):
+            self.run_coordinator()
+        self.assertFalse(self.output.exists())
+
+    def test_strict_json_and_unsafe_edits_are_rejected(self):
+        proposals = [
+            '{"hypothesis":"one","hypothesis":"two","edits":[]}',
+            '```json\n{"hypothesis":"x","edits":[]}\n```',
+            '{"hypothesis":"x","edits":[],"score":NaN}',
+            json.dumps({"hypothesis": "x", "edits": [], "command": "anything"}),
+            json.dumps({"hypothesis": "x", "edits": [{"before": "", "after": "x"}]}),
+            json.dumps({"hypothesis": "x", "edits": [{"before": "out", "after": "other"}]}),
+            json.dumps({"hypothesis": "x", "edits": [{"before": "kernel void", "after": "void"}]}),
+        ]
+        for after in ("#include <bad>", "%:include <bad>", "%> int escaped; <%", "} kernel void bad() {} {", "x + x //", "x + x /*", "kernel void bad();", "x\\\n", "{{x}}}"):
+            proposals.append(json.dumps({"hypothesis": "x", "edits": [{"before": "x * 2.0f", "after": after}]}))
+        for proposal in proposals:
+            with self.subTest(proposal=proposal), self.assertRaises(ValueError):
+                coordinator._proposal(proposal, self.source, self.manifest["scope"])
+
+    def test_overlapping_baseline_edits_are_rejected(self):
+        proposal = {"hypothesis": "x", "edits": [{"before": "x * 2.0f", "after": "x+x"},
+                                                  {"before": "2.0f", "after": "2.f"}]}
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            coordinator._proposal(json.dumps(proposal), self.source, self.manifest["scope"])
+
+    def test_generation_time_failure_stops_model_and_skips_gpu(self):
+        def timed_out(*args, **kwargs):
+            raise TimeoutError("absolute generation deadline")
+        self.save_manifest()
+        with patch.object(coordinator, "_OwnedServer", self.server), patch.object(coordinator, "_http", side_effect=timed_out), \
+                patch.object(coordinator.capture_search, "run_capture_search") as gpu:
+            report = coordinator.run_optimization(self.path, self.output)
+        self.assertFalse(self.alive)
+        gpu.assert_not_called()
+        self.assertTrue(all("absolute generation deadline" in a["errors"] for r in report["rounds"] for a in r["attempts"]))
+
+    def test_byte_budget_counts_generated_search_reports(self):
+        self.manifest.update(iterations=1)
+        self.manifest["budgets"].update(generation_bytes=2 * 1024**2, iteration_bytes=2 * 1024**2, total_bytes=4 * 1024**2)
+        original = self.search
+
+        def oversized(path, output):
+            result = original(path, output)
+            (Path(output) / "native-report.bin").write_bytes(b"x" * (3 * 1024**2))
+            return result
+
+        self.save_manifest()
+        with patch.object(coordinator, "_OwnedServer", self.server), patch.object(coordinator, "_http", side_effect=self.response), \
+                patch.object(coordinator.capture_search, "run_capture_search", side_effect=oversized):
+            report = coordinator.run_optimization(self.path, self.output)
+        self.assertIsNone(report["selected_finalist"])
+        self.assertIn("byte budget", json.dumps(report))
+        self.assertLessEqual(coordinator._size(self.output), self.manifest["budgets"]["total_bytes"])
+        self.assertEqual(report["rounds"][0]["counts"]["attempted"], 2)
+
+    def test_expired_total_deadline_never_starts_model(self):
+        self.save_manifest()
+        original = coordinator._Budget.__init__
+
+        def expired(budget, *args, **kwargs):
+            original(budget, *args, **kwargs)
+            budget.deadline = time.monotonic() - 1
+
+        with patch.object(coordinator._Budget, "__init__", expired):
+            report = self.run_coordinator()
+        self.assertFalse(report["ok"])
+        self.assertIn("time budget exhausted", json.dumps(report))
+        self.assertFalse(self.requests)
+        self.assertFalse(self.searches)
+
+    def test_occupied_endpoint_is_refused_without_starting_or_killing_external_process(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            self.manifest["proposer"]["base_url"] = "http://127.0.0.1:%d/v1" % listener.getsockname()[1]
+            directory = self.root / "occupied"
+            directory.mkdir()
+            with patch.object(coordinator.subprocess, "Popen") as launch, patch.object(coordinator.os, "killpg") as kill:
+                with self.assertRaisesRegex(ValueError, "already occupied"):
+                    with coordinator._OwnedServer(self.manifest["proposer"], directory):
+                        self.fail("occupied endpoint must not be adopted")
+            launch.assert_not_called()
+            kill.assert_not_called()
+            # The unrelated listener remains usable, not merely still referenced.
+            with socket.create_connection(listener.getsockname(), timeout=1):
+                connection, _ = listener.accept()
+                connection.close()
+
+    def test_real_owned_process_group_is_reaped_before_context_returns(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        proposer = copy.deepcopy(self.manifest["proposer"])
+        proposer["base_url"] = "http://127.0.0.1:%d/v1" % port
+        directory = self.root / "owned"
+        directory.mkdir()
+        with coordinator._OwnedServer(proposer, directory) as server:
+            pid = server.process.pid
+            self.assertIsNone(server.process.poll())
+        self.assertTrue(server.stopped)
+        self.assertIsNotNone(server.process.returncode)
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(pid, 0)
+
+    def test_endpoint_appearing_after_owned_shutdown_prevents_gpu_transition(self):
+        proposer = copy.deepcopy(self.manifest["proposer"])
+        directory = self.root / "raced"
+        directory.mkdir()
+        with patch.object(coordinator.adapter, "_port_free", side_effect=[None, ValueError("external listener appeared")]):
+            with self.assertRaisesRegex(ValueError, "external listener appeared"):
+                with coordinator._OwnedServer(proposer, directory) as server:
+                    pass
+        self.assertFalse(server.stopped)
+        self.assertIsNotNone(server.process.returncode)
+
+
+    def test_proposer_artifact_drift_refuses_resume_without_generation(self):
+        artifact = self.root / "model-identity.txt"
+        artifact.write_text("original model weights identity")
+        self.manifest["proposer"]["artifacts"] = [self.ref(artifact)]
+        self.run_coordinator()
+        artifact.write_text("different model weights identity")
+        self.requests.clear()
+        with self.assertRaisesRegex(ValueError, "identity drift"):
+            self.run_coordinator(resume=True)
+        self.assertFalse(self.requests)
+
+    def test_held_out_relabeling_does_not_create_independent_work(self):
+        held = Path(self.manifest["held_out_cases"][0]["capture"]["path"])
+        duplicate = self.capture_identity("training")
+        duplicate["description"] = "different JSON bytes, identical work"
+        held.write_text(json.dumps(duplicate))
+        self.manifest["held_out_cases"][0]["capture"] = self.ref(held)
+        with self.assertRaisesRegex(ValueError, "held-out input/workload"):
+            self.run_coordinator()
+        self.assertFalse(self.output.exists())
+
+    def test_overlapping_preimage_occurrences_are_ambiguous(self):
+        source = "kernel void f() { int aaaa = 1; }"
+        scope = {"spans": [{"start": source.index("{") + 1, "end": source.rindex("}")}],
+                 "max_edits": 1, "max_source_bytes": 1024}
+        proposal = {"hypothesis": "x", "edits": [{"before": "aaa", "after": "b"}]}
+        with self.assertRaisesRegex(ValueError, "exactly once"):
+            coordinator._proposal(json.dumps(proposal), source, scope)
+
+    def test_finalization_replaces_only_declared_source_and_requires_served_gate(self):
+        source_root = self.root / "engine-source"
+        source_root.mkdir()
+        (source_root / "baseline.metal").write_text(self.source)
+        (source_root / "existing.cpp").write_text("original")
+        overlay = self.root / "existing-overlay.cpp"
+        overlay.write_text("trusted existing overlay")
+        recipe = self.root / "recipe.json"
+        recipe.write_text(json.dumps({
+            "version": 1, "engine": "mlx-serve", "source_root": str(source_root),
+            "tools": {"python": sys.executable}, "environment": {}, "commands": [{"argv": ["{tool:python}", "-V"]}],
+            "artifacts": {"executable": "built-engine"},
+            "overlay": {"existing.cpp": {"source": str(overlay), "before_sha256": coordinator._sha(b"original")}},
+        }))
+        template = self.root / "engine-template.json"
+        template.write_text(json.dumps({"launch": {"argv": ["{build}/source/built-engine"],
+                                                   "cwd": "{build}/source", "env": {"HOME": "{build}/home"}}}))
+        baseline = self.root / "baseline-engine.json"
+        baseline.write_text("{}")
+        receipt = self.root / "baseline-build.json"
+        receipt.write_text("{}")
+        benchmark = self.root / "benchmark.json"
+        benchmark.write_text(json.dumps({"version": 1, "baseline": {"manifest": str(baseline), "build_receipt": str(receipt)},
+                                        "candidate": {}, "cases": [], "model_artifacts": []}))
+        self.manifest["finalization"] = {
+            "recipe": self.ref(recipe), "benchmark": self.ref(benchmark), "candidate_manifest": self.ref(template),
+            "overlay_target": "baseline.metal", "preimage_sha256": self.manifest["target"]["source"]["sha256"],
+        }
+        builds, comparisons = [], []
+
+        def build(path, output):
+            config = json.loads(Path(path).read_text())
+            builds.append(config)
+            self.assertEqual(config["overlay"]["existing.cpp"]["source"], str(overlay))
+            replacement = config["overlay"]["baseline.metal"]
+            self.assertEqual(replacement["before_sha256"], self.manifest["target"]["source"]["sha256"])
+            self.assertNotEqual(Path(replacement["source"]).read_text(), self.source)
+            Path(output).mkdir()
+            (Path(output) / "build-receipt.json").write_text("{}")
+            return {}
+
+        served_response = {}
+
+        def served(path, output):
+            config = json.loads(Path(path).read_text())
+            comparisons.append(config)
+            candidate = json.loads(Path(config["candidate"]["manifest"]).read_text())
+            self.assertTrue(candidate["launch"]["cwd"].endswith("/build/source"))
+            self.assertTrue(candidate["launch"]["env"]["HOME"].endswith("/build/home"))
+            result = dict(served_response)
+            Path(output).mkdir()
+            (Path(output) / "result.json").write_text(json.dumps(result))
+            return result
+
+        for index, (ok, verdict, accepted) in enumerate(((False, "EVIDENCE_FAILED", False),
+                                                       (True, "NO_VERIFIED_GAIN", False),
+                                                       (True, "SERVED_VERIFIED_FASTER", True))):
+            with self.subTest(verdict=verdict):
+                self.output = self.root / ("finalization-%d" % index)
+                served_response = {"ok": ok, "accepted_optimization": True, "verdict": verdict,
+                                   "evidence_kind": "owned_uninstrumented_http", "error": "fixture failure" if not ok else None}
+                with patch.object(coordinator.engine_build, "run_recipe", side_effect=build), \
+                        patch.object(coordinator.engine_benchmark, "run_served_experiment", side_effect=served):
+                    report = self.run_coordinator()
+                self.assertEqual(report["ok"], ok, report)
+                self.assertEqual(report["accepted_engine_improvement"], accepted)
+                self.assertEqual(report["accepted_optimization"], accepted)
+                self.assertEqual(report["verdict"], verdict)
+                self.assertEqual(self.run_coordinator(resume=True), report)
+        self.assertEqual(len(builds), 3)
+        self.assertEqual(len(comparisons), 3)
+        self.assertEqual((source_root / "baseline.metal").read_text(), self.source)
+
+
+    def test_external_weights_have_separate_identity_and_output_limits(self):
+        weights = self.root / "large-weights.bin"
+        weights.write_bytes(b"w" * (5 * 1024**2))
+        self.manifest["budgets"].update(generation_bytes=2 * 1024**2, iteration_bytes=4 * 1024**2,
+                                       total_bytes=4 * 1024**2)
+        self.manifest["proposer"]["artifacts"] = [self.ref(weights)]
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertLess(coordinator._size(self.output), weights.stat().st_size)
+        self.assertEqual(report["identity"]["inputs"][str(weights)], self.ref(weights)["sha256"])
+
+    def test_run_private_identity_cache_hashes_once_and_closes_pinned_files(self):
+        artifact = self.root / "identity.bin"
+        artifact.write_bytes(b"unchanged")
+        with coordinator._InputIdentities() as cache:
+            digest = cache.digest(artifact)
+            with patch.object(coordinator.hashlib, "sha256", side_effect=AssertionError("unnecessary rehash")):
+                self.assertEqual(cache.digest(artifact), digest)
+                cache.check()
+            stream = cache.files[artifact][0]
+            self.assertFalse(stream.closed)
+        self.assertTrue(stream.closed)
+
+    def test_identity_cache_detects_mutation_even_with_restored_mtime(self):
+        artifact = self.root / "identity.bin"
+        artifact.write_bytes(b"original")
+        info = artifact.stat()
+        with coordinator._InputIdentities() as cache:
+            cache.digest(artifact)
+            artifact.write_bytes(b"modified")
+            os.utime(artifact, ns=(info.st_atime_ns, info.st_mtime_ns))
+            with self.assertRaisesRegex(ValueError, "identity drift"):
+                cache.check()
+
+    def test_identity_cache_detects_alias_retarget_with_old_file_unchanged(self):
+        original, other, alias = (self.root / name for name in ("original.bin", "other.bin", "alias.bin"))
+        original.write_bytes(b"same contents")
+        other.write_bytes(b"same contents")
+        alias.symlink_to(original)
+        with coordinator._InputIdentities() as cache:
+            cache.digest(alias)
+            alias.unlink()
+            alias.symlink_to(other)
+            with self.assertRaisesRegex(ValueError, "path binding drift"):
+                cache.check()
+
+    def test_literal_preimage_is_unique_within_scope_not_unrelated_functions(self):
+        first = "kernel void first(){ int x=1; int y=x*2; }"
+        second = "kernel void second(){ int x=1; int y=x*2; }"
+        source = first + "\n" + second
+        scope = {"spans": [{"start": first.index("{") + 1, "end": first.rindex("}")}],
+                 "max_edits": 1, "max_source_bytes": 1024}
+        proposal = {"hypothesis": "equivalent addition", "edits": [{"before": "x*2", "after": "x+x"}]}
+        _, candidate = coordinator._proposal(json.dumps(proposal), source, scope)
+        self.assertEqual(candidate, first.replace("x*2", "x+x") + "\n" + second)
+        first = first.replace("int y=x*2;", "int y=x*2; int z=x*2;")
+        source = first + "\n" + second
+        scope["spans"][0]["end"] = first.rindex("}")
+        with self.assertRaisesRegex(ValueError, "exactly once"):
+            coordinator._proposal(json.dumps(proposal), source, scope)
+
+    def test_assembled_edit_cannot_form_comments_across_replacement_edges(self):
+        for expression, before, after in (("1*2", "1", "/"), ("2/1", "1", "*"),
+                                           ("2/1", "1", "/"), ("1/2", "1", "/")):
+            source = "kernel void first(){ int x=" + expression + "; }\nkernel void second(){ /* marker */ 0; }"
+            scope = {"spans": [{"start": source.index("{") + 1, "end": source.index("}")}],
+                     "max_edits": 1, "max_source_bytes": 1024}
+            proposal = {"hypothesis": "escape attempt", "edits": [{"before": before, "after": after}]}
+            with self.subTest(expression=expression, after=after), self.assertRaisesRegex(ValueError, "assembled edit"):
+                coordinator._proposal(json.dumps(proposal), source, scope)
+
+    def test_operational_search_failure_is_not_reported_as_completed_no_gain(self):
+        def failed(request, result):
+            result.update(ok=False, confirmed_kernel_candidate=None, errors=["GPU lock timed out"])
+            return result
+        self.result_override = failed
+        report = self.run_coordinator()
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["verdict"], "EVIDENCE_FAILED")
+        self.assertIsNone(report["selected_finalist"])
+        self.assertEqual(len(self.searches), 2)
+        self.assertIn("GPU lock timed out", json.dumps(report["rounds"]))
+        self.assertEqual(self.run_coordinator(resume=True), report)
+
+    def test_resume_rejects_forged_terminal_acceptance_without_new_work(self):
+        self.run_coordinator()
+        terminal = self.output / "optimization.json"
+        report = json.loads(terminal.read_text())
+        report.update(accepted_optimization=True, accepted_engine_improvement=True, verdict="SERVED_VERIFIED_FASTER")
+        terminal.write_text(json.dumps(report))
+        self.requests.clear()
+        self.searches.clear()
+        with self.assertRaisesRegex(ValueError, "acceptance decision drift"):
+            self.run_coordinator(resume=True)
+        self.assertFalse(self.requests)
+        self.assertFalse(self.searches)
+
+    def test_resume_rejects_edited_round_ranking_without_new_work(self):
+        original_atomic = coordinator._atomic
+
+        def interrupt(path, value):
+            original_atomic(path, value)
+            if path.name == "round-000.json":
+                raise KeyboardInterrupt()
+
+        with patch.object(coordinator, "_atomic", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_coordinator()
+        receipt_path = self.output / "round-000.json"
+        receipt = json.loads(receipt_path.read_text())
+        receipt["attempts"][0]["screening_speedup"] = 9000
+        receipt_path.write_text(json.dumps(receipt))
+        self.requests.clear()
+        self.searches.clear()
+        with self.assertRaisesRegex(ValueError, "ranking/evidence decision drift"):
+            self.run_coordinator(resume=True)
+        self.assertFalse(self.requests)
+        self.assertFalse(self.searches)
+
+    def test_readiness_retries_503_but_not_permanent_protocol_errors(self):
+        directory = self.root / "readiness"
+        directory.mkdir()
+        server = coordinator._OwnedServer(self.manifest["proposer"], directory)
+        server.process = SimpleNamespace(poll=lambda: None)
+        server.started = time.monotonic()
+        models = {"data": [{"id": "local-inkling"}]}
+        ready = {"model": "local-inkling", "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                 "choices": [{"finish_reason": "stop", "message": {"content": "ready"}}]}
+        responses = [coordinator.adapter._HTTPStatusError(503, b"warming"), models,
+                     coordinator.adapter._HTTPStatusError(503, b"still warming"), models, ready]
+        with patch.object(coordinator.adapter, "_owned_listener", return_value=True), \
+                patch.object(coordinator, "_http", side_effect=responses) as http, \
+                patch.object(coordinator.time, "sleep"):
+            server.ready(time.monotonic() + 1, 4096)
+        self.assertEqual(http.call_count, 5)
+        self.assertTrue((directory / "warmup-000-request.json").exists())
+        self.assertTrue((directory / "warmup-001-request.json").exists())
+        for error in (coordinator.adapter._HTTPStatusError(404, b"missing"), ValueError("malformed JSON")):
+            with patch.object(coordinator.adapter, "_owned_listener", return_value=True), \
+                    patch.object(coordinator, "_http", side_effect=error) as http, self.assertRaises(ValueError):
+                server.ready(time.monotonic() + 1, 4096)
+            self.assertEqual(http.call_count, 1)
+
+    def test_http_preserves_typed_503_and_bounded_response_evidence(self):
+        response = SimpleNamespace(status=503, read=lambda maximum: b"warming")
+        connection = SimpleNamespace(request=lambda *args, **kwargs: None, getresponse=lambda: response)
+        destination = self.root / "503-response.json"
+        endpoint = coordinator.adapter._endpoint(self.manifest["proposer"]["base_url"])
+        with patch.object(coordinator.adapter, "http_transport", return_value=nullcontext(connection)):
+            with self.assertRaises(coordinator.adapter._HTTPStatusError) as raised:
+                coordinator._http(endpoint, "GET", "/models", None, time.monotonic() + 1, 4096, destination)
+        self.assertEqual(raised.exception.status, 503)
+        self.assertEqual(destination.read_bytes(), b"warming")
+
+    def test_cancellation_stops_owned_server_before_waiting_for_workers(self):
+        outer = self
+
+        class Pool:
+            def __init__(self, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def submit(self, *args):
+                def result():
+                    raise ValueError("early resource budget cancellation")
+                return SimpleNamespace(result=result)
+
+            def __exit__(self, *args):
+                outer.assertFalse(outer.alive, "server must stop before joining request workers")
+                outer.events.append("workers-joined")
+
+        with patch.object(coordinator, "ThreadPoolExecutor", Pool):
+            report = self.run_coordinator()
+        self.assertFalse(report["ok"])
+        self.assertFalse(self.searches)
+        self.assertEqual(self.events[:4], ["start", "model-ready", "stopped", "workers-joined"])
+
+
+    def test_http500_failures_cannot_be_reported_as_successful_no_gain(self):
+        for mixed in (False, True):
+            with self.subTest(mixed=mixed):
+                self.output = self.root / ("http500-mixed" if mixed else "http500-all")
+                self.requests.clear()
+                self.searches.clear()
+
+                def response(prompt, result):
+                    if not mixed or prompt["proposal"] == 0:
+                        raise coordinator.adapter._HTTPStatusError(500, b"server error")
+                    return result
+
+                self.response_override = response
+                report = self.run_coordinator()
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["verdict"], "EVIDENCE_FAILED")
+                self.assertIsNone(report["selected_finalist"])
+                self.assertFalse(report["accepted_optimization"])
+                self.assertIn("generation request failed", json.dumps(report["rounds"]))
+                self.assertEqual(len(self.searches), 2 if mixed else 0)
+                self.assertEqual(self.run_coordinator(resume=True), report)
+
+    def test_invalid_generated_edit_is_rejection_not_operational_failure(self):
+        def invalid_edit(prompt, result):
+            result["choices"][0]["message"]["content"] = json.dumps({
+                "hypothesis": "unsafe", "edits": [{"before": "x * 2.0f", "after": "#include <bad>"}]})
+            return result
+
+        self.response_override = invalid_edit
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["verdict"], "NO_VERIFIED_GAIN")
+        self.assertTrue(all(attempt["status"] == "rejected" for receipt in report["rounds"] for attempt in receipt["attempts"]))
+        self.assertFalse(self.searches)
+
+    def test_replay_waits_for_post_generation_cooldown(self):
+        states = iter([{"thermal": "fair", "low_power": False},
+                       {"thermal": "serious", "low_power": False}])
+
+        def host_state():
+            self.assertFalse(self.alive)
+            return next(states, {"thermal": "nominal", "low_power": False})
+
+        self.host_state = host_state
+        with patch.object(coordinator.time, "sleep") as sleep:
+            report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(sleep.call_count, 2)
+        evidence = json.loads((self.output / "round-000" / "search" / "attempt-000" / "thermal-readiness.json").read_text())
+        self.assertTrue(evidence["ready"])
+        self.assertEqual(evidence["initial"]["thermal"], "fair")
+        self.assertEqual(evidence["last"]["thermal"], "nominal")
+        self.assertEqual(self.run_coordinator(resume=True), report)
+
+    def test_unavailable_or_low_power_state_prevents_replay(self):
+        for state in ({"thermal": "unavailable", "low_power": None},
+                      {"thermal": "nominal", "low_power": True}):
+            with self.subTest(state=state):
+                self.output = self.root / ("thermal-" + state["thermal"])
+                self.host_state = lambda: state
+                report = self.run_coordinator()
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["verdict"], "EVIDENCE_FAILED")
+                self.assertFalse(self.searches)
+                self.assertEqual(self.run_coordinator(resume=True), report)
+
+    def test_thermal_wait_is_bounded_and_records_timeout(self):
+        now = [0.0]
+        budget = SimpleNamespace(deadline=3.0, check=lambda: None, save=coordinator._atomic)
+        clock = SimpleNamespace(monotonic=lambda: now[0],
+                                sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+        with patch.object(coordinator, "time", clock), patch.object(
+                coordinator.engine_benchmark, "host_state", return_value={"thermal": "fair", "low_power": False}):
+            with self.assertRaisesRegex(TimeoutError, "thermal readiness"):
+                coordinator._await_nominal(self.root, budget, 3.0)
+        evidence = json.loads((self.root / "thermal-readiness.json").read_text())
+        self.assertFalse(evidence["ready"])
+        self.assertEqual(evidence["elapsed_seconds"], 2.0)
+        self.assertEqual(evidence["last"]["thermal"], "fair")
+
+    @staticmethod
+    def thermal_failure(request, result):
+        result.update(ranking=[], confirmed_kernel_candidate=None)
+        for candidate in result["candidates"]:
+            candidate["ok"] = False
+            for case in candidate["cases"]:
+                case.update(ok=False, errors=["non-nominal GPU thermal state"], retryable_thermal=True)
+        return result
+
+    def test_thermal_invalid_measurement_retries_same_batch_after_cooldown(self):
+        self.manifest["iterations"] = 1
+        self.result_override = lambda request, result: (
+            self.thermal_failure(request, result) if len(self.searches) == 1 else result)
+        states = iter([{"thermal": "nominal", "low_power": False},
+                       {"thermal": "fair", "low_power": False}])
+        self.host_state = lambda: next(states, {"thermal": "nominal", "low_power": False})
+        with patch.object(coordinator.time, "sleep") as sleep:
+            report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(len(self.searches), 3)  # Invalid training, cooled training, held-out.
+        self.assertEqual(self.searches[0]["candidates"], self.searches[1]["candidates"])
+        self.assertEqual(sleep.call_count, 1)
+        first = self.output / "round-000" / "search" / "attempt-000" / "replay" / "search.json"
+        self.assertTrue(coordinator._thermal_retryable(json.loads(first.read_text())))
+        self.assertEqual(self.run_coordinator(resume=True), report)
+        self.assertEqual(len(self.searches), 3)
+
+    def test_valid_slow_and_incorrect_measurements_are_not_retried(self):
+        self.manifest["iterations"] = 1
+        for incorrect in (False, True):
+            with self.subTest(incorrect=incorrect):
+                self.output = self.root / ("incorrect" if incorrect else "slow")
+                self.searches.clear()
+
+                def result_override(request, result):
+                    result.update(ranking=[], confirmed_kernel_candidate=None)
+                    for candidate in result["candidates"]:
+                        candidate["ok"] = not incorrect
+                        for case in candidate["cases"]:
+                            case.update(ok=not incorrect, screening_speedup=0.9,
+                                        errors=["correctness failed"] if incorrect else [])
+                    return result
+
+                self.result_override = result_override
+                report = self.run_coordinator()
+                self.assertEqual(len(self.searches), 1)
+                self.assertFalse(report["accepted_optimization"])
+
+    def test_repeated_thermal_invalidity_fails_with_all_attempts_retained(self):
+        self.manifest["iterations"] = 1
+        self.result_override = self.thermal_failure
+        report = self.run_coordinator()
+        self.assertFalse(report["ok"])
+        self.assertEqual(len(self.searches), 3)
+        self.assertEqual(report["verdict"], "EVIDENCE_FAILED")
+        self.assertEqual(len(list((self.output / "round-000" / "search").glob("attempt-*/replay/search.json"))), 3)
+        self.assertEqual(self.run_coordinator(resume=True), report)
+
+    def finalization_references(self, benchmark_value):
+        refs = {}
+        for name, value in (("recipe", {}), ("candidate_manifest", {}), ("benchmark", benchmark_value)):
+            path = self.root / (name + "-fixture.json")
+            path.write_text(json.dumps(value))
+            refs[name] = self.ref(path)
+        return {**refs, "overlay_target": "baseline.metal",
+                "preimage_sha256": self.manifest["target"]["source"]["sha256"]}
+
+    def test_nested_served_weight_identity_is_not_limited_by_generated_storage(self):
+        weights = self.root / "served-weights.bin"
+        weights.write_bytes(b"w" * (5 * 1024**2))
+        self.manifest["budgets"].update(generation_bytes=2 * 1024**2, iteration_bytes=4 * 1024**2,
+                                       total_bytes=4 * 1024**2)
+        self.manifest["finalization"] = self.finalization_references({"model_artifacts": [self.ref(weights)]})
+        self.save_manifest()
+        with coordinator._InputIdentities() as cache:
+            manifest, _, _ = coordinator._load(self.path, cache)
+            inputs = coordinator._inputs(manifest, cache)
+        self.assertEqual(inputs[str(weights)], self.ref(weights)["sha256"])
+        self.assertFalse(self.output.exists())
+
+    def test_pruned_final_budget_failure_resumes_without_stale_success_metadata(self):
+        self.manifest["budgets"].update(generation_bytes=2 * 1024**2, iteration_bytes=4 * 1024**2,
+                                       total_bytes=4 * 1024**2)
+        self.manifest["finalization"] = self.finalization_references({})
+
+        def oversized(manifest, finalist, directory, budget):
+            directory.mkdir()
+            (directory / "oversized-build.bin").write_bytes(b"x" * (4 * 1024**2))
+            return {"accepted_engine_improvement": True, "verdict": "SERVED_VERIFIED_FASTER",
+                    "receipt": str(directory / "served" / "result.json")}
+
+        with patch.object(coordinator, "_finalize", side_effect=oversized):
+            report = self.run_coordinator()
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["verdict"], "EVIDENCE_FAILED")
+        self.assertNotIn("held_out", report)
+        self.assertNotIn("engine", report)
+        self.assertFalse((self.output / "final").exists())
+        self.assertLessEqual(coordinator._size(self.output), self.manifest["budgets"]["total_bytes"])
+        self.requests.clear()
+        self.searches.clear()
+        self.assertEqual(self.run_coordinator(resume=True), report)
+        self.assertFalse(self.requests)
+        self.assertFalse(self.searches)
+
+
+if __name__ == "__main__":
+    unittest.main()

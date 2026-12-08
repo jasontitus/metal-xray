@@ -16,7 +16,8 @@ import uuid
 
 from . import capture as api
 from . import capture_provenance as provenance
-from .capture_benchmark import _controlled_compare_capture as controlled_compare_capture
+from .capture_benchmark import (_controlled_compare_capture as controlled_compare_capture,
+                                _evaluate as _evaluate_benchmark)
 from .capture_corpus import (_Retention, _encoded, _finite, _fingerprint, _fingerprints,
                              _reference, _retain_candidate, _retain_capture)
 from .engine_benchmark import _aggregate_uncertainty
@@ -272,6 +273,14 @@ def _coverage(capture):
     return {row["step"]: sum(image["expected"]["size_bytes"] for image in row["buffers"]) for row in rows}
 
 
+class _ThermalStateError(ValueError):
+    """Otherwise valid timing sampled outside a known nominal thermal state."""
+
+    def __init__(self, previous):
+        super().__init__("non-nominal GPU thermal state")
+        self.previous = previous
+
+
 def _sample(row, coverage, previous=0.0, *, timed=True):
     if (row.get("ok") is not True or row.get("correctness_eligible") is not True
             or row.get("reset_before_execute") is not True or row.get("mismatch_count") != 0
@@ -285,9 +294,8 @@ def _sample(row, coverage, previous=0.0, *, timed=True):
         raise ValueError("step oracle coverage mismatch")
     if not timed:
         return previous
-    if (row.get("timing_ok") is not True or not _positive(row.get("gpu_us"))
-            or any(row.get(key) != "nominal" for key in ("thermal_state_before", "thermal_state_after"))):
-        raise ValueError("invalid GPU timing or thermal state")
+    if row.get("timing_ok") is not True or not _positive(row.get("gpu_us")):
+        raise ValueError("invalid GPU timing")
     commands = row.get("command_times", [])
     if len(commands) != len(coverage):
         raise ValueError("missing command timestamps")
@@ -301,6 +309,11 @@ def _sample(row, coverage, previous=0.0, *, timed=True):
         previous = end
     if not math.isclose(duration, row["gpu_us"], rel_tol=1e-5, abs_tol=0.01):
         raise ValueError("GPU duration contradicts command timestamps")
+    states = [row.get(key) for key in ("thermal_state_before", "thermal_state_after")]
+    if any(state not in ("nominal", "fair", "serious", "critical") for state in states):
+        raise ValueError("unavailable GPU thermal state")
+    if any(state != "nominal" for state in states):
+        raise _ThermalStateError(previous)
     return previous
 
 
@@ -312,6 +325,7 @@ def _screen(row, rounds, coverage):
     if len(rows) != rounds * 4:
         raise ValueError("incomplete screening rounds")
     ratios, previous = [], 0.0
+    thermal_error = None
     for r in range(rounds):
         pair = [[], []]
         for position, index in enumerate((0, 1, 1, 0) if r % 2 == 0 else (1, 0, 0, 1)):
@@ -320,10 +334,42 @@ def _screen(row, rounds, coverage):
                     or (sample.get("round"), sample.get("position"), sample.get("candidate_index"), sample.get("phase"))
                     != (r, position, index, "measurement")):
                 raise ValueError("screening sample order is not complete ABBA/BAAB")
-            previous = _sample(sample, coverage, previous)
+            try:
+                previous = _sample(sample, coverage, previous)
+            except _ThermalStateError as exc:
+                thermal_error, previous = exc, exc.previous
             pair[index].append(sample["gpu_us"])
         ratios.append(statistics.mean(pair[0]) / statistics.mean(pair[1]))
+    if thermal_error is not None:
+        raise thermal_error
     return {"paired_ratios": ratios, "screening_speedup": math.exp(statistics.mean(map(math.log, ratios)))}
+
+
+def _thermal_confirmation_only(result, rounds, coverage):
+    """Revalidate all nonthermal gates; normalized copies never authorize a win."""
+    if result.get("eligible") is not True and result.get("error") not in (
+            "sample thermal state unavailable or non-nominal", "thermal state unavailable or non-nominal"):
+        return False
+    raw = result["raw"]
+    benchmark = raw["benchmark"]
+    phases, warm = {}, False
+    for phase in ("before", "measurement", "after"):
+        native = benchmark["phases"][phase]
+        records = [native["device"], *native["ordered_samples"]]
+        copies = []
+        for record in records:
+            states = [record.get(key) for key in ("thermal_state_before", "thermal_state_after")]
+            if any(state not in ("nominal", "fair", "serious", "critical") for state in states):
+                return False
+            warm |= any(state != "nominal" for state in states)
+            copies.append({**record, "thermal_state_before": "nominal", "thermal_state_after": "nominal"})
+        phases[phase] = {**native, "device": copies[0], "ordered_samples": copies[1:]}
+    if not warm:
+        return False
+    checked = _evaluate_benchmark(
+        {**raw, "benchmark": {**benchmark, "phases": phases}}, rounds=rounds, coverage=coverage,
+        provenance=result["provenance"], candidate_supplied=True)
+    return checked["eligible"] is True
 
 
 def _invoke(tools, request, deadline):
@@ -687,6 +733,8 @@ def run_capture_search(manifest_path, output, *, database=None):
                         evidence.update(_screen(native, manifest["screen_rounds"], case["coverage"]), ok=True)
                     except _ERRORS as exc:
                         evidence["errors"].append(str(exc))
+                        if isinstance(exc, _ThermalStateError):
+                            evidence["retryable_thermal"] = True
                 row["ok"] = True
             except _ERRORS as exc:
                 row["errors"].append(str(exc))
@@ -735,19 +783,27 @@ def run_capture_search(manifest_path, output, *, database=None):
                     retention.save(case["path"].parent / "confirmation.json", result, deadline=deadline)
                     retention.unchanged()
                     api._remaining(deadline)
-                    if result.get("eligible") is not True or result.get("ok") is not True:
-                        raise ValueError(str(result.get("error", "fresh controlled confirmation failed")))
                     previous = 0.0
+                    thermal_error = None
                     for phase in ("before", "measurement", "after"):
                         native = result["raw"]["benchmark"]["phases"][phase]
                         for sample in native["ordered_samples"]:
-                            previous = _sample(sample, case["coverage"], previous)
+                            try:
+                                previous = _sample(sample, case["coverage"], previous)
+                            except _ThermalStateError as exc:
+                                thermal_error, previous = exc, exc.previous
+                    if thermal_error is not None or result.get("eligible") is not True or result.get("ok") is not True:
+                        if _thermal_confirmation_only(result, manifest["confirm_rounds"], case["coverage"]):
+                            raise _ThermalStateError(previous)
+                        raise ValueError(str(result.get("error", "fresh controlled confirmation failed")))
                     confirmation.update(ok=True, verdict=result["verdict"], uncertainty=result["uncertainty"],
                                         paired_ratios=result["paired_ratios"],
                                         controls={phase: {key: value for key, value in control.items() if key != "raw"}
                                                   for phase, control in result["controls"].items()})
                 except _ERRORS as exc:
                     confirmation["error"] = str(exc)
+                    if isinstance(exc, _ThermalStateError):
+                        confirmation["retryable_thermal"] = True
                 finally:
                     confirmation["confirmation_seconds"] = time.monotonic() - confirmation_started
             if all(row["ok"] for row in report["confirmation"]):

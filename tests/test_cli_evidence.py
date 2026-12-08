@@ -89,6 +89,21 @@ class EvidenceCommandTests(unittest.TestCase):
             self.assertIn("version", result["error"])
             self.assertFalse(database.exists())
 
+    def test_optimizer_rejects_invalid_manifest_without_publishing_a_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = root / "optimizer.json"
+            manifest.write_text(json.dumps({"version": 99}))
+            output = root / "run"
+            code, stdout, stderr = self.invoke([
+                "optimize-engine", str(manifest), "--output", str(output),
+            ])
+            self.assertEqual(code, 2)
+            result = json.loads(stderr or stdout)
+            self.assertFalse(result["ok"])
+            self.assertTrue(result["error"])
+            self.assertFalse(output.exists())
+
     def test_zig_selection_failures_never_reach_analysis_or_execution(self):
         sources = [
             (
