@@ -115,9 +115,10 @@ class ServedRetryTests(unittest.TestCase):
                 raise ValueError("served comparison did not perform declared fixed token work")
             return {"ok": True}
 
-        sample, retried = bench._sample_with_retry(run, "arm", {}, Path("/tmp/sample"))
+        sample, retried, error = bench._sample_with_retry(run, "arm", {}, Path("/tmp/sample"))
         self.assertEqual(sample, {"ok": True})
         self.assertTrue(retried)
+        self.assertIn("declared fixed token work", error)
         self.assertEqual(calls, ["sample", "sample-retry"])
 
     def test_consistent_work_mismatch_still_fails(self):

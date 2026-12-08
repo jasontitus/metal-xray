@@ -772,6 +772,35 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertTrue((replay / "confirmation.json").is_file())
         self.assertFalse((replay / "captures.bin").exists())
 
+    def test_prune_rejects_symlinked_search_and_replay(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        round_dir = self.root / "round-y"
+        round_dir.mkdir()
+        (round_dir / "search").symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "search symlink"):
+            coordinator._prune_replay(round_dir)
+        round_dir = self.root / "round-z"
+        (round_dir / "search" / "attempt-000").mkdir(parents=True)
+        (round_dir / "search" / "attempt-000" / "replay").symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "directory symlink"):
+            coordinator._prune_replay(round_dir)
+
+    def test_noise_limited_requires_exact_timestamp_error(self):
+        base = {"ok": True, "errors": [], "candidates": [{"ok": True}],
+                "confirmation": [{"ok": False,
+                                  "error": "GPU timestamp variability exceeds noise gate"}]}
+        self.assertTrue(coordinator._noise_limited(base))
+        lookalike = copy.deepcopy(base)
+        lookalike["confirmation"][0]["error"] = "native execution failed: /tmp/noise gate/run"
+        self.assertFalse(coordinator._noise_limited(lookalike))
+
+    def test_inconclusive_served_requires_exact_gate_error(self):
+        self.assertTrue(coordinator._inconclusive_served(ValueError(
+            "served benchmark failed: served A/A interval is outside [0.98,1.02]")))
+        self.assertFalse(coordinator._inconclusive_served(ValueError(
+            "served benchmark failed: build log /tmp/served variability exceeds noise gate/x")))
+
     def test_build_symlinks_do_not_break_size_or_final_inventory(self):
         build = self.root / "final" / "engine" / "build"
         build.mkdir(parents=True)

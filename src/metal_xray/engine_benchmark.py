@@ -202,11 +202,12 @@ def _run_sample(prepared, case, output):
 def _sample_with_retry(run, arm, case, location):
     """Retry a single non-work sample once; consistent divergence still fails."""
     try:
-        return run(arm, case, location), False
+        return run(arm, case, location), False, None
     except ValueError as exc:
         if "declared fixed token work" not in str(exc):
             raise
-        return run(arm, case, location.with_name(location.name + "-retry")), True
+        return (run(arm, case, location.with_name(location.name + "-retry")), True,
+                str(exc)[:4096])
 
 
 def _inspect_phase(rows, rounds, metric, controls=False):
@@ -451,10 +452,12 @@ def run_served_experiment(manifest_path, output):
                         for position, arm in enumerate(order):
                             actual_arm = arm if phase == "comparison" else 0
                             location = output / stage / case["id"] / phase / f"{round_index}-{position}"
-                            sample, retried = _sample_with_retry(_run_sample, prepared[actual_arm], case, location)
+                            sample, retried, retry_error = _sample_with_retry(
+                                _run_sample, prepared[actual_arm], case, location)
                             row = {"round": round_index, "position": position, "arm": arm, "sample": sample}
                             if retried:
                                 row["retried"] = True
+                                row["retry_error"] = retry_error
                             rows.append(row)
                             _save(output / "result.json", report)
                     infos[phase] = _inspect_phase(rows, rounds, metric, controls=phase != "comparison")

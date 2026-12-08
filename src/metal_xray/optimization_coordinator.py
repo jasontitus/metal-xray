@@ -317,11 +317,15 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
 def _prune_replay(directory):
     """Drop regenerable replay payloads; keep the attempt's search receipt."""
     search = Path(directory) / "search"
+    if search.is_symlink():
+        raise ValueError("unexpected replay search symlink")
     freed = 0
     for attempt in sorted(search.glob("attempt-*")):
         if attempt.is_symlink() or not attempt.is_dir():
             raise ValueError("unexpected replay attempt entry")
         replay = attempt / "replay"
+        if replay.is_symlink():
+            raise ValueError("unexpected replay directory symlink")
         if not replay.is_dir():
             continue
         for entry in sorted(replay.iterdir()):
@@ -989,7 +993,9 @@ def _noise_limited(result):
         return False
     if any(candidate.get("ok") is not True for candidate in candidates):
         return False
-    return all(row.get("ok") is False and "noise gate" in str(row.get("error", "")) for row in rows)
+    return all(row.get("ok") is False
+               and str(row.get("error", "")).strip() == "GPU timestamp variability exceeds noise gate"
+               for row in rows)
 
 
 def _evidence(attempts, result, runtime_seen):
@@ -1084,8 +1090,11 @@ def _served_gate(result):
 def _inconclusive_served(exc):
     """A measured served run whose control/noise gate cannot resolve any effect."""
     text = str(exc)
-    return ("served A/A interval is outside" in text
-            or "served variability exceeds noise gate" in text)
+    prefix = "served benchmark failed: "
+    if not text.startswith(prefix):
+        return False
+    return text[len(prefix):] in ("served A/A interval is outside [0.98,1.02]",
+                                  "served variability exceeds noise gate")
 
 
 def _selected(rounds):
@@ -1426,7 +1435,8 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                     try:
                         served = _finalize(manifest, finalist, final / "engine", budget)
                     except ValueError as exc:
-                        if not _inconclusive_served(exc):
+                        served_receipt = final / "engine" / "served" / "result.json"
+                        if not _inconclusive_served(exc) or not served_receipt.is_file():
                             raise
                         report["engine"] = {
                             "accepted_engine_improvement": False,

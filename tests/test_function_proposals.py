@@ -125,6 +125,11 @@ class FunctionProposalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "local type"):
             target_function(source, _scope(source, local))
 
+    def test_local_type_definitions_are_rejected_in_proposals(self):
+        body = "\n    struct S { float v; };\n    out[i] = out[i] * 2.0f;\n"
+        with self.assertRaisesRegex(ValueError, "local type"):
+            self.apply(self.header + "{" + body + "}")
+
     def test_comments_are_removed_before_safety_checks(self):
         comment = "/* #include <x> kernel namespace \\\\ \" } */"
         body = "\n" + comment + "\nout[i] += out[i]; // memory access\n"

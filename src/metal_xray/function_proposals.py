@@ -320,6 +320,8 @@ def apply_function(text: str, source: str, scope: dict) -> str:
         raise ValueError("body string and character literals are not permitted")
     if any(token.value in _INTERFACE for token in body):
         raise ValueError("entrypoint/interface declarations are not permitted")
+    if any(token.value in ("struct", "class", "union") for token in body):
+        raise ValueError("local type definitions are not permitted in the function body")
     if body and body[-1].value not in (";", "}"):
         raise ValueError("incomplete final statement in function body")
     for index in range(opening + 1, len(tokens) - 1):
