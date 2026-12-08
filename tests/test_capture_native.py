@@ -48,7 +48,9 @@ class TestCaptureNative(unittest.TestCase):
 
     def capture(self, mode: str = "valid", *, dispatches: int = 2,
                 max_bytes: int = 1 << 20, match: str = "producer",
-                arm: bool = False, extra: list[str] | None = None) -> tuple[Path, dict]:
+                arm: bool = False, extra: list[str] | None = None,
+                checkpoints: bool = False, request_id: str | None = None,
+                expect_capture: bool = True, phase: str | None = None) -> tuple[Path, dict]:
         output = self.case / "bundle"
         environment = {key: value for key, value in os.environ.items()
                        if not key.startswith("METAL_XRAY_CAPTURE_")}
@@ -61,6 +63,12 @@ class TestCaptureNative(unittest.TestCase):
         )
         if arm:
             environment["METAL_XRAY_CAPTURE_ARM_FILE"] = str(self.case / "armed")
+        if checkpoints:
+            environment["METAL_XRAY_CAPTURE_CHECKPOINTS"] = "per-step"
+        if request_id is not None:
+            environment["METAL_XRAY_CAPTURE_REQUEST_ID"] = request_id
+        if phase is not None:
+            environment["METAL_XRAY_CAPTURE_PHASE"] = phase
         process = subprocess.run([str(self.fixture), mode, *(extra or [])],
                                  env=environment, capture_output=True, text=True,
                                  timeout=30, check=False)
@@ -68,6 +76,9 @@ class TestCaptureNative(unittest.TestCase):
         self.assertTrue(json.loads(process.stdout)["ok"], process.stdout + process.stderr)
         if (output / "failure.json").exists():
             return output, json.loads((output / "failure.json").read_text())
+        if not expect_capture:
+            self.assertFalse((output / "capture.json").exists())
+            return output, {}
         self.assertTrue((output / "capture.json").is_file(), process.stderr)
         return output, json.loads((output / "capture.json").read_text())
 
@@ -534,6 +545,56 @@ class TestCaptureNative(unittest.TestCase):
         self.assertIn("matching terminal GPU signal", failure["error"])
         self.assertFalse((output / "capture.json").exists())
 
+    def test_foreign_gpu_signal_failure_reports_bounded_causal_context(self) -> None:
+        output, failure = self.capture("gpu_foreign_signal", request_id="target", phase="decode")
+        self.assertIn("GPU event signal is not terminal", failure["error"])
+        self.assertEqual(failure["context"], {
+            "operation": "gpu_event_signal", "selected_command_matches": False,
+            "same_queue": True, "selected_command_completed": False,
+            "captured_dispatches": 1, "requested_dispatches": 2,
+            "encoder_closed": False, "window_finished": False,
+            "pending_dispatch": False, "selected_phase": "decode",
+            "quiescence_blocker": "capture window is not complete and closed"})
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_foreign_signal_quiesces_closed_submitted_capture_before_encoding(self) -> None:
+        for mode in ("gpu_quiesce_success", "gpu_quiesce_crossqueue", "gpu_quiesce_later"):
+            with self.subTest(mode=mode):
+                self.case = Path(tempfile.mkdtemp(dir=self.root, prefix="quiesce-"))
+                output, captured = self.capture(mode)
+                self.assertTrue(captured["complete"], captured)
+                result = self.replay(output)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["bytes_checked"], 1024)
+                if mode == "gpu_quiesce_later":
+                    expected = (output / captured["buffers"][0]["expected"]["path"]).read_bytes()
+                    self.assertEqual(struct.unpack_from("<I", expected, 512)[0], 31)
+
+    def test_foreign_signal_never_waits_on_unsubmitted_or_queue_cycle(self) -> None:
+        for mode, blocker in (
+            ("gpu_quiesce_unsubmitted", "selected command has not been submitted"),
+            ("gpu_quiesce_cycle", "same-queue command is enqueued but unsubmitted"),
+            ("gpu_quiesce_incoming_enqueued", "incoming same-queue signal command is enqueued but unsubmitted"),
+            ("gpu_quiesce_error", "selected command failed"),
+            ("gpu_quiesce_ancestor", "fence dependency is not safely submitted"),
+        ):
+            with self.subTest(mode=mode):
+                self.case = Path(tempfile.mkdtemp(dir=self.root, prefix="quiesce-rejected-"))
+                output, failure = self.capture(mode)
+                self.assertIn("GPU event signal is not terminal", failure["error"])
+                self.assertEqual(failure["context"]["quiescence_blocker"], blocker)
+                self.assertFalse((output / "capture.json").exists())
+
+    def test_foreign_signal_quiescence_timeout_cannot_publish_late_success(self) -> None:
+        output, failure = self.capture("gpu_quiesce_timeout")
+        self.assertIn("quiescence exceeded 2 seconds", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_completion_callback_cannot_publish_after_quiescence_deadline(self) -> None:
+        output, failure = self.capture("gpu_quiesce_deadline_race")
+        self.assertIn("quiescence exceeded 2 seconds", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
     def test_bfloat_scalar_and_vector_buffers_capture_and_replay(self) -> None:
         root = self.case
         for lanes in (1, 2, 3, 4):
@@ -628,6 +689,232 @@ class TestCaptureNative(unittest.TestCase):
         result = self.replay(output, candidate=candidate)
         self.assertFalse(result["ok"], result)
         self.assertIn("compile options", result["error"])
+
+    def test_capture_residency_admission_counts_replay_allocation(self) -> None:
+        output, failure = self.capture("residency_budget", max_bytes=2 << 30)
+        self.assertIn("replay aggregate allocation byte budget", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_checkpoints_expose_intermediate_errors_masked_by_later_step(self) -> None:
+        for checkpoints in (False, True):
+            with self.subTest(checkpoints=checkpoints):
+                self.case = Path(tempfile.mkdtemp(dir=self.root, prefix="masked-"))
+                output, captured = self.capture("masked", checkpoints=checkpoints)
+                source = (output / captured["libraries"][0]["artifact"]["path"]).read_text()
+                candidate = self.case / "candidate.metal"
+                candidate.write_text(source.replace("a[i] += scratch[lid];", "a[i] += scratch[lid] + 1u;"))
+                replay = self.replay(output, candidate={"pipeline": captured["steps"][0]["pipeline"],
+                    "source": str(candidate), "sha256": hashlib.sha256(candidate.read_bytes()).hexdigest()})
+                self.assertEqual(replay["ok"], not checkpoints, replay)
+                if checkpoints:
+                    checks = replay["executions"][0]["step_results"]
+                    self.assertFalse(checks[0]["ok"])
+                    self.assertTrue(checks[1]["ok"])
+                    self.assertEqual(replay["bytes_checked"], 2048)
+                    self.assertEqual(captured["checkpoints"][-1]["buffers"][0]["expected"],
+                                     captured["buffers"][0]["expected"])
+
+    def test_checkpoint_budget_reserves_every_remaining_image(self) -> None:
+        source = subprocess.run([str(self.fixture), "source"], capture_output=True, check=True, timeout=10).stdout
+        output, failure = self.capture(checkpoints=True, max_bytes=len(source) + 2 * 1024 + 32)
+        self.assertIn("snapshot byte budget", failure["error"])
+        self.assertFalse((output / "capture.json").exists())
+
+    def test_checkpoint_hash_and_coverage_are_validated_before_execution(self) -> None:
+        output, captured = self.capture(checkpoints=True)
+        self.assertTrue(self.replay(output)["ok"])
+        for mutation in ("hash", "missing", "final"):
+            changed = self.case / mutation
+            shutil.copytree(output, changed)
+            manifest = copy.deepcopy(captured)
+            if mutation == "hash":
+                path = changed / manifest["checkpoints"][0]["buffers"][0]["expected"]["path"]
+                path.write_bytes(b"x" * 1024)
+            elif mutation == "missing":
+                manifest["checkpoints"][0]["buffers"] = []
+            else:
+                manifest["checkpoints"][-1]["buffers"][0]["expected"] = manifest["buffers"][0]["initial"]
+            (changed / "capture.json").write_text(json.dumps(manifest))
+            replay = self.replay(changed)
+            self.assertFalse(replay["ok"], replay)
+            self.assertEqual(replay["steps_replayed"], 0)
+
+    def test_final_checkpoint_cannot_omit_declared_unbound_allocation(self) -> None:
+        output, captured = self.capture(checkpoints=True)
+        unused = copy.deepcopy(captured["buffers"][0])
+        unused["id"] = "unbound_allocation"
+        captured["buffers"].append(unused)
+        (output / "capture.json").write_text(json.dumps(captured))
+        replay = self.replay(output)
+        self.assertFalse(replay["ok"], replay)
+        self.assertFalse(replay["correctness_eligible"], replay)
+        self.assertIn("final checkpoint must cover every declared allocation", replay["error"])
+        self.assertEqual(replay["steps_replayed"], 0)
+
+    def test_request_selector_skips_background_and_preserves_actual_phase(self) -> None:
+        output, captured = self.capture("request_select", request_id="target")
+        self.assertEqual(captured["scope"]["request"], {
+            "id": "target", "attribution": "verified", "phase": "decode", "token_position": 3, "batch_size": 1})
+        self.assertTrue(self.replay(output)["ok"])
+
+    def test_request_context_is_immutable_and_unknown_phase_stays_absent(self) -> None:
+        for mode in ("request_unknown", "request_tls", "request_repeat", "request_change"):
+            self.case = Path(tempfile.mkdtemp(dir=self.root, prefix="request-"))
+            output, captured = self.capture(mode, request_id="target")
+            if mode == "request_change":
+                self.assertIn("request context changed", captured["error"])
+            else:
+                self.assertEqual(captured["scope"]["request"]["id"], "target")
+                if mode == "request_unknown":
+                    self.assertNotIn("phase", captured["scope"]["request"])
+                self.assertTrue(self.replay(output)["ok"])
+
+    def test_request_selector_rejects_unmatched_and_unattributed_work(self) -> None:
+        for mode in ("request", "request_unattributed", "valid"):
+            self.case = Path(tempfile.mkdtemp(dir=self.root, prefix="unmatched-"))
+            self.capture(mode, request_id="different", expect_capture=False)
+
+    def test_phase_selector_matches_actual_decode_after_same_request_prefill(self) -> None:
+        for phase in ("prefill", "decode"):
+            self.case = Path(tempfile.mkdtemp(dir=self.root, prefix="phase-"))
+            output, captured = self.capture("request_phase_select", request_id="target", phase=phase)
+            self.assertEqual(captured["scope"]["request"]["phase"], phase)
+            self.assertEqual(captured["scope"]["request"]["attribution"], "verified")
+            self.assertTrue(self.replay(output)["ok"])
+
+    def test_phase_selector_never_guesses_missing_or_unattributed_phase(self) -> None:
+        for mode in ("request_unknown", "request_unattributed", "valid"):
+            self.case = Path(tempfile.mkdtemp(dir=self.root, prefix="unknown-phase-"))
+            output, captured = self.capture(mode, phase="decode", expect_capture=False)
+            self.assertEqual(captured, {})
+            self.assertFalse((output / "capture.json").exists())
+
+    def test_mixed_or_changed_phase_invalidates_selected_request_window(self) -> None:
+        for mode in ("request_phase_mixed", "request_phase_change"):
+            self.case = Path(tempfile.mkdtemp(dir=self.root, prefix="mixed-phase-"))
+            output, failure = self.capture(mode, request_id="target", phase="decode")
+            self.assertIn("request context changed", failure["error"])
+            self.assertFalse((output / "capture.json").exists())
+
+    def test_invalid_phase_selector_fails_closed(self) -> None:
+        for phase in ("", "unknown", "Decode"):
+            self.case = Path(tempfile.mkdtemp(dir=self.root, prefix="invalid-phase-"))
+            output, failure = self.capture("request", phase=phase)
+            self.assertIn("invalid capture phase selector", failure["error"])
+            self.assertFalse((output / "capture.json").exists())
+
+    def test_finite_capture_explicitly_reports_unattributed_scope(self) -> None:
+        _, captured = self.capture()
+        self.assertEqual(captured["scope"]["request"], {"attribution": "unattributed"})
+
+    def test_transitive_and_reused_fences_cover_three_encoders(self) -> None:
+        for mode in ("fence_transitive", "fence_reused"):
+            self.case = Path(tempfile.mkdtemp(dir=self.root, prefix="fence-"))
+            output, captured = self.capture(mode)
+            initial = (output / captured["buffers"][0]["initial"]["path"]).read_bytes()
+            self.assertEqual(struct.unpack_from("<I", initial, 256)[0], 1)
+            self.assertTrue(self.replay(output)["ok"])
+
+    def test_benchmark_resets_every_sample_and_retains_abba_order(self) -> None:
+        output, _ = self.capture(checkpoints=True)
+        replay = self.replay(output, benchmark={"rounds": 5})
+        self.assertTrue(replay["ok"], replay)
+        self.assertEqual(replay["steps_replayed"], 120)
+        for phase in ("before", "measurement", "after"):
+            rows = replay["benchmark"]["phases"][phase]["ordered_samples"]
+            self.assertEqual([row["candidate_index"] for row in rows],
+                             [index for r in range(5) for index in ((0, 1, 1, 0) if r % 2 == 0 else (1, 0, 0, 1))])
+            for row in rows:
+                self.assertTrue(row["correctness_eligible"], row)
+                self.assertTrue(row["timing_ok"], row)
+                self.assertEqual(row["bytes_checked"], 2048)
+
+    def test_benchmark_rejects_incorrect_candidate_in_every_sample(self) -> None:
+        from metal_xray.capture_benchmark import controlled_compare_capture
+
+        output, captured = self.capture(checkpoints=True)
+        source = (output / captured["libraries"][0]["artifact"]["path"]).read_text()
+        candidate = self.case / "incorrect.metal"
+        candidate.write_text(source.replace("a[i] += scratch[lid];", "a[i] += scratch[lid] + 1u;"))
+        report = controlled_compare_capture(output, candidate_source=candidate,
+                                            pipeline=captured["steps"][0]["pipeline"], rounds=5)
+        self.assertFalse(report["eligible"], report)
+        self.assertEqual(report["verdict"], "EVIDENCE_FAILED")
+        phases = report["raw"]["benchmark"]["phases"]
+        self.assertTrue(all(row["ok"] for phase in ("before", "after") for row in phases[phase]["ordered_samples"]))
+        for row in phases["measurement"]["ordered_samples"]:
+            self.assertEqual(row["correctness_eligible"], row["candidate_index"] == 0, row)
+
+    def test_completion_during_handler_registration_does_not_deadlock(self) -> None:
+        output, captured = self.capture("completion_registration")
+        self.assertTrue(captured["complete"])
+        self.assertTrue(self.replay(output)["ok"])
+
+    def test_verified_metallib_candidate_binds_artifact_and_specialization(self) -> None:
+        from metal_xray.capture_provenance import prepare_candidate, seal_compilation, verify_candidate
+
+        source_root = self.case / "inputs"
+        source_root.mkdir()
+        source = source_root / "library.metal"
+        original = subprocess.run([str(self.fixture), "source"], capture_output=True, check=True, timeout=10).stdout
+        source.write_bytes(original.replace(b"constant uint factor [[function_constant(7)]];",
+                                            b"constant uint factor [[function_constant(7)]]; constant uint fixture_bias [[function_constant(8)]];")
+                           .replace(b"i * factor + add", b"i * factor + add + fixture_bias"))
+        compiler = subprocess.run(["xcrun", "-sdk", "macosx", "--find", "metal"],
+                                  capture_output=True, text=True, timeout=10)
+        if compiler.returncode:
+            self.skipTest("Metal offline compiler unavailable: " + compiler.stderr)
+        linker = subprocess.check_output(["xcrun", "-sdk", "macosx", "--find", "metallib"], text=True, timeout=10).strip()
+        sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True, timeout=10).strip()
+        flags = ["-std=metal3.1", "-fno-fast-math"]
+        air, library = self.case / "unit.air", self.case / "library.metallib"
+        compiled = subprocess.run([compiler.stdout.strip(), *flags, "-isysroot", sdk,
+                                   "-c", source.name, "-o", str(air)], cwd=source_root,
+                                  capture_output=True, text=True, timeout=30)
+        if compiled.returncode and any(message in compiled.stderr for message in
+                                      ("cannot find", "unable to find", "not installed", "missing Metal Toolchain")):
+            self.skipTest(compiled.stderr)
+        self.assertEqual(compiled.returncode, 0, compiled.stderr)
+        subprocess.run([linker, str(air), "-o", str(library)], capture_output=True, check=True, timeout=30)
+        output, captured = self.capture("metallib_constants", extra=[str(library)])
+        selected = next(row for row in captured["pipelines"] if row["function"] == "producer")
+        provenance = self.case / "provenance"
+        seal_compilation(source_root=source_root, source=source.name, dependencies=[],
+                         compiler=compiler.stdout.strip(), linker=linker, sdk=sdk,
+                         compile_flags=flags, link_flags=[], environment=dict(os.environ),
+                         captured_library=library, entrypoint="producer", constants=selected["constants"],
+                         output=provenance)
+        candidate = verify_candidate(prepare_candidate(provenance / "provenance.json", source, self.case / "candidate"))
+        candidate["pipeline"] = selected["id"]
+        replay = self.replay(output, candidate=candidate)
+        self.assertTrue(replay["ok"], replay)
+        # Array order is not specialization identity. Exercise capture/proof and
+        # request/proof order independently without rewriting either sealed file.
+        selected["constants"].reverse()
+        (output / "capture.json").write_text(json.dumps(captured))
+        self.assertTrue(self.replay(output, candidate=candidate)["ok"])
+        from metal_xray.capture_benchmark import controlled_compare_capture
+        benchmark = controlled_compare_capture(output, pipeline=selected["id"],
+            candidate_manifest=self.case / "candidate" / "candidate.json", rounds=5)
+        self.assertTrue(benchmark["raw"]["ok"], benchmark)
+        candidate["metadata"]["constants"].reverse()
+        self.assertTrue(self.replay(output, candidate=candidate)["ok"])
+        substituted = copy.deepcopy(candidate)
+        other = self.case / "substituted.metallib"
+        data = bytearray(Path(candidate["artifact"]).read_bytes())
+        data[-1] ^= 1
+        other.write_bytes(data)
+        substituted.update(artifact=str(other), sha256=hashlib.sha256(data).hexdigest())
+        replay = self.replay(output, candidate=substituted)
+        self.assertFalse(replay["ok"], replay)
+        self.assertIn("artifact contradicts provenance", replay["error"])
+        self.assertEqual(replay["steps_replayed"], 0)
+        changed = next(row for row in candidate["metadata"]["constants"] if row["index"] == 7)
+        changed["hex"] = "04000000"
+        replay = self.replay(output, candidate=candidate)
+        self.assertFalse(replay["ok"], replay)
+        self.assertIn("specialization provenance", replay["error"])
+        self.assertEqual(replay["steps_replayed"], 0)
 
     def test_header_only_disables_capture_when_unconfigured(self) -> None:
         environment = {key: value for key, value in os.environ.items() if not key.startswith("METAL_XRAY_CAPTURE_")}

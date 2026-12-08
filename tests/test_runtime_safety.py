@@ -208,6 +208,48 @@ class AcquisitionSafetyTests(unittest.TestCase):
                         raise original
             self.assertIs(caught.exception, original)
 
+    def test_expired_deadline_prevents_lock_acquisition(self):
+        with patch.object(autotuner.time, "monotonic", return_value=10), \
+             patch.object(autotuner, "_run_owned") as run:
+            with self.assertRaises(TimeoutError):
+                with autotuner.acquire_local_gpu_lock_if_needed(deadline=10):
+                    self.fail("Expired operation must not execute")
+            run.assert_not_called()
+
+    def test_acquisition_budget_exhaustion_still_releases_owned_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lock = Path(directory) / "lock.sh"
+            lock.write_text("# lock interface", encoding="utf-8")
+            clock = [10.0]
+            def execute(command, **options):
+                if command[2] == "acquire":
+                    self.assertEqual(options["timeout"], 2)
+                    clock[0] += 2
+                return subprocess.CompletedProcess(command, 0, "", "")
+            with patch.dict(os.environ, {}, clear=True), \
+                 patch.object(autotuner.time, "monotonic", side_effect=lambda: clock[0]), \
+                 patch.object(autotuner, "_run_owned", side_effect=execute) as run:
+                with self.assertRaises(TimeoutError):
+                    with autotuner.acquire_local_gpu_lock_if_needed(lock_sh=lock, deadline=12):
+                        self.fail("Expired acquisition must not execute GPU work")
+            self.assertEqual([call.args[0][2] for call in run.call_args_list], ["acquire", "release"])
+
+    def test_release_cleanup_cannot_turn_expired_execution_into_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lock = Path(directory) / "lock.sh"
+            lock.write_text("# lock interface", encoding="utf-8")
+            clock = [10.0]
+            def execute(command, **options):
+                if command[2] == "release":
+                    clock[0] = 13
+                return subprocess.CompletedProcess(command, 0, "", "")
+            with patch.dict(os.environ, {}, clear=True), \
+                 patch.object(autotuner.time, "monotonic", side_effect=lambda: clock[0]), \
+                 patch.object(autotuner, "_run_owned", side_effect=execute):
+                with self.assertRaises(TimeoutError):
+                    with autotuner.acquire_local_gpu_lock_if_needed(lock_sh=lock, deadline=12):
+                        clock[0] = 11
+
     def test_remote_lock_status_failure_stops_before_staging(self):
         with patch.object(autotuner, "check_remote_worker_status", return_value={
                 "reachable": False, "lock_free": False, "error_kind": "exit", "error": "lock status failed"}), \

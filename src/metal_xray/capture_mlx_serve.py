@@ -23,7 +23,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from . import capture_mlx
+from . import capture_mlx, capture_requests
 
 _NATIVE_SUFFIXES = {".h", ".hpp", ".hh", ".hxx", ".cpp", ".cc", ".cxx",
                     ".c", ".mm", ".m", ".inl", ".inc"}
@@ -110,4 +110,5 @@ def instrumentation(source_root: Path, hook_header: str) -> dict[str, str]:
                 replacement = anchor + "\n    " + call
             text = _replace(text, anchor, replacement)
         overlay[relative] = text
+    overlay.update(capture_requests.instrumentation(root, "mlx"))
     return overlay

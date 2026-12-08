@@ -11,6 +11,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 
 from .autotuner import _ProbeFailure, _run_owned, acquire_local_gpu_lock_if_needed
 
@@ -18,6 +19,7 @@ NATIVE = Path(__file__).resolve().parent / "native"
 BACKENDS = ("mlx", "sushi-cooler")
 DEFAULT_BYTES = 64 * 1024 * 1024
 MAX_BUNDLE_BYTES = 2 * 1024 * 1024 * 1024
+MAX_REPLAY_BYTES = 2 * 1024 * 1024 * 1024
 MAX_JSON_BYTES = 16 * 1024 * 1024
 CONSTANT_BYTES = {
     base + lane: width * (1 if lane == 0 else 2 if lane == 1 else 4)
@@ -126,6 +128,15 @@ def validate_capture(bundle, *, max_bytes=MAX_BUNDLE_BYTES) -> dict:
     scope = _object(capture.get("scope"), "scope")
     if scope.get("instrumented") is not True or scope.get("scheduling") != "serialized_single_encoder":
         raise ValueError("unsupported capture scheduling contract")
+    if "request" in scope:
+        request = _object(scope["request"], "request attribution")
+        if request.get("attribution") == "verified":
+            _text(request.get("id"), "attributed request id")
+        elif request.get("attribution") != "unattributed":
+            raise ValueError("unknown request attribution")
+    oracle = scope.get("oracle", "final-window")
+    if oracle not in ("final-window", "per-step-known-allocations"):
+        raise ValueError("unsupported capture oracle")
     device = _object(capture.get("device"), "device")
     _text(device.get("name"), "device name")
     _integer(device.get("registry_id"), "device registry identity", 1, 2**64 - 1)
@@ -167,11 +178,14 @@ def validate_capture(bundle, *, max_bytes=MAX_BUNDLE_BYTES) -> dict:
         return result
 
     libraries = indexed("libraries", 1024)
+    resident_bytes = 0
     for library in libraries.values():
         if library.get("kind") not in ("source", "metallib"):
             raise ValueError("unsupported library kind")
-        if not artifact(library.get("artifact")):
+        library_bytes = artifact(library.get("artifact"))
+        if not library_bytes:
             raise ValueError("empty executable artifact")
+        resident_bytes += library_bytes
         if library["kind"] == "source":
             _integer(library.get("language_version"), "Metal language version", 1)
             if library.get("math_mode") not in ("safe", "relaxed", "fast"):
@@ -196,6 +210,9 @@ def validate_capture(bundle, *, max_bytes=MAX_BUNDLE_BYTES) -> dict:
     buffers = indexed("buffers", 32768)
     for buffer in buffers.values():
         size = _integer(buffer.get("size_bytes"), "buffer size", 1, max_bytes)
+        resident_bytes += 3 * size
+        if resident_bytes > MAX_REPLAY_BYTES:
+            raise ValueError("capture exceeds replay residency byte budget")
         if artifact(buffer.get("initial")) != size or artifact(buffer.get("expected")) != size:
             raise ValueError("allocation snapshot extent mismatch")
     steps = _array(capture.get("steps"), "steps", 1024)
@@ -243,20 +260,69 @@ def validate_capture(bundle, *, max_bytes=MAX_BUNDLE_BYTES) -> dict:
             if index in indices:
                 raise ValueError("duplicate threadgroup memory index")
             indices.add(index)
+    checkpoints = capture.get("checkpoints", [])
+    if oracle == "final-window":
+        if checkpoints:
+            raise ValueError("final-window oracle cannot declare checkpoints")
+    else:
+        checkpoints = _array(checkpoints, "checkpoints", len(steps))
+        if len(checkpoints) != len(steps):
+            raise ValueError("per-step oracle requires every checkpoint")
+        known = set()
+        for index, (step, checkpoint) in enumerate(zip(steps, checkpoints)):
+            known.update(binding["buffer"] for binding in step["bindings"] if "buffer" in binding)
+            checkpoint = _object(checkpoint, "checkpoint")
+            if type(checkpoint.get("step")) is not int or checkpoint["step"] != index:
+                raise ValueError("checkpoints must follow dispatch order")
+            seen = set()
+            for row in _array(checkpoint.get("buffers"), "checkpoint buffers"):
+                row = _object(row, "checkpoint buffer")
+                ident = _text(row.get("buffer"), "checkpoint allocation")
+                if ident not in known or ident in seen:
+                    raise ValueError("unknown or duplicate checkpoint allocation")
+                seen.add(ident)
+                if index == len(steps) - 1:
+                    if row.get("expected") != buffers[ident]["expected"]:
+                        raise ValueError("final checkpoint must reference final oracle")
+                else:
+                    size = artifact(row.get("expected"))
+                    if size != buffers[ident]["size_bytes"]:
+                        raise ValueError("checkpoint extent mismatch")
+                    resident_bytes += size
+                    if resident_bytes > MAX_REPLAY_BYTES:
+                        raise ValueError("checkpoints exceed replay residency byte budget")
+            if seen != known:
+                raise ValueError("incomplete checkpoint allocation coverage")
+        if known != set(buffers):
+            raise ValueError("final checkpoint must cover every declared allocation")
     for limitation in _array(capture.get("limitations"), "limitations", 1024):
         _text(limitation, "limitation")
     return capture
 
 
-def build_capture_tools(cache_dir=None) -> dict:
+def _deadline(timeout):
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be finite and positive")
+    return time.monotonic() + timeout
+
+
+def _remaining(deadline, limit=None):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("capture operation exceeded its total deadline")
+    return remaining if limit is None else min(remaining, limit)
+
+
+def build_capture_tools(cache_dir=None, *, timeout=255) -> dict:
     """Build immutable source/compiler/SDK-keyed tools, verifying cached binaries."""
+    deadline = _deadline(timeout)
     if sys.platform != "darwin":
         raise ValueError("Metal capture requires macOS")
     sources = {name: (NATIVE / name).read_bytes() for name in
                ("capture_runtime.mm", "capture_replay.mm", "capture_hook.h")}
-    compiler = _owned(["xcrun", "--find", "clang++"], timeout=5).stdout.strip()
-    sdk = _owned(["xcrun", "--sdk", "macosx", "--show-sdk-path"], timeout=5).stdout.strip()
-    version = _owned([compiler, "--version"], timeout=5).stdout
+    compiler = _owned(["xcrun", "--find", "clang++"], timeout=_remaining(deadline, 5)).stdout.strip()
+    sdk = _owned(["xcrun", "--sdk", "macosx", "--show-sdk-path"], timeout=_remaining(deadline, 5)).stdout.strip()
+    version = _owned([compiler, "--version"], timeout=_remaining(deadline, 5)).stdout
     flags = ["-std=c++17", "-O2", "-fobjc-arc", "-isysroot", sdk,
              "-framework", "Foundation", "-framework", "Metal"]
     identity = {"sources": {name: hashlib.sha256(data).hexdigest() for name, data in sources.items()},
@@ -276,7 +342,7 @@ def build_capture_tools(cache_dir=None) -> dict:
             for kind, source in (("runtime", "capture_runtime.mm"), ("replay", "capture_replay.mm")):
                 command = [compiler, *flags, *(["-dynamiclib"] if kind == "runtime" else []),
                            str(stage / source), "-o", str(stage / names[kind])]
-                _owned(command, timeout=120)
+                _owned(command, timeout=_remaining(deadline, 120))
             receipt = {"identity": identity, "binaries": {name: _sha(stage / name) for name in names.values()}}
             _save(stage / "receipt.json", receipt)
             try:
@@ -289,6 +355,7 @@ def build_capture_tools(cache_dir=None) -> dict:
         _sha(target / name) != receipt.get("binaries", {}).get(name) for name in names.values()
     ):
         raise ValueError("capture tool cache integrity failure")
+    _remaining(deadline)
     return {kind: target / name for kind, name in names.items()}
 
 
@@ -335,11 +402,16 @@ def prepare_capture(backend, source_root, output, *, engine=None) -> dict:
 
 
 def capture_environment(runtime, directory, *, backend, match="", dispatches=1,
-                        max_bytes=DEFAULT_BYTES, arm_file=None) -> dict:
+                        max_bytes=DEFAULT_BYTES, arm_file=None, request_id=None,
+                        checkpoints=False, phase=None) -> dict:
     if backend not in BACKENDS or not isinstance(match, str) or "\0" in match:
         raise ValueError("unsupported capture backend or pipeline selector")
     _integer(dispatches, "dispatches", 1, 1024)
     _integer(max_bytes, "max_bytes", 1, MAX_BUNDLE_BYTES)
+    if type(checkpoints) is not bool:
+        raise ValueError("checkpoints must be boolean")
+    if phase is not None and phase not in ("prefill", "decode"):
+        raise ValueError("capture phase must be prefill or decode")
     environment = {key: value for key, value in os.environ.items() if not key.startswith("METAL_XRAY_CAPTURE_")}
     environment.update(METAL_XRAY_CAPTURE_LIBRARY=str(Path(runtime).resolve(strict=True)),
                        METAL_XRAY_CAPTURE_DIR=str(Path(directory).absolute()),
@@ -347,26 +419,36 @@ def capture_environment(runtime, directory, *, backend, match="", dispatches=1,
                        METAL_XRAY_CAPTURE_MAX_BYTES=str(max_bytes))
     if arm_file is not None:
         environment["METAL_XRAY_CAPTURE_ARM_FILE"] = str(Path(arm_file).absolute())
+    if request_id is not None:
+        environment["METAL_XRAY_CAPTURE_REQUEST_ID"] = _text(request_id, "request id")
+    if checkpoints:
+        environment["METAL_XRAY_CAPTURE_CHECKPOINTS"] = "per-step"
+    if phase is not None:
+        environment["METAL_XRAY_CAPTURE_PHASE"] = phase
     return environment
 
 
-def _command(argv, cwd=None):
+def _command(argv, cwd=None, *, environment=None):
     if not isinstance(argv, list) or not argv or any(not isinstance(arg, str) or "\0" in arg for arg in argv):
         raise ValueError("workload command must be a nonempty argv array")
     directory = Path(cwd or Path.cwd()).resolve(strict=True)
     executable = Path(argv[0])
     if "/" in argv[0]:
-        executable = (directory / executable).resolve(strict=True)
+        executable = Path(os.path.abspath(directory / executable))
     else:
-        found = shutil.which(argv[0])
+        effective = os.environ if environment is None else environment
+        search = os.pathsep.join(str(directory / component) for component in
+                                 effective.get("PATH", os.defpath).split(os.pathsep))
+        found = shutil.which(argv[0], path=search)
         if found is None:
             raise ValueError("workload executable not found")
-        executable = Path(found).resolve(strict=True)
+        executable = Path(os.path.abspath(found))
+    executable.resolve(strict=True)
     return [str(executable), *argv[1:]], directory, _sha(executable)
 
 
 def capture_command(argv, output, *, backend, match="", dispatches=1,
-                    max_bytes=DEFAULT_BYTES, timeout=30, cwd=None) -> dict:
+                    max_bytes=DEFAULT_BYTES, timeout=30, cwd=None, checkpoints=False, phase=None) -> dict:
     """Run one owned finite diagnostic workload; zero captures and partial failures reject."""
     if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be positive and finite")
@@ -374,7 +456,8 @@ def capture_command(argv, output, *, backend, match="", dispatches=1,
     tools = build_capture_tools()
     output = Path(output).absolute()
     environment = capture_environment(tools["runtime"], output / "capture", backend=backend,
-                                      match=match, dispatches=dispatches, max_bytes=max_bytes)
+                                      match=match, dispatches=dispatches, max_bytes=max_bytes,
+                                      checkpoints=checkpoints, phase=phase)
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     report = {"ok": False, "backend": backend, "command": command, "cwd": str(directory),
               "executable_sha256": executable_hash, "scope": "instrumented capture, not timing"}
@@ -392,6 +475,9 @@ def capture_command(argv, output, *, backend, match="", dispatches=1,
         capture = validate_capture(output / "capture", max_bytes=max_bytes)
         if capture["backend"] != backend:
             raise ValueError("actual capture backend differs from requested backend")
+        attribution = capture["scope"].get("request", {})
+        if phase is not None and (attribution.get("attribution") != "verified" or attribution.get("phase") != phase):
+            raise ValueError("capture does not prove the requested inference phase")
         report.update(ok=True, bundle=str(output / "capture" / "capture.json"),
                       dispatches=len(capture["steps"]))
     except (OSError, ValueError, TimeoutError) as exc:
@@ -404,31 +490,46 @@ def capture_command(argv, output, *, backend, match="", dispatches=1,
     return report
 
 
-def replay_capture(bundle, *, candidate_source=None, pipeline=None, repeats=1) -> dict:
+def replay_capture(bundle, *, candidate_source=None, candidate_manifest=None, pipeline=None, repeats=1, timeout=60) -> dict:
+    deadline = _deadline(timeout)
     capture = validate_capture(bundle)
     _integer(repeats, "repeats", 1, 100)
     path = Path(bundle)
     if path.is_dir():
         path = path / "capture.json"
     request = {"bundle": str(path.resolve(strict=True)), "repeats": repeats}
-    if (candidate_source is None) != (pipeline is None):
-        raise ValueError("candidate source and pipeline must be specified together")
-    if candidate_source is not None:
+    if candidate_source is not None and candidate_manifest is not None:
+        raise ValueError("choose candidate source or prepared candidate manifest")
+    has_candidate = candidate_source is not None or candidate_manifest is not None
+    if has_candidate != (pipeline is not None):
+        raise ValueError("candidate and pipeline must be specified together")
+    if has_candidate:
         selected = next((p for p in capture["pipelines"] if p["id"] == pipeline), None)
         if selected is None:
             raise ValueError("unknown candidate pipeline")
         if not any(step["pipeline"] == pipeline for step in capture["steps"]):
             raise ValueError("candidate pipeline is not dispatched")
         library = next(l for l in capture["libraries"] if l["id"] == selected["library"])
-        if library["kind"] != "source":
-            raise ValueError("source replacement of a metallib pipeline requires explicit compilation provenance")
-        source = Path(candidate_source).resolve(strict=True)
-        request["candidate"] = {"pipeline": pipeline, "source": str(source), "sha256": _sha(source)}
-    tools = build_capture_tools()
+        if candidate_manifest is not None:
+            from .capture_provenance import verify_candidate
+            candidate = verify_candidate(candidate_manifest, timeout=_remaining(deadline))
+            metadata = candidate["metadata"]
+            if (library["kind"] != "metallib" or metadata["baseline_sha256"] != library["artifact"]["sha256"]
+                    or metadata["entrypoint"] != selected["function"]
+                    or sorted(metadata["constants"], key=lambda c: c["index"]) != sorted(selected["constants"], key=lambda c: c["index"])):
+                raise ValueError("candidate provenance does not match captured pipeline")
+            request["candidate"] = {**candidate, "pipeline": pipeline}
+        else:
+            if library["kind"] != "source":
+                raise ValueError("source replacement of a metallib pipeline requires explicit compilation provenance")
+            source = Path(candidate_source).resolve(strict=True)
+            request["candidate"] = {"pipeline": pipeline, "source": str(source), "sha256": _sha(source)}
+    tools = build_capture_tools(timeout=_remaining(deadline))
     try:
-        with acquire_local_gpu_lock_if_needed("capture-replay", max_min=2):
-            result = _owned([str(tools["replay"])], input=json.dumps(request), timeout=60)
-    except (ValueError, _ProbeFailure) as exc:
+        with acquire_local_gpu_lock_if_needed("capture-replay", max_min=2, deadline=deadline):
+            result = _owned([str(tools["replay"])], input=json.dumps(request), timeout=_remaining(deadline))
+            _remaining(deadline)
+    except (ValueError, TimeoutError, _ProbeFailure) as exc:
         if isinstance(exc, _ProbeFailure) and exc.result.get("error_kind") == "interrupt":
             raise KeyboardInterrupt() from exc
         return {"ok": False, "correctness_eligible": False, "error": "native replay failed: " + str(exc)}

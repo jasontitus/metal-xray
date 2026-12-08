@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from . import capture_requests
 
 
 # A boundary revision is audited as a unit, including its RDMA and host-fill paths.
@@ -29,6 +30,8 @@ _IMPORT = 'const mxray = @import("metal_xray_capture_cooler.zig");\n'
 _C_ABI = r'''
 #define MXRAY_COOLER_API
 #include "metal_xray_capture_cooler.h"
+#define MXRAY_REQUEST_IMPLEMENTATION
+#include "capture_request.h"
 void mxray_cooler_event(const char *event, const void *object, const void *related,
                         const char *json, const void *bytes, size_t length) {
     mxray_event(event, object, related, json, bytes, length);
@@ -49,6 +52,9 @@ pub extern fn mxray_cooler_event(event: [*:0]const u8, object: ?*const anyopaque
 pub const mxray_event = mxray_cooler_event;
 pub extern fn mxray_cooler_enabled() c_int;
 pub extern fn mxray_cooler_needs_host_quiesce() c_int;
+pub extern fn mxray_request_bind(object: ?*const anyopaque, encoder: c_int) void;
+pub extern fn mxray_request_current() [*:0]const u8;
+pub extern fn mxray_request_set(json: [*:0]const u8) void;
 pub extern fn mxray_cooler_unsupported(encoder: ?*const anyopaque, reason: [*:0]const u8) void;
 pub extern fn mxray_cooler_library(library: ?*const anyopaque, path: [*:0]const u8) void;
 pub extern fn mxray_cooler_pipeline_begin(name: [*:0]const u8, constants: usize) mxray_cooler_json;
@@ -92,6 +98,7 @@ fn mxrayBefore(target: id, comptime name: [:0]const u8, args: anytype) void {
     } else if (comptime std.mem.eql(u8, name, "dispatchThreads:threadsPerThreadgroup:") or
         std.mem.eql(u8, name, "dispatchThreadgroups:threadsPerThreadgroup:")) {
         const kind = if (comptime std.mem.eql(u8, name, "dispatchThreads:threadsPerThreadgroup:")) "threads" else "threadgroups";
+        mxray.mxray_request_bind(target, 1);
         mxray.mxray_cooler_dispatch(target, kind, args[0].x, args[0].y, args[0].z, args[1].x, args[1].y, args[1].z);
     } else if (comptime std.mem.eql(u8, name, "waitForFence:")) {
         mxray.mxray_event("fence_wait", target, args[0], null, null, 0);
@@ -114,13 +121,22 @@ fn mxrayBefore(target: id, comptime name: [:0]const u8, args: anytype) void {
 fn mxrayAfter(target: id, comptime name: [:0]const u8, result: anytype) void {
     if (mxray.mxray_cooler_enabled() == 0) return;
     if (comptime std.mem.eql(u8, name, "computeCommandEncoder")) {
+        mxray.mxray_request_bind(target, 0);
+        mxrayCapabilities();
         mxray.mxray_event("encoder", result, target, "{\"backend\":\"sushi-cooler\"}", null, 0);
     } else if (comptime std.mem.eql(u8, name, "computeCommandEncoderWithDispatchType:")) {
+        mxray.mxray_request_bind(target, 0);
+        mxrayCapabilities();
         mxray.mxray_event("encoder", result, target, "{\"backend\":\"sushi-cooler\",\"concurrent\":true}", null, 0);
     } else if (comptime std.mem.eql(u8, name, "dispatchThreads:threadsPerThreadgroup:") or
         std.mem.eql(u8, name, "dispatchThreadgroups:threadsPerThreadgroup:")) {
         mxray.mxray_event("dispatch_end", target, null, null, null, 0);
     }
+}
+
+fn mxrayCapabilities() void {
+    mxray.mxray_event("producer_capabilities", null, null,
+        "{\"producer\":\"sushi-cooler\",\"protocol\":1,\"request_attribution\":true,\"coverage\":\"reviewed-source-only\",\"limitations\":[\"external-plugins-uncovered\",\"private-kernels-unknown\",\"shared-batches-unattributed\",\"captured-speculation-work-unknown\",\"non-chat-completion-endpoints-unattributed\"],\"request_id_max_bytes\":256}", null, 0);
 }
 
 fn mxrayPipeline(state: id, lib: Library, function: [:0]const u8, flags: []const Flag, ints: []const IntConstant) void {
@@ -202,6 +218,43 @@ def instrumentation(source_root: Path, hook_header: str) -> dict[str, str]:
                      '            mxray.mxray_event("encoder_end", enc, null, null, null, 0);\n'
                      '            send(void, enc, "endEncoding", .{});\n'
                      '        }', 2)
+    # Recorder owns work before physical encoding, potentially across a hosted
+    # turn's return. Bind that immutable owner during the real deferred replay.
+    metal = _replace(metal, "    pipe: id = null,\n",
+                     "    mxray_owner: [2048:0]u8 = @splat(0),\n"
+                     "    mxray_mixed: bool = false,\n    pipe: id = null,\n")
+    record = "    fn record(r: *Recorder, grid: Size, group: Size, groups: bool) void {\n"
+    metal = _replace(metal, record, record + r'''
+        if (mxray.mxray_cooler_enabled() != 0) {
+            const context = std.mem.span(mxray.mxray_request_current());
+            if (r.cmds.items.len == 0) {
+                @memcpy(r.mxray_owner[0..context.len], context);
+                r.mxray_owner[context.len] = 0;
+            } else if (!std.mem.eql(u8, std.mem.sliceTo(&r.mxray_owner, 0), context)) {
+                r.mxray_mixed = true;
+            }
+        }
+''')
+    clear = "    pub fn clear(r: *Recorder) void {\n"
+    metal = _replace(metal, clear, clear +
+                     "        r.mxray_owner[0] = 0;\n        r.mxray_mixed = false;\n")
+    replay = "        const r = p.rec orelse return 0;\n        p.ensureEncoder();"
+    metal = _replace(metal, replay, r'''
+        const r = p.rec orelse return 0;
+        const capture = mxray.mxray_cooler_enabled() != 0 and r.cmds.items.len != 0;
+        var previous: [2048:0]u8 = undefined;
+        if (capture) {
+            const context = std.mem.span(mxray.mxray_request_current());
+            @memcpy(previous[0..context.len], context);
+            previous[context.len] = 0;
+            mxray.mxray_request_set(if (r.mxray_mixed or r.mxray_owner[0] == 0)
+                "{\"verified\":false}" else &r.mxray_owner);
+            mxray.mxray_request_bind(p.cmd, 0);
+            if (r.mxray_mixed) mxrayCaptureUnsupported(p.cmd,
+                "{\"reason\":\"mixed request scopes in Cooler recorder\"}");
+        }
+        defer if (capture) mxray.mxray_request_set(&previous);
+        p.ensureEncoder();''')
     files["src/metal.zig"] = metal
 
     # These dispatches poll or update memory shared with an external RDMA worker;
@@ -285,7 +338,13 @@ fn mxrayQuiesceHost() Error!void {
                      "    module.link_libc = true;\n"
                      "    if (macos_sdk_frameworks) |fw_path|\n"
                      '        module.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/../../../usr/include", .{fw_path}) });\n')
+    executable = '    const exe = b.addExecutable(.{\n        .name = "sushi",\n        .root_module = mod,\n    });'
+    build = _replace(build, executable, executable +
+                     '\n    const capture_install = b.addInstallArtifact(exe, .{});\n'
+                     '    b.step("capture-sushi", "Build instrumented server only").dependOn(&capture_install.step);')
     files["build.zig"] = build
     files["lib/metal_xray_capture_cooler.c"] = _C_ABI
     files["src/metal_xray_capture_cooler.zig"] = _ZIG_ABI
+    files["lib/capture_request.h"] = (here / "native" / "capture_request.h").read_text()
+    files.update(capture_requests.instrumentation(root, "cooler"))
     return files

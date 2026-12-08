@@ -14,6 +14,9 @@
 #include <iostream>
 #include <vector>
 
+#ifdef MXRAY_REQUEST_STANDALONE
+#define MXRAY_REQUEST_IMPLEMENTATION
+#endif
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/event.h"
 

@@ -3,6 +3,10 @@ const metal = @import("src/metal.zig");
 const fills = @import("src/fill_marks.zig");
 const options = @import("capture_fixture_options.zig");
 extern fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+extern fn mxray_request_begin(id: [*]const u8, length: usize, phase: [*:0]const u8,
+    position: u64, cached: u64, batch: usize) void;
+extern fn mxray_request_end() void;
+extern fn mxray_request_current() [*:0]const u8;
 
 fn modeIs(expected: []const u8) bool {
     const mode = getenv("METAL_XRAY_COOLER_FIXTURE_MODE") orelse return false;
@@ -60,7 +64,11 @@ pub fn main() !void {
         before.updateFence(fence);
         producer = before.commit();
     }
-    var pass = if (modeIs("concurrent") or modeIs("event") or modeIs("fence")) dev.beginConcurrent(&recorder) else dev.begin();
+    const delayed = modeIs("request") or modeIs("mixed-request");
+    if (delayed) mxray_request_begin("outer", 5, "prefill", 0, 0, 1);
+    defer if (delayed) mxray_request_end();
+    var pass = if (delayed or modeIs("concurrent") or modeIs("event") or modeIs("fence")) dev.beginConcurrent(&recorder) else dev.begin();
+    if (delayed) mxray_request_begin("hosted", 6, "decode", 7, 12, 1);
     const event = try dev.sharedEvent();
     defer event.release();
     if (modeIs("event")) {
@@ -72,13 +80,19 @@ pub fn main() !void {
     pass.buffer(buffer, 16, 1);
     pass.constant(@as(u32, 3), 2);
     pass.dispatch(.{ .x = 4 }, .{ .x = 4 });
+    if (modeIs("mixed-request")) mxray_request_end();
     if (modeIs("mid-fill")) fills.add(fill_base, 48);
     recorder.next_level = 1;
     pass.buffer(buffer, 16, 0);
     pass.buffer(buffer, 32, 1);
     pass.constant(@as(u32, 5), 2);
     pass.dispatchGroups(.{ .x = 1 }, .{ .x = 4 });
+    if (modeIs("request")) mxray_request_end();
     _ = pass.replay();
+    // Host-write quiescence may submit a pass whose recorder was already drained.
+    if (delayed) _ = pass.replay();
+    if (delayed and std.mem.indexOf(u8, std.mem.span(mxray_request_current()), "\"outer\"") == null)
+        return error.RequestScopeNotRestored;
     // Cooler applies its same-queue fence waits after Recorder.replay, too.
     if (modeIs("fence")) pass.waitFence(fence);
     if (modeIs("discard")) {

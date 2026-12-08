@@ -1,0 +1,354 @@
+"""Protocol/acceptance regressions, not inference performance measurements."""
+from contextlib import contextmanager
+import copy
+import http.server
+import json
+from pathlib import Path
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from metal_xray import engine_benchmark as bench
+from metal_xray.engine_adapter import _endpoint
+
+
+@contextmanager
+def server(mode="ok"):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            rows = [
+                {"model": request["model"], "choices": [{"index": 0, "delta": {"content": "hel"}, "finish_reason": None}]},
+                {"model": request["model"], "choices": [{"index": 0, "delta": {"content": "lo"}, "finish_reason": None}]},
+                {"model": request["model"], "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                {"model": request["model"], "choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2,
+                    "prompt_tokens_details": {"cached_tokens": 0}}},
+            ]
+            if mode == "wrongmodel":
+                rows[0]["model"] = "other"
+            if mode == "nousage":
+                rows.pop()
+            if mode == "dupeusage":
+                rows.append(rows[-1])
+            if mode == "latecontent":
+                rows.append(rows[0])
+            if mode == "zerowork":
+                rows[-1]["usage"]["completion_tokens"] = 0
+            if mode == "earlyusage":
+                rows.insert(1, rows.pop())
+            if mode == "choiceafterusage":
+                rows.append({"choices": [{"index": 0, "delta": {}}]})
+            if mode == "combinedterminal":
+                usage = rows.pop()["usage"]
+                rows[-1]["usage"] = usage
+            try:
+                for row in rows:
+                    self.wfile.write(b"data: " + json.dumps(row).encode() + b"\n\n")
+                    self.wfile.flush()
+                    if mode == "trickle":
+                        time.sleep(0.06)
+                if mode != "nodone":
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    endpoint = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=endpoint.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        yield _endpoint("http://127.0.0.1:" + str(endpoint.server_port))
+    finally:
+        endpoint.shutdown()
+        endpoint.server_close()
+        thread.join(1)
+
+
+class StreamingTests(unittest.TestCase):
+    request = {"model": "test", "messages": [{"role": "user", "content": "x"}], "max_tokens": 2}
+
+    def test_stream_preserves_text_usage_and_chunk_not_token_semantics(self):
+        with server() as endpoint:
+            result = bench.stream_completion(endpoint, self.request, 1)
+        self.assertEqual(result["content"], "hello")
+        self.assertEqual(result["usage"]["completion_tokens"], 2)
+        self.assertGreater(result["latency_ms"], result["ttft_ms"])
+        self.assertEqual(len(result["chunk_interarrival_ms"]), 1)
+        self.assertIsNone(result["inter_token_latency_ms"])
+
+    def test_stream_protocol_failures_never_become_measurements(self):
+        for mode in ("wrongmodel", "nousage", "dupeusage", "latecontent", "zerowork", "nodone",
+                     "earlyusage", "choiceafterusage"):
+            with self.subTest(mode=mode), server(mode) as endpoint:
+                with self.assertRaises(ValueError):
+                    bench.stream_completion(endpoint, self.request, 1)
+
+    def test_stream_deadline_covers_trickling_events(self):
+        with server("trickle") as endpoint:
+            start = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                bench.stream_completion(endpoint, self.request, 0.08)
+            self.assertLess(time.monotonic() - start, 0.5)
+
+    def test_usage_may_share_terminal_choice(self):
+        with server("combinedterminal") as endpoint:
+            self.assertEqual(bench.stream_completion(endpoint, self.request, 1)["usage"]["completion_tokens"], 2)
+
+
+class ServedPreflightTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.model = self.root / "model"
+        self.model.mkdir()
+        (self.model / "weights").write_bytes(b"weights")
+        self.command = [sys.executable, "--model", str(self.model)]
+        self.environment = {"PATH": "/usr/bin:/bin"}
+        self.manifest = {"model": "test", "launch": {"env": self.environment},
+                         "request": {"logprobs": True, "top_logprobs": 20}}
+        digest = bench._sha(sys.executable)
+        self.item = (self.manifest, self.command, self.root, digest, None, [])
+        self.receipt = {"instrumentation": "none",
+                        "invocation": {"argv": self.command.copy(), "cwd": str(self.root),
+                                       "environment": self.environment.copy()},
+                        "artifacts": {"executable": {"path": sys.executable, "sha256": digest}},
+                        "runtime_closure": {"verified": True},
+                        "runtime_libraries": {},
+                        "model": {"id": "test", "path": str(self.model),
+                                  "files": {"weights": {"sha256": bench._sha(self.model / "weights"), "bytes": 7}}}}
+
+    def test_receipt_binds_complete_invocation_and_model(self):
+        files, identity = bench._bind_receipt(self.item, self.receipt)
+        self.assertEqual(files, {self.model / "weights": bench._sha(self.model / "weights")})
+        mutations = [
+            lambda r: r["invocation"]["argv"].append("--logprobs"),
+            lambda r: r["invocation"].update(cwd=str(self.model)),
+            lambda r: r["invocation"]["environment"].update(DYLD_LIBRARY_PATH="/other"),
+            lambda r: r.update(invocation=None),
+            lambda r: r["model"].update(id="other"),
+            lambda r: r["model"].update(path=str(self.root)),
+            lambda r: r.update(runtime_closure={"verified": False}),
+        ]
+        for mutate in mutations:
+            receipt = copy.deepcopy(self.receipt)
+            mutate(receipt)
+            with self.subTest(mutate=mutate), self.assertRaises(ValueError):
+                bench._bind_receipt(self.item, receipt)
+
+    def test_instrumentation_environment_rejected_even_when_receipted(self):
+        for key in ("DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "METAL_CAPTURE_ENABLED", "MTL_CAPTURE_ENABLED"):
+            self.environment[key] = "1"
+            receipt = copy.deepcopy(self.receipt)
+            receipt["invocation"]["environment"] = self.environment.copy()
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "instrumentation"):
+                bench._bind_receipt(self.item, receipt)
+            del self.environment[key]
+
+    def test_case_request_has_no_arm_specific_hidden_work(self):
+        case = {"request": {"messages": [{"role": "user", "content": "x"}], "max_tokens": 2}}
+        request = bench._case_request(self.manifest, case)
+        self.assertEqual(request, dict(case["request"], model="test", stream=False, temperature=0))
+        self.assertNotIn("logprobs", request)
+
+    def test_launch_ignores_ambient_instrumentation(self):
+        case = {"request": {"messages": [{"role": "user", "content": "x"}], "max_tokens": 2}}
+        with patch.dict(os.environ, {"DYLD_INSERT_LIBRARIES": "host-injection"}), \
+                patch.object(bench.adapter, "_port_free"), \
+                patch.object(bench.adapter, "owned_process", side_effect=ValueError("stop before launch")) as launch:
+            with self.assertRaisesRegex(ValueError, "stop before launch"):
+                bench._run_sample(self.item, case, self.root / "sample")
+        self.assertEqual(launch.call_args.args[2], self.environment)
+
+    def test_complete_shared_model_identity_and_declared_coverage(self):
+        case = {"id": "cold", "request": {"messages": [{"role": "user", "content": "x"}], "max_tokens": 2},
+                "completion_tokens": 2, "cached_tokens": 0, "cache_policy": "cold"}
+        spec = {"version": 1, "baseline": {"manifest": "a.json", "build_receipt": "a-build.json"},
+                "candidate": {"manifest": "b.json", "build_receipt": "b-build.json"}, "cases": [case],
+                "model_artifacts": [{"path": str(self.model / "weights"), "sha256": bench._sha(self.model / "weights")}]}
+        path = self.root / "experiment.json"
+        for name in ("a-build.json", "b-build.json"):
+            (self.root / name).write_text("{}")
+
+        def load(items, receipts):
+            path.write_text(json.dumps(spec))
+            with patch.object(bench.adapter, "_manifest", side_effect=items), \
+                    patch("metal_xray.engine_build.verify_build_receipt", side_effect=receipts):
+                return bench._load(path)
+
+        load([self.item, self.item], [self.receipt, self.receipt])
+        spec["candidate"]["build_receipt"] = "a-build.json"
+        # A/A shares one immutable build/model verification, not two weight reads.
+        load([self.item, self.item], [self.receipt])
+        spec["candidate"]["build_receipt"] = "b-build.json"
+        wrong_warmup = copy.deepcopy(self.manifest)
+        wrong_warmup["warmup"] = False
+        item = (wrong_warmup, *self.item[1:])
+        with self.assertRaisesRegex(ValueError, "warmup policies"):
+            load([self.item, item], [self.receipt, self.receipt])
+        unrelated = self.root / "unrelated"
+        unrelated.write_bytes(b"not model weights")
+        original = copy.deepcopy(spec["model_artifacts"])
+        spec["model_artifacts"] = [{"path": str(unrelated), "sha256": bench._sha(unrelated)}]
+        with self.assertRaisesRegex(ValueError, "cover exactly"):
+            load([self.item, self.item], [self.receipt, self.receipt])
+        spec["model_artifacts"] = copy.deepcopy(original)
+        spec["model_artifacts"][0]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "cover exactly"):
+            load([self.item, self.item], [self.receipt, self.receipt])
+        spec["model_artifacts"] = copy.deepcopy(original)
+        other = self.root / "other-model"
+        other.mkdir()
+        (other / "weights").write_bytes(b"different weights")
+        receipt = copy.deepcopy(self.receipt)
+        receipt["model"].update(path=str(other), files={"weights": {"sha256": bench._sha(other / "weights"), "bytes": 17}})
+        command = [sys.executable, "--model", str(other)]
+        receipt["invocation"]["argv"] = command
+        item = (self.manifest, command, self.root, self.item[3], None, [])
+        with self.assertRaisesRegex(ValueError, "identical complete model"):
+            load([self.item, item], [self.receipt, receipt])
+
+    def test_effective_warmup_includes_fallback_request_and_enabled_state(self):
+        base = {"request": {"model": "test", "messages": [{"role": "user", "content": "x"}], "max_tokens": 2}}
+        other = copy.deepcopy(base)
+        other["warmup"] = False
+        self.assertNotEqual(bench._warmup_policy(base), bench._warmup_policy(other))
+        other = copy.deepcopy(base)
+        other["request"]["logprobs"] = True
+        self.assertNotEqual(bench._warmup_policy(base), bench._warmup_policy(other))
+        other = copy.deepcopy(base)
+        other["warmup_request"] = dict(base["request"], messages=[{"role": "user", "content": "different warmup"}])
+        self.assertNotEqual(bench._warmup_policy(base), bench._warmup_policy(other))
+
+    def test_aggregate_point_gain_is_not_sufficient(self):
+        cases = [{"summaries": {"comparison": {"paired_ratios": values}}}
+                 for values in ([1.01] * 5, [0.981, 0.981, 0.981, 1.02, 1.02])]
+        interval = bench._aggregate_uncertainty(cases)
+        self.assertGreater(interval["estimate"], 1)
+        self.assertLess(interval["lower"], 1)
+        cases[1]["summaries"]["comparison"]["paired_ratios"] = [1.02] * 5
+        self.assertGreater(bench._aggregate_uncertainty(cases)["lower"], 1)
+
+
+class ServedAcceptanceTests(unittest.TestCase):
+    def rows(self, speedup=1.0):
+        rows = []
+        for round_index in range(5):
+            order = (0, 1, 1, 0) if round_index % 2 == 0 else (1, 0, 0, 1)
+            for position, arm in enumerate(order):
+                sample = {"tokens_per_second": 10 * (speedup if arm else 1),
+                          "ttft_ms": 10 / (speedup if arm else 1),
+                          "host_before": {"thermal": "nominal", "low_power": False},
+                          "host_after": {"thermal": "nominal", "low_power": False},
+                          "responses": [{"output_sha256": "same", "finish_reason": "length", "usage": {
+                              "prompt_tokens": 4, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 0}}}]}
+                rows.append({"round": round_index, "position": position, "arm": arm, "sample": sample})
+        return rows
+
+    def test_metric_direction_and_control_gates(self):
+        for metric in ("tokens_per_second", "ttft_ms"):
+            info = bench._inspect_phase(self.rows(1.2), 5, metric)
+            self.assertAlmostEqual(info["uncertainty"]["estimate"], 1.2)
+            with self.assertRaisesRegex(ValueError, "A/A"):
+                bench._inspect_phase(self.rows(1.2), 5, metric, controls=True)
+
+    def test_output_work_cache_and_host_must_match(self):
+        mutations = [lambda r: r[1]["sample"]["responses"][0].update(output_sha256="other"),
+                     lambda r: r[1]["sample"]["responses"][0]["usage"].update(completion_tokens=3),
+                     lambda r: r[1]["sample"]["responses"][0]["usage"]["prompt_tokens_details"].update(cached_tokens=1),
+                     lambda r: r[1]["sample"]["host_after"].update(thermal="serious"),
+                     lambda r: r[1].update(arm=0)]
+        for mutation in mutations:
+            rows = self.rows()
+            mutation(rows)
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                bench._inspect_phase(rows, 5, "tokens_per_second")
+
+    def test_memory_accounting_includes_workers_not_unrelated_processes(self):
+        class Process:
+            pid = 123
+        class Result:
+            stdout = "123 12\n123 1024\n456 99999\n"
+        with patch.object(bench.subprocess, "run", return_value=Result()):
+            self.assertEqual(bench._rss(Process()), (12 + 1024) * 1024)
+
+    def test_no_gain_does_not_trigger_confirmation_or_acceptance(self):
+        with tempfile.TemporaryDirectory() as raw:
+            output = Path(raw) / "run"
+            manifest = {"cases": [{"id": "case"}], "metric": "tokens_per_second"}
+            prepared = [object(), object()]
+            sample = self.rows()[0]["sample"]
+            sample.update(rss_after_bytes=100)
+            with patch.object(bench, "_load", return_value=(manifest, prepared, [], [], 5)), \
+                    patch.object(bench, "_run_sample", return_value=sample) as execute:
+                report = bench.run_served_experiment("unused", output)
+            self.assertTrue(report["ok"], report)
+            self.assertFalse(report["accepted_optimization"])
+            self.assertEqual(execute.call_count, 60)
+            self.assertNotIn("confirm", report["stages"])
+
+    def test_failed_confirmation_never_accepts_screened_candidate(self):
+        with tempfile.TemporaryDirectory() as raw:
+            output = Path(raw) / "run"
+            manifest = {"cases": [{"id": "case"}], "metric": "tokens_per_second"}
+            prepared = [object(), object()]
+            def execute(arm, case, location):
+                sample = copy.deepcopy(self.rows()[0]["sample"])
+                sample.update(rss_after_bytes=100)
+                if "comparison" in location.parts and arm is prepared[1]:
+                    sample["tokens_per_second"] = 12 if "screen" in location.parts else 9
+                return sample
+            with patch.object(bench, "_load", return_value=(manifest, prepared, [], [], 5)), \
+                    patch.object(bench, "_run_sample", side_effect=execute):
+                report = bench.run_served_experiment("unused", output)
+            self.assertTrue(report["ok"], report)
+            self.assertFalse(report["accepted_optimization"])
+            self.assertIn("confirm", report["stages"])
+
+
+    def test_same_build_control_cannot_be_promoted_by_apparent_gain(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            receipt = root / "build.json"
+            receipt.write_text("{}")
+            copied = root / "copied-build.json"
+            copied.write_bytes(receipt.read_bytes())
+            metadata = root / "rebuilt.json"
+            metadata.write_text('{"build_metadata": "different"}')
+            identity = {"invocation": {"argv": ["engine"], "cwd": "/build", "environment": {}},
+                        "artifacts": {"executable": {"sha256": "same"}},
+                        "runtime_libraries": {}}
+            builds = [{"path": str(path), "sha256": bench._sha(path), "receipt": identity}
+                      for path in (receipt, copied, metadata)]
+            manifest = {"cases": [{"id": "case"}], "metric": "tokens_per_second"}
+            prepared = [object(), object()]
+            def execute(arm, case, location):
+                sample = copy.deepcopy(self.rows()[0]["sample"])
+                sample["rss_after_bytes"] = 100
+                if "comparison" in location.parts and arm is prepared[1]:
+                    sample["tokens_per_second"] = 12
+                return sample
+            for index, arms in enumerate(([builds[0]], builds[:2], [builds[0], builds[2]])):
+                with self.subTest(arms=index), \
+                        patch.object(bench, "_load", return_value=(manifest, prepared, arms, [], 5)), \
+                        patch.object(bench, "_run_sample", side_effect=execute), \
+                        patch("metal_xray.engine_build.verify_build_receipt", return_value={}):
+                    report = bench.run_served_experiment("unused", root / ("run-" + str(index)))
+                self.assertTrue(report["ok"], report)
+                self.assertEqual(report["comparison_kind"], "same-build-control")
+                self.assertFalse(report["accepted_optimization"])
+                self.assertNotIn("confirm", report["stages"])
+
+
+if __name__ == "__main__":
+    unittest.main()

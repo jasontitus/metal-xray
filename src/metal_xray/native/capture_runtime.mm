@@ -3,6 +3,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -18,6 +19,7 @@
 #include <unistd.h>
 #include <utility>
 #include <tuple>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -123,6 +125,7 @@ struct Encoder {
     id<MTLComputeCommandEncoder> object;
     id<MTLCommandBuffer> command;
     std::string backend;
+    NSDictionary *request;
     std::string error;
     std::shared_ptr<Pipeline> pipeline;
     std::map<NSUInteger, Binding> bindings;
@@ -136,6 +139,7 @@ struct Allocation {
     id<MTLBuffer> initial;
     id<MTLBuffer> expected;
     NSString *identifier;
+    std::map<NSUInteger, id<MTLBuffer>> checkpoints;
 };
 struct CommandFailure {
     id<MTLCommandBuffer> command;
@@ -146,6 +150,7 @@ struct FenceOwner {
     id<MTLCommandQueue> queue;
     uint64_t pass;
     std::set<uint64_t> predecessors;
+    bool completed = false;
 };
 struct Copier {
     id<MTLComputePipelineState> pipeline;
@@ -163,6 +168,9 @@ struct State {
     std::map<const void *, std::shared_ptr<Encoder>> encoders;
     std::map<const void *, std::shared_ptr<Encoder>> outstanding;
     std::map<const void *, id<MTLCommandBuffer>> commands;
+    std::map<const void *, NSDictionary *> contexts;
+    std::vector<id<MTLCommandBuffer>> pending_registration;
+    NSDictionary *producer_capabilities;
     std::set<const void *> external_commands;
     std::map<uint64_t, std::shared_ptr<Encoder>> required_predecessors;
     std::map<const void *, CommandFailure> unsafe_commands;
@@ -181,20 +189,55 @@ struct State {
     std::string match;
     std::string arm;
     std::string failure;
+    NSDictionary *failure_context;
+    std::string expected_request;
+    std::string expected_phase;
     std::string process_error;
     uint64_t next_pass = 0;
     uint64_t budget = 0, spent = 0, count = 0, retained_provenance = 0;
+    uint64_t replay_resident = 0;
+    bool checkpoints = false;
     uint64_t active_host_fills = 0;
     uint64_t active_cpu_dependencies = 0;
+    std::chrono::steady_clock::time_point quiescence_deadline{};
     bool configured = false, directory = false, emitted = false;
     bool pending_dispatch = false, finished = false, ended = false;
 };
 static State &state() { static State *s = new State; return *s; }
+struct ThreadContext { NSDictionary *value = nil; };
+static thread_local ThreadContext request_context;
+static NSDictionary *validated_context(NSDictionary *json) {
+    if (json[@"verified"] == (__bridge id)kCFBooleanFalse) {
+        require(json.count == 1, "unattributed context cannot carry request facts");
+        return @{@"attribution":@"unattributed"};
+    }
+    NSString *identifier = string(json[@"id"]);
+    require(identifier.length <= 256 && [identifier rangeOfString:@"\0"].location == NSNotFound, "invalid request identity");
+    require(json[@"verified"] == (__bridge id)kCFBooleanTrue ||
+            [json[@"attribution"] isEqual:@"verified"] || [json[@"attribution"] isEqual:@"engine_command_buffer"],
+            "request context must carry verified causal attribution");
+    NSMutableDictionary *result = [@{@"id":identifier, @"attribution":@"verified"} mutableCopy];
+    if (json[@"phase"]) {
+        require([@[@"prefill", @"decode"] containsObject:string(json[@"phase"])], "unsupported request phase; omit unknown phase");
+        result[@"phase"] = json[@"phase"];
+    }
+    for (NSString *key in @[@"token_position", @"batch_size"])
+        if (json[key]) { number(json[key]); result[key] = json[key]; }
+    for (NSString *key in @[@"cache", @"speculation"])
+        if (json[key]) { require([json[key] isKindOfClass:NSDictionary.class], "request facts must be objects"); result[key] = json[key]; }
+    return [result copy];
+}
+static void reserve_replay(State &s, uint64_t bytes) {
+    constexpr uint64_t maximum = 2ull * 1024 * 1024 * 1024;
+    require(bytes <= maximum - s.replay_resident, "replay aggregate allocation byte budget exceeds 2 GiB");
+    s.replay_resident += bytes;
+}
 static void release_terminal(State &s) {
     if ((!s.emitted && s.failure.empty()) || !s.commands.empty()) return;
     s.libraries.clear(); s.pipelines.clear(); s.encoders.clear(); s.outstanding.clear();
     s.unsafe_commands.clear(); s.fences.clear(); s.required_predecessors.clear();
     s.external_commands.clear();
+    s.contexts.clear();
     s.terminal_signals.clear(); s.cpu_dependencies.clear(); s.active_cpu_dependencies = 0;
     s.used_libraries.clear(); s.used_pipelines.clear(); s.allocations.clear();
     s.continuation_fence = nil;
@@ -227,7 +270,9 @@ static void fail(State &s, const std::string &reason) {
     fprintf(stderr, "metal-xray capture: %s\n", reason.c_str());
     try {
         ensure_directory(s);
-        NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"version":@1, @"complete":@NO, @"error":text(reason)} options:NSJSONWritingPrettyPrinted error:nil];
+        NSMutableDictionary *failure = [@{@"version":@1, @"complete":@NO, @"error":text(reason)} mutableCopy];
+        if (s.failure_context) failure[@"context"] = s.failure_context;
+        NSData *data = [NSJSONSerialization dataWithJSONObject:failure options:NSJSONWritingPrettyPrinted error:nil];
         write_file(s, @"failure.json", data);
     } catch (const std::exception &error) {
         fprintf(stderr, "metal-xray capture output: %s\n", error.what());
@@ -245,6 +290,15 @@ static void configure(State &s) {
     if (directory) s.output = directory;
     const char *match = getenv("METAL_XRAY_CAPTURE_MATCH"); if (match) s.match = match;
     const char *arm = getenv("METAL_XRAY_CAPTURE_ARM_FILE"); if (arm) s.arm = arm;
+    const char *request = getenv("METAL_XRAY_CAPTURE_REQUEST_ID");
+    if (request) { require(*request && strlen(request) <= 256, "invalid expected request identity"); s.expected_request = request; }
+    const char *phase = getenv("METAL_XRAY_CAPTURE_PHASE");
+    if (phase) {
+        require(strcmp(phase, "prefill") == 0 || strcmp(phase, "decode") == 0, "invalid capture phase selector");
+        s.expected_phase = phase;
+    }
+    const char *checkpoints = getenv("METAL_XRAY_CAPTURE_CHECKPOINTS");
+    if (checkpoints) { require(strcmp(checkpoints, "per-step") == 0, "unsupported capture checkpoint mode"); s.checkpoints = true; }
     s.budget = environment_number("METAL_XRAY_CAPTURE_MAX_BYTES", 64ull * 1024 * 1024, SIZE_MAX);
     s.count = environment_number("METAL_XRAY_CAPTURE_DISPATCHES", 1, 1024);
     require(!s.output.empty() && s.output.front() == '/', "capture output must be an absolute new directory");
@@ -257,6 +311,11 @@ static void reserve(State &s, uint64_t bytes) {
 static NSDictionary *artifact(State &s, NSString *name, NSData *data) {
     write_file(s, name, data);
     return @{@"path":name, @"sha256":sha256(data), @"size_bytes":@(data.length)};
+}
+static void require_quiescence_deadline(const State &s) {
+    require(s.quiescence_deadline == std::chrono::steady_clock::time_point{} ||
+        std::chrono::steady_clock::now() < s.quiescence_deadline,
+        "selected command quiescence exceeded 2 seconds");
 }
 static void emit(State &s) {
     NSMutableArray *libraries = [NSMutableArray array], *pipelines = [NSMutableArray array], *buffers = [NSMutableArray array];
@@ -278,24 +337,51 @@ static void emit(State &s) {
             @"initial":artifact(s, [a.identifier stringByAppendingString:@".initial.bin"], initial),
             @"expected":artifact(s, [a.identifier stringByAppendingString:@".expected.bin"], expected)}];
     }
+    NSMutableArray *checkpoints = [NSMutableArray array];
+    if (s.checkpoints) for (NSUInteger step = 0; step < s.steps.count; ++step) {
+        NSMutableArray *images = [NSMutableArray array];
+        for (const auto &entry : s.allocations) {
+            const Allocation &a = entry.second;
+            auto found = a.checkpoints.find(step);
+            if (found == a.checkpoints.end()) continue;
+            NSDictionary *description;
+            if (step + 1 == s.steps.count) {
+                description = @{@"path":[a.identifier stringByAppendingString:@".expected.bin"],
+                    @"sha256":sha256([NSData dataWithBytesNoCopy:a.expected.contents length:a.object.length freeWhenDone:NO]),
+                    @"size_bytes":@(a.object.length)};
+            } else {
+                NSData *data = [NSData dataWithBytesNoCopy:found->second.contents length:a.object.length freeWhenDone:NO];
+                description = artifact(s, [NSString stringWithFormat:@"%@.step_%lu.bin", a.identifier, (unsigned long)step], data);
+            }
+            [images addObject:@{@"buffer":a.identifier, @"expected":description}];
+        }
+        [checkpoints addObject:@{@"step":@(step), @"buffers":images}];
+    }
     id<MTLDevice> device = s.selected->command.device;
-    NSDictionary *bundle = @{@"version":@1, @"kind":@"metal_dispatch_capture", @"complete":@YES,
+    NSDictionary *bundle_base = @{@"version":@1, @"kind":@"metal_dispatch_capture", @"complete":@YES,
         @"backend":text(s.selected->backend), @"device":@{@"name":device.name, @"registry_id":@(device.registryID)},
         @"process":@{@"pid":@(getpid()), @"executable":NSProcessInfo.processInfo.arguments.firstObject ?: @"unknown"},
-        @"scope":@{@"dispatches":@(s.steps.count), @"scheduling":@"serialized_single_encoder", @"instrumented":@YES},
+        @"scope":@{@"dispatches":@(s.steps.count), @"scheduling":@"serialized_single_encoder", @"instrumented":@YES,
+            @"oracle":s.checkpoints ? @"per-step-known-allocations" : @"final-window",
+            @"request":s.selected->request ?: @{@"attribution":@"unattributed"},
+            @"producer_capabilities":s.producer_capabilities ?: @{},
+            @"replay_resident_bytes":@(s.replay_resident)},
         @"libraries":libraries, @"pipelines":pipelines, @"buffers":buffers, @"steps":s.steps,
         @"limitations":@[@"Instrumented serialized execution, including concurrent-type encoders; not production timing.", @"A diagnostic fence orders later same-queue compute encoders after capture postimages; original engine fences remain intact.", @"Exact whole-allocation byte oracle, including padding; no tensor semantics inferred.", @"Known same-queue fence predecessors are materialized in entry snapshots; external scheduling is not replayed.", @"Unknown/cross-queue fences, unresolved shared-event dependencies, spin waits, indirect resources, aliasable/placement heaps and textures are unsupported.", @"Automatic nonaliasable shared-heap allocations are retained; allocator reuse invalidates a pending capture.", @"Synchronous CPU accessor notifications are capture-scoped; mutations through previously cached pointers remain unsupported and untracked.", @"Unmodeled external GPU commands must complete or be discarded before capture selection.", @"Only recorded terminal signals on the selected command buffer permit matching read-only CPU event observation before completion."]};
+    NSMutableDictionary *bundle = [bundle_base mutableCopy];
+    if (s.checkpoints) bundle[@"checkpoints"] = checkpoints;
     NSData *json = [NSJSONSerialization dataWithJSONObject:bundle options:NSJSONWritingPrettyPrinted error:nil];
     require(json != nil, "cannot serialize capture bundle");
     write_file(s, @"capture.pending", json);
+    require_quiescence_deadline(s);
     require(rename((s.output + "/capture.pending").c_str(), (s.output + "/capture.json").c_str()) == 0, "cannot publish complete capture");
     s.emitted = true;
 }
-static void completion(State &s, id<MTLCommandBuffer> command) {
-    std::lock_guard<std::mutex> lock(s.mutex);
+static void complete_command(State &s, id<MTLCommandBuffer> command) {
     if (s.selected && s.selected->command == command && s.failure.empty() && !s.emitted) {
         @try {
             try {
+                require_quiescence_deadline(s);
                 require(command.status == MTLCommandBufferStatusCompleted, "captured command buffer failed");
                 require(s.finished && s.ended && !s.pending_dispatch && s.steps.count == s.count, "capture dispatch window incomplete");
                 for (const auto &entry : s.allocations) require(!entry.second.object.isAliasable, "captured allocation became aliasable");
@@ -304,19 +390,35 @@ static void completion(State &s, id<MTLCommandBuffer> command) {
         } @catch (NSException *exception) { fail(s, str(exception.reason)); }
     }
     for (auto entry = s.outstanding.begin(); entry != s.outstanding.end();) {
-        if (entry->second->command == command) entry = s.outstanding.erase(entry);
+        if (entry->second->command == command) {
+            if (command.status == MTLCommandBufferStatusCompleted) {
+                const uint64_t serial = entry->second->serial;
+                for (auto &fence : s.fences) {
+                    if (fence.second.pass == serial) fence.second.completed = true;
+                    fence.second.predecessors.erase(serial);
+                }
+                for (auto &pending : s.outstanding) pending.second->waited_passes.erase(serial);
+            }
+            entry = s.outstanding.erase(entry);
+        }
         else ++entry;
     }
     s.commands.erase((__bridge const void *)command);
     s.unsafe_commands.erase((__bridge const void *)command);
     s.external_commands.erase((__bridge const void *)command);
+    s.contexts.erase((__bridge const void *)command);
     release_terminal(s);
+}
+static void completion(State &s, id<MTLCommandBuffer> command) {
+    std::lock_guard<std::mutex> lock(s.mutex);
+    complete_command(s, command);
 }
 static void register_command(State &s, id<MTLCommandBuffer> command) {
     const void *key = (__bridge const void *)command;
     if (s.commands.count(key)) return;
+    require(command.status <= MTLCommandBufferStatusEnqueued, "command completion registration must precede commit");
     s.commands[key] = command;
-    [command addCompletedHandler:^(id<MTLCommandBuffer> completed) { @autoreleasepool { completion(state(), completed); } }];
+    s.pending_registration.push_back(command);
 }
 static void restore(Encoder &e) {
     [e.object setComputePipelineState:e.pipeline->object];
@@ -481,13 +583,24 @@ static void add_allocation(State &s, id<MTLBuffer> buffer) {
             require(!overlaps(buffer.gpuAddress, buffer.length, other.gpuAddress, other.length), "overlapping GPU buffer allocations are unsupported");
         }
     }
-    require(buffer.length <= (s.budget - s.spent) / 2, "capture snapshot byte budget exhausted");
-    reserve(s, 2 * buffer.length);
+    uint64_t extra = s.checkpoints ? s.count - s.steps.count - 1 : 0;
+    require(buffer.length <= (s.budget - s.spent) / (2 + extra), "capture snapshot byte budget exhausted");
+    reserve_replay(s, (3 + extra) * buffer.length);
+    reserve(s, (2 + extra) * buffer.length);
+    Copier &copier = make_copier(s, buffer.device, s.selected->bindings.begin()->first);
+    require(copier.arguments.encodedLength <= (s.budget - s.spent) / (2 + extra), "capture snapshot argument byte budget exhausted");
+    reserve(s, (2 + extra) * copier.arguments.encodedLength);
     Allocation a;
     a.object = buffer;
     a.initial = [buffer.device newBufferWithLength:buffer.length options:MTLResourceStorageModeShared];
     a.expected = [buffer.device newBufferWithLength:buffer.length options:MTLResourceStorageModeShared];
     require(a.initial && a.expected, "cannot allocate GPU snapshot staging buffers");
+    if (s.checkpoints) for (NSUInteger step = s.steps.count; step < s.count; ++step) {
+        id<MTLBuffer> image = step + 1 == s.count ? a.expected :
+            [buffer.device newBufferWithLength:buffer.length options:MTLResourceStorageModeShared];
+        require(image != nil, "cannot allocate checkpoint staging buffer");
+        a.checkpoints.emplace(step, image);
+    }
     a.identifier = [NSString stringWithFormat:@"buffer_%lu", (unsigned long)s.allocations.size()];
     s.allocations.emplace(key, a);
 }
@@ -498,11 +611,15 @@ static void use_pipeline(State &s, const std::shared_ptr<Pipeline> &pipeline) {
     auto library = pipeline->library;
     require(library->error.empty(), library->error.c_str());
     if (!library->identifier) {
-        reserve(s, library->data.length);
+        reserve_replay(s, library->data.length);
         library->identifier = [NSString stringWithFormat:@"library_%lu", (unsigned long)s.used_libraries.size()];
         s.used_libraries.push_back(library);
     }
     if (!pipeline->identifier) {
+        for (NSDictionary *constant in pipeline->description[@"constants"]) {
+            uint64_t size = constant_bytes(constant).length;
+            reserve(s, size); reserve_replay(s, size);
+        }
         pipeline->identifier = [NSString stringWithFormat:@"pipeline_%lu", (unsigned long)s.used_pipelines.size()];
         s.used_pipelines.push_back(pipeline);
     }
@@ -522,6 +639,11 @@ static void dispatch_begin(State &s, const std::shared_ptr<Encoder> &encoder, NS
     if (s.finished) return;
     if (!s.selected) {
         if (!s.arm.empty() && access(s.arm.c_str(), F_OK) != 0) return;
+        if (!s.expected_request.empty() && (!encoder->request ||
+            str(encoder->request[@"id"]) != s.expected_request)) return;
+        if (!s.expected_phase.empty() && (!encoder->request ||
+            ![encoder->request[@"attribution"] isEqual:@"verified"] ||
+            str(encoder->request[@"phase"]) != s.expected_phase)) return;
         if (!s.match.empty() && (!encoder->pipeline || str(encoder->pipeline->description[@"function"]).find(s.match) == std::string::npos)) return;
         start(s, encoder);
     }
@@ -549,6 +671,7 @@ static void dispatch_begin(State &s, const std::shared_ptr<Encoder> &encoder, NS
         const Binding &b = encoder->bindings.at(index);
         if (b.bytes) {
             reserve(s, b.bytes.length);
+            reserve_replay(s, b.bytes.length);
             [bindings addObject:@{@"index":@(index), @"hex":hex(b.bytes.bytes, b.bytes.length)}];
         } else {
             const void *key = (__bridge const void *)b.buffer;
@@ -557,7 +680,7 @@ static void dispatch_begin(State &s, const std::shared_ptr<Encoder> &encoder, NS
                 catch (const Failure &error) {
                     throw Failure(std::string(error.what()) + ": function=" + str(encoder->pipeline->description[@"function"]) +
                         " slot=" + std::to_string(index) + " buffer_length=" + std::to_string(b.buffer.length) +
-                        " snapshot_required=" + std::to_string(2 * (uint64_t)b.buffer.length) +
+                        " snapshot_required=" + std::to_string((2 + (s.checkpoints ? s.count - s.steps.count - 1 : 0)) * (uint64_t)b.buffer.length) +
                         " spent=" + std::to_string(s.spent) + " budget=" + std::to_string(s.budget));
                 }
                 fresh.push_back(key);
@@ -570,8 +693,111 @@ static void dispatch_begin(State &s, const std::shared_ptr<Encoder> &encoder, NS
     [s.steps addObject:@{@"pipeline":encoder->pipeline->identifier, @"kind":kind, @"grid":json[@"grid"], @"threads":json[@"threads"], @"bindings":bindings, @"threadgroup_memory":memory}];
     s.pending_dispatch = true;
 }
-static void event(State &s, const char *name, const void *object, const void *related, NSDictionary *json, const void *bytes, size_t length) {
+// A foreign signal is not part of the capture. Publish before the engine encodes
+// it only when every pending dependency is already immutable and submitted.
+static id<MTLCommandBuffer> signal_quiescence(State &s, const void *object,
+        const void *related, NSDictionary *json, const char *&blocker) {
+    if (!s.selected || (__bridge const void *)s.selected->command == object) return nil;
+    require(object && related, "GPU event signal requires command buffer and event");
+    id<MTLCommandBuffer> incoming = (__bridge id<MTLCommandBuffer>)object;
+    require([incoming conformsToProtocol:@protocol(MTLCommandBuffer)] &&
+        [(__bridge id)related conformsToProtocol:@protocol(MTLEvent)], "invalid GPU signal objects");
+    number(json[@"value"]);
+    auto reject = [&](const char *reason) -> id<MTLCommandBuffer> { blocker = reason; return nil; };
+    if (!s.finished || !s.ended || s.pending_dispatch || s.steps.count != s.count)
+        return reject("capture window is not complete and closed");
+    id<MTLCommandBuffer> selected = s.selected->command;
+    if (selected.status < MTLCommandBufferStatusCommitted)
+        return reject("selected command has not been submitted");
+    if (selected.status == MTLCommandBufferStatusError)
+        return reject("selected command failed");
+    if (incoming.status > MTLCommandBufferStatusEnqueued)
+        return reject("incoming signal command is already submitted");
+    if (incoming.commandQueue == selected.commandQueue && incoming.status == MTLCommandBufferStatusEnqueued)
+        return reject("incoming same-queue signal command is enqueued but unsubmitted");
+    if (!s.external_commands.empty() || s.active_host_fills || s.active_cpu_dependencies ||
+        !s.process_error.empty() || !s.selected->error.empty())
+        return reject("unresolved external or host dependency");
+    for (const auto &entry : s.commands) {
+        id<MTLCommandBuffer> command = entry.second;
+        if (command.commandQueue != selected.commandQueue) continue;
+        // enqueue reserves queue order even before commit: waiting here could
+        // prevent the calling engine thread from ever committing its predecessor.
+        if (command.status == MTLCommandBufferStatusEnqueued)
+            return reject("same-queue command is enqueued but unsubmitted");
+        if (command.status == MTLCommandBufferStatusError || s.unsafe_commands.count(entry.first))
+            return reject("same-queue command has an unresolved error");
+    }
+    for (const auto &entry : s.outstanding) {
+        const Encoder &encoder = *entry.second;
+        if (encoder.command.commandQueue != selected.commandQueue ||
+            encoder.command.status == MTLCommandBufferStatusCompleted) continue;
+        // A not-yet-enqueued command cannot precede our already committed
+        // selection. Dependencies of submitted passes are checked separately
+        // below; an unsubmitted ancestor is never discarded as unrelated.
+        if (encoder.command.status == MTLCommandBufferStatusNotEnqueued) continue;
+        if (encoder.command == incoming || encoder.command.status < MTLCommandBufferStatusCommitted ||
+            encoder.command.status == MTLCommandBufferStatusError || !encoder.error.empty())
+            return reject("same-queue encoder is not safely submitted");
+        for (uint64_t serial : encoder.waited_passes) {
+            const Encoder *dependency = nullptr;
+            for (const auto &prior : s.outstanding)
+                if (prior.second->serial == serial) { dependency = prior.second.get(); break; }
+            if (!dependency) return reject("fence dependency has no proved completion");
+            if (dependency->serial >= encoder.serial)
+                return reject("fence dependency is not an earlier encoder pass");
+            if (dependency->command == incoming ||
+                dependency->command.commandQueue != selected.commandQueue ||
+                dependency->command.status < MTLCommandBufferStatusCommitted ||
+                dependency->command.status == MTLCommandBufferStatusError || !dependency->error.empty())
+                return reject("fence dependency is not safely submitted");
+        }
+    }
+    return selected;
+}
+static void event(State &s, const char *name, const void *object, const void *related, NSDictionary *json, const void *bytes, size_t length, const char *quiescence_blocker) {
     std::string event_name(name ?: "");
+    if (event_name == "request_begin") {
+        require(!request_context.value, "nested request context");
+        request_context.value = validated_context(json); return;
+    }
+    if (event_name == "request_end") {
+        require(request_context.value != nil, "request_end without request_begin");
+        request_context.value = nil; return;
+    }
+    if (event_name == "producer_capabilities") {
+        string(json[@"producer"]);
+        require(json[@"request_attribution"] == (__bridge id)kCFBooleanTrue, "producer cannot claim unverified request attribution");
+        require([string(json[@"coverage"]) isEqual:@"reviewed-source-only"], "unknown producer coverage");
+        require([json[@"limitations"] isKindOfClass:NSArray.class], "producer limitations must be explicit");
+        for (id limitation in json[@"limitations"]) string(limitation);
+        require(!s.producer_capabilities || [s.producer_capabilities isEqual:json], "producer capabilities changed");
+        s.producer_capabilities = json; return;
+    }
+    if (event_name == "request_context" || event_name == "request_context_encoder" || event_name == "command_buffer_new") {
+        if (event_name == "request_context_encoder") {
+            require(s.encoders.count(object), "request context references unregistered encoder");
+            object = (__bridge const void *)s.encoders.at(object)->command;
+        }
+        require(object && [(__bridge id)object conformsToProtocol:@protocol(MTLCommandBuffer)], "request context requires command buffer");
+        NSDictionary *context = event_name == "command_buffer_new" ?
+            (request_context.value ?: @{@"attribution":@"unattributed"}) : validated_context(json);
+        auto existing = s.contexts.find(object);
+        if (existing != s.contexts.end()) {
+            if (![existing->second isEqual:context]) {
+                std::string reason = "command-buffer request context changed";
+                s.unsafe_commands[object] = {(__bridge id<MTLCommandBuffer>)object, reason};
+                for (const auto &entry : s.encoders)
+                    if ((__bridge const void *)entry.second->command == object) entry.second->error = reason;
+                require(!s.selected || (__bridge const void *)s.selected->command != object, reason.c_str());
+            }
+            return;
+        }
+        require(!s.commands.count(object), "late command-buffer context");
+        s.contexts[object] = context;
+        register_command(s, (__bridge id<MTLCommandBuffer>)object);
+        return;
+    }
     if (event_name == "gpu_event_signal") {
         require(object && related, "GPU event signal requires command buffer and event");
         id<MTLCommandBuffer> command = (__bridge id<MTLCommandBuffer>)object;
@@ -585,6 +811,18 @@ static void event(State &s, const char *name, const void *object, const void *re
             else known->second.value = std::max(known->second.value, value);
         } else {
             s.external_commands.insert(object);
+            if (s.selected) {
+                NSMutableDictionary *context = [@{@"operation":@"gpu_event_signal",
+                    @"selected_command_matches":@(s.selected->command == command),
+                    @"same_queue":@(s.selected->command.commandQueue == command.commandQueue),
+                    @"selected_command_completed":@(s.selected->command.status == MTLCommandBufferStatusCompleted),
+                    @"captured_dispatches":@(s.steps.count), @"requested_dispatches":@(s.count),
+                    @"encoder_closed":@(s.ended), @"window_finished":@(s.finished),
+                    @"pending_dispatch":@(s.pending_dispatch)} mutableCopy];
+                if (s.selected->request[@"phase"]) context[@"selected_phase"] = s.selected->request[@"phase"];
+                if (quiescence_blocker) context[@"quiescence_blocker"] = text(quiescence_blocker);
+                s.failure_context = context;
+            }
             require(!s.selected, "GPU event signal is not terminal to the selected capture");
         }
         return;
@@ -648,6 +886,7 @@ static void event(State &s, const char *name, const void *object, const void *re
         }
         s.unsafe_commands.erase(object); s.commands.erase(found);
         s.external_commands.erase(object);
+        s.contexts.erase(object);
         release_terminal(s);
         return;
     }
@@ -677,6 +916,7 @@ static void event(State &s, const char *name, const void *object, const void *re
                 NSString *mode = string(json[@"math_mode"]);
                 require([@[@"safe", @"relaxed", @"fast"] containsObject:mode], "unsupported source math mode");
                 require(length <= s.budget - s.retained_provenance, "retained source provenance byte budget exhausted");
+                reserve(s, length);
                 library->data = [NSData dataWithBytes:bytes length:length]; library->kind = @"source";
                 require([[NSString alloc] initWithData:library->data encoding:NSUTF8StringEncoding] != nil, "source provenance is not UTF-8");
                 library->options = @{@"language_version":json[@"language_version"], @"math_mode":mode};
@@ -684,6 +924,7 @@ static void event(State &s, const char *name, const void *object, const void *re
                 NSString *path = string(json[@"path"]); require(path.isAbsolutePath, "metallib provenance path must be absolute");
                 struct stat info; require(stat(path.fileSystemRepresentation, &info) == 0 && S_ISREG(info.st_mode) && info.st_size > 0 && (uint64_t)info.st_size <= s.budget, "metallib provenance missing or exceeds capture byte budget");
                 require((uint64_t)info.st_size <= s.budget - s.retained_provenance, "retained metallib provenance byte budget exhausted");
+                reserve(s, (uint64_t)info.st_size);
                 library->data = [NSData dataWithContentsOfFile:path options:0 error:nil]; library->kind = @"metallib";
                 require(library->data && library->data.length == (NSUInteger)info.st_size, "cannot freeze metallib provenance");
             }
@@ -714,6 +955,7 @@ static void event(State &s, const char *name, const void *object, const void *re
         require(object && related && !s.encoders.count(object), "invalid encoder registration");
         auto encoder = std::make_shared<Encoder>(); encoder->object = (__bridge id<MTLComputeCommandEncoder>)object;
         encoder->command = (__bridge id<MTLCommandBuffer>)related; encoder->backend = str(string(json[@"backend"]));
+        if (s.contexts.count(related)) encoder->request = s.contexts.at(related);
         require(encoder->backend == "mlx" || encoder->backend == "sushi-cooler", "unsupported capture backend");
         if (s.unsafe_commands.count(related)) encoder->error = s.unsafe_commands.at(related).reason;
         if (s.selected) {
@@ -786,7 +1028,7 @@ static void event(State &s, const char *name, const void *object, const void *re
         }
         else {
             const FenceOwner &owner = s.fences.at(related);
-            encoder->waited_passes.insert(owner.pass);
+            if (!owner.completed) encoder->waited_passes.insert(owner.pass);
             encoder->waited_passes.insert(owner.predecessors.begin(), owner.predecessors.end());
         }
     } else if (event_name == "dispatch_begin") {
@@ -795,6 +1037,9 @@ static void event(State &s, const char *name, const void *object, const void *re
         if (s.selected != encoder || s.finished) return;
         require(s.pending_dispatch, "dispatch_end without dispatch_begin"); s.pending_dispatch = false;
         [encoder->object memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (s.checkpoints && s.steps.count < s.count)
+            for (const auto &entry : s.allocations)
+                copy_buffer(s, *encoder, entry.second.object, entry.second.checkpoints.at(s.steps.count - 1));
         if (s.steps.count == s.count) {
             if (s.allocations.empty()) {
                 std::string details;
@@ -834,13 +1079,52 @@ extern "C" __attribute__((visibility("default")))
 void metal_xray_capture_event(const char *name, const void *object, const void *related,
                              const char *json, const void *bytes, size_t length) {
     @autoreleasepool {
-        State &s = state(); std::lock_guard<std::mutex> lock(s.mutex);
+        State &s = state(); std::unique_lock<std::mutex> lock(s.mutex);
         const bool discard = name && strcmp(name, "command_discard") == 0;
         if ((s.emitted || !s.failure.empty()) && !discard) return;
         @try {
-            try { configure(s); event(s, name, object, related, dictionary(json), bytes, length); }
+            try {
+                configure(s);
+                NSDictionary *description = dictionary(json);
+                const char *blocker = nullptr;
+                id<MTLCommandBuffer> quiesce = name && strcmp(name, "gpu_event_signal") == 0 ?
+                    signal_quiescence(s, object, related, description, blocker) : nil;
+                if (quiesce) {
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                    if (s.quiescence_deadline == std::chrono::steady_clock::time_point{})
+                        s.quiescence_deadline = deadline;
+                    lock.unlock();
+                    bool expired = false;
+                    @try {
+                        // Never hold the runtime mutex across GPU progress:
+                        // Metal completion handlers need it to retire commands.
+                        while (quiesce.status < MTLCommandBufferStatusCompleted) {
+                            if (std::chrono::steady_clock::now() >= deadline) { expired = true; break; }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        }
+                    } @finally { lock.lock(); }
+                    if (expired) fail(s, "selected command quiescence exceeded 2 seconds");
+                    else complete_command(s, quiesce);
+                    return;
+                }
+                event(s, name, object, related, description, bytes, length, blocker);
+            }
             catch (const std::exception &error) { fail(s, error.what()); }
         } @catch (NSException *exception) { fail(s, str(exception.reason)); }
+        std::vector<id<MTLCommandBuffer>> pending;
+        pending.swap(s.pending_registration);
+        lock.unlock();
+        // Metal may invoke completion during registration. Never hold our lock.
+        for (id<MTLCommandBuffer> command : pending) {
+            @try {
+                [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                    @autoreleasepool { completion(state(), completed); }
+                }];
+            } @catch (NSException *exception) {
+                std::lock_guard<std::mutex> failure_lock(s.mutex);
+                fail(s, str(exception.reason));
+            }
+        }
     }
 }
 

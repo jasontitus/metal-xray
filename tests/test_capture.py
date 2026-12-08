@@ -239,6 +239,39 @@ class CaptureContractTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SDK unavailable"):
                 capture.build_capture_tools(self.root / "tools")
 
+    def test_replay_total_deadline_prevents_work_after_setup_exhausts_budget(self):
+        clock = [100.0]
+        def build(**kwargs):
+            self.assertLessEqual(kwargs["timeout"], 0.1)
+            clock[0] += 0.2
+            return {"replay": "unused"}
+        with patch.object(capture.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(capture, "build_capture_tools", side_effect=build), \
+                patch.object(capture, "acquire_local_gpu_lock_if_needed", return_value=nullcontext()), \
+                patch.object(capture, "_owned") as execute:
+            result = capture.replay_capture(self.bundle_dir, timeout=0.1)
+        self.assertFalse(result["ok"])
+        self.assertIn("total deadline", result["error"])
+        execute.assert_not_called()
+
+    def test_replay_budget_includes_candidate_compiler_verification(self):
+        self.bundle["libraries"][0]["kind"] = "metallib"
+        self.store(self.bundle)
+        clock = [100.0]
+        candidate = {"metadata": {"baseline_sha256": self.bundle["libraries"][0]["artifact"]["sha256"],
+                                  "entrypoint": self.bundle["pipelines"][0]["function"],
+                                  "constants": self.bundle["pipelines"][0]["constants"]}}
+        def verify(path, *, timeout):
+            self.assertLessEqual(timeout, 0.1)
+            clock[0] += 0.2
+            return candidate
+        with patch.object(capture.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch("metal_xray.capture_provenance.verify_candidate", side_effect=verify), \
+                patch.object(capture, "build_capture_tools") as build:
+            with self.assertRaisesRegex(TimeoutError, "total deadline"):
+                capture.replay_capture(self.bundle_dir, candidate_manifest="candidate", pipeline="pso", timeout=0.1)
+        build.assert_not_called()
+
     def test_required_limitations_are_validated(self):
         for value in (None, "text", [""], [7]):
             self.bundle["limitations"] = value
@@ -253,6 +286,33 @@ class CaptureContractTests(unittest.TestCase):
                 capture.prepare_capture(backend, self.root, output, engine=engine)
             self.assertFalse(output.exists())
 
+    def test_replay_residency_is_checked_before_execution(self):
+        size = self.bundle["libraries"][0]["artifact"]["size_bytes"]
+        with patch.object(capture, "MAX_REPLAY_BYTES", size + 8):
+            with self.assertRaisesRegex(ValueError, "replay residency"):
+                capture.validate_capture(self.bundle_dir)
+
+    def test_checkpoint_coverage_and_final_oracle_are_enforced(self):
+        self.bundle["scope"]["oracle"] = "per-step-known-allocations"
+        self.bundle["checkpoints"] = [{"step": 0, "buffers": [
+            {"buffer": "allocation", "expected": self.bundle["buffers"][0]["expected"]}]}]
+        self.store(self.bundle)
+        self.assertEqual(capture.validate_capture(self.bundle_dir)["scope"]["oracle"],
+                         "per-step-known-allocations")
+        self.bundle["checkpoints"][0]["buffers"] = []
+        self.store(self.bundle)
+        with self.assertRaisesRegex(ValueError, "coverage"):
+            capture.validate_capture(self.bundle_dir)
+
+    def test_final_checkpoint_cannot_omit_unbound_declared_allocation(self):
+        self.bundle["scope"]["oracle"] = "per-step-known-allocations"
+        self.bundle["checkpoints"] = [{"step": 0, "buffers": [
+            {"buffer": "allocation", "expected": self.bundle["buffers"][0]["expected"]}]}]
+        self.bundle["buffers"].append(dict(self.bundle["buffers"][0], id="unbound"))
+        self.store(self.bundle)
+        with self.assertRaisesRegex(ValueError, "every declared allocation"):
+            capture.validate_capture(self.bundle_dir)
+
     def test_environment_does_not_inherit_stale_capture_arm(self):
         runtime = self.root / "runtime"
         runtime.write_bytes(b"test-only runtime")
@@ -260,6 +320,34 @@ class CaptureContractTests(unittest.TestCase):
             environment = capture.capture_environment(runtime, self.root / "output", backend="mlx", match="new")
         self.assertNotIn("METAL_XRAY_CAPTURE_ARM_FILE", environment)
         self.assertEqual(environment["METAL_XRAY_CAPTURE_MATCH"], "new")
+
+    def test_phase_selector_is_explicit_and_validated(self):
+        runtime = self.root / "runtime"
+        runtime.write_bytes(b"test-only runtime")
+        with patch.dict(os.environ, {"METAL_XRAY_CAPTURE_PHASE": "stale"}):
+            default = capture.capture_environment(runtime, self.root / "output", backend="mlx")
+            selected = capture.capture_environment(runtime, self.root / "output", backend="mlx", phase="decode")
+        self.assertNotIn("METAL_XRAY_CAPTURE_PHASE", default)
+        self.assertEqual(selected["METAL_XRAY_CAPTURE_PHASE"], "decode")
+        for value in ("unknown", "", [], True):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "phase"):
+                capture.capture_environment(runtime, self.root / "output", backend="mlx", phase=value)
+
+    def test_finite_phase_capture_rejects_wrong_or_unattributed_phase(self):
+        runtime = self.root / "runtime"
+        runtime.write_bytes(b"test-only runtime")
+        command = [sys.executable, "-c",
+                   "import os,shutil,sys; shutil.copytree(sys.argv[1],os.environ['METAL_XRAY_CAPTURE_DIR'])",
+                   str(self.bundle_dir)]
+        for index, (attribution, phase, expected) in enumerate([
+                ("verified", "decode", True), ("verified", "prefill", False),
+                ("unattributed", "decode", False)]):
+            self.bundle["scope"]["request"] = {"attribution": attribution, "phase": phase, "id": "fixture"}
+            self.store(self.bundle)
+            with patch.object(capture, "build_capture_tools", return_value={"runtime": runtime}):
+                result = capture.capture_command(command, self.root / f"phase-{index}", backend="mlx", phase="decode")
+            with self.subTest(attribution=attribution, phase=phase):
+                self.assertEqual(result["ok"], expected, result)
 
 
 if __name__ == "__main__":

@@ -48,6 +48,7 @@ SUPPORTED_SHA256 = {
     _METAL + "eval.cpp": "82da0d1cc212681d8a9f253a61f26ac1f4f9c029a12070bae9367d7c59cea2c1",
     _METAL + "allocator.cpp": "a4311f65b4568d2a5fee40fd4943c47900cc988091e54f76a9188e72a05767da",
     "mlx/backend/common/buffer_cache.h": "a4b4ea74476ad681a9a5db2063ae3939108a60b0df2014b590338bd1cccf0205",
+    "mlx/scheduler.cpp": "94583c1b1d94202fb1ccccee73a90a8bbcca7d5ddc64a6dbb37d0e52a9099fa5",
 }
 # Receiver-free matching also catches Objective-C selectors and member pointers.
 # This is a conservative source coverage guard, not a verifier for arbitrary
@@ -81,7 +82,7 @@ def instrumentation(source_root: Path, hook_header: str) -> dict[str, str]:
     """
     source_root = Path(source_root)
     hook = Path(hook_header)
-    if not hook.is_absolute() or any(c in str(hook) for c in '\n\r"'):
+    if not hook.is_absolute() or any(c in str(hook) for c in '\x00\n\r"'):
         raise ValueError("capture hook header must be a safe absolute path")
     sources: dict[str, str] = {}
     for relative, expected in SUPPORTED_SHA256.items():
@@ -156,10 +157,12 @@ def instrumentation(source_root: Path, hook_header: str) -> dict[str, str]:
     cpp = _replace(cpp,
                    "void CommandEncoder::wait_event(Event event, uint64_t value) {",
                    "void CommandEncoder::wait_event(Event event, uint64_t value) {\n"
+                   '  mxray_request_bind(buffer_.get(), 0);\n'
                    '  mxray_mlx::event("external_command", buffer_.get());')
     cpp = _replace(cpp,
                    "void CommandEncoder::signal_event(Event event, uint64_t value) {\n  end_encoding();",
                    "void CommandEncoder::signal_event(Event event, uint64_t value) {\n  end_encoding();\n"
+                   "  mxray_request_bind(buffer_.get(), 0);\n"
                    "  mxray_mlx::gpu_event_signal(buffer_.get(), event.cast<EventImpl>().mtl_event(), value);")
     cpp = _replace(cpp, "    options->setEnableLogging(true);",
                    '    mxray_mlx::unsafe_process("MLX debug shader logging options are unsupported; build Release");\n'
@@ -192,7 +195,31 @@ def instrumentation(source_root: Path, hook_header: str) -> dict[str, str]:
     )
 
     support_path = Path(__file__).parent / "native" / "capture_mlx_support.h"
-    support = "#include " + json.dumps(str(hook)) + "\n" + support_path.read_text()
+    support = "#include " + json.dumps(str(hook), ensure_ascii=False) + "\n"
+    support += '#include "capture_request.h"\n' + support_path.read_text()
+    support = _replace(support, '  event("encoder", enc, buffer, "{\\"backend\\":\\"mlx\\"}");',
+                       '  mxray_request_bind(buffer, 0);\n'
+                       '  event("producer_capabilities", nullptr, nullptr, '
+                       '"{\\"producer\\":\\"mlx\\",\\"protocol\\":1,\\"request_attribution\\":true,'
+                       '\\"coverage\\":\\"reviewed-source-only\\",\\"limitations\\":[\\"external-plugins-uncovered\\",'
+                       '\\"private-kernels-unknown\\",\\"shared-batches-unattributed\\",\\"captured-speculation-work-unknown\\",'
+                       '\\"non-chat-completion-endpoints-unattributed\\"],\\"request_id_max_bytes\\":256}");\n'
+                       '  event("encoder", enc, buffer, "{\\"backend\\":\\"mlx\\"}");')
+    support = _replace(support, '  event("dispatch_begin", enc, nullptr, json.c_str());',
+                       '  mxray_request_bind(enc, 1);\n'
+                       '  event("dispatch_begin", enc, nullptr, json.c_str());')
+    scheduler = sources["mlx/scheduler.cpp"]
+    scheduler = ('#define MXRAY_REQUEST_IMPLEMENTATION\n'
+                 '#include "mlx/backend/metal/capture_mlx_support.h"\n' + scheduler)
+    # Every stream job captures at enqueue, never from whichever request happens
+    # to be running when its worker wakes. Empty/background contexts travel too.
+    scheduler = scheduler.replace(
+        "st.enqueue([&st, ",
+        "st.enqueue([context = mxray_mlx::enabled() ? std::string(mxray_request_current()) : std::string{}, &st, ")
+    scheduler = scheduler.replace(
+        "]() mutable {\n",
+        "]() mutable {\n    mxray_request_worker_scope request_scope(context);\n")
+    request_support = (support_path.parent / "capture_request.h").read_text()
     return {
         _METAL + "device.h": header,
         _METAL + "device.cpp": cpp,
@@ -200,4 +227,6 @@ def instrumentation(source_root: Path, hook_header: str) -> dict[str, str]:
         _METAL + "fence.cpp": fence,
         _METAL + "allocator.cpp": allocator,
         _METAL + "capture_mlx_support.h": support,
+        _METAL + "capture_request.h": request_support,
+        "mlx/scheduler.cpp": scheduler,
     }

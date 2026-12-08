@@ -160,6 +160,10 @@ Only shader-declared resources are snapshotted; persistent encoder state remains
 intact. GPU-ordered snapshots define initial and final whole-allocation bytes. Replay
 resets only between trials, preserves dependencies between steps, and compares
 every final byte. It does not invent tensor shapes or infer prefill/decode phases.
+Use `capture-run --checkpoints` or `"capture": {"checkpoints": true, ...}` for
+per-step oracles. They check every allocation known at each step, so a later
+dispatch cannot hide an intermediate error. Repeating one capture does not
+establish correctness on other inputs.
 
 Capture inserts copies, barriers, and a fence ordering later same-queue encoders.
 Cooler also drains pending captured work before instrumented host-arena access.
@@ -172,6 +176,9 @@ pipeline is rejected without compilation provenance.
 The default snapshot/provenance budget is 64 MiB. Whole allocations may include
 weights, prompts, KV data and padding; outputs are private local files, not
 redacted telemetry. Large arenas may require a larger explicit budget.
+Admission also enforces replay residency: initial images, expected images, live
+allocations, executable libraries, and intermediate checkpoints must fit the
+2 GiB replay ceiling. Increasing the snapshot budget does not bypass this limit.
 Unsupported dependencies/resources, missing instrumentation, unmatched selectors,
 incomplete windows and GPU errors fail rather than publishing a successful
 capture. Arbitrary unsynchronized CPU pointer writes cannot be recovered by
@@ -185,6 +192,20 @@ not a claim that every release or custom kernel of those engines is supported.
 It launches a **new instrumented process group**, refuses occupied ports, verifies
 listener ownership, warms up before arming capture, retains request/response/log
 evidence and terminates only its owned process group.
+Successful request capture additionally requires the engine to propagate the
+coordinator's unpredictable `metal_xray_request_id` through execution workers into
+immutable command-buffer context. Background work cannot satisfy it merely by
+matching a kernel name. Generic OpenAI transport alone is insufficient: other
+engines need a reviewed request bridge as well as backend instrumentation.
+
+Warmup uses a distinct prompt by default. `warmup_request` can specify a separate
+request; `expected_cached_tokens` can require an exact observed cache state.
+Unknown phase, token position, batch, or speculative counters remain unknown;
+only producer-supplied facts are attributed to the captured request.
+Set `capture.phase` to `prefill` or `decode` to select that verified execution
+phase before the capture window opens (`capture-run --phase` for finite jobs).
+Missing phase attribution cannot satisfy the selector; kernel names are not phase
+evidence.
 
 ```json
 {
@@ -213,10 +234,100 @@ Launch arguments are engine-specific. Paths in `launch.cwd` and optional
 `artifacts: [{"path": "...", "sha256": "..."}]` resolve against the manifest.
 Artifacts are integrity-checked before and after the run; this list does not
 automatically fingerprint the complete loaded model. Terminal usage reports
-committed completion tokens, not speculative draft/verify work. Cache policy,
-speculation counters and uninstrumented served A/B confirmation still need
-engine-specific measurement contracts; capture never reports an accepted
-optimization or a throughput win.
+committed completion tokens; draft/verify counters are separate when supplied by
+the engine. Capture and replay never report an accepted served optimization.
+
+### From real captures to optimization evidence
+
+```bash
+# External sampling of a normal engine; no capture options in the manifest.
+metal-xray engine-profile production-engine.json --seconds 2 --native-metal \
+  --output results/profile
+
+# Exact frozen allocation state; reset before every timed sample.
+metal-xray capture-benchmark results/owned-capture/capture --rounds 5
+metal-xray capture-benchmark results/owned-capture/capture \
+  --candidate-source candidate.metal --pipeline PIPELINE_ID --rounds 5
+
+# A metallib replacement needs reproducible source/compiler correspondence.
+metal-xray capture-seal compilation.json --output results/compilation
+metal-xray capture-candidate results/compilation/provenance.json candidate.metal \
+  --output results/candidate
+metal-xray capture-replay results/owned-capture/capture \
+  --candidate-manifest results/candidate/candidate.json --pipeline PIPELINE_ID
+
+metal-xray capture-corpus corpus.json --output results/corpus
+metal-xray engine-build build-recipe.json --output results/build
+metal-xray engine-benchmark served-experiment.json --output results/served
+```
+
+Capture benchmarks retain ordered before/after A/A and ABBA/BAAB GPU timestamps,
+thermal state, exact parity and uncertainty. Snapshot copies are not timed.
+These are isolated GPU-duration comparisons, not engine throughput predictions.
+Production profiles wait for recording readiness and retain process identity and
+request windows. Native trace epochs can align GPU/encoding intervals and raw
+Running/Timer Fired CPU samples to the request window; overlapping intervals are
+unioned, never added. The CPU parser reuses CPU-XRay's raw-PC and reference rules.
+This is temporal correlation, not causal request ownership. Missing clock
+alignment stays unavailable; unobserved activity is not GPU idle, aggregate stack
+weights are not CPU utilization, and trace symbol labels are not verified DWARF.
+Native traces may contain environment values and must remain private.
+
+Compilation recipes explicitly name `source_root`, `source`, `dependencies`,
+`compiler`, `linker`, `sdk`, `compile_flags`, `link_flags`, `environment`,
+`captured_library`, `entrypoint`, and `constants`. All input paths resolve from
+the recipe. The rebuilt baseline must match the captured metallib byte-for-byte.
+Cooler's multi-unit libraries use `compile_mode: "metallib"`, ordered
+`library_inputs`, and `unit_index`; an unknown release library cannot be converted
+into source-backed evidence by asserting a compiler version.
+Prepared candidates are independently recompiled during verification; a
+self-consistent receipt alone is not compiler proof. Recorded toolchains and
+dependencies must remain available. Compilation and replay share one deadline.
+
+Build recipes declare `version: 1`, `engine` (`cooler` or `mlx-serve`),
+`source_root`, named `tools`, explicit `environment`, build `commands`, and named
+`artifacts` including `executable`. Arguments support `{source}`, `{output}` and
+`{tool:NAME}`. `metal_xray.engine_build.cooler_recipe` and `mlx_serve_recipe`
+construct the reviewed engine build sequences. Builds use a new copied tree;
+overlays require preimage hashes. Receipts bind source, tools and artifacts.
+Optional capability probes must actually return their expected JSON.
+Served receipts also resolve the native Mach-O dependency closure and audit its
+libraries for known capture hooks. Unsupported loader overrides fail closed.
+
+Corpus manifests declare `version: 1`, `correctness_mode` (`final-window` or
+`per-kernel`), and `cases`. Each case names an `id`, a `{path, sha256}` `capture`
+or `capture_engine` manifest, and a candidate `{kind, path, sha256, pipeline}`.
+Per-kernel mode requires intermediate checkpoints. Metadata such as context
+length, shape, tails, cache policy, batching and speculation is caller-attested
+unless explicitly bound to captured engine evidence. Duplicate inputs do not
+increase reported breadth; any failed case rejects the corpus.
+Identical candidates share one retained immutable archive, with identities checked
+again for every case. Generated reports count toward the byte budget. Explicit
+corpus budgets may reach 16 GiB; each capture remains limited to 2 GiB.
+
+Served experiments declare `version: 1`, `baseline` and `candidate` objects with
+engine `manifest` and `build_receipt` paths, shared `model_artifacts` records,
+`rounds` (at least five), and `cases`. Each case provides `id`, a deterministic
+text `request`, fixed `completion_tokens` matching `request.max_tokens`,
+`concurrency`, `cache_policy` (`cold` or `warm`), and exact `cached_tokens`.
+The objective `metric` is `tokens_per_second`, `ttft_ms`, or `latency_ms`.
+Every sample starts a fresh owned process; startup/warmup is outside request
+timing, while warm-cache cases explicitly prime the same request.
+Build receipts must bind the complete launch argv, working directory and explicit
+environment; ambient environment variables are not inherited. Each invocation
+must select its receipt-backed model with `--model`. Both arms require identical
+complete model identities, and `model_artifacts` must cover their full file sets.
+Measured requests come only from the shared cases, not arm-specific defaults.
+
+Served acceptance requires verified builds without known capture hooks, matching
+outputs and actual token/cache work, identical effective warmup policies, A/A
+controls, thermal/noise/drift gates, resident-memory and case-wise nonregression,
+uncertainty-backed aggregate improvement and fresh confirmation.
+Comparing the same build receipt is an A/A control, never an accepted optimization.
+Client text-chunk intervals are not individual token latencies. Resident memory
+is a post-batch process-group RSS sum, not peak GPU residency. A completed run
+may correctly report no verified gain; neither a fast isolated kernel nor a
+caller-declared model identity alone establishes an engine improvement.
 
 ## Controlled optimization workflow
 

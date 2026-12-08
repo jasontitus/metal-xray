@@ -172,6 +172,85 @@ int main() {
         self.assertEqual(records[-1]["object"], 106)
 
 
+@unittest.skipUnless((_SOURCE / "mlx/scheduler.cpp").is_file(),
+                     "reviewed MLX source checkout unavailable")
+class TestMLXRequestWorkers(_HostCompiler):
+    def test_unicode_include_and_queued_request_phase_ownership(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mlx-请求-") as temp:
+            root = Path(temp)
+            hook = root / "捕获.h"
+            hook.write_text("#pragma once\nstatic const int unicode_hook_loaded = 73;\n")
+            overlay = capture_mlx.instrumentation(_SOURCE, str(hook))
+            support = root / "capture_mlx_support.h"
+            support.write_text(overlay["mlx/backend/metal/capture_mlx_support.h"])
+            (root / "capture_request.h").write_text(
+                overlay["mlx/backend/metal/capture_request.h"])
+            enqueue = _body(overlay["mlx/scheduler.cpp"], "void Scheduler::enqueue(")
+            source = (_PREAMBLE + "\n#define MXRAY_REQUEST_IMPLEMENTATION\n#include " +
+                      json.dumps(str(support), ensure_ascii=False) + "\n" + _SINK + r'''
+#include <functional>
+#include <memory>
+#include <thread>
+using Stream = int;
+struct Error {
+  bool valid() const { return false; }
+  void set_message(std::shared_ptr<std::string>) { std::abort(); }
+};
+struct Thread {
+  Error error;
+  std::vector<std::function<void()>> tasks;
+  void enqueue(std::function<void()> task) { tasks.push_back(std::move(task)); }
+};
+struct Scheduler {
+  Thread worker;
+  Thread& get_thread(Stream) { return worker; }
+  void enqueue(Stream s, std::function<void()> task);
+};
+void Scheduler::enqueue(Stream s, std::function<void()> task)
+''' + enqueue + r'''
+int main() {
+  if (unicode_hook_loaded != 73) return 1;
+  Scheduler scheduler;
+  auto work = [] {
+    void *cb = reinterpret_cast<void*>(104), *enc = reinterpret_cast<void*>(103);
+    mxray_mlx::encoder(enc, cb);
+    struct Size { size_t width, height, depth; };
+    mxray_mlx::dispatch(enc, "threads", Size{1,1,1}, Size{1,1,1});
+  };
+  const unsigned char id[] = "request-\"\\\n";
+  mxray_request_begin(id, sizeof(id)-1, "prefill", 0, 0, 1);
+  scheduler.enqueue(0, work);
+  mxray_request_end();
+  mxray_request_begin(id, sizeof(id)-1, "decode", 7, 12, 1);
+  scheduler.enqueue(0, work);
+  mxray_request_end();
+  scheduler.enqueue(0, work); // background queued after the request is gone
+  std::thread worker([&] {
+    const unsigned char other[] = "unrelated-worker";
+    mxray_request_begin(other, sizeof(other)-1, "decode", 99, 0, 1);
+    for (auto& task : scheduler.worker.tasks) task();
+    mxray_request_bind(reinterpret_cast<void*>(105), 0); // restored, not leaked
+    mxray_request_end();
+  });
+  worker.join();
+}
+''')
+            binary = self.compile(source, root)
+            events = self.run_fixture(binary)
+            self.assertEqual(self.run_fixture(binary, enabled=False), [])
+        contexts = [e["json"] for e in events if e["event"] == "request_context"]
+        self.assertEqual(contexts, [
+            {"verified": True, "id": 'request-"\\\n', "phase": "prefill", "batch_size": 1},
+            {"verified": True, "id": 'request-"\\\n', "phase": "decode", "batch_size": 1,
+             "token_position": 7, "cache": {"cached_tokens": 12}},
+            {"verified": False},
+            {"verified": True, "id": "unrelated-worker", "phase": "decode", "batch_size": 1,
+             "token_position": 99, "cache": {"cached_tokens": 0}},
+        ])
+        validations = [e["json"] for e in events if e["event"] == "request_context_encoder"]
+        self.assertEqual(validations, contexts[:3])
+
+
 @unittest.skipUnless((_SOURCE / "mlx/backend/metal/device.cpp").is_file(),
                      "reviewed MLX source checkout unavailable; set MLX_CAPTURE_SOURCE_ROOT")
 class TestMLXTransformedMethods(_HostCompiler):
@@ -309,7 +388,9 @@ int main() {
         overlay = capture_mlx.instrumentation(_SOURCE, "/unused/capture_hook.h")
         cpp = overlay["mlx/backend/metal/device.cpp"]
         event = overlay["mlx/backend/metal/event.cpp"]
-        source = _PREAMBLE + _SUPPORT.read_text() + _SINK + r'''
+        source = (_PREAMBLE + "\n#define MXRAY_REQUEST_IMPLEMENTATION\n#include " +
+                  json.dumps(str(_SUPPORT.parent / "capture_request.h"), ensure_ascii=False) +
+                  "\n" + _SUPPORT.read_text() + _SINK + r'''
 #include <memory>
 struct SharedEvent {
   void setSignaledValue(uint64_t value) { gpu_value += int(value); }
@@ -354,22 +435,25 @@ int main() {
   return gpu_value == 17 && encoder.signal_events_.size() == 1 &&
       encoder.wait_events_.size() == 1 ? 0 : 1;
 }
-'''
+''')
         with tempfile.TemporaryDirectory() as temp:
             records = self.run_fixture(self.compile(source, Path(temp)))
         self.assertEqual([r["event"] for r in records], [
             "cpu_dependency_begin", "cpu_dependency_end",
             "cpu_dependency_begin", "cpu_dependency_end",
-            "gpu_event_signal", "external_command",
+            "request_context", "gpu_event_signal", "request_context", "external_command",
         ])
-        self.assertEqual([r["gpu"] for r in records], [0, 1, 1, 3, 4, 8])
+        self.assertEqual([r["gpu"] for r in records], [0, 1, 1, 3, 4, 4, 8, 8])
         self.assertEqual(records[0]["json"], {"kind": "signal", "value": 1})
         self.assertEqual(records[1]["json"], records[0]["json"])
         self.assertEqual(records[2]["json"], {"kind": "wait", "value": 2})
         self.assertEqual(records[3]["json"], records[2]["json"])
-        self.assertEqual(records[4]["json"], {"value": 4})
-        self.assertEqual(records[4]["related"], records[0]["object"])
+        self.assertEqual(records[4]["json"], {"verified": False})
+        self.assertEqual(records[6]["json"], {"verified": False})
+        self.assertEqual(records[5]["json"], {"value": 4})
+        self.assertEqual(records[5]["related"], records[0]["object"])
         self.assertEqual(records[4]["object"], records[5]["object"])
+        self.assertEqual(records[5]["object"], records[7]["object"])
 
     def test_changed_backend_and_unchecked_encoders_fail_before_output(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -616,6 +700,7 @@ class TestMLXRealCapture(unittest.TestCase):
             "xcrun", "clang++", "-std=c++20", "-O1", "-DNDEBUG",
             "-DFMT_HEADER_ONLY", "-DMLX_BUILD_METAL", "-DMLX_METAL_NO_NAX",
             "-ffunction-sections", "-fdata-sections", "-fvisibility=hidden",
+            "-DMXRAY_REQUEST_STANDALONE",
             f"-DMETAL_PATH={json.dumps(str(metallib))}",
             "-I", str(overlay), "-I", str(_SOURCE),
             "-I", str(metal_cpp), "-I", str(fmt_root),

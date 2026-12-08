@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -40,6 +41,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if armed and mode not in ("missing", "badusage", "httpfail"):
             shutil.copytree(fixture, os.environ["METAL_XRAY_CAPTURE_DIR"])
+            target = pathlib.Path(os.environ["METAL_XRAY_CAPTURE_DIR"]) / "capture.json"
+            bundle = json.loads(target.read_text())
+            if mode != "unattributed":
+                bundle["scope"]["request"] = {"id": "background" if mode == "wrongrequest" else request["metal_xray_request_id"],
+                                               "attribution": "verified"}
+                if mode in ("decodephase", "wrongphase"):
+                    bundle["scope"]["request"]["phase"] = "decode" if mode == "decodephase" else "prefill"
+            target.write_text(json.dumps(bundle))
         if armed and mode == "httpfail":
             self.reply(503, {"error": "request failed"})
             return
@@ -98,6 +107,11 @@ class EngineAdapterTests(unittest.TestCase):
         self.assertEqual(calls, [{"armed": False, "tokens": 1}, {"armed": False, "tokens": 1}, {"armed": True, "tokens": 2}])
         self.assertEqual(result["usage"]["completion_tokens"], 1)
         self.assertTrue((output / "capture" / "capture.json").is_file())
+        warm = json.loads((output / "warmup-request.json").read_text())
+        measured = json.loads((output / "request.json").read_text())
+        self.assertNotEqual(warm["messages"], measured["messages"])
+        self.assertNotIn("metal_xray_request_id", warm)
+        self.assertEqual(result["attribution"]["id"], measured["metal_xray_request_id"])
 
     def test_mtpmlx_uses_owned_mlx_capture_transport(self):
         self.manifest["engine"] = "mtpmlx"
@@ -105,6 +119,15 @@ class EngineAdapterTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["usage"]["completion_tokens"], 1)
         self.assertTrue((output / "capture" / "capture.json").is_file())
+
+    def test_phase_selection_requires_actual_phase_attribution(self):
+        self.manifest["capture"] = {"phase": "decode"}
+        for mode, expected in (("decodephase", True), ("wrongphase", False), ("ok", False)):
+            result, _ = self.run_capture(mode)
+            with self.subTest(mode=mode):
+                self.assertEqual(result["ok"], expected, result)
+                if not expected:
+                    self.assertIn("phase", result["error"])
 
     def test_measured_request_is_never_retried(self):
         result, output = self.run_capture("httpfail")
@@ -124,6 +147,28 @@ class EngineAdapterTests(unittest.TestCase):
                 self.assertIn(error, result["error"])
                 self.assertTrue((output / "response.json").is_file())
                 self.assertTrue((output / "stderr.log").is_file())
+
+    def test_background_and_unattributed_captures_are_rejected(self):
+        for mode in ("wrongrequest", "unattributed"):
+            with self.subTest(mode=mode):
+                result, _ = self.run_capture(mode)
+                self.assertFalse(result["ok"])
+                self.assertIn("ownership", result["error"])
+
+    def test_child_path_is_resolved_relative_to_launch_directory(self):
+        child = self.root / "venv" / "bin"
+        child.mkdir(parents=True)
+        (child / "selected-python").symlink_to(sys.executable)
+        self.manifest["launch"].update(argv=["selected-python", str(self.server)],
+                                       cwd=str(self.root), env={"PATH": "venv/bin"})
+        self.store()
+        _, command, _, _, _, _ = adapter._manifest(self.path)
+        self.assertEqual(command[0], str(child.resolve() / "selected-python"))
+        (child.parent / "pyvenv.cfg").write_text(
+            "home = " + str(Path(sys.executable).parent) + "\ninclude-system-site-packages = true\n")
+        result = subprocess.run([command[0], "-c", "import sys; print(sys.prefix)"],
+                                capture_output=True, text=True, check=True, timeout=5)
+        self.assertEqual(Path(result.stdout.strip()).resolve(), child.parent.resolve())
 
     def test_existing_listener_is_not_adopted_or_terminated(self):
         with socket.socket() as listener:
@@ -159,6 +204,27 @@ class EngineAdapterTests(unittest.TestCase):
             self.store()
             with self.subTest(manifest=self.manifest), self.assertRaises(ValueError):
                 adapter._manifest(self.path)
+
+    def test_warmup_rejects_multiple_or_boolean_completion_count(self):
+        for count in (2, True, "1", 0):
+            self.manifest["warmup_request"] = dict(self.manifest["request"], n=count)
+            self.store()
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "exactly one"):
+                adapter._manifest(self.path)
+
+    def test_port_probe_allows_closed_connections_but_not_live_listener(self):
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            endpoint = adapter._endpoint("http://127.0.0.1:" + str(listener.getsockname()[1]))
+            with self.assertRaises(ValueError):
+                adapter._port_free(endpoint)
+            with socket.create_connection(("127.0.0.1", endpoint.port)) as client:
+                peer, _ = listener.accept()
+                peer.close()
+                self.assertEqual(client.recv(1), b"")
+        adapter._port_free(endpoint)
 
     def test_trickling_headers_and_body_obey_absolute_deadline(self):
         for headers_only in (False, True):

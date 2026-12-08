@@ -8,6 +8,10 @@
 #include <dlfcn.h>
 #include <pthread.h>
 
+/* request_context(command, NULL, JSON) precedes the first encoder and is
+ * immutable: {id,verified:true,phase?,token_position?,batch_size?,cache?,speculation?}.
+ * Unknown phase is omitted. Workers must explicitly propagate causal context. */
+#define MXRAY_CAPTURE_CONTEXT_VERSION 1
 #ifdef __cplusplus
 extern "C" {
 #endif

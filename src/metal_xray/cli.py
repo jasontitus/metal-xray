@@ -210,19 +210,51 @@ def cmd_capture(args: argparse.Namespace) -> int:
         command = args.command[1:] if args.command[:1] == ["--"] else args.command
         report = capture_command(command, args.output, backend=args.backend, match=args.match,
                                  dispatches=args.dispatches, max_bytes=args.max_bytes,
-                                 timeout=args.timeout, cwd=args.cwd)
+                                 timeout=args.timeout, cwd=args.cwd, checkpoints=args.checkpoints, phase=args.phase)
     elif args.cmd == "capture-validate":
         capture = validate_capture(args.bundle)
         report = {"ok": True, "backend": capture["backend"], "dispatches": len(capture["steps"]),
                   "scope": "capture integrity and replay schema; not execution or performance"}
     elif args.cmd == "capture-replay":
         report = replay_capture(args.bundle, candidate_source=args.candidate_source,
-                                pipeline=args.pipeline, repeats=args.repeats)
+                                candidate_manifest=args.candidate_manifest, pipeline=args.pipeline, repeats=args.repeats)
     else:
         from .engine_adapter import capture_engine
         report = capture_engine(args.manifest, args.output)
     print(json.dumps(report, indent=2, allow_nan=False))
     return 0 if report.get("ok") is True and report.get("correctness_eligible", True) is True else 2
+
+
+def cmd_engine_workflow(args: argparse.Namespace) -> int:
+    if args.cmd == "capture-benchmark":
+        from .capture_benchmark import controlled_compare_capture
+        report = controlled_compare_capture(args.bundle, candidate_source=args.candidate_source,
+                                            pipeline=args.pipeline, rounds=args.rounds,
+                                            provenance_manifest=args.provenance,
+                                            candidate_output=args.candidate_output,
+                                            candidate_manifest=args.candidate_manifest)
+    elif args.cmd == "engine-benchmark":
+        from .engine_benchmark import run_served_experiment
+        report = run_served_experiment(args.manifest, args.output)
+    elif args.cmd == "engine-profile":
+        from .engine_profile import ProfileConfig, profile_engine
+        report = profile_engine(args.manifest, args.output,
+                                ProfileConfig(seconds=args.seconds, native_metal=args.native_metal))
+    elif args.cmd == "capture-corpus":
+        from .capture_corpus import run_corpus
+        report = run_corpus(args.manifest, args.output)
+    elif args.cmd == "engine-build":
+        from .engine_build import run_recipe
+        report = run_recipe(args.manifest, args.output)
+    elif args.cmd == "capture-seal":
+        from .capture_provenance import seal_from_manifest
+        report = seal_from_manifest(args.manifest, args.output)
+    else:
+        from .capture_provenance import prepare_candidate
+        report = prepare_candidate(args.manifest, args.source, args.output)
+    report = {"ok": True, **report}
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0 if report["ok"] is True else 2
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -323,10 +355,12 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--backend", choices=["mlx", "sushi-cooler"], required=True)
     pr.add_argument("--output", required=True)
     pr.add_argument("--match", default="", help="Starting pipeline substring; not an inferred phase")
+    pr.add_argument("--phase", choices=["prefill", "decode"], help="Require verified engine phase attribution")
     pr.add_argument("--dispatches", type=int, default=1)
     pr.add_argument("--max-bytes", type=int, default=64 * 1024 * 1024)
     pr.add_argument("--timeout", type=float, default=30)
     pr.add_argument("--cwd")
+    pr.add_argument("--checkpoints", action="store_true", help="Retain per-step allocation oracles")
     pr.add_argument("command", nargs=argparse.REMAINDER, help="-- executable arguments")
     pr.set_defaults(func=cmd_capture)
 
@@ -337,6 +371,7 @@ def build_parser() -> argparse.ArgumentParser:
     replay = sub.add_parser("capture-replay", help="Replay captured allocations and dependencies against the captured oracle")
     replay.add_argument("bundle")
     replay.add_argument("--candidate-source")
+    replay.add_argument("--candidate-manifest", help="Verified source-backed metallib candidate receipt")
     replay.add_argument("--pipeline")
     replay.add_argument("--repeats", type=int, default=1)
     replay.set_defaults(func=cmd_capture)
@@ -345,6 +380,33 @@ def build_parser() -> argparse.ArgumentParser:
     pe.add_argument("manifest")
     pe.add_argument("--output", required=True)
     pe.set_defaults(func=cmd_capture)
+
+    benchmark = sub.add_parser("capture-benchmark", help="A/A-controlled ABBA on exact captured allocations")
+    benchmark.add_argument("bundle")
+    benchmark.add_argument("--candidate-source")
+    benchmark.add_argument("--candidate-manifest", help="Previously sealed source-backed metallib candidate")
+    benchmark.add_argument("--pipeline")
+    benchmark.add_argument("--provenance", help="Sealed offline compilation manifest for metallib candidates")
+    benchmark.add_argument("--candidate-output", help="New frozen candidate compilation directory")
+    benchmark.add_argument("--rounds", type=int, default=5)
+    benchmark.set_defaults(func=cmd_engine_workflow)
+    for name, description in (
+        ("engine-benchmark", "Uninstrumented served A/A, ABBA, and independent confirmation"),
+        ("engine-profile", "Profile an owned production engine without capture injection"),
+        ("capture-corpus", "Check a frozen representative capture and candidate corpus"),
+        ("engine-build", "Execute a reproducible isolated engine build recipe"),
+        ("capture-seal", "Prove offline source compilation matches a captured metallib"),
+        ("capture-candidate", "Compile a candidate against sealed baseline provenance"),
+    ):
+        command = sub.add_parser(name, help=description)
+        command.add_argument("manifest")
+        if name == "capture-candidate":
+            command.add_argument("source")
+        if name == "engine-profile":
+            command.add_argument("--seconds", type=int, default=2)
+            command.add_argument("--native-metal", action="store_true")
+        command.add_argument("--output", required=True, help="New private evidence directory")
+        command.set_defaults(func=cmd_engine_workflow)
 
     return p
 

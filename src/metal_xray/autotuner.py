@@ -26,6 +26,7 @@ import shlex
 import subprocess
 import signal
 import tempfile
+import time
 from typing import Any
 import uuid
 
@@ -207,14 +208,25 @@ def local_gpu_lock_is_free(lock_sh: Path = DEFAULT_LOCK_SH) -> tuple[bool, str]:
 
 
 @contextmanager
-def acquire_local_gpu_lock_if_needed(label: str = "xray", max_min: int = 5, lock_sh: Path = DEFAULT_LOCK_SH):
+def acquire_local_gpu_lock_if_needed(label: str = "xray", max_min: int = 5,
+                                    lock_sh: Path = DEFAULT_LOCK_SH, *, deadline: float | None = None):
     """Release only an acquired lock; preserve an execution failure."""
+    def remaining(limit):
+        if deadline is None:
+            return limit
+        seconds = deadline - time.monotonic()
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise TimeoutError("GPU lock operation deadline exceeded")
+        return min(limit, seconds)
+
+    remaining(30)
     try:
         has_lock = lock_sh.is_file()
     except OSError as exc:
         raise _ProbeFailure("lock", str(exc)) from exc
     if os.environ.get("INKLING_GPU_LOCK_HELD") or not has_lock:
         yield
+        remaining(30)
         return
     owner = f"metal-xray-{label}-{uuid.uuid4().hex}"
     text = lock_sh.read_text(encoding="utf-8")
@@ -222,13 +234,15 @@ def acquire_local_gpu_lock_if_needed(label: str = "xray", max_min: int = 5, lock
     if "--pid" in text and "--max-min" in text:
         cmd.extend(["--pid", str(os.getpid()), "--max-min", str(max_min)])
     try:
-        _run_owned(cmd, timeout=30)
+        _run_owned(cmd, timeout=remaining(30))
     except _ProbeFailure as exc:
         exc.result["stage"] = "lock_acquire"
         raise
     failed = False
     try:
+        remaining(30)
         yield
+        remaining(30)
     except BaseException:
         failed = True
         raise
@@ -238,6 +252,7 @@ def acquire_local_gpu_lock_if_needed(label: str = "xray", max_min: int = 5, lock
         except _ProbeFailure:
             if not failed:
                 raise
+    remaining(30)
 
 
 def reflect_pso_local(

@@ -229,6 +229,22 @@ class TestRealCoolerInstrumentation(unittest.TestCase):
         for name, digest in self.original_hashes.items():
             self.assertEqual(hashlib.sha256((self.source_root / name).read_bytes()).hexdigest(), digest)
 
+    def test_deferred_recorder_retains_hosted_request_and_rejects_mixed_owners(self) -> None:
+        rows = self.events("request")
+        contexts = [row["json"] for row in rows
+                    if row["event"] in ("request_context", "request_context_encoder")]
+        self.assertTrue(contexts)
+        self.assertTrue(all(context == {
+            "verified": True, "id": "hosted", "phase": "decode",
+            "token_position": 7, "batch_size": 1, "cache": {"cached_tokens": 12},
+        } for context in contexts))
+        self.assertEqual(len([row for row in rows if row["event"] == "dispatch_begin"]), 2)
+        mixed = self.events("mixed-request")
+        self.assertTrue(any(row["event"] == "unsupported" and
+                            "mixed request scopes" in row["json"]["reason"] for row in mixed))
+        self.assertTrue(all(row["json"] == {"verified": False} for row in mixed
+                            if row["event"] in ("request_context", "request_context_encoder")))
+
     def test_real_capture_and_replay_serial_concurrent_and_fenced_chain(self) -> None:
         expected = b"".join(n.to_bytes(4, "little") for n in
                             (*range(1, 5), *range(11, 15), *range(23, 27)))
