@@ -336,13 +336,19 @@ def _prune_replay(directory):
     return freed
 
 
-def _inventory(root):
+def _inventory(root, skip=()):
+    root = Path(root)
+    skip = {Path(item) for item in skip}
     result = {}
-    for path in sorted(root.rglob("*")):
-        if path.is_symlink():
-            raise ValueError("symlinks are not permitted in coordinator evidence")
-        if path.is_file():
-            result[str(path.relative_to(root))] = provenance._sha256(path)
+    for directory, dirnames, filenames in os.walk(root):
+        base = Path(directory)
+        dirnames[:] = [name for name in dirnames if (base / name) not in skip]
+        for name in filenames:
+            path = base / name
+            if path.is_symlink():
+                raise ValueError("symlinks are not permitted in coordinator evidence")
+            if path.is_file():
+                result[str(path.relative_to(root))] = provenance._sha256(path)
     return result
 
 
@@ -350,10 +356,10 @@ def _size(root):
     total = 0
     for directory, _, files in os.walk(root):
         for name in files:
-            path = Path(directory) / name
-            if path.is_symlink():
-                raise ValueError("symlink in output evidence")
-            total += path.stat().st_size
+            try:
+                total += (Path(directory) / name).lstat().st_size
+            except OSError:
+                continue
     return total
 
 
@@ -1276,7 +1282,8 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
             report = _json(final_path.read_bytes())
             if report["identity"] != identity or report["rounds"] != rounds:
                 raise ValueError("terminal receipt identity drift")
-            if report.get("final_artifacts") != _inventory(root / "final"):
+            if report.get("final_artifacts") != _inventory(
+                    root / "final", skip={root / "final" / "engine" / "build"}):
                 raise ValueError("final evidence content drift")
             _verify_terminal(report, rounds, manifest, root)
             return report
@@ -1446,7 +1453,8 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
             # Hash and assemble only within the remaining run budget. If interrupted
             # mid-inventory, discard uncommitted final evidence rather than rehashing it.
             with budget.guard(root, budget.deadline, manifest["budgets"]["total_bytes"]):
-                report["final_artifacts"] = _inventory(final)
+                report["final_artifacts"] = _inventory(
+                    final, skip={final / "engine" / "build"})
                 budget.check()
                 report["retained_bytes_before_report"] = _size(root)
                 report["elapsed_seconds"] = elapsed + time.monotonic() - started

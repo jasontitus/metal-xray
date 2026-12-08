@@ -371,8 +371,8 @@ class OptimizationCoordinatorTests(unittest.TestCase):
             now[0] += next(loads)
             return result
 
-        def inventory(path):
-            result = original_inventory(path)
+        def inventory(path, **kwargs):
+            result = original_inventory(path, **kwargs)
             if path.name == "round-000":
                 now[0] += 3
             return result
@@ -752,6 +752,17 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertEqual(self.run_coordinator(resume=True), report)
         self.assertFalse(self.requests)
         self.assertFalse(self.searches)
+
+    def test_build_symlinks_do_not_break_size_or_final_inventory(self):
+        build = self.root / "final" / "engine" / "build"
+        build.mkdir(parents=True)
+        (build / "object.o").write_bytes(b"x" * 10)
+        (build / "link").symlink_to(build / "object.o")
+        self.assertGreaterEqual(coordinator._size(self.root), 10)
+        self.assertEqual(coordinator._inventory(self.root / "final",
+                                                skip={self.root / "final" / "engine" / "build"}), {})
+        with self.assertRaisesRegex(ValueError, "symlinks are not permitted"):
+            coordinator._inventory(self.root / "final")
 
     def test_legacy_manifest_and_partial_body_scope_fail_before_generation(self):
         for legacy in (True, False):
@@ -1205,9 +1216,9 @@ class OptimizationCoordinatorTests(unittest.TestCase):
                 clock = SimpleNamespace(monotonic=lambda: now[0], sleep=lambda seconds: None)
                 final_inventories = []
 
-                def inventory(path):
+                def inventory(path, **kwargs):
                     if path.name != "final":
-                        return original_inventory(path)
+                        return original_inventory(path, **kwargs)
                     final_inventories.append(path)
                     self.assertTrue(comparisons, "the real finalization path must complete served comparison")
                     served_receipt = json.loads((path / "engine" / "served" / "result.json").read_text())
@@ -1217,7 +1228,7 @@ class OptimizationCoordinatorTests(unittest.TestCase):
                         now[0] += 61
                         signal.raise_signal(signal.SIGALRM)
                         self.fail("expired watchdog must interrupt final hashing")
-                    result = original_inventory(path)
+                    result = original_inventory(path, **kwargs)
                     now[0] += 61
                     return result
 
