@@ -435,6 +435,13 @@ class CompilerProcessTests(unittest.TestCase):
                         self.fail("compiler descendant survived cancellation")
                     time.sleep(0.005)
 
+    def test_compiler_failure_reports_bounded_error_text(self):
+        log = self.root / "compile.log"
+        argv = [sys.executable, "-c",
+                "import sys; sys.stderr.write('x.metal:1:9: error: boom\\n'); sys.exit(1)"]
+        with self.assertRaisesRegex(ValueError, "error: boom"):
+            provenance._run(argv, self.root, os.environ.copy(), log, timeout=10)
+
     def test_timeout_terminates_compiler_descendants(self):
         wait = subprocess.Popen.wait
         first = True

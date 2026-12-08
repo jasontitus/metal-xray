@@ -146,6 +146,16 @@ class ServedPreflightTests(unittest.TestCase):
             with self.subTest(mutate=mutate), self.assertRaises(ValueError):
                 bench._bind_receipt(self.item, receipt)
 
+    def test_receipt_accepts_resolved_symlink_of_served_executable(self):
+        link = self.root / "engine-link"
+        link.symlink_to(sys.executable)
+        command = [str(link), *self.command[1:]]
+        item = (self.manifest, command, self.root, bench._sha(sys.executable), None, [])
+        receipt = copy.deepcopy(self.receipt)
+        receipt["invocation"]["argv"] = [str(Path(sys.executable).resolve()), *self.command[1:]]
+        files, identity = bench._bind_receipt(item, receipt)
+        self.assertEqual(files, {self.model / "weights": bench._sha(self.model / "weights")})
+
     def test_instrumentation_environment_rejected_even_when_receipted(self):
         for key in ("DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "METAL_CAPTURE_ENABLED", "MTL_CAPTURE_ENABLED"):
             self.environment[key] = "1"

@@ -287,7 +287,11 @@ def _bind_receipt(item, receipt):
     invocation = _object(receipt.get("invocation"), "build invocation")
     environment = manifest["launch"].get("env", {})
     _clean_environment(environment)
-    if (invocation.get("argv") != command
+    argv = invocation.get("argv")
+    if (not isinstance(argv, list) or not argv or len(argv) != len(command)
+            or argv[1:] != list(command)[1:]
+            or Path(_text(argv[0], "served executable")).resolve(strict=True)
+            != Path(command[0]).resolve(strict=True)
             or Path(_text(invocation.get("cwd"), "build invocation cwd")).resolve(strict=True) != cwd
             or invocation.get("environment") != environment):
         raise ValueError("served invocation differs from its verified build receipt")

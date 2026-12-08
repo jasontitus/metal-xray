@@ -185,7 +185,15 @@ def _run(argv, cwd, environment, log, timeout=60, budget=None):
                 raise ValueError("offline Metal compilation timed out: " + str(log)) from exc
             raise
     if status:
-        raise ValueError("offline Metal compilation failed: " + str(log))
+        detail = ""
+        try:
+            lines = [line.strip() for line in Path(log).read_text(errors="replace").splitlines()
+                     if "error:" in line]
+            if lines:
+                detail = ": " + " | ".join(lines[:2])[:400]
+        except OSError:
+            pass
+        raise ValueError("offline Metal compilation failed: " + str(log) + detail)
 
 
 def _dependencies(depfile, cwd):
