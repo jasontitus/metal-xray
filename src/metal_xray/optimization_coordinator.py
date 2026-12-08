@@ -395,7 +395,7 @@ def _size(root):
 
 
 def _atomic(path, value):
-    data = _bytes(value)
+    data = value if isinstance(value, bytes) else _bytes(value)
     temporary = path.with_name(path.name + ".pending")
     with temporary.open("xb") as stream:
         os.chmod(temporary, 0o600)
@@ -568,6 +568,31 @@ def _http(endpoint, method, suffix, body, deadline, maximum, destination=None):
         return _json(data)
 
 
+@contextmanager
+def _defer_cancellation():
+    # Python handlers only: blocked signal masks would be inherited by children.
+    signals = (signal.SIGINT, signal.SIGALRM)
+    previous = {signum: signal.getsignal(signum) for signum in signals}
+    pending = set()
+
+    def defer(signum, frame):
+        pending.add(signum)
+
+    try:
+        for signum, handler in previous.items():
+            if handler != signal.SIG_IGN:
+                signal.signal(signum, defer)
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+        # Cancellation also takes precedence over a failing spawn. Prefer the
+        # user's interrupt if both it and a watchdog expired in the critical section.
+        for signum in signals:
+            if signum in pending:
+                signal.raise_signal(signum)
+
+
 class _OwnedServer:
     def __init__(self, proposer, directory):
         self.proposer, self.directory = proposer, directory
@@ -582,30 +607,10 @@ class _OwnedServer:
         try:
             with (self.directory / "server.log").open("xb") as log:
                 os.chmod(log.name, 0o600)
-                # Defer parent Python handlers, not the thread signal mask:
-                # a blocked mask would be inherited by the exec'd engine.
-                pending = set()
-
-                def defer(signum, frame):
-                    pending.add(signum)
-
-                alarm_handler = signal.getsignal(signal.SIGALRM)
-                interrupt_handler = signal.getsignal(signal.SIGINT)
-                try:
-                    if alarm_handler != signal.SIG_IGN:
-                        signal.signal(signal.SIGALRM, defer)
-                    try:
-                        if interrupt_handler != signal.SIG_IGN:
-                            signal.signal(signal.SIGINT, defer)
-                        self.process = subprocess.Popen(launch["argv"], cwd=launch["cwd"], env=launch["environment"],
-                                                        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                                        start_new_session=True)
-                    finally:
-                        signal.signal(signal.SIGINT, interrupt_handler)
-                finally:
-                    signal.signal(signal.SIGALRM, alarm_handler)
-                for signum in pending:
-                    signal.raise_signal(signum)
+                with _defer_cancellation():
+                    self.process = subprocess.Popen(launch["argv"], cwd=launch["cwd"], env=launch["environment"],
+                                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                                    start_new_session=True)
             self.started = time.monotonic()
             return self
         except BaseException:
@@ -648,40 +653,41 @@ class _OwnedServer:
 
 
     def __exit__(self, kind, value, traceback):
-        # Cleanup must not be interrupted by the phase watchdog it is enforcing.
-        shutdown_started = time.monotonic()
-        timer = signal.setitimer(signal.ITIMER_REAL, 0)
-        try:
+        # Neither Ctrl-C nor the phase watchdog may skip owned kill/reap.
+        with _defer_cancellation():
+            shutdown_started = time.monotonic()
+            timer = signal.setitimer(signal.ITIMER_REAL, 0)
             try:
-                os.killpg(self.process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                self.process.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                pass
-            try:
-                os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            self.process.wait(timeout=2)
-            end = time.monotonic() + 2
-            while True:
                 try:
-                    os.killpg(self.process.pid, 0)
+                    os.killpg(self.process.pid, signal.SIGTERM)
                 except ProcessLookupError:
-                    # Refuse an external listener that appeared during shutdown;
-                    # never signal or adopt it.
-                    adapter._port_free(self.endpoint)
-                    self.stopped = True
-                    self.timings["shutdown_seconds"] = time.monotonic() - shutdown_started
-                    break
-                if time.monotonic() >= end:
-                    raise RuntimeError("owned proposer process group did not exit; GPU work prohibited")
-                time.sleep(0.01)
-        finally:
-            if timer[0]:
-                signal.setitimer(signal.ITIMER_REAL, *timer)
+                    pass
+                try:
+                    self.process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+                try:
+                    os.killpg(self.process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                self.process.wait(timeout=2)
+                end = time.monotonic() + 2
+                while True:
+                    try:
+                        os.killpg(self.process.pid, 0)
+                    except ProcessLookupError:
+                        # Refuse an external listener that appeared during shutdown;
+                        # never signal or adopt it.
+                        adapter._port_free(self.endpoint)
+                        self.stopped = True
+                        self.timings["shutdown_seconds"] = time.monotonic() - shutdown_started
+                        break
+                    if time.monotonic() >= end:
+                        raise RuntimeError("owned proposer process group did not exit; GPU work prohibited")
+                    time.sleep(0.01)
+            finally:
+                if timer[0]:
+                    signal.setitimer(signal.ITIMER_REAL, *timer)
 
 
 def _prompt(source, scope, history, iteration, index, context):
@@ -1019,7 +1025,7 @@ def _verify_terminal(report, rounds, manifest, root):
     served_path = root / "final" / "engine" / "served" / "result.json"
     served = _json(served_path.read_bytes()) if served_path.is_file() else None
     if "engine" in report:
-        expected_engine = ({"accepted_engine_improvement": _served_gate(served),
+        expected_engine = ({"accepted_engine_improvement": report.get("ok") is True and _served_gate(served),
                             "verdict": served.get("verdict"), "receipt": str(served_path)}
                            if served is not None else None)
         if report["engine"] != expected_engine:
@@ -1199,6 +1205,8 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache):
                     for attempt in receipt["attempts"]:
                         for key in ("evidence", "artifact_sha256", "repeated_runtime_identity", "screening_speedup", "candidate"):
                             attempt.pop(key, None)
+                    runtime_seen = {attempt["artifact_sha256"] for retained in rounds
+                                    for attempt in retained["attempts"] if "artifact_sha256" in attempt}
                 attempts = receipt["attempts"]
                 receipt["counts"] = {
                     "proposed": sum("source_sha256" in attempt for attempt in attempts),
@@ -1245,9 +1253,9 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache):
                               accepted_optimization=False, verdict="EVIDENCE_FAILED")
                 report["errors"].append("one or more optimization rounds failed operationally")
         except (*_ERRORS, RuntimeError) as exc:
-            report.update(confirmed_kernel_candidate=None, accepted_engine_improvement=False, accepted_optimization=False, verdict="EVIDENCE_FAILED")
+            report.update(ok=False, confirmed_kernel_candidate=None, accepted_engine_improvement=False,
+                          accepted_optimization=False, verdict="EVIDENCE_FAILED")
             report["errors"].append(str(exc)[:4096])
-        report["elapsed_seconds"] = elapsed + time.monotonic() - started
         final = root / "final"
         if final.exists() and _size(root) > manifest["budgets"]["total_bytes"] - _RESERVE:
             shutil.rmtree(final)
@@ -1256,9 +1264,35 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache):
             report.pop("held_out", None)
             report.pop("engine", None)
             report["errors"].append("uncommitted final artifacts removed to enforce total byte budget")
-        report["final_artifacts"] = _inventory(root / "final")
-        report["retained_bytes_before_report"] = _size(root)
-        if _size(root) + len(_bytes(report)) > manifest["budgets"]["total_bytes"]:
-            raise ValueError("terminal report exceeds total byte budget; no acceptance published")
-        _atomic(final_path, report)
+        try:
+            # Hash and assemble only within the remaining run budget. If interrupted
+            # mid-inventory, discard uncommitted final evidence rather than rehashing it.
+            with budget.guard(root, budget.deadline, manifest["budgets"]["total_bytes"]):
+                report["final_artifacts"] = _inventory(final)
+                budget.check()
+                report["retained_bytes_before_report"] = _size(root)
+                report["elapsed_seconds"] = elapsed + time.monotonic() - started
+                terminal = _bytes(report)
+                if report["retained_bytes_before_report"] + len(terminal) > manifest["budgets"]["total_bytes"]:
+                    raise ValueError("terminal report exceeds total byte budget; no acceptance published")
+            budget.check()
+        except (*_ERRORS, RuntimeError) as exc:
+            report.update(ok=False, confirmed_kernel_candidate=None, accepted_engine_improvement=False,
+                          accepted_optimization=False, verdict="EVIDENCE_FAILED")
+            report["errors"].append(str(exc)[:4096])
+            if "final_artifacts" not in report:
+                if final.exists():
+                    shutil.rmtree(final)
+                report.pop("held_out", None)
+                report.pop("engine", None)
+                report["final_artifacts"] = {}
+            report["retained_bytes_before_report"] = _size(root)
+            report["elapsed_seconds"] = elapsed + time.monotonic() - started
+        if not report["ok"]:
+            if "engine" in report:
+                report["engine"]["accepted_engine_improvement"] = False
+            terminal = _bytes(report)
+            if report["retained_bytes_before_report"] + len(terminal) > manifest["budgets"]["total_bytes"]:
+                raise ValueError("terminal report exceeds total byte budget; no acceptance published")
+        _atomic(final_path, terminal)
         return report

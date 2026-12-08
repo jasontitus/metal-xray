@@ -478,13 +478,13 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertEqual(report["rounds"][0]["counts"]["attempted"], 2)
         self.assertEqual(len(self.searches), 1, "the byte-budget path must reach replay, not host thermal failure")
 
-    def test_pruned_round_summaries_resume_as_failure_without_replay(self):
-        self.manifest.update(iterations=1)
+    def test_pruned_round_then_retained_same_artifact_resumes_without_replay(self):
         self.manifest["budgets"].update(generation_bytes=2 * 1024**2, iteration_bytes=2 * 1024**2,
                                        total_bytes=8 * 1024**2)
 
         def padded(request, result):
-            result["resources"]["retained_detail"] = "x" * 600000
+            if request["candidates"][0]["id"].startswith("r000"):
+                result["resources"]["retained_detail"] = "x" * 600000
             for candidate in result["candidates"]:
                 candidate["artifact_sha256"] = "a" * 64
             return result
@@ -500,7 +500,7 @@ class OptimizationCoordinatorTests(unittest.TestCase):
 
         self.search = fitting_search
         report = self.run_coordinator()
-        self.assertEqual(len(self.searches), 1)
+        self.assertEqual(len(self.searches), 2)
         self.assertFalse(report["ok"])
         self.assertIn("uncommitted oversized artifacts removed", json.dumps(report))
         receipt = report["rounds"][0]
@@ -511,6 +511,13 @@ class OptimizationCoordinatorTests(unittest.TestCase):
                 self.assertNotIn(key, attempt)
         self.assertEqual(receipt["counts"]["compiled"], 0)
         self.assertEqual(receipt["counts"]["ranked"], 0)
+        retained = report["rounds"][1]
+        self.assertEqual(retained["counts"]["compiled"], 2)
+        self.assertEqual(retained["counts"]["unique_runtime"], 1)
+        self.assertEqual(retained["counts"]["ranked"], 1)
+        self.assertNotIn("repeated_runtime_identity", retained["attempts"][0])
+        self.assertTrue(retained["attempts"][1]["repeated_runtime_identity"])
+        self.assertEqual(retained["attempts"][0]["artifact_sha256"], "a" * 64)
         self.requests.clear()
         self.searches.clear()
         self.assertEqual(self.run_coordinator(resume=True), report)
@@ -565,6 +572,90 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertIsNotNone(server.process.returncode)
         with self.assertRaises(ProcessLookupError):
             os.killpg(pid, 0)
+
+    def test_sigint_during_graceful_shutdown_reaps_live_term_ignoring_group(self):
+        ready = self.root / "term-ignore-ready"
+        self.manifest["proposer"]["launch"]["argv"] = [sys.executable, "-c",
+            "import pathlib, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "pathlib.Path(sys.argv[1]).touch(); time.sleep(20)", str(ready)]
+        previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGALRM)}
+        server = sender = None
+        delivered = threading.Event()
+        outer = self
+
+        def interrupt():
+            delivered.set()
+            os.kill(os.getpid(), signal.SIGINT)
+
+        class Server(coordinator._OwnedServer):
+            def __init__(self, *args):
+                nonlocal server
+                super().__init__(*args)
+                server = self
+
+            def ready(self, deadline, maximum):
+                deadline = min(deadline, time.monotonic() + 2)
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                outer.assertTrue(ready.exists(), "child must install SIGTERM ignore before shutdown")
+                outer.alive = True
+                wait = self.process.wait
+
+                def waiting(timeout=None):
+                    nonlocal sender
+                    if timeout == 1:
+                        outer.assertIsNone(self.process.poll(), "SIGTERM must leave the child alive")
+                        sender = threading.Timer(0.02, interrupt)
+                        sender.start()
+                    return wait(timeout=timeout)
+
+                self.process.wait = waiting
+
+        self.server = Server
+        try:
+            with patch.object(coordinator.adapter, "_port_free"), self.assertRaises(KeyboardInterrupt):
+                self.run_coordinator()
+            # These assertions run after Ctrl-C is propagated, before test cleanup.
+            self.assertTrue(delivered.is_set())
+            self.assertTrue(server.stopped)
+            self.assertEqual(server.process.returncode, -signal.SIGKILL)
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(server.process.pid, 0)
+            for sig, handler in previous.items():
+                self.assertEqual(signal.getsignal(sig), handler)
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+            self.assertEqual(len(self.requests), self.manifest["candidates_per_iteration"])
+            self.assertFalse((self.output / "round-001").exists())
+            self.assertFalse((self.output / "optimization.json").exists())
+            self.assertFalse(self.searches)
+        finally:
+            if sender is not None:
+                sender.cancel()
+                sender.join()
+            if server is not None and server.process is not None and server.process.poll() is None:
+                os.killpg(server.process.pid, signal.SIGKILL)
+                server.process.wait(timeout=2)
+
+    def test_pending_sigint_then_spawn_error_cancels_without_later_rounds(self):
+        self.server = coordinator._OwnedServer
+        previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGALRM)}
+
+        def failed_spawn(*args, **kwargs):
+            os.kill(os.getpid(), signal.SIGINT)
+            raise OSError("spawn failed after cancellation")
+
+        with patch.object(coordinator.adapter, "_port_free"), \
+                patch.object(coordinator.subprocess, "Popen", side_effect=failed_spawn) as launch:
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_coordinator()
+        self.assertEqual(launch.call_count, 1)
+        for sig, handler in previous.items():
+            self.assertEqual(signal.getsignal(sig), handler)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+        self.assertFalse((self.output / "round-001").exists())
+        self.assertFalse((self.output / "optimization.json").exists())
+        self.assertFalse(self.requests)
+        self.assertFalse(self.searches)
 
     def test_enter_interruption_after_process_assignment_reaps_owned_group(self):
         for exception in (KeyboardInterrupt, TimeoutError):
@@ -669,7 +760,7 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exactly once"):
             coordinator._proposal(json.dumps(proposal), source, scope)
 
-    def test_finalization_replaces_only_declared_source_and_requires_served_gate(self):
+    def finalization_fixture(self):
         source_root = self.root / "engine-source"
         source_root.mkdir()
         (source_root / "baseline.metal").write_text(self.source)
@@ -722,14 +813,18 @@ class OptimizationCoordinatorTests(unittest.TestCase):
             Path(output).mkdir()
             (Path(output) / "result.json").write_text(json.dumps(result))
             return result
+        return builds, comparisons, served_response, build, served, source_root
+
+    def test_finalization_replaces_only_declared_source_and_requires_served_gate(self):
+        builds, comparisons, served_response, build, served, source_root = self.finalization_fixture()
 
         for index, (ok, verdict, accepted) in enumerate(((False, "EVIDENCE_FAILED", False),
                                                        (True, "NO_VERIFIED_GAIN", False),
                                                        (True, "SERVED_VERIFIED_FASTER", True))):
             with self.subTest(verdict=verdict):
                 self.output = self.root / ("finalization-%d" % index)
-                served_response = {"ok": ok, "accepted_optimization": True, "verdict": verdict,
-                                   "evidence_kind": "owned_uninstrumented_http", "error": "fixture failure" if not ok else None}
+                served_response.update(ok=ok, accepted_optimization=True, verdict=verdict,
+                                       evidence_kind="owned_uninstrumented_http", error="fixture failure" if not ok else None)
                 with patch.object(coordinator.engine_build, "run_recipe", side_effect=build), \
                         patch.object(coordinator.engine_benchmark, "run_served_experiment", side_effect=served):
                     report = self.run_coordinator()
@@ -741,6 +836,67 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertEqual(len(builds), 3)
         self.assertEqual(len(comparisons), 3)
         self.assertEqual((source_root / "baseline.metal").read_text(), self.source)
+
+    def test_successful_finalization_final_inventory_deadline_revokes_acceptance_and_resumes(self):
+        _, comparisons, response, build, served, _ = self.finalization_fixture()
+        response.update(ok=True, accepted_optimization=True, verdict="SERVED_VERIFIED_FASTER",
+                        evidence_kind="owned_uninstrumented_http")
+        original_inventory = coordinator._inventory
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                self.output = self.root / ("interrupted-final-hash" if interrupted else "completed-final-hash")
+                now = [0.0]
+                clock = SimpleNamespace(monotonic=lambda: now[0], sleep=lambda seconds: None)
+                final_inventories = []
+
+                def inventory(path):
+                    if path.name != "final":
+                        return original_inventory(path)
+                    final_inventories.append(path)
+                    self.assertTrue(comparisons, "the real finalization path must complete served comparison")
+                    served_receipt = json.loads((path / "engine" / "served" / "result.json").read_text())
+                    self.assertTrue(coordinator._served_gate(served_receipt))
+                    self.assertGreater(signal.getitimer(signal.ITIMER_REAL)[0], 0)
+                    if interrupted:
+                        now[0] += 61
+                        signal.raise_signal(signal.SIGALRM)
+                        self.fail("expired watchdog must interrupt final hashing")
+                    result = original_inventory(path)
+                    now[0] += 61
+                    return result
+
+                with patch.object(coordinator.engine_build, "run_recipe", side_effect=build) as build_call, \
+                        patch.object(coordinator.engine_benchmark, "run_served_experiment", side_effect=served) as served_call:
+                    with patch.object(coordinator, "time", clock), \
+                            patch.object(coordinator, "_inventory", side_effect=inventory):
+                        report = self.run_coordinator()
+                    build_call.assert_called_once()
+                    served_call.assert_called_once()
+                    self.assertEqual(len(final_inventories), 1, "failed hashing must never be retried")
+                    self.assertFalse(report["ok"])
+                    self.assertEqual(report["verdict"], "EVIDENCE_FAILED")
+                    self.assertFalse(report["accepted_optimization"])
+                    self.assertFalse(report["accepted_engine_improvement"])
+                    self.assertIsNone(report["confirmed_kernel_candidate"])
+                    self.assertEqual(report["elapsed_seconds"], 61)
+                    self.assertIn("time budget exhausted", json.dumps(report["errors"]))
+                    if interrupted:
+                        self.assertEqual(report["final_artifacts"], {})
+                        self.assertFalse((self.output / "final").exists())
+                        self.assertNotIn("engine", report)
+                        self.assertNotIn("held_out", report)
+                    else:
+                        self.assertIn("engine/served/result.json", report["final_artifacts"])
+                        self.assertFalse(report["engine"]["accepted_engine_improvement"])
+                    self.requests.clear()
+                    self.searches.clear()
+                    build_call.reset_mock()
+                    served_call.reset_mock()
+                    self.assertEqual(self.run_coordinator(resume=True), report)
+                    self.assertFalse(self.requests)
+                    self.assertFalse(self.searches)
+                    build_call.assert_not_called()
+                    served_call.assert_not_called()
 
 
     def test_external_weights_have_separate_identity_and_output_limits(self):
