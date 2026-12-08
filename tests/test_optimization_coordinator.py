@@ -1121,6 +1121,34 @@ class OptimizationCoordinatorTests(unittest.TestCase):
             return result
         return builds, comparisons, served_response, build, served, source_root
 
+    def test_noise_limited_held_out_escalates_to_served_gate(self):
+        builds, comparisons, served_response, build, served, source_root = self.finalization_fixture()
+        served_response.update(ok=True, accepted_optimization=True, verdict="SERVED_VERIFIED_FASTER",
+                               evidence_kind="owned_uninstrumented_http", error=None)
+        original = self.search
+
+        def noise_limited(path, output):
+            result = original(path, output)
+            request = json.loads(Path(path).read_text())
+            if [case["id"] for case in request["cases"]] == ["secret-held-out"]:
+                result.update(confirmed_kernel_candidate=None,
+                              confirmation=[{"case_id": "secret-held-out", "ok": False,
+                                             "error": "GPU timestamp variability exceeds noise gate"}])
+                (Path(output) / "search.json").write_text(json.dumps(result))
+            return result
+
+        self.search = noise_limited
+        with patch.object(coordinator.engine_build, "run_recipe", side_effect=build), \
+                patch.object(coordinator.engine_benchmark, "run_served_experiment", side_effect=served):
+            report = self.run_coordinator()
+            self.assertEqual(self.run_coordinator(resume=True), report)
+        self.assertTrue(report["ok"], report)
+        self.assertIsNone(report["confirmed_kernel_candidate"])
+        self.assertTrue(report["accepted_engine_improvement"])
+        self.assertEqual(report["verdict"], "SERVED_VERIFIED_FASTER")
+        self.assertTrue(report["held_out"]["noise_limited"])
+        self.assertEqual(len(comparisons), 1)
+
     def test_finalization_replaces_only_declared_source_and_requires_served_gate(self):
         builds, comparisons, served_response, build, served, source_root = self.finalization_fixture()
 

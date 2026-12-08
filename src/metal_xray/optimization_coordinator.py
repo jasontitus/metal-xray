@@ -961,6 +961,19 @@ def _authoritative(result):
             and result.get("database_authority") == "evidence_only")
 
 
+def _noise_limited(result):
+    """A completed held-out search whose only failure is timestamp variability."""
+    if not isinstance(result, dict) or result.get("ok") is not True or result.get("errors"):
+        return False
+    candidates = result.get("candidates")
+    rows = result.get("confirmation")
+    if not isinstance(candidates, list) or not candidates or not isinstance(rows, list) or not rows:
+        return False
+    if any(candidate.get("ok") is not True for candidate in candidates):
+        return False
+    return all(row.get("ok") is False and "noise gate" in str(row.get("error", "")) for row in rows)
+
+
 def _evidence(attempts, result, runtime_seen):
     by_id = {row["id"]: row for row in result.get("candidates", [])} if result else {}
     ranking = {row["id"]: row["screening_speedup"] for row in result.get("ranking", [])} if result else {}
@@ -1108,6 +1121,8 @@ def _verify_terminal(report, rounds, manifest, root):
                 or request["cases"] != manifest["held_out_cases"] or selected != ident):
             raise ValueError("terminal held-out selection drift")
     replay = held is not None and _authoritative(held) and held.get("confirmed_kernel_candidate") == ident
+    noise_limited = held is not None and not replay and _noise_limited(held)
+    measured = replay or noise_limited
     served_path = root / "final" / "engine" / "served" / "result.json"
     served = _json(served_path.read_bytes()) if served_path.is_file() else None
     if "engine" in report:
@@ -1119,18 +1134,21 @@ def _verify_terminal(report, rounds, manifest, root):
     if "held_out" in report:
         expected_held = ({"receipt": str(search_path), "ok": held.get("ok") is True}
                          if held is not None else None)
+        if noise_limited:
+            expected_held["noise_limited"] = True
         if report["held_out"] != expected_held:
             raise ValueError("terminal held-out status decision drift")
     if report.get("ok") is True:
         if (len(rounds) != manifest["iterations"] or any(receipt["errors"] for receipt in rounds)
                 or report["errors"] or (ident is not None and held is None)
                 or (held is not None and not _authoritative(held))
-                or (replay and "finalization" in manifest and served is None)
+                or (measured and "finalization" in manifest and served is None)
                 or (served is not None and served.get("ok") is not True)):
             raise ValueError("terminal operational status decision drift")
         confirmed = ident if replay else None
-        accepted = bool(replay and served is not None and _served_gate(served))
-        verdict = served.get("verdict") if replay and served is not None else ("HELD_OUT_REPLAY_CONFIRMED" if replay else "NO_VERIFIED_GAIN")
+        accepted = bool(measured and served is not None and _served_gate(served))
+        verdict = (served.get("verdict") if measured and served is not None
+                   else ("HELD_OUT_REPLAY_CONFIRMED" if replay else "NO_VERIFIED_GAIN"))
     else:
         confirmed, accepted, verdict = None, False, "EVIDENCE_FAILED"
     if (report.get("confirmed_kernel_candidate") != confirmed
@@ -1362,15 +1380,19 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                 report["held_out"] = {"receipt": str(final / "search" / "search.json"), "ok": confirmation.get("ok") is True}
                 if not _authoritative(confirmation):
                     raise ValueError("held-out capture search failed: " + str(confirmation.get("errors", []))[:4096])
-                if _authoritative(confirmation) and confirmation.get("confirmed_kernel_candidate") == finalist["id"]:
+                confirmed = confirmation.get("confirmed_kernel_candidate") == finalist["id"]
+                noise_limited = not confirmed and _noise_limited(confirmation)
+                if confirmed:
                     report["confirmed_kernel_candidate"] = finalist["id"]
                     report["verdict"] = "HELD_OUT_REPLAY_CONFIRMED"
-                    if "finalization" in manifest:
-                        served = _finalize(manifest, finalist, final / "engine", budget)
-                        report["engine"] = served
-                        report["accepted_engine_improvement"] = served["accepted_engine_improvement"]
-                        report["accepted_optimization"] = served["accepted_engine_improvement"]
-                        report["verdict"] = served["verdict"]
+                elif noise_limited:
+                    report["held_out"]["noise_limited"] = True
+                if (confirmed or noise_limited) and "finalization" in manifest:
+                    served = _finalize(manifest, finalist, final / "engine", budget)
+                    report["engine"] = served
+                    report["accepted_engine_improvement"] = served["accepted_engine_improvement"]
+                    report["accepted_optimization"] = served["accepted_engine_improvement"]
+                    report["verdict"] = served["verdict"]
             budget.check()
             if _inputs(manifest, identity_cache) != inputs:
                 raise ValueError("input identity drift before publication")
