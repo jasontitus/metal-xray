@@ -1157,6 +1157,20 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertTrue(report["held_out"]["noise_limited"])
         self.assertEqual(len(comparisons), 1)
 
+    def test_served_control_drift_is_inconclusive_not_operational_failure(self):
+        builds, comparisons, served_response, build, served, source_root = self.finalization_fixture()
+        served_response.update(ok=False, accepted_optimization=False, verdict="EVIDENCE_FAILED",
+                               evidence_kind="owned_uninstrumented_http",
+                               error="served A/A interval is outside [0.98,1.02]")
+        with patch.object(coordinator.engine_build, "run_recipe", side_effect=build), \
+                patch.object(coordinator.engine_benchmark, "run_served_experiment", side_effect=served):
+            report = self.run_coordinator()
+            self.assertEqual(self.run_coordinator(resume=True), report)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["verdict"], "SERVED_INCONCLUSIVE")
+        self.assertFalse(report["accepted_engine_improvement"])
+        self.assertIn("A/A interval", report["engine"]["error"])
+
     def test_finalization_replaces_only_declared_source_and_requires_served_gate(self):
         builds, comparisons, served_response, build, served, source_root = self.finalization_fixture()
 

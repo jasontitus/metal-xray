@@ -1064,6 +1064,13 @@ def _served_gate(result):
             and result.get("evidence_kind") == "owned_uninstrumented_http")
 
 
+def _inconclusive_served(exc):
+    """A measured served run whose control/noise gate cannot resolve any effect."""
+    text = str(exc)
+    return ("served A/A interval is outside" in text
+            or "served variability exceeds noise gate" in text)
+
+
 def _selected(rounds):
     if any(receipt["errors"] for receipt in rounds):
         return None
@@ -1126,10 +1133,18 @@ def _verify_terminal(report, rounds, manifest, root):
     measured = replay or noise_limited
     served_path = root / "final" / "engine" / "served" / "result.json"
     served = _json(served_path.read_bytes()) if served_path.is_file() else None
+    inconclusive = report.get("served_inconclusive") is True
     if "engine" in report:
-        expected_engine = ({"accepted_engine_improvement": report.get("ok") is True and _served_gate(served),
-                            "verdict": served.get("verdict"), "receipt": str(served_path)}
-                           if served is not None else None)
+        if inconclusive:
+            expected_engine = ({"accepted_engine_improvement": False, "verdict": "SERVED_INCONCLUSIVE",
+                                "receipt": str(served_path),
+                                "error": ("served benchmark failed: " +
+                                          str(served.get("error") or served.get("verdict")))[:4096]}
+                               if served is not None else None)
+        else:
+            expected_engine = ({"accepted_engine_improvement": report.get("ok") is True and _served_gate(served),
+                                "verdict": served.get("verdict"), "receipt": str(served_path)}
+                               if served is not None else None)
         if report["engine"] != expected_engine:
             raise ValueError("terminal engine decision drift")
     if "held_out" in report:
@@ -1144,11 +1159,12 @@ def _verify_terminal(report, rounds, manifest, root):
                 or report["errors"] or (ident is not None and held is None)
                 or (held is not None and not _authoritative(held))
                 or (measured and "finalization" in manifest and served is None)
-                or (served is not None and served.get("ok") is not True)):
+                or (served is not None and served.get("ok") is not True and not inconclusive)):
             raise ValueError("terminal operational status decision drift")
         confirmed = ident if replay else None
-        accepted = bool(measured and served is not None and _served_gate(served))
-        verdict = (served.get("verdict") if measured and served is not None
+        accepted = bool(measured and served is not None and not inconclusive and _served_gate(served))
+        verdict = ("SERVED_INCONCLUSIVE" if inconclusive else
+                   served.get("verdict") if measured and served is not None
                    else ("HELD_OUT_REPLAY_CONFIRMED" if replay else "NO_VERIFIED_GAIN"))
     else:
         confirmed, accepted, verdict = None, False, "EVIDENCE_FAILED"
@@ -1389,11 +1405,23 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                 elif noise_limited:
                     report["held_out"]["noise_limited"] = True
                 if (confirmed or noise_limited) and "finalization" in manifest:
-                    served = _finalize(manifest, finalist, final / "engine", budget)
-                    report["engine"] = served
-                    report["accepted_engine_improvement"] = served["accepted_engine_improvement"]
-                    report["accepted_optimization"] = served["accepted_engine_improvement"]
-                    report["verdict"] = served["verdict"]
+                    try:
+                        served = _finalize(manifest, finalist, final / "engine", budget)
+                    except ValueError as exc:
+                        if not _inconclusive_served(exc):
+                            raise
+                        report["engine"] = {
+                            "accepted_engine_improvement": False,
+                            "verdict": "SERVED_INCONCLUSIVE",
+                            "receipt": str(final / "engine" / "served" / "result.json"),
+                            "error": str(exc)[:4096]}
+                        report["served_inconclusive"] = True
+                        report["verdict"] = "SERVED_INCONCLUSIVE"
+                    else:
+                        report["engine"] = served
+                        report["accepted_engine_improvement"] = served["accepted_engine_improvement"]
+                        report["accepted_optimization"] = served["accepted_engine_improvement"]
+                        report["verdict"] = served["verdict"]
             budget.check()
             if _inputs(manifest, identity_cache) != inputs:
                 raise ValueError("input identity drift before publication")
