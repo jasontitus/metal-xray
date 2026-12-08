@@ -23,12 +23,25 @@ def air(**overrides):
 class DigestTests(unittest.TestCase):
     def test_digest_reports_compiler_counts_and_is_bounded(self):
         lines = engine_diagnostics.digest_lines({"ok": True, "air": air()})
-        self.assertEqual(len(lines), 8)
+        self.assertEqual(len(lines), 9)
         self.assertIn("total=3", lines[1])
         self.assertIn("est_32b=32", lines[2])
         self.assertIn("arrays=0", lines[3])
-        self.assertIn("Bottleneck class: straight-line synchronization, 2 strided/gather loads", lines[-1])
+        self.assertEqual(lines[-2], "Bottleneck: MEMORY_COALESCING_AND_SYNC "
+                                    "(vec_coalesced=0, 4B/iter scalar loads, strided_or_gather=2, "
+                                    "barriers=3, regs=32)")
+        self.assertTrue(lines[-1].startswith("Directive: Vectorize hot-loop loads/stores to 16B"))
         self.assertEqual(engine_diagnostics.digest_lines({"ok": True, "air": air()}, limit=2), lines[:2])
+
+    def test_bottleneck_tag_follows_compiler_facts(self):
+        vectorized = engine_diagnostics.digest_lines({"ok": True, "air": air(
+            loop_vec_coalesced_loads=4, loop_scalar_coalesced_loads=0,
+            loop_strided_or_gather_loads=0, barriers_total=0, est_live_regs_32b=52)})
+        self.assertTrue(vectorized[-2].startswith("Bottleneck: REGISTER_PRESSURE"))
+        sync = engine_diagnostics.digest_lines({"ok": True, "air": air(
+            loop_vec_coalesced_loads=4, loop_scalar_coalesced_loads=0,
+            loop_strided_or_gather_loads=0, barriers_total=2, est_live_regs_32b=24)})
+        self.assertTrue(sync[-2].startswith("Bottleneck: SYNCHRONIZATION"))
 
     def test_unavailable_evidence_is_one_honest_line(self):
         self.assertEqual(engine_diagnostics.digest_lines({"ok": False, "error": "boom"}),

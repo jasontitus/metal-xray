@@ -708,6 +708,8 @@ class OptimizationCoordinatorTests(unittest.TestCase):
             prompt = request["messages"][1]["content"]
             self.assertIn("Barriers: total=3 in_loop=0 device=0", prompt)
             self.assertIn("Live registers: est_32b=32", prompt)
+            self.assertIn("Bottleneck: MEMORY_COALESCING_AND_SYNC", prompt)
+            self.assertIn("Directive: Vectorize hot-loop loads/stores to 16B", prompt)
         evidence = json.loads((self.output / "round-000" / "air-evidence.json").read_text())
         self.assertTrue(evidence["ok"])
         self.assertIn("Barriers: total=3", "\n".join(evidence["lines"]))

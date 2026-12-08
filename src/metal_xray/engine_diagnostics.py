@@ -59,6 +59,37 @@ def air_facts(evidence: dict) -> dict | None:
             "barriers_in_loop": air.barriers_in_loop}
 
 
+def _bottleneck(air):
+    """Training-aligned bottleneck tag and directive from compiler facts."""
+    vectorized = air.loop_vec_coalesced_loads
+    scalar = air.loop_scalar_coalesced_loads
+    gather = air.loop_strided_or_gather_loads
+    barriers = air.barriers_total
+    if not vectorized and (scalar or gather) and barriers:
+        tag = "MEMORY_COALESCING_AND_SYNC"
+        directive = ("Vectorize hot-loop loads/stores to 16B (bfloat4/float4) with unrolling and "
+                     "reduce threadgroup barriers using simd_sum.")
+    elif not vectorized and (scalar or gather):
+        tag = "MEMORY_COALESCING"
+        directive = ("Vectorize hot-loop loads/stores to 16B (bfloat4/float4) with unrolling; "
+                     "keep generic tails correct.")
+    elif barriers:
+        tag = "SYNCHRONIZATION"
+        directive = ("Remove only provably redundant barriers; prefer simd_sum and keep lane "
+                     "participation uniform.")
+    elif air.est_live_regs_32b >= 48:
+        tag = "REGISTER_PRESSURE"
+        directive = ("Shorten live ranges and avoid oversized vector temporaries; keep exact "
+                     "arithmetic order.")
+    else:
+        tag = "INSTRUCTION_MIX"
+        directive = ("Simplify invariant indexing and unroll small constant loops without changing "
+                     "launch geometry.")
+    facts = "vec_coalesced=%d, %dB/iter scalar loads, strided_or_gather=%d, barriers=%d, regs=%d" % (
+        vectorized, air.loop_coalesced_bytes_per_iter, gather, barriers, air.est_live_regs_32b)
+    return ["Bottleneck: %s (%s)" % (tag, facts), "Directive: " + directive]
+
+
 def digest_lines(evidence: dict, *, limit: int = 9) -> list[str]:
     """Render bounded compiler facts; no invented register, occupancy or speedup claim."""
     if not evidence.get("ok"):
@@ -80,13 +111,5 @@ def digest_lines(evidence: dict, *, limit: int = 9) -> list[str]:
         "Loop ops: fp32=%s half_bf16=%s tg_loads=%s tg_stores=%s" % (
             air.loop_fp32_ops, air.loop_fp16_bf16_ops, air.loop_tg_loads, air.loop_tg_stores),
     ]
-    classes = []
-    if air.barriers_total and air.max_loop_depth <= 1:
-        classes.append("straight-line synchronization")
-    if air.loop_strided_or_gather_loads:
-        classes.append("%d strided/gather loads" % air.loop_strided_or_gather_loads)
-    if air.est_live_regs_32b >= 40:
-        classes.append("register pressure")
-    lines.append("Bottleneck class: %s; apply the assigned hypothesis to one concrete rewrite."
-                 % (", ".join(classes) or "loop instruction mix"))
+    lines.extend(_bottleneck(air))
     return lines[:limit]
