@@ -284,6 +284,12 @@ def cmd_engine_workflow(args: argparse.Namespace) -> int:
     return 0 if report["ok"] is True else 2
 
 
+def cmd_optimize_report(args: argparse.Namespace) -> int:
+    from .optimization_report import summarize
+    print(json.dumps(summarize(args.path), indent=2, allow_nan=False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="metal-xray",
@@ -441,6 +447,10 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--native-metal", action="store_true")
         command.add_argument("--output", required=True, help="New private evidence directory")
         command.set_defaults(func=cmd_engine_workflow)
+
+    report = sub.add_parser("optimize-report", help="Summarize retained optimization/campaign evidence")
+    report.add_argument("path", help="Engine output directory or serial campaign directory")
+    report.set_defaults(func=cmd_optimize_report)
 
     return p
 
