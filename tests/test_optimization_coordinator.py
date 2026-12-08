@@ -728,6 +728,7 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         def padded(path, output):
             result = original(path, output)
             (Path(output) / "captures.bin").write_bytes(b"x" * 4096)
+            (Path(output) / "confirmation.json").write_text("{}")
             return result
 
         self.search = padded
@@ -736,7 +737,8 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         for iteration in range(2):
             round_dir = self.output / f"round-{iteration:03d}"
             for replay in (round_dir / "search").glob("attempt-*/replay"):
-                self.assertEqual([entry.name for entry in replay.iterdir()], ["search.json"])
+                self.assertEqual({entry.name for entry in replay.iterdir()},
+                                 {"search.json", "confirmation.json"})
             self.assertTrue((round_dir / "search" / "search.json").is_file())
             receipt = json.loads((self.output / f"round-{iteration:03d}.json").read_text())
             self.assertGreater(receipt["search"]["pruned_replay_bytes"], 0)
@@ -808,8 +810,12 @@ class OptimizationCoordinatorTests(unittest.TestCase):
 
         def fitting_search(path, output):
             result = original_search(path, output)
-            self.assertLess(coordinator._size(Path(output).parent.parent.parent),
+            round_dir = Path(output).parents[2]
+            self.assertLess(coordinator._size(round_dir),
                             self.manifest["budgets"]["iteration_bytes"] - coordinator._RESERVE)
+            request = json.loads(Path(path).read_text())
+            if request["candidates"][0]["id"].startswith("r000"):
+                (round_dir / "unprunable.bin").write_bytes(b"x" * (3 * 1024**2))
             return result
 
         self.search = fitting_search

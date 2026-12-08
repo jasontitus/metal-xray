@@ -323,10 +323,11 @@ def _prune_replay(directory):
         if not replay.is_dir():
             continue
         for entry in sorted(replay.iterdir()):
-            if entry.name == "search.json" and entry.is_file() and not entry.is_symlink():
-                continue
             if entry.is_symlink():
                 raise ValueError("unexpected replay payload symlink")
+            if (entry.is_file() and entry.name.endswith(".json")
+                    and entry.stat().st_size <= 512 * 1024):
+                continue
             freed += _size(entry) if entry.is_dir() else entry.stat().st_size
             if entry.is_dir():
                 shutil.rmtree(entry)
