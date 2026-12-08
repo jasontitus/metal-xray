@@ -1015,7 +1015,7 @@ def _finalize(manifest, finalist, directory, budget):
     overlay[target] = {"source": finalist["source"]["path"], "before_sha256": config["preimage_sha256"]}
     candidate_recipe = directory / "candidate-recipe.json"
     budget.save(candidate_recipe, recipe)
-    build = directory / "build"
+    build = (directory / "build").resolve()
     with budget.guard(directory, budget.deadline, manifest["budgets"]["total_bytes"]):
         engine_build.run_recipe(candidate_recipe, build)
         template_path = Path(config["candidate_manifest"]["path"])
