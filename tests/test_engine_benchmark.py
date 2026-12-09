@@ -106,16 +106,21 @@ class StreamingTests(unittest.TestCase):
 
 
 class NominalGateTests(unittest.TestCase):
-    def test_waits_through_transient_fair_state(self):
-        states = [{"thermal": "fair", "low_power": False},
+    def test_fair_sustained_load_state_is_suitable(self):
+        with patch.object(bench, "host_state",
+                          return_value={"thermal": "fair", "low_power": False}):
+            bench._wait_nominal(timeout=0)
+
+    def test_waits_through_transient_serious_state(self):
+        states = [{"thermal": "serious", "low_power": False},
                   {"thermal": "nominal", "low_power": False}]
         with patch.object(bench, "host_state", side_effect=states), \
                 patch.object(bench.time, "sleep", lambda _: None):
             bench._wait_nominal()
 
-    def test_persistent_non_nominal_state_is_inconclusive(self):
+    def test_persistent_serious_state_is_inconclusive(self):
         with patch.object(bench, "host_state",
-                          return_value={"thermal": "fair", "low_power": False}):
+                          return_value={"thermal": "serious", "low_power": False}):
             with self.assertRaisesRegex(ValueError, "thermal or power"):
                 bench._wait_nominal(timeout=0)
 

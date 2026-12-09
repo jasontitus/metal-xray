@@ -154,12 +154,17 @@ def _check_artifacts(prepared):
             raise ValueError("served dependency changed")
 
 
+def _suitable(state):
+    """Fair is the normal sustained-load state; serious/critical or low-power are not."""
+    return state.get("thermal") in ("nominal", "fair") and state.get("low_power") is False
+
+
 def _wait_nominal(timeout=90):
-    """Cool down before a served sample; a persistent non-nominal state is inconclusive."""
+    """Cool down before a served sample; a persistent unsuitable state is inconclusive."""
     started = time.monotonic()
     while True:
         state = host_state()
-        if state == {"thermal": "nominal", "low_power": False}:
+        if _suitable(state):
             return
         if time.monotonic() - started >= timeout:
             raise ValueError("served thermal or power state is unavailable or unsuitable")
@@ -233,7 +238,7 @@ def _inspect_phase(rows, rounds, metric, controls=False):
             if (row["round"], row["position"], row["arm"]) != (round_index, position, arm):
                 raise ValueError("served samples are not complete ABBA/BAAB rounds")
             sample = row["sample"]
-            if any(sample[key] != {"thermal": "nominal", "low_power": False}
+            if any(not _suitable(sample[key])
                    for key in ("host_before", "host_after")):
                 raise ValueError("served thermal or power state is unavailable or unsuitable")
             for response in sample["responses"]:

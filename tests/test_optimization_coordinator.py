@@ -1548,8 +1548,8 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertFalse(self.searches)
 
     def test_replay_waits_for_post_generation_cooldown(self):
-        states = iter([{"thermal": "fair", "low_power": False},
-                       {"thermal": "serious", "low_power": False}])
+        states = iter([{"thermal": "serious", "low_power": False},
+                       {"thermal": "critical", "low_power": False}])
 
         def host_state():
             self.assertFalse(self.alive)
@@ -1562,7 +1562,7 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertEqual(sleep.call_count, 2)
         evidence = json.loads((self.output / "round-000" / "search" / "attempt-000" / "thermal-readiness.json").read_text())
         self.assertTrue(evidence["ready"])
-        self.assertEqual(evidence["initial"]["thermal"], "fair")
+        self.assertEqual(evidence["initial"]["thermal"], "serious")
         self.assertEqual(evidence["last"]["thermal"], "nominal")
         self.assertEqual(self.run_coordinator(resume=True), report)
 
@@ -1584,13 +1584,13 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         clock = SimpleNamespace(monotonic=lambda: now[0],
                                 sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
         with patch.object(coordinator, "time", clock), patch.object(
-                coordinator.engine_benchmark, "host_state", return_value={"thermal": "fair", "low_power": False}):
+                coordinator.engine_benchmark, "host_state", return_value={"thermal": "serious", "low_power": False}):
             with self.assertRaisesRegex(TimeoutError, "thermal readiness"):
                 coordinator._await_nominal(self.root, budget, 3.0)
         evidence = json.loads((self.root / "thermal-readiness.json").read_text())
         self.assertFalse(evidence["ready"])
         self.assertEqual(evidence["elapsed_seconds"], 2.0)
-        self.assertEqual(evidence["last"]["thermal"], "fair")
+        self.assertEqual(evidence["last"]["thermal"], "serious")
 
     @staticmethod
     def thermal_failure(request, result):
@@ -1606,7 +1606,7 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.result_override = lambda request, result: (
             self.thermal_failure(request, result) if len(self.searches) == 1 else result)
         states = iter([{"thermal": "nominal", "low_power": False},
-                       {"thermal": "fair", "low_power": False}])
+                       {"thermal": "serious", "low_power": False}])
         self.host_state = lambda: next(states, {"thermal": "nominal", "low_power": False})
         with patch.object(coordinator.time, "sleep") as sleep:
             report = self.run_coordinator()
