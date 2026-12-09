@@ -1,5 +1,6 @@
 """Native parser, provenance, ownership, and failure coverage without an engine."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from metal_xray import engine_profile as profile
+from metal_xray.cli import main
 
 
 SAMPLE = """Analysis of sampling worker (pid 123) every 1 millisecond
@@ -486,13 +488,28 @@ class ShaderProfileTests(unittest.TestCase):
 <row><start>40</start><duration>999</duration><name fmt="other"/><process fmt="python (pid: 7)"/></row>
 </table></data></run></trace-toc>"""
 
-    def test_parse_aggregates_kernel_names_and_shares(self):
-        info = profile.parse_shader_intervals(self.XML, "mlx-serve")
+    def test_parse_matches_exact_pid_and_reports_counts(self):
+        info = profile.parse_shader_intervals(self.XML, 42)
         self.assertAlmostEqual(info["total_seconds"], 1e-6)
         self.assertEqual([k["name"] for k in info["kernels"]], ["affine_qmv_fast", "sdpa_vector"])
         self.assertEqual([k["samples"] for k in info["kernels"]], [2, 1])
         self.assertAlmostEqual(info["kernels"][0]["share"], 0.7)
         self.assertAlmostEqual(info["kernels"][1]["share"], 0.3)
+        self.assertEqual(info["matched_rows"], 3)
+        self.assertEqual(info["excluded_rows"], 1)
+
+    def test_parse_accepts_integer_string_pid(self):
+        self.assertEqual(profile.parse_shader_intervals(self.XML, "42")["matched_rows"], 3)
+
+    def test_parse_rejects_label_as_identity(self):
+        with self.assertRaises(ValueError):
+            profile.parse_shader_intervals(self.XML, "mlx-serve")
+
+    def test_parse_wrong_pid_is_empty_not_success(self):
+        info = profile.parse_shader_intervals(self.XML, 99)
+        self.assertEqual(info["kernels"], [])
+        self.assertEqual(info["matched_rows"], 0)
+        self.assertEqual(info["excluded_rows"], 4)
 
     def test_prompt_argv_removes_serve_options(self):
         argv = profile._prompt_argv([
@@ -505,6 +522,71 @@ class ShaderProfileTests(unittest.TestCase):
         self.assertNotIn("4", argv)
         self.assertIn("--no-pld", argv)
         self.assertEqual(argv[-4:], ["--prompt", "hello", "--max-tokens", "128"])
+
+    def manifest(self):
+        return {"launch": {"env": {}}, "engine": "test", "backend": "metal"}
+
+    def launch(self, output, target, export=""):
+        popen = SimpleNamespace(communicate=lambda timeout: ("log", ""), returncode=0, pid=123)
+        run = SimpleNamespace(returncode=0, stdout=export, stderr="")
+        return [patch.object(profile.engine, "_manifest",
+                             return_value=(self.manifest(), ["/bin/engine"], Path("/tmp"), "sha", None, [])),
+                patch.object(profile.subprocess, "Popen", return_value=popen),
+                patch.object(profile, "_launched_process", return_value=target),
+                patch.object(profile.subprocess, "run", return_value=run)]
+
+    def test_shader_profile_rejects_capture(self):
+        manifest = {"capture": {"enabled": True}, "launch": {"env": {}}}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(profile.engine, "_manifest",
+                          return_value=(manifest, ["/bin/engine"], Path("/tmp"), "sha", None, [])):
+            with self.assertRaises(ValueError):
+                profile.shader_profile("m", Path(directory) / "out", "p")
+
+    def test_shader_profile_reports_target_failure(self):
+        target = {"pid": 42, "exit_status": "1", "termination_reason": "crash", "name": "engine"}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            patches = self.launch(output, target)
+            with patches[0], patches[1], patches[2], patches[3]:
+                report = profile.shader_profile("m", output, "p")
+        self.assertFalse(report["ok"])
+        self.assertIn("did not exit cleanly", report["reason"])
+
+    def test_shader_profile_empty_samples_is_not_success(self):
+        target = {"pid": 42, "exit_status": "0", "termination_reason": "exit(0)", "name": "engine"}
+        other = self.XML.replace("(pid: 42)", "(pid: 7)")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            patches = self.launch(output, target, other)
+            with patches[0], patches[1], patches[2], patches[3]:
+                report = profile.shader_profile("m", output, "p")
+        self.assertFalse(report["ok"])
+        self.assertIn("no shader samples", report["reason"])
+
+    def test_launched_process_reads_toc_attributes(self):
+        toc = ('<trace-toc><run number="1"><info><target>'
+               '<process type="launched" pid="77131" return-exit-status="0" '
+               'termination-reason="exit(0)" name="mlx-serve"/></target></info></run></trace-toc>')
+        run = SimpleNamespace(returncode=0, stdout=toc, stderr="")
+        with patch.object(profile.subprocess, "run", return_value=run):
+            target = profile._launched_process(Path("/tmp/trace"))
+        self.assertEqual(target["pid"], 77131)
+        self.assertEqual(target["exit_status"], "0")
+        self.assertEqual(target["name"], "mlx-serve")
+
+    def test_launched_process_rejects_missing_target(self):
+        run = SimpleNamespace(returncode=0, stdout="<trace-toc><run/></trace-toc>", stderr="")
+        with patch.object(profile.subprocess, "run", return_value=run):
+            with self.assertRaises(ValueError):
+                profile._launched_process(Path("/tmp/trace"))
+
+    def test_cli_shader_profile_failure_exits_2(self):
+        with patch.object(profile, "shader_profile", return_value={"ok": False, "reason": "no samples"}):
+            with tempfile.TemporaryDirectory() as directory:
+                with redirect_stdout(io.StringIO()):
+                    code = main(["shader-profile", "m", "--output", directory, "--prompt", "p"])
+        self.assertEqual(code, 2)
 
 
 if __name__ == "__main__":
