@@ -423,6 +423,7 @@ class ServedAcceptanceTests(unittest.TestCase):
                 return contexts[0 if item is prepared[0] else 1], "http://127.0.0.1:1/v1"
 
             with patch.object(bench, "_load", return_value=(manifest, prepared, [], [], 5)), \
+                    patch.object(bench, "_wait_nominal", lambda *a, **k: None), \
                     patch.object(bench, "_start_server", side_effect=start) as start_server, \
                     patch.object(bench.adapter, "ready_engine", lambda *a, **k: None), \
                     patch.object(bench, "_prime_server", lambda *a, **k: None), \

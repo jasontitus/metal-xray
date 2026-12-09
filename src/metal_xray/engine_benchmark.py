@@ -174,7 +174,7 @@ def _wait_nominal(timeout=90):
 def _start_server(prepared, output):
     manifest, command, cwd, _, endpoint, _ = prepared
     adapter._port_free(endpoint)
-    output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    output.mkdir(mode=0o700, parents=True, exist_ok=True)
     environment = dict(manifest["launch"].get("env", {}))
     _clean_environment(environment)
     _check_artifacts(prepared)
@@ -493,8 +493,8 @@ def run_served_experiment(manifest_path, output):
         server_dir = output / "servers" / ("arm-%d" % arm)
         if arm not in servers:
             context, endpoint = _start_server(prepared[arm], server_dir)
+            process = context.__enter__()
             try:
-                process = context.__enter__()
                 adapter.ready_engine(process, endpoint, prepared[arm][0], server_dir)
                 _prime_server(prepared[arm], process, case, server_dir / case["id"])
             except BaseException:
