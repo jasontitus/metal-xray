@@ -1155,10 +1155,12 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         }))
         template = self.root / "engine-template.json"
         template.write_text(json.dumps({"model": "old-model",
+                                        "request": {"model": "old-model", "stream": True},
                                         "launch": {"argv": ["{build}/source/built-engine", "--model", "/old/model"],
                                                    "cwd": "{build}/source", "env": {"HOME": "{build}/home"}}}))
         baseline = self.root / "baseline-engine.json"
         baseline.write_text(json.dumps({"model": "old-model",
+                                        "request": {"model": "old-model", "stream": True},
                                         "launch": {"argv": ["/old/engine", "--model", "/old/model"],
                                                    "cwd": str(self.root), "env": {}}}))
         receipt = self.root / "baseline-build.json"
@@ -1191,6 +1193,9 @@ class OptimizationCoordinatorTests(unittest.TestCase):
             config = json.loads(Path(path).read_text())
             comparisons.append(config)
             candidate = json.loads(Path(config["candidate"]["manifest"]).read_text())
+            self.assertEqual(candidate["request"], {"model": candidate["model"], "stream": False})
+            baseline = json.loads(Path(config["baseline"]["manifest"]).read_text())
+            self.assertEqual(baseline["request"], {"model": baseline["model"], "stream": False})
             self.assertTrue(candidate["launch"]["cwd"].endswith("/build/source"))
             self.assertTrue(candidate["launch"]["env"]["HOME"].endswith("/build/home"))
             result = dict(served_response)

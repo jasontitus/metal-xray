@@ -1065,6 +1065,10 @@ def _finalize(manifest, finalist, directory, budget):
         # base directory must not silently change executable/workload identities.
         def bind_model(adapter, adapter_path):
             adapter["model"] = model["id"]
+            request = adapter.get("request")
+            if isinstance(request, dict):
+                request["model"] = model["id"]
+                request["stream"] = False
             argv = adapter["launch"]["argv"]
             for index, argument in enumerate(argv[:-1]):
                 if argument == "--model":
