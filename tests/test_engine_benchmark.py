@@ -525,7 +525,7 @@ class ServedAcceptanceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             server_dir = Path(raw) / "arm-0"
             server_dir.mkdir()
-            case = {"cache_policy": "warm", "id": "case", "request": {"messages": [{"role": "user", "content": "x"}]}}
+            case = {"cache_policy": "cold", "id": "case", "request": {"messages": [{"role": "user", "content": "x"}]}}
             prepared = ({"launch": {"env": {}}, "model": "model", "timeouts": {}},
                         [], None, None, "http://127.0.0.1:1/v1", None)
             with patch.object(bench.adapter, "_http", return_value={"ok": True}), \

@@ -185,14 +185,14 @@ def _start_server(prepared, output):
 
 
 def _prime_server(prepared, process, case, output):
+    """Warm kernels (and a declared warm cache) with one untimed request."""
     manifest, _, _, _, endpoint, _ = prepared
-    if case["cache_policy"] == "warm":
-        output.mkdir(mode=0o700, parents=True, exist_ok=True)
-        request = _case_request(manifest, case)
-        timeout = manifest.get("timeouts", {}).get("request", 60)
-        prime = adapter._http(endpoint, "POST", "/chat/completions", dict(request, max_tokens=1), timeout)
-        adapter._completion(prime, manifest["model"])
-        _save(output / "prime.json", prime)
+    output.mkdir(mode=0o700, parents=True, exist_ok=True)
+    request = _case_request(manifest, case)
+    timeout = manifest.get("timeouts", {}).get("request", 60)
+    prime = adapter._http(endpoint, "POST", "/chat/completions", dict(request, max_tokens=1), timeout)
+    adapter._completion(prime, manifest["model"])
+    _save(output / "prime.json", prime)
 
 
 def _request_sample(prepared, process, case, output):
