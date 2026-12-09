@@ -1077,13 +1077,25 @@ def _finalize(manifest, finalist, directory, budget):
     budget.save(candidate_recipe, recipe)
     baseline_recipe_path = directory / "baseline-recipe.json"
     budget.save(baseline_recipe_path, baseline_recipe)
+    template_path = Path(config["candidate_manifest"]["path"])
+    template = provenance._read_json(template_path)
+    launch = template.get("launch")
+    if not isinstance(launch, dict) or not isinstance(launch.get("argv"), list):
+        raise ValueError("candidate adapter requires a launch argv array")
+    template_port = invocation_port(launch["argv"])
+    if candidate_port is not None and template_port != candidate_port:
+        raise ValueError("candidate adapter port differs from the engine recipe")
+    if candidate_port is None and template_port is not None:
+        raise ValueError("candidate adapter declares a port without an engine recipe port")
+    if baseline_port is not None:
+        base_url = template.get("base_url")
+        if not isinstance(base_url, str) or urlsplit(base_url).port is None:
+            raise ValueError("candidate adapter base_url needs an explicit port")
     build = (directory / "build").resolve()
     with budget.guard(directory, budget.deadline, manifest["budgets"]["total_bytes"]):
         engine_build.run_recipe(candidate_recipe, build)
         baseline_build = directory / "baseline-build"
         engine_build.run_recipe(baseline_recipe_path, baseline_build)
-        template_path = Path(config["candidate_manifest"]["path"])
-        template = provenance._read_json(template_path)
 
         def expand(item, build_root):
             if isinstance(item, str):
@@ -1133,9 +1145,16 @@ def _finalize(manifest, finalist, directory, budget):
                     host = "[%s]" % host
                 baseline_adapter["base_url"] = urlunsplit(parts._replace(
                     netloc="%s:%d" % (host, baseline_port)))
-            if (engine_benchmark._cache_disabled(template["launch"]["argv"])
-                    and all(case.get("cache_policy") == "cold" for case in benchmark["cases"])):
-                benchmark["server_policy"] = "arm"
+            cases = benchmark.get("cases")
+            if not isinstance(cases, list) or any(not isinstance(case, dict) for case in cases):
+                raise ValueError("served benchmark cases must be an array of objects")
+            arm_supported = (engine_benchmark._cache_disabled(launch["argv"])
+                             and all(case.get("cache_policy") == "cold" for case in cases))
+            if "server_policy" not in benchmark:
+                if arm_supported:
+                    benchmark["server_policy"] = "arm"
+            elif benchmark["server_policy"] == "arm" and not arm_supported:
+                raise ValueError("explicit arm server policy requires cold cases and disabled prefix cache")
         baseline_manifest = directory / "baseline-engine.json"
         budget.save(baseline_manifest, baseline_adapter)
         baseline_receipt = provenance._read_json(baseline_build / "build-receipt.json")

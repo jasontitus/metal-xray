@@ -437,12 +437,6 @@ def _load(path):
         prepared.append(item)
     if prepared[0][0]["model"] != prepared[1][0]["model"]:
         raise ValueError("served arms must name the same model")
-    if value.get("server_policy", "sample") == "arm":
-        if any(case.get("cache_policy") != "cold" for case in value["cases"]):
-            raise ValueError("arm server policy requires cold-cache cases")
-        for item in prepared:
-            if not _cache_disabled(item[0]["launch"]["argv"]):
-                raise ValueError("arm server policy requires disabled engine prefix cache")
     if models[0][1] != models[1][1]:
         raise ValueError("served arms must use identical complete model identities")
     if _warmup_policy(prepared[0][0]) != _warmup_policy(prepared[1][0]):
@@ -485,6 +479,12 @@ def _load(path):
             raise ValueError("explicit cold or warm cache policy required")
         if (case["cache_policy"] == "cold") != (case["cached_tokens"] == 0):
             raise ValueError("cache policy and expected cached tokens disagree")
+    if value.get("server_policy", "sample") == "arm":
+        if any(case.get("cache_policy") != "cold" for case in cases):
+            raise ValueError("arm server policy requires cold-cache cases")
+        for item in prepared:
+            if not _cache_disabled(item[0]["launch"]["argv"]):
+                raise ValueError("arm server policy requires disabled engine prefix cache")
     return value, prepared, receipts, frozen, rounds
 
 
@@ -532,6 +532,7 @@ def run_served_experiment(manifest_path, output):
 
     try:
         if policy == "arm":
+            _wait_nominal()
             for arm in (0, 1):
                 server_dir = output / "servers" / ("arm-%d" % arm)
                 context, endpoint = _start_server(prepared[arm], server_dir)
@@ -610,6 +611,9 @@ def run_served_experiment(manifest_path, output):
             try:
                 context.__exit__(None, None, None)
             except Exception as exc:
-                warnings.warn("served server cleanup failed: " + str(exc), RuntimeWarning)
+                try:
+                    warnings.warn("served server cleanup failed: " + str(exc), RuntimeWarning)
+                except Exception:
+                    pass
     _save(output / "result.json", report)
     return report

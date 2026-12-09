@@ -450,6 +450,45 @@ class ServedAcceptanceTests(unittest.TestCase):
             self.assertEqual([context.exited for context in contexts], [1, 1])
             self.assertTrue(any(issubclass(item.category, RuntimeWarning) for item in caught))
 
+    def test_cleanup_isolation_survives_warnings_as_errors(self):
+        with tempfile.TemporaryDirectory() as raw:
+            output = Path(raw) / "run"
+            manifest = {"cases": [{"id": "case"}], "metric": "tokens_per_second", "server_policy": "arm"}
+            prepared = [("manifest-0",), ("manifest-1",)]
+            sample = copy.deepcopy(self.rows()[0]["sample"])
+            sample["rss_after_bytes"] = 100
+
+            class Context:
+                def __init__(self, fail):
+                    self.fail = fail
+                    self.exited = 0
+
+                def __enter__(self):
+                    return object()
+
+                def __exit__(self, *args):
+                    self.exited += 1
+                    if self.fail:
+                        raise RuntimeError("cleanup failed")
+
+            contexts = [Context(True), Context(False)]
+
+            def start(item, out):
+                out.mkdir(parents=True, exist_ok=True)
+                return contexts[0 if item is prepared[0] else 1], "http://127.0.0.1:1/v1"
+
+            with patch.object(bench, "_load", return_value=(manifest, prepared, [], [], 5)), \
+                    patch.object(bench, "_wait_nominal", lambda *a, **k: None), \
+                    patch.object(bench, "_start_server", side_effect=start), \
+                    patch.object(bench.adapter, "ready_engine", lambda *a, **k: None), \
+                    patch.object(bench, "_prime_server", lambda *a, **k: None), \
+                    patch.object(bench, "_request_sample", return_value=sample):
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error")
+                    report = bench.run_served_experiment("unused", output)
+            self.assertTrue(report["ok"], report)
+            self.assertEqual([context.exited for context in contexts], [1, 1])
+
     def test_prime_server_creates_its_case_directory(self):
         with tempfile.TemporaryDirectory() as raw:
             server_dir = Path(raw) / "arm-0"

@@ -1305,6 +1305,50 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertEqual(candidate["warmup_request"]["model"], candidate["model"])
         self.assertFalse(candidate["warmup_request"]["stream"])
 
+    def test_finalization_preserves_an_explicit_sample_policy(self):
+        builds, comparisons, response, build, served, source_root = self.finalization_fixture()
+        recipe = json.loads((self.root / "recipe.json").read_text())
+        recipe["invocation"] = {"argv": ["/old/engine", "--port", "19001"],
+                                "cwd": str(source_root), "environment": {}}
+        (self.root / "recipe.json").write_text(json.dumps(recipe))
+        self.manifest["finalization"]["recipe"] = self.ref(self.root / "recipe.json")
+        template = json.loads((self.root / "engine-template.json").read_text())
+        template["base_url"] = "http://127.0.0.1:19001"
+        template["launch"]["argv"] = ["{build}/source/built-engine", "--model", "/old/model", "--port", "19001",
+                                      "--prefix-cache-entries", "0", "--prefix-cache-disk", "0"]
+        (self.root / "engine-template.json").write_text(json.dumps(template))
+        self.manifest["finalization"]["candidate_manifest"] = self.ref(self.root / "engine-template.json")
+        benchmark = json.loads((self.root / "benchmark.json").read_text())
+        benchmark["server_policy"] = "sample"
+        (self.root / "benchmark.json").write_text(json.dumps(benchmark))
+        self.manifest["finalization"]["benchmark"] = self.ref(self.root / "benchmark.json")
+        response.update(ok=True, accepted_optimization=True, verdict="SERVED_VERIFIED_FASTER",
+                        evidence_kind="owned_uninstrumented_http")
+        with patch.object(coordinator.engine_build, "run_recipe", side_effect=build), \
+                patch.object(coordinator.engine_benchmark, "run_served_experiment", side_effect=served):
+            report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(comparisons[0]["server_policy"], "sample")
+
+    def test_finalization_rejects_a_port_divergence(self):
+        builds, comparisons, response, build, served, source_root = self.finalization_fixture()
+        recipe = json.loads((self.root / "recipe.json").read_text())
+        recipe["invocation"] = {"argv": ["/old/engine", "--port", "19001"],
+                                "cwd": str(source_root), "environment": {}}
+        (self.root / "recipe.json").write_text(json.dumps(recipe))
+        self.manifest["finalization"]["recipe"] = self.ref(self.root / "recipe.json")
+        template = json.loads((self.root / "engine-template.json").read_text())
+        template["base_url"] = "http://127.0.0.1:19002"
+        template["launch"]["argv"] = ["{build}/source/built-engine", "--model", "/old/model", "--port", "19002"]
+        (self.root / "engine-template.json").write_text(json.dumps(template))
+        self.manifest["finalization"]["candidate_manifest"] = self.ref(self.root / "engine-template.json")
+        with patch.object(coordinator.engine_build, "run_recipe", side_effect=build), \
+                patch.object(coordinator.engine_benchmark, "run_served_experiment", side_effect=served):
+            report = self.run_coordinator()
+        self.assertFalse(report["ok"])
+        self.assertIn("port differs", " ".join(report["errors"]))
+        self.assertFalse(comparisons)
+
     def test_finalization_rewrites_an_ipv6_baseline_url(self):
         builds, comparisons, response, build, served, source_root = self.finalization_fixture()
         recipe = json.loads((self.root / "recipe.json").read_text())
