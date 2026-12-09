@@ -1154,10 +1154,13 @@ class OptimizationCoordinatorTests(unittest.TestCase):
             "overlay": {"existing.cpp": {"source": str(overlay), "before_sha256": coordinator._sha(b"original")}},
         }))
         template = self.root / "engine-template.json"
-        template.write_text(json.dumps({"launch": {"argv": ["{build}/source/built-engine"],
+        template.write_text(json.dumps({"model": "old-model",
+                                        "launch": {"argv": ["{build}/source/built-engine", "--model", "/old/model"],
                                                    "cwd": "{build}/source", "env": {"HOME": "{build}/home"}}}))
         baseline = self.root / "baseline-engine.json"
-        baseline.write_text("{}")
+        baseline.write_text(json.dumps({"model": "old-model",
+                                        "launch": {"argv": ["/old/engine", "--model", "/old/model"],
+                                                   "cwd": str(self.root), "env": {}}}))
         receipt = self.root / "baseline-build.json"
         receipt.write_text("{}")
         benchmark = self.root / "benchmark.json"
@@ -1173,11 +1176,13 @@ class OptimizationCoordinatorTests(unittest.TestCase):
             config = json.loads(Path(path).read_text())
             builds.append(config)
             self.assertEqual(config["overlay"]["existing.cpp"]["source"], str(overlay))
-            replacement = config["overlay"]["baseline.metal"]
-            self.assertEqual(replacement["before_sha256"], self.manifest["target"]["source"]["sha256"])
-            self.assertNotEqual(Path(replacement["source"]).read_text(), self.source)
+            if "baseline.metal" in config["overlay"]:
+                replacement = config["overlay"]["baseline.metal"]
+                self.assertEqual(replacement["before_sha256"], self.manifest["target"]["source"]["sha256"])
+                self.assertNotEqual(Path(replacement["source"]).read_text(), self.source)
             Path(output).mkdir()
-            (Path(output) / "build-receipt.json").write_text("{}")
+            (Path(output) / "build-receipt.json").write_text(json.dumps({
+                "model": {"id": config["model"]["id"], "path": config["model"]["path"], "files": {}}}))
             return {}
 
         served_response = {}
@@ -1254,7 +1259,7 @@ class OptimizationCoordinatorTests(unittest.TestCase):
                 self.assertEqual(report["accepted_optimization"], accepted)
                 self.assertEqual(report["verdict"], verdict)
                 self.assertEqual(self.run_coordinator(resume=True), report)
-        self.assertEqual(len(builds), 3)
+        self.assertEqual(len(builds), 6)
         self.assertEqual(len(comparisons), 3)
         self.assertEqual((source_root / "baseline.metal").read_text(), self.source)
 
@@ -1291,7 +1296,7 @@ class OptimizationCoordinatorTests(unittest.TestCase):
                     with patch.object(coordinator, "time", clock), \
                             patch.object(coordinator, "_inventory", side_effect=inventory):
                         report = self.run_coordinator()
-                    build_call.assert_called_once()
+                    self.assertEqual(build_call.call_count, 2)
                     served_call.assert_called_once()
                     self.assertEqual(len(final_inventories), 1, "failed hashing must never be retried")
                     self.assertFalse(report["ok"])

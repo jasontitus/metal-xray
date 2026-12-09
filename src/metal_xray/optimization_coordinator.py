@@ -1028,6 +1028,9 @@ def _finalize(manifest, finalist, directory, budget):
     directory.mkdir(mode=0o700)
     recipe_path = Path(config["recipe"]["path"])
     recipe = engine_build._resolve_recipe(provenance._read_json(recipe_path), recipe_path.parent)
+    model = {"id": manifest["proposer"]["model"], "path": str(Path(manifest["proposer"]["tokenizer"]))}
+    recipe["model"] = model
+    baseline_recipe = deepcopy(recipe)
     overlay = recipe.setdefault("overlay", {})
     target = config["overlay_target"]
     if target in overlay or recipe.get("generated_overlay"):
@@ -1038,9 +1041,13 @@ def _finalize(manifest, finalist, directory, budget):
     overlay[target] = {"source": finalist["source"]["path"], "before_sha256": config["preimage_sha256"]}
     candidate_recipe = directory / "candidate-recipe.json"
     budget.save(candidate_recipe, recipe)
+    baseline_recipe_path = directory / "baseline-recipe.json"
+    budget.save(baseline_recipe_path, baseline_recipe)
     build = (directory / "build").resolve()
     with budget.guard(directory, budget.deadline, manifest["budgets"]["total_bytes"]):
         engine_build.run_recipe(candidate_recipe, build)
+        baseline_build = directory / "baseline-build"
+        engine_build.run_recipe(baseline_recipe_path, baseline_build)
         template_path = Path(config["candidate_manifest"]["path"])
         template = provenance._read_json(template_path)
 
@@ -1056,19 +1063,33 @@ def _finalize(manifest, finalist, directory, budget):
         template = expand(template)
         # Adapter templates must use absolute paths (or {build}); changing their
         # base directory must not silently change executable/workload identities.
-        launch = template["launch"]
-        launch["cwd"] = str((template_path.parent / launch.get("cwd", ".")).resolve())
-        for artifact in template.get("artifacts", []):
-            artifact["path"] = str((template_path.parent / artifact["path"]).resolve(strict=True))
+        def bind_model(adapter, adapter_path):
+            adapter["model"] = model["id"]
+            argv = adapter["launch"]["argv"]
+            for index, argument in enumerate(argv[:-1]):
+                if argument == "--model":
+                    argv[index + 1] = model["path"]
+            launch = adapter["launch"]
+            launch["cwd"] = str((adapter_path.parent / launch.get("cwd", ".")).resolve())
+            for artifact in adapter.get("artifacts", []):
+                artifact["path"] = str((adapter_path.parent / artifact["path"]).resolve(strict=True))
+            return adapter
+
+        bind_model(template, template_path)
         candidate_manifest = directory / "candidate-engine.json"
         budget.save(candidate_manifest, template)
         benchmark_path = Path(config["benchmark"]["path"])
         benchmark = provenance._read_json(benchmark_path)
-        baseline = benchmark["baseline"]
-        for key in ("manifest", "build_receipt"):
-            baseline[key] = str((benchmark_path.parent / baseline[key]).resolve(strict=True))
-        for artifact in benchmark.get("model_artifacts", []):
-            artifact["path"] = str((benchmark_path.parent / artifact["path"]).resolve(strict=True))
+        baseline_template_path = (benchmark_path.parent / benchmark["baseline"]["manifest"]).resolve(strict=True)
+        baseline_template = bind_model(provenance._read_json(baseline_template_path), baseline_template_path)
+        baseline_manifest = directory / "baseline-engine.json"
+        budget.save(baseline_manifest, baseline_template)
+        baseline_receipt = provenance._read_json(baseline_build / "build-receipt.json")
+        benchmark["baseline"] = {"manifest": str(baseline_manifest),
+                                 "build_receipt": str(baseline_build / "build-receipt.json")}
+        benchmark["model_artifacts"] = [
+            {"path": str(Path(model["path"]) / relative), "sha256": record["sha256"]}
+            for relative, record in baseline_receipt["model"]["files"].items()]
         benchmark["candidate"] = {"manifest": str(candidate_manifest), "build_receipt": str(build / "build-receipt.json")}
         comparison = directory / "served-manifest.json"
         budget.save(comparison, benchmark)
