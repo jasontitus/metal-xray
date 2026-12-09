@@ -476,5 +476,36 @@ class ProfileOwnershipTests(unittest.TestCase):
                 profile.ProfileConfig(**kwargs)
 
 
+class ShaderProfileTests(unittest.TestCase):
+    XML = """<trace-toc><run number="1"><data><table schema="metal-shader-profiler-intervals">
+<schema><col><mnemonic>start</mnemonic></col><col><mnemonic>duration</mnemonic></col>
+<col><mnemonic>name</mnemonic></col><col><mnemonic>process</mnemonic></col></schema>
+<row><start>10</start><duration>100</duration><name fmt="affine_qmv_fast (1)"/><process fmt="mlx-serve (pid: 42)"/></row>
+<row><start>20</start><duration>300</duration><name fmt="sdpa_vector (2)"/><process fmt="mlx-serve (pid: 42)"/></row>
+<row><start>30</start><duration>600</duration><name fmt="affine_qmv_fast (1)"/><process fmt="mlx-serve (pid: 42)"/></row>
+<row><start>40</start><duration>999</duration><name fmt="other"/><process fmt="python (pid: 7)"/></row>
+</table></data></run></trace-toc>"""
+
+    def test_parse_aggregates_kernel_names_and_shares(self):
+        info = profile.parse_shader_intervals(self.XML, "mlx-serve")
+        self.assertAlmostEqual(info["total_seconds"], 1e-6)
+        self.assertEqual([k["name"] for k in info["kernels"]], ["affine_qmv_fast", "sdpa_vector"])
+        self.assertEqual([k["samples"] for k in info["kernels"]], [2, 1])
+        self.assertAlmostEqual(info["kernels"][0]["share"], 0.7)
+        self.assertAlmostEqual(info["kernels"][1]["share"], 0.3)
+
+    def test_prompt_argv_removes_serve_options(self):
+        argv = profile._prompt_argv([
+            "/engine", "--model", "/pack", "--serve", "--host", "127.0.0.1",
+            "--port", "18461", "--ctx-size", "512", "--max-tokens", "4", "--no-pld",
+        ], "hello", 128)
+        self.assertNotIn("--serve", argv)
+        self.assertNotIn("--host", argv)
+        self.assertNotIn("--port", argv)
+        self.assertNotIn("4", argv)
+        self.assertIn("--no-pld", argv)
+        self.assertEqual(argv[-4:], ["--prompt", "hello", "--max-tokens", "128"])
+
+
 if __name__ == "__main__":
     unittest.main()

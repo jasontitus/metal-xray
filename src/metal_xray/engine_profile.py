@@ -613,6 +613,104 @@ def _artifacts(output):
 
 
 
+def parse_shader_intervals(text, process=None):
+    """Aggregate metal-shader-profiler-intervals rows by sampled kernel name."""
+    root = ET.fromstring(text)
+    references = {element.get("id"): element for element in root.iter() if element.get("id")}
+    schema = root.find(".//schema")
+    if schema is None:
+        raise ValueError("shader interval table lacks a schema")
+    columns = [column.findtext("mnemonic") for column in schema.findall("col")]
+    required = {"name", "start", "duration", "process"}
+    if not required <= set(columns):
+        raise ValueError("shader interval table lacks required columns")
+    aggregate = {}
+    for row in root.iter("row"):
+        values = {name: (references[cell.get("ref")] if cell.get("ref") else cell)
+                  for name, cell in zip(columns, list(row))}
+        process_node = values.get("process")
+        label = (process_node.get("fmt") or "") if process_node is not None else ""
+        if process is not None and process not in label:
+            pid = process_node.find("pid") if process_node is not None else None
+            if pid is None or pid.text != str(process):
+                continue
+        name_node = values.get("name")
+        if name_node is None:
+            continue
+        name = (name_node.get("fmt") or name_node.text or "?").strip()
+        name = re.sub(r" \(\d+\)$", "", name)
+        try:
+            start = int(values["start"].text)
+            duration = int(values["duration"].text)
+        except (AttributeError, TypeError, ValueError):
+            raise ValueError("shader interval lacks numeric start or duration")
+        aggregate.setdefault(name, [0, 0])
+        aggregate[name][0] += 1
+        aggregate[name][1] += duration
+    total = sum(value[1] for value in aggregate.values())
+    kernels = [{"name": name, "samples": samples, "seconds": duration / 1e9,
+                "share": duration / total if total else 0.0}
+               for name, (samples, duration) in aggregate.items()]
+    kernels.sort(key=lambda item: (-item["seconds"], item["name"]))
+    return {"total_seconds": total / 1e9, "kernels": kernels}
+
+
+def _prompt_argv(command, prompt, max_tokens=128):
+    """Turn an adapter launch into a one-shot prompt command for shader tracing."""
+    if not isinstance(prompt, str) or not prompt:
+        raise ValueError("shader profile requires a nonempty prompt")
+    argv = [command[0]]
+    index = 1
+    while index < len(command):
+        argument = command[index]
+        if argument in ("--serve", "--no-plugins", "--no-vision"):
+            index += 1
+            continue
+        if argument in ("--host", "--port", "--max-concurrent", "--shutdown-persist-secs", "--log-file"):
+            index += 2
+            continue
+        if argument == "--max-tokens":
+            index += 2
+            continue
+        argv.append(argument)
+        index += 1
+    argv.extend(("--prompt", prompt, "--max-tokens", str(max_tokens)))
+    return argv
+
+
+def shader_profile(manifest_path, output, prompt, seconds=10):
+    """Rank Metal kernels by sampled GPU time from a prompt-mode trace."""
+    if sys.platform != "darwin" or not shutil.which("xcrun"):
+        raise ValueError("shader profiling requires macOS and Xcode xctrace")
+    if type(seconds) is not int or not 1 <= seconds <= 120:
+        raise ValueError("shader profile seconds must be an integer in [1, 120]")
+    manifest, command, cwd, digest, endpoint, frozen = engine._manifest(Path(manifest_path))
+    argv = _prompt_argv(command, prompt)
+    output = Path(output).absolute()
+    output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    trace = output / "metal.trace"
+    record = ["xcrun", "xctrace", "record", "--template", "Metal System Trace",
+              "--instrument", "Metal GPU Counters", "--time-limit", str(seconds) + "s",
+              "--no-prompt", "--output", str(trace), "--launch", "--", *argv]
+    _save(output / "record-command.json", {"argv": record, "cwd": str(cwd)})
+    result = subprocess.run(record, cwd=cwd, capture_output=True, text=True, timeout=seconds + 180)
+    (output / "record.log").write_text(result.stdout + result.stderr)
+    if result.returncode:
+        raise ValueError("xctrace record failed; see record.log")
+    xpath = '/trace-toc/run[1]/data/table[@schema="metal-shader-profiler-intervals"]'
+    export = subprocess.run(["xcrun", "xctrace", "export", "--input", str(trace), "--xpath", xpath],
+                            capture_output=True, text=True, timeout=60)
+    (output / "shader-intervals.xml").write_text(export.stdout)
+    (output / "export.log").write_text(export.stderr)
+    if export.returncode:
+        raise ValueError("shader interval export failed; see export.log")
+    report = {"version": 1, "kind": "shader_profile", "ok": True, "prompt": prompt,
+              "process": Path(argv[0]).name, "record": record,
+              **parse_shader_intervals(export.stdout, Path(argv[0]).name)}
+    _save(output / "shader-profile.json", report)
+    return report
+
+
 def profile_engine(manifest_path, output, config=None):
     """Profile a fresh owned engine without capture injection; preserve failures."""
     config = ProfileConfig() if config is None else config

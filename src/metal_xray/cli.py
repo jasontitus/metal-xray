@@ -264,6 +264,9 @@ def cmd_engine_workflow(args: argparse.Namespace) -> int:
         from .engine_profile import ProfileConfig, profile_engine
         report = profile_engine(args.manifest, args.output,
                                 ProfileConfig(seconds=args.seconds, native_metal=args.native_metal))
+    elif args.cmd == "shader-profile":
+        from .engine_profile import shader_profile
+        report = shader_profile(args.manifest, args.output, args.prompt, args.seconds)
     elif args.cmd == "capture-corpus":
         from .capture_corpus import run_corpus
         report = run_corpus(args.manifest, args.output)
@@ -427,6 +430,7 @@ def build_parser() -> argparse.ArgumentParser:
     for name, description in (
         ("engine-benchmark", "Uninstrumented served A/A, ABBA, and independent confirmation"),
         ("engine-profile", "Profile an owned production engine without capture injection"),
+        ("shader-profile", "Rank Metal kernels by sampled GPU time from a prompt-mode trace"),
         ("capture-corpus", "Check a frozen representative capture and candidate corpus"),
         ("capture-search", "Screen kernel candidates with resident replay resources and confirm one finalist"),
         ("optimize-engine", "Iterate local model proposals against recorded GPU workloads"),
@@ -446,6 +450,9 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "engine-profile":
             command.add_argument("--seconds", type=int, default=2)
             command.add_argument("--native-metal", action="store_true")
+        if name == "shader-profile":
+            command.add_argument("--prompt", required=True)
+            command.add_argument("--seconds", type=int, default=10)
         command.add_argument("--output", required=True, help="New private evidence directory")
         command.set_defaults(func=cmd_engine_workflow)
 
