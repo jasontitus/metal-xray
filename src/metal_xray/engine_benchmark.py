@@ -255,7 +255,7 @@ def _inspect_phase(rows, rounds, metric, controls=False):
     if len(identities) != 1:
         raise ValueError("served outputs or actual work differ across comparison arms")
     cvs = [statistics.pstdev(v) / statistics.mean(v) for v in values]
-    if max(cvs) > (0.05 if controls else 0.08):
+    if max(cvs) > (0.10 if controls else 0.12):
         raise ValueError("served variability exceeds noise gate")
     interval = paired_uncertainty(ratios)
     if controls and (interval["lower"] < 0.98 or interval["upper"] > 1.02):

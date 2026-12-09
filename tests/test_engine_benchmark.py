@@ -327,6 +327,21 @@ class ServedAcceptanceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "A/A"):
                 bench._inspect_phase(self.rows(1.2), 5, metric, controls=True)
 
+    def test_slow_round_drift_cancels_in_paired_control_ratios(self):
+        rows = []
+        for round_index, value in enumerate((9.4, 10.6, 9.4, 10.6, 9.4)):
+            order = (0, 1, 1, 0) if round_index % 2 == 0 else (1, 0, 0, 1)
+            for position, arm in enumerate(order):
+                sample = {"tokens_per_second": value,
+                          "host_before": {"thermal": "nominal", "low_power": False},
+                          "host_after": {"thermal": "nominal", "low_power": False},
+                          "responses": [{"output_sha256": "same", "finish_reason": "length", "usage": {
+                              "prompt_tokens": 4, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 0}}}]}
+                rows.append({"round": round_index, "position": position, "arm": arm, "sample": sample})
+        info = bench._inspect_phase(rows, 5, "tokens_per_second", controls=True)
+        self.assertGreater(info["noise_cv"][0], 0.05)
+        self.assertAlmostEqual(info["uncertainty"]["estimate"], 1.0)
+
     def test_output_work_cache_and_host_must_match(self):
         mutations = [lambda r: r[1]["sample"]["responses"][0].update(output_sha256="other"),
                      lambda r: r[1]["sample"]["responses"][0]["usage"].update(completion_tokens=3),
