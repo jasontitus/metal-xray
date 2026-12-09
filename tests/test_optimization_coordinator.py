@@ -231,6 +231,15 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertFalse(self.requests)
         self.assertFalse(self.searches)
 
+    def test_generation_concurrency_accepts_sixteen(self):
+        self.manifest.update(iterations=1, candidates_per_iteration=20)
+        self.manifest["proposer"]["concurrency"] = 16
+        self.network_delay = 0.01
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(len(self.requests), 20)
+        self.assertLessEqual(self.peak, 16)
+
     def test_all_generation_finishes_and_process_exits_before_batched_search(self):
         self.manifest.update(iterations=1, candidates_per_iteration=10)
         self.manifest["proposer"]["concurrency"] = 4

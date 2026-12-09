@@ -191,7 +191,7 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
     identity_cache.check()
     proposer = _fields(value["proposer"], ("base_url", "model", "launch", "request", "tokenizer"),
                        ("concurrency", "artifacts", "max_prompt_tokens"), "proposer")
-    proposer["concurrency"] = _integer(proposer.get("concurrency", 4), "proposer concurrency", maximum=8)
+    proposer["concurrency"] = _integer(proposer.get("concurrency", 4), "proposer concurrency", maximum=16)
     proposer["tokenizer"] = str((path.parent / _text(proposer["tokenizer"], "tokenizer directory")).resolve(strict=True))
     pack = Path(proposer["tokenizer"])
     if not pack.is_dir():
