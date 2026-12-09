@@ -12,7 +12,7 @@ The Round 4/6 adapters emit complete `metal` functions and are usable, but the
 first r6 t=3 batch compiled only 1 of 10 candidates. The failures were all
 translation-unit conventions, not algorithm errors:
 
-| failure | compiler error | root cause |
+| failure | error | root cause |
 |---|---|---|
 | `bfloat16` spelling | `reference to 'bfloat16' is ambiguous` | MLX headers expose both `bfloat` and a reserved `__Reserved_Name__Do_not_use_bfloat16`; the adapter used the C++ spelling. |
 | unqualified pointers | `pointer type must have an explicit address space qualifier` | emitted `float*` / `T*` without `device`, `threadgroup`, `constant`, or `thread`, including cast pointees. |

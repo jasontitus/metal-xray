@@ -174,7 +174,7 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
     if type(value["version"]) is not int or value["version"] != 2:
         raise ValueError("unsupported optimization version")
     value["iterations"] = _integer(value.get("iterations", 10), "iterations", maximum=100)
-    value["candidates_per_iteration"] = _integer(value.get("candidates_per_iteration", 4), "candidates_per_iteration", maximum=64)
+    value["candidates_per_iteration"] = _integer(value.get("candidates_per_iteration", 4), "candidates_per_iteration", maximum=32)
     if not isinstance(value["context"], str) or len(value["context"]) > 65536:
         raise ValueError("context must be at most 65536 characters")
     if not any(line.strip() for line in value["context"].splitlines()):
@@ -781,7 +781,7 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline)
     proposer = manifest["proposer"]
     count = manifest["candidates_per_iteration"]
     maximum = manifest["budgets"]["generation_bytes"]
-    response_maximum = min(2 * 1024**2, (maximum - _RESERVE) // (4 * count + 4))
+    response_maximum = min(2 * 1024**2, max(64 * 1024, (maximum - _RESERVE) // (4 * count + 4)))
     attempts = [{"id": f"r{iteration:03d}-c{index:02d}", "status": "generation_failed", "errors": []}
                 for index in range(count)]
     requests = []
@@ -810,6 +810,8 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline)
     def generate(index):
         attempt = attempts[index]
         try:
+            if requests[index] is None:
+                return None
             response = _http(server.endpoint, "POST", "/chat/completions", requests[index], deadline, response_maximum,
                              directory / (attempt["id"] + "-response.json"))
             usage, text, finish = _generation_text(response, proposer)
@@ -848,17 +850,22 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline)
     try:
         with budget.guard(directory, deadline, maximum):
             for index, attempt in enumerate(attempts):
-                hypothesis = hypothesis_for(iteration, index, facts)
-                messages, tokens = fit_messages(
-                    function, digest, tried, hypothesis,
-                    lambda messages: counter(messages, reasoning_effort=proposer["request"]["reasoning_effort"]),
-                    prompt_limit)
-                seed = proposer["request"]["seed"] + iteration * count + index
-                request = {**proposer["request"], "model": proposer["model"], "stream": False,
-                           "seed": seed, "messages": messages}
-                attempt.update(hypothesis=hypothesis, seed=seed, prompt_tokens=tokens)
-                budget.save(directory / (attempt["id"] + "-request.json"), request)
-                requests.append(request)
+                try:
+                    hypothesis = hypothesis_for(iteration, index, facts)
+                    messages, tokens = fit_messages(
+                        function, digest, tried, hypothesis,
+                        lambda messages: counter(messages, reasoning_effort=proposer["request"]["reasoning_effort"]),
+                        prompt_limit)
+                    seed = proposer["request"]["seed"] + iteration * count + index
+                    request = {**proposer["request"], "model": proposer["model"], "stream": False,
+                               "seed": seed, "messages": messages}
+                    attempt.update(hypothesis=hypothesis, seed=seed, prompt_tokens=tokens)
+                    budget.save(directory / (attempt["id"] + "-request.json"), request)
+                    requests.append(request)
+                except ValueError as exc:
+                    attempt["errors"].append(str(exc)[:4096])
+                    attempt["status"] = "generation_failed"
+                    requests.append(None)
             with ThreadPoolExecutor(max_workers=proposer["concurrency"]) as pool:
                 with server:
                     server.ready(deadline, response_maximum)
@@ -1025,6 +1032,27 @@ def _evidence(attempts, result, runtime_seen):
 
 
 
+def _rebind_argv(argv, flag, value):
+    """Rewrite a flag and its value to the canonical separate spelling."""
+    result = []
+    index = 0
+    while index < len(argv):
+        argument = argv[index]
+        if argument == flag and index + 1 < len(argv):
+            if argv[index + 1].startswith("-"):
+                raise ValueError(flag + " requires an explicit value")
+            result.extend((flag, value))
+            index += 2
+            continue
+        if argument.startswith(flag + "="):
+            result.extend((flag, value))
+            index += 1
+            continue
+        result.append(argument)
+        index += 1
+    argv[:] = result
+
+
 def _free_port(exclude):
     for _ in range(32):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -1039,17 +1067,15 @@ def _finalize(manifest, finalist, directory, budget):
     config = manifest["finalization"]
     directory.mkdir(mode=0o700)
     recipe_path = Path(config["recipe"]["path"])
-    recipe = engine_build._resolve_recipe(provenance._read_json(recipe_path), recipe_path.parent)
+    raw_recipe = provenance._read_json(recipe_path)
     model = {"id": manifest["proposer"]["model"], "path": str(Path(manifest["proposer"]["tokenizer"]))}
-    recipe["model"] = model
-    invocation = recipe.get("invocation")
+    raw_recipe["model"] = model
+    invocation = raw_recipe.get("invocation")
+    if invocation is not None and not isinstance(invocation, dict):
+        raise ValueError("engine recipe invocation must be an object")
     if isinstance(invocation, dict) and isinstance(invocation.get("argv"), list):
-        argv = invocation["argv"]
-        for index, argument in enumerate(argv):
-            if argument == "--model" and index + 1 < len(argv):
-                argv[index + 1] = model["path"]
-            elif argument.startswith("--model="):
-                argv[index] = "--model=" + model["path"]
+        _rebind_argv(invocation["argv"], "--model", model["path"])
+    recipe = engine_build._resolve_recipe(raw_recipe, recipe_path.parent)
 
     def invocation_port(argv):
         for index, argument in enumerate(argv):
@@ -1060,15 +1086,13 @@ def _finalize(manifest, finalist, directory, budget):
         return None
 
     def set_port(argv, port):
-        for index, argument in enumerate(argv):
-            if argument == "--port" and index + 1 < len(argv):
-                argv[index + 1] = str(port)
-            elif argument.startswith("--port="):
-                argv[index] = "--port=" + str(port)
+        _rebind_argv(argv, "--port", str(port))
 
     candidate_port = invocation_port(recipe.get("invocation", {}).get("argv", []))
     if candidate_port is not None and not 1 <= candidate_port <= 65535:
         raise ValueError("candidate port is outside 1..65535")
+    if candidate_port is not None:
+        set_port(recipe["invocation"]["argv"], candidate_port)
     baseline_port = _free_port(candidate_port) if candidate_port is not None else None
     baseline_recipe = deepcopy(recipe)
     if baseline_port is not None:
@@ -1127,11 +1151,7 @@ def _finalize(manifest, finalist, directory, budget):
                 warmup["model"] = model["id"]
                 warmup["stream"] = False
             argv = adapter["launch"]["argv"]
-            for index, argument in enumerate(argv):
-                if argument == "--model" and index + 1 < len(argv):
-                    argv[index + 1] = model["path"]
-                elif argument.startswith("--model="):
-                    argv[index] = "--model=" + model["path"]
+            _rebind_argv(argv, "--model", model["path"])
             launch = adapter["launch"]
             launch["cwd"] = str((adapter_path.parent / launch.get("cwd", ".")).resolve())
             for artifact in adapter.get("artifacts", []):
@@ -1139,6 +1159,8 @@ def _finalize(manifest, finalist, directory, budget):
             return adapter
 
         candidate_adapter = bind_model(expand(template, build), template_path)
+        if candidate_port is not None:
+            set_port(candidate_adapter["launch"]["argv"], candidate_port)
         candidate_manifest = directory / "candidate-engine.json"
         budget.save(candidate_manifest, candidate_adapter)
         benchmark_path = Path(config["benchmark"]["path"])
@@ -1446,7 +1468,8 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                     attempts, candidates, lifecycle = _generate(manifest, source, rounds, index, generation, budget,
                         min(deadline, time.monotonic() + manifest["budgets"]["generation_seconds"]))
                     receipt.update(attempts=attempts, generation=lifecycle)
-                    receipt["errors"].extend(lifecycle["errors"])
+                    if not any(candidate is not None for candidate in candidates):
+                        receipt["errors"].extend(lifecycle["errors"])
                     admitted = []
                     for attempt, candidate in zip(attempts, candidates):
                         if candidate is None:

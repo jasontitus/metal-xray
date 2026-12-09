@@ -106,6 +106,38 @@ class StreamingTests(unittest.TestCase):
             self.assertEqual(bench.stream_completion(endpoint, self.request, 1)["usage"]["completion_tokens"], 2)
 
 
+class ReceiptBindingTests(unittest.TestCase):
+    def test_matching_argv_binds_and_spelling_mismatch_fails(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            executable = root / "engine"
+            executable.write_bytes(b"binary")
+            model = root / "model"
+            model.mkdir()
+            (model / "f").write_text("w")
+            cwd = (root / "cwd").resolve()
+            cwd.mkdir()
+            digest = bench._sha(executable)
+            receipt = {
+                "instrumentation": "none",
+                "runtime_closure": {"verified": True},
+                "invocation": {"argv": [str(executable), "--model", str(model), "--port", "19001"],
+                               "cwd": str(cwd), "environment": {}},
+                "artifacts": {"executable": {"path": str(executable), "sha256": digest}},
+                "runtime_libraries": {},
+                "model": {"id": "m", "path": str(model),
+                          "files": {"f": {"sha256": bench._sha(model / "f")}}},
+            }
+
+            def item(argv):
+                return ({"model": "m", "launch": {"argv": argv, "cwd": str(cwd), "env": {}}},
+                        argv, cwd, digest, "http://127.0.0.1:19001", [])
+
+            bench._bind_receipt(item([str(executable), "--model", str(model), "--port", "19001"]), receipt)
+            with self.assertRaisesRegex(ValueError, "invocation differs"):
+                bench._bind_receipt(item([str(executable), "--model=" + str(model), "--port", "19001"]), receipt)
+
+
 class NominalGateTests(unittest.TestCase):
     def test_fair_sustained_load_state_is_suitable(self):
         with patch.object(bench, "host_state",

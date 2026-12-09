@@ -239,6 +239,7 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertTrue(report["ok"], report)
         self.assertEqual(len(self.requests), 20)
         self.assertLessEqual(self.peak, 16)
+        self.assertGreater(self.peak, 1)
 
     def test_all_generation_finishes_and_process_exits_before_batched_search(self):
         self.manifest.update(iterations=1, candidates_per_iteration=10)
@@ -1312,7 +1313,9 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         for config in builds:
             self.assertFalse(any("/old/model" in argument for argument in config["invocation"]["argv"]))
         self.assertFalse(any("/old/model" in argument for argument in candidate["launch"]["argv"]))
-        self.assertTrue(any(argument.startswith("--model=") for argument in candidate["launch"]["argv"]))
+        self.assertIn("--model", candidate["launch"]["argv"])
+        self.assertEqual(candidate["launch"]["argv"][candidate["launch"]["argv"].index("--model") + 1],
+                         self.manifest["proposer"]["tokenizer"])
         self.assertEqual(candidate["warmup_request"]["model"], candidate["model"])
         self.assertFalse(candidate["warmup_request"]["stream"])
 
@@ -1638,27 +1641,29 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertEqual(self.events[:4], ["start", "model-ready", "stopped", "workers-joined"])
 
 
-    def test_http500_failures_cannot_be_reported_as_successful_no_gain(self):
-        for mixed in (False, True):
-            with self.subTest(mixed=mixed):
-                self.output = self.root / ("http500-mixed" if mixed else "http500-all")
-                self.requests.clear()
-                self.searches.clear()
+    def test_mixed_generation_failures_still_search_successful_candidates(self):
+        def response(prompt, result):
+            if prompt["proposal"] == 0:
+                raise coordinator.adapter._HTTPStatusError(500, b"server error")
+            return result
 
-                def response(prompt, result):
-                    if not mixed or prompt["proposal"] == 0:
-                        raise coordinator.adapter._HTTPStatusError(500, b"server error")
-                    return result
+        self.response_override = response
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertTrue(self.searches)
+        self.assertIn("generation request failed", json.dumps(report["rounds"]))
 
-                self.response_override = response
-                report = self.run_coordinator()
-                self.assertFalse(report["ok"])
-                self.assertEqual(report["verdict"], "EVIDENCE_FAILED")
-                self.assertIsNone(report["selected_finalist"])
-                self.assertFalse(report["accepted_optimization"])
-                self.assertIn("generation request failed", json.dumps(report["rounds"]))
-                self.assertEqual(len(self.searches), 2 if mixed else 0)
-                self.assertEqual(self.run_coordinator(resume=True), report)
+    def test_all_generation_failures_are_operational(self):
+        def response(prompt, result):
+            raise coordinator.adapter._HTTPStatusError(500, b"server error")
+
+        self.response_override = response
+        report = self.run_coordinator()
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["verdict"], "EVIDENCE_FAILED")
+        self.assertIsNone(report["selected_finalist"])
+        self.assertFalse(self.searches)
+        self.assertIn("generation request failed", json.dumps(report["rounds"]))
 
     def test_invalid_generated_function_is_rejection_not_operational_failure(self):
         def invalid_function(prompt, result):

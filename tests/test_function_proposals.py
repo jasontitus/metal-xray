@@ -130,6 +130,11 @@ class FunctionProposalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "local type"):
             self.apply(self.header + "{" + body + "}")
 
+    def test_local_enums_and_body_attributes_are_rejected(self):
+        for body in ("enum E { A };", "[[buffer(1)]] device float* p = out; out[i] = 1;"):
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                self.apply(self.header + "{" + body + "}")
+
     def test_comments_are_removed_before_safety_checks(self):
         comment = "/* #include <x> kernel namespace \\\\ \" } */"
         body = "\n" + comment + "\nout[i] += out[i]; // memory access\n"

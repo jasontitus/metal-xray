@@ -316,7 +316,9 @@ The objective `metric` is `tokens_per_second`, `ttft_ms`, or `latency_ms`.
 sample, so startup/warmup is outside request timing; `server_policy: "arm"`
 starts one owned server per arm and reuses it, and is accepted only for
 cold-cache cases whose launch disables the engine prefix cache. Warm-cache
-cases explicitly prime the same request.
+cases explicitly prime the same request. Finalization builds both arms with
+the proposer's pack; the engine recipe's declared model is replaced by that
+model under test and recorded in both build receipts.
 Build receipts must bind the complete launch argv, working directory and explicit
 environment; ambient environment variables are not inherited. Each invocation
 must select its receipt-backed model with `--model`. Both arms require identical
@@ -480,7 +482,7 @@ invents facts.
 
 `candidates_per_iteration` sets the evaluation batch size (1–64); `iterations`
 sets the number of batches. `proposer.concurrency` separately limits active model
-requests (1–8). For a quick first run use two iterations of five candidates;
+requests (1–16). For a quick first run use two iterations of five candidates;
 larger searches can use batches of 10 or 20 without restarting replay for each
 candidate. Every valid candidate is screened before ranking; the first correct
 proposal does not end the batch.
