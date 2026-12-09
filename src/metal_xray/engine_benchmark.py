@@ -154,6 +154,18 @@ def _check_artifacts(prepared):
             raise ValueError("served dependency changed")
 
 
+def _wait_nominal(timeout=90):
+    """Cool down before a served sample; a persistent non-nominal state is inconclusive."""
+    started = time.monotonic()
+    while True:
+        state = host_state()
+        if state == {"thermal": "nominal", "low_power": False}:
+            return
+        if time.monotonic() - started >= timeout:
+            raise ValueError("served thermal or power state is unavailable or unsuitable")
+        time.sleep(2)
+
+
 def _run_sample(prepared, case, output):
     manifest, command, cwd, _, endpoint, _ = prepared
     adapter._port_free(endpoint)
@@ -452,6 +464,7 @@ def run_served_experiment(manifest_path, output):
                         for position, arm in enumerate(order):
                             actual_arm = arm if phase == "comparison" else 0
                             location = output / stage / case["id"] / phase / f"{round_index}-{position}"
+                            _wait_nominal()
                             sample, retried, retry_error = _sample_with_retry(
                                 _run_sample, prepared[actual_arm], case, location)
                             row = {"round": round_index, "position": position, "arm": arm, "sample": sample}

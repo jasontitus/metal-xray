@@ -1094,7 +1094,8 @@ def _inconclusive_served(exc):
     if not text.startswith(prefix):
         return False
     return text[len(prefix):] in ("served A/A interval is outside [0.98,1.02]",
-                                  "served variability exceeds noise gate")
+                                  "served variability exceeds noise gate",
+                                  "served thermal or power state is unavailable or unsuitable")
 
 
 def _selected(rounds):

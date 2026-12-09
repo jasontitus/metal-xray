@@ -105,6 +105,21 @@ class StreamingTests(unittest.TestCase):
             self.assertEqual(bench.stream_completion(endpoint, self.request, 1)["usage"]["completion_tokens"], 2)
 
 
+class NominalGateTests(unittest.TestCase):
+    def test_waits_through_transient_fair_state(self):
+        states = [{"thermal": "fair", "low_power": False},
+                  {"thermal": "nominal", "low_power": False}]
+        with patch.object(bench, "host_state", side_effect=states), \
+                patch.object(bench.time, "sleep", lambda _: None):
+            bench._wait_nominal()
+
+    def test_persistent_non_nominal_state_is_inconclusive(self):
+        with patch.object(bench, "host_state",
+                          return_value={"thermal": "fair", "low_power": False}):
+            with self.assertRaisesRegex(ValueError, "thermal or power"):
+                bench._wait_nominal(timeout=0)
+
+
 class ServedRetryTests(unittest.TestCase):
     def test_single_work_mismatch_is_retried_once(self):
         calls = []
@@ -335,6 +350,7 @@ class ServedAcceptanceTests(unittest.TestCase):
             sample = self.rows()[0]["sample"]
             sample.update(rss_after_bytes=100)
             with patch.object(bench, "_load", return_value=(manifest, prepared, [], [], 5)), \
+                    patch.object(bench, "_wait_nominal", lambda *a, **k: None), \
                     patch.object(bench, "_run_sample", return_value=sample) as execute:
                 report = bench.run_served_experiment("unused", output)
             self.assertTrue(report["ok"], report)
@@ -354,6 +370,7 @@ class ServedAcceptanceTests(unittest.TestCase):
                     sample["tokens_per_second"] = 12 if "screen" in location.parts else 9
                 return sample
             with patch.object(bench, "_load", return_value=(manifest, prepared, [], [], 5)), \
+                    patch.object(bench, "_wait_nominal", lambda *a, **k: None), \
                     patch.object(bench, "_run_sample", side_effect=execute):
                 report = bench.run_served_experiment("unused", output)
             self.assertTrue(report["ok"], report)
@@ -386,6 +403,7 @@ class ServedAcceptanceTests(unittest.TestCase):
             for index, arms in enumerate(([builds[0]], builds[:2], [builds[0], builds[2]])):
                 with self.subTest(arms=index), \
                         patch.object(bench, "_load", return_value=(manifest, prepared, arms, [], 5)), \
+                        patch.object(bench, "_wait_nominal", lambda *a, **k: None), \
                         patch.object(bench, "_run_sample", side_effect=execute), \
                         patch("metal_xray.engine_build.verify_build_receipt", return_value={}):
                     report = bench.run_served_experiment("unused", root / ("run-" + str(index)))
