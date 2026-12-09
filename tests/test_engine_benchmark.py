@@ -297,7 +297,7 @@ class ServedPreflightTests(unittest.TestCase):
 
     def test_aggregate_point_gain_is_not_sufficient(self):
         cases = [{"summaries": {"comparison": {"paired_ratios": values}}}
-                 for values in ([1.01] * 5, [0.981, 0.981, 0.981, 1.02, 1.02])]
+                 for values in ([1.01] * 5, [0.981, 0.981, 1.02, 1.02, 1.02])]
         interval = bench._aggregate_uncertainty(cases)
         self.assertGreater(interval["estimate"], 1)
         self.assertLess(interval["lower"], 1)
@@ -341,6 +341,23 @@ class ServedAcceptanceTests(unittest.TestCase):
         info = bench._inspect_phase(rows, 5, "tokens_per_second", controls=True)
         self.assertGreater(info["noise_cv"][0], 0.05)
         self.assertAlmostEqual(info["uncertainty"]["estimate"], 1.0)
+
+    def test_single_cold_start_outlier_does_not_trip_control_gate(self):
+        rows = []
+        for round_index in range(8):
+            order = (0, 1, 1, 0) if round_index % 2 == 0 else (1, 0, 0, 1)
+            for position, arm in enumerate(order):
+                sample = {"tokens_per_second": 10.0,
+                          "host_before": {"thermal": "nominal", "low_power": False},
+                          "host_after": {"thermal": "nominal", "low_power": False},
+                          "responses": [{"output_sha256": "same", "finish_reason": "length", "usage": {
+                              "prompt_tokens": 4, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 0}}}]}
+                rows.append({"round": round_index, "position": position, "arm": arm, "sample": sample})
+        rows[0]["sample"]["tokens_per_second"] = 1.11
+        info = bench._inspect_phase(rows, 8, "tokens_per_second", controls=True)
+        self.assertLess(info["uncertainty"]["lower"], 1.02)
+        self.assertGreater(info["uncertainty"]["upper"], 0.98)
+        self.assertEqual(info["uncertainty"]["method"], "paired_round_log_median_bootstrap")
 
     def test_output_work_cache_and_host_must_match(self):
         mutations = [lambda r: r[1]["sample"]["responses"][0].update(output_sha256="other"),

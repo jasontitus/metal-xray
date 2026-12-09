@@ -1051,16 +1051,15 @@ def _finalize(manifest, finalist, directory, budget):
         template_path = Path(config["candidate_manifest"]["path"])
         template = provenance._read_json(template_path)
 
-        def expand(item):
+        def expand(item, build_root):
             if isinstance(item, str):
-                return item.replace("{build}", str(build))
+                return item.replace("{build}", str(build_root))
             if isinstance(item, list):
-                return [expand(child) for child in item]
+                return [expand(child, build_root) for child in item]
             if isinstance(item, dict):
-                return {key: expand(child) for key, child in item.items()}
+                return {key: expand(child, build_root) for key, child in item.items()}
             return item
 
-        template = expand(template)
         # Adapter templates must use absolute paths (or {build}); changing their
         # base directory must not silently change executable/workload identities.
         def bind_model(adapter, adapter_path):
@@ -1079,15 +1078,13 @@ def _finalize(manifest, finalist, directory, budget):
                 artifact["path"] = str((adapter_path.parent / artifact["path"]).resolve(strict=True))
             return adapter
 
-        bind_model(template, template_path)
+        candidate_adapter = bind_model(expand(template, build), template_path)
         candidate_manifest = directory / "candidate-engine.json"
-        budget.save(candidate_manifest, template)
+        budget.save(candidate_manifest, candidate_adapter)
         benchmark_path = Path(config["benchmark"]["path"])
         benchmark = provenance._read_json(benchmark_path)
-        baseline_template_path = (benchmark_path.parent / benchmark["baseline"]["manifest"]).resolve(strict=True)
-        baseline_template = bind_model(provenance._read_json(baseline_template_path), baseline_template_path)
         baseline_manifest = directory / "baseline-engine.json"
-        budget.save(baseline_manifest, baseline_template)
+        budget.save(baseline_manifest, bind_model(expand(template, baseline_build), template_path))
         baseline_receipt = provenance._read_json(baseline_build / "build-receipt.json")
         benchmark["baseline"] = {"manifest": str(baseline_manifest),
                                  "build_receipt": str(baseline_build / "build-receipt.json")}

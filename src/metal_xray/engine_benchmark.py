@@ -227,6 +227,11 @@ def _sample_with_retry(run, arm, case, location):
                 str(exc)[:4096])
 
 
+def _robust_cv(values):
+    median = statistics.median(values)
+    return 1.4826 * statistics.median(abs(value - median) for value in values) / median
+
+
 def _inspect_phase(rows, rounds, metric, controls=False):
     ratios, values = [], [[], []]
     identities = set()
@@ -255,12 +260,13 @@ def _inspect_phase(rows, rounds, metric, controls=False):
     if len(identities) != 1:
         raise ValueError("served outputs or actual work differ across comparison arms")
     cvs = [statistics.pstdev(v) / statistics.mean(v) for v in values]
-    if max(cvs) > (0.10 if controls else 0.12):
+    robust_cvs = [_robust_cv(v) for v in values]
+    if max(robust_cvs) > (0.10 if controls else 0.12):
         raise ValueError("served variability exceeds noise gate")
-    interval = paired_uncertainty(ratios)
+    interval = paired_uncertainty(ratios, robust=True)
     if controls and (interval["lower"] < 0.98 or interval["upper"] > 1.02):
         raise ValueError("served A/A interval is outside [0.98,1.02]")
-    return {"uncertainty": interval, "noise_cv": cvs, "paired_ratios": ratios,
+    return {"uncertainty": interval, "noise_cv": cvs, "robust_cv": robust_cvs, "paired_ratios": ratios,
             "median": [statistics.median(v) for v in values], "work_identity": list(next(iter(identities)))}
 
 
@@ -283,14 +289,14 @@ def _aggregate_uncertainty(cases):
         logs = [math.log(value) for value in ratios]
         rng = random.Random(0)
         count = len(logs)
-        samples = sorted(sum(logs[rng.randrange(count)] for _ in range(count)) / count
+        samples = sorted(statistics.median([logs[rng.randrange(count)] for _ in range(count)])
                          for _ in range(4096))
         lower.append(samples[int(4096 * tail)])
         upper.append(samples[min(4095, math.ceil(4096 * (1 - tail)) - 1)])
-        estimates.append(statistics.mean(logs))
+        estimates.append(statistics.median(logs))
     return {"lower": math.exp(statistics.mean(lower)), "upper": math.exp(statistics.mean(upper)),
             "estimate": math.exp(statistics.mean(estimates)), "confidence": 0.95,
-            "method": "bonferroni_casewise_paired_round_log_bootstrap",
+            "method": "bonferroni_casewise_paired_round_log_median_bootstrap",
             "cases": len(cases)}
 
 

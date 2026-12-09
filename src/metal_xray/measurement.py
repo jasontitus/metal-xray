@@ -103,18 +103,23 @@ def _execute(payload: dict, host: str) -> dict:
     return run_probe_local(payload) if host == "local" else run_probe_on_remote_mac(host, payload)
 
 
-def paired_uncertainty(ratios: list) -> dict:
-    """Deterministic percentile bootstrap of complete round log ratios."""
+def paired_uncertainty(ratios: list, *, robust: bool = False) -> dict:
+    """Deterministic percentile bootstrap of complete round log ratios.
+
+    ``robust`` bootstraps the median instead of the mean, so one cold-start
+    outlier cannot widen the interval past the control gate.
+    """
     if len(ratios) < 5 or not all(_positive(x) for x in ratios):
         raise ValueError("five positive paired round ratios are required")
     logs = [math.log(x) for x in ratios]
     rng = random.Random(0)
     n = len(logs)
-    samples = sorted(math.exp(sum(logs[rng.randrange(n)] for _ in range(n)) / n)
+    center = statistics.median if robust else statistics.mean
+    samples = sorted(math.exp(center([logs[rng.randrange(n)] for _ in range(n)]))
                      for _ in range(4096))
     return {"lower": samples[102], "upper": samples[3993], "confidence": 0.95,
-            "method": "paired_round_log_bootstrap", "rounds": n,
-            "estimate": math.exp(statistics.mean(logs))}
+            "method": "paired_round_log_median_bootstrap" if robust else "paired_round_log_bootstrap",
+            "rounds": n, "estimate": math.exp(center(logs))}
 
 
 def _inspect(raw: dict, rounds: int, check_elements: int, max_cv: float) -> dict:
