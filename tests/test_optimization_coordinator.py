@@ -1310,6 +1310,8 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         from urllib.parse import urlsplit
         self.assertEqual(urlsplit(baseline["base_url"]).port, baseline_port)
         self.assertEqual(served_manifest["server_policy"], "arm")
+        self.assertEqual(baseline["launch"]["cwd"], str(Path(baseline["launch"]["cwd"]).resolve()))
+        self.assertEqual(baseline["launch"]["env"]["HOME"], str(Path(baseline["launch"]["env"]["HOME"]).resolve()))
         for config in builds:
             self.assertFalse(any("/old/model" in argument for argument in config["invocation"]["argv"]))
         self.assertFalse(any("/old/model" in argument for argument in candidate["launch"]["argv"]))

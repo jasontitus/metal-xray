@@ -1126,7 +1126,7 @@ def _finalize(manifest, finalist, directory, budget):
     build = (directory / "build").resolve()
     with budget.guard(directory, budget.deadline, manifest["budgets"]["total_bytes"]):
         engine_build.run_recipe(candidate_recipe, build)
-        baseline_build = directory / "baseline-build"
+        baseline_build = (directory / "baseline-build").resolve()
         engine_build.run_recipe(baseline_recipe_path, baseline_build)
 
         def expand(item, build_root):
