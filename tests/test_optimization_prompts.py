@@ -215,7 +215,7 @@ class OptimizationPromptTests(unittest.TestCase):
         attempts = [{"hypothesis": "reuse loads", "screening_speedup": speedup}
                     for speedup in (1.1, 1.2, 0.9, 0.8)]
         summary = compact_feedback([{"attempts": attempts}])
-        self.assertEqual(summary, "reuse loads: screen faster; reuse loads: screen not faster")
+        self.assertEqual(summary, "reuse loads: screen faster x2; reuse loads: screen not faster x2")
         self.assertEqual(compact_feedback([]), "")
 
     def test_invalid_counts_cannot_bypass_budget(self):

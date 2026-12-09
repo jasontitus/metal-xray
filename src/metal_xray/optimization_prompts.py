@@ -194,22 +194,29 @@ def _outcome(attempt: Mapping) -> str:
 
 
 def compact_feedback(rounds: Iterable[Mapping]) -> str:
-    """Summarize four recent distinct hypothesis/outcome pairs in one bounded line.
+    """Summarize the latest round's direction/outcome counts in one bounded line.
 
     Read only training attempts' hypothesis/status/screening result. Never include
     error text, case payloads, held-out evidence, IDs, or full compiler diagnostics.
-    Equivalent case/whitespace/punctuation and equivalent screening outcomes merge.
+    Equivalent direction/whitespace/punctuation and equivalent outcomes merge.
     """
-    recent: dict[tuple[str, str], str] = {}
-    for receipt in rounds:
-        for attempt in receipt.get("attempts", ()):
-            hypothesis = _one_line(attempt.get("hypothesis", ""), 96)
-            if not hypothesis:
-                continue
-            outcome = _outcome(attempt)
-            key = (re.sub(r"[\W_]+", " ", hypothesis.casefold()).strip(), outcome)
-            recent.pop(key, None)
-            recent[key] = hypothesis + ": " + outcome
-            if len(recent) > 4:
-                del recent[next(iter(recent))]
-    return "; ".join(recent.values())
+    rounds = list(rounds)
+    attempts = rounds[-1].get("attempts", ()) if rounds else ()
+    counts: dict[tuple[str, str], int] = {}
+    labels: dict[tuple[str, str], str] = {}
+    for attempt in attempts:
+        hypothesis = _one_line(attempt.get("hypothesis", ""), 96)
+        if not hypothesis:
+            continue
+        direction = _one_line(hypothesis.split(":", 1)[0], 48)
+        outcome = _outcome(attempt)
+        key = (re.sub(r"[\W_]+", " ", direction.casefold()).strip(), outcome)
+        counts[key] = counts.get(key, 0) + 1
+        labels.setdefault(key, direction)
+    parts = []
+    for key, count in counts.items():
+        part = labels[key] + ": " + key[1]
+        if count > 1:
+            part += " x%d" % count
+        parts.append(part)
+    return _one_line("; ".join(parts), 512)
