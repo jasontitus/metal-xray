@@ -15,6 +15,10 @@ HYPOTHESIS = hypothesis_for(0, 0)
 
 
 class HypothesisTests(unittest.TestCase):
+    def test_large_batches_have_distinct_directions(self):
+        self.assertEqual(len({hypothesis_for(0, index) for index in range(20)}), 20)
+        self.assertEqual(len({hypothesis_for(0, index) for index in range(32)}), 32)
+
     def test_each_group_of_four_has_distinct_directions(self):
         hypotheses = [hypothesis_for(0, index) for index in range(4)]
         self.assertEqual(len(set(hypotheses)), 4)
@@ -90,7 +94,7 @@ class OptimizationPromptTests(unittest.TestCase):
             self.assertIn("Threadgroup bank conflicts/shared-memory layout", hypotheses[2])
             self.assertIn("no launch width changes in fixed capture mode", hypotheses[3])
         self.assertNotEqual(hypothesis_for(0, 0), hypothesis_for(0, 4))
-        self.assertEqual(hypothesis_for(0, 0), hypothesis_for(3, 0))
+        self.assertEqual(hypothesis_for(0, 0), hypothesis_for(8, 0))
 
     def test_digest_is_at_most_ten_nonempty_lines(self):
         digest = DIGEST + "\n\n" + "\n".join(f"diagnostic-{index}" for index in range(15))
