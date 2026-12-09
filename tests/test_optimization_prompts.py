@@ -73,6 +73,7 @@ class OptimizationPromptTests(unittest.TestCase):
         self.assertIn("never hardcode half, bfloat, half4 or bfloat4", messages[0]["content"])
         self.assertIn("never vector<...>", messages[0]["content"])
         self.assertIn("never introduce atomics", messages[0]["content"])
+        self.assertIn("do not redeclare the entrypoint", messages[0]["content"])
         self.assertIn("never invent identifiers such as threadgroup_size", user)
         self.assertIn("const device bfloat4* for bf16 vectors", user)
         self.assertIn("never qualify a local automatic variable with device/threadgroup", user)

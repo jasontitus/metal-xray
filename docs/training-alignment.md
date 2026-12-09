@@ -20,6 +20,7 @@ translation-unit conventions, not algorithm errors:
 | wrong vector constructor | `no matching constructor for initialization of 'bfloat4'` | constructed a vector from the wrong element type. |
 | `vector` template | `no template named 'vector'` | used `vector<T,4>`; MLX uses `vec<T,N>`. |
 | invented atomics | `use of undeclared identifier 'atomic_fetch_add'` | introduced atomics not included or used by the target kernel. |
+| repeated entrypoint/interface | `entrypoint/interface declarations are not permitted` | redeclared the kernel entrypoint or added an interface block instead of one replacement function. |
 
 Measured effect of the prompt guards: the same r6 t=3 model went from
 **1/10 compiled** to **10/10 compiled** and **8/10 ranked** in the next batch.
@@ -56,7 +57,8 @@ generation hits the token limit.
 3. **Add convention examples, not just constraints.** Positive examples of
    `vec<T, 4>`, `const device T*`, `reinterpret_cast<const device bfloat4*>`,
    and SIMD reductions; negative examples of `bfloat16`, `vector<...>`,
-   `atomic_*`, unqualified pointers, and hardcoded `half`.
+   `atomic_*`, repeated entrypoint/interface declarations, unqualified pointers,
+   and hardcoded `half`.
 4. **Keep the compact two-turn format.** The adapter was trained on
    ≤3,500-token prompts at t=9 and ≤4,400 at t=6; the harness keeps the current
    best function, a 6-line AIR digest plus `Bottleneck:`/`Directive:`, and a
