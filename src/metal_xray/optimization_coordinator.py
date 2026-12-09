@@ -1042,6 +1042,14 @@ def _finalize(manifest, finalist, directory, budget):
     recipe = engine_build._resolve_recipe(provenance._read_json(recipe_path), recipe_path.parent)
     model = {"id": manifest["proposer"]["model"], "path": str(Path(manifest["proposer"]["tokenizer"]))}
     recipe["model"] = model
+    invocation = recipe.get("invocation")
+    if isinstance(invocation, dict) and isinstance(invocation.get("argv"), list):
+        argv = invocation["argv"]
+        for index, argument in enumerate(argv):
+            if argument == "--model" and index + 1 < len(argv):
+                argv[index + 1] = model["path"]
+            elif argument.startswith("--model="):
+                argv[index] = "--model=" + model["path"]
 
     def invocation_port(argv):
         for index, argument in enumerate(argv):

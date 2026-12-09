@@ -1280,7 +1280,7 @@ class OptimizationCoordinatorTests(unittest.TestCase):
     def test_finalization_allocates_a_distinct_baseline_port(self):
         builds, comparisons, response, build, served, source_root = self.finalization_fixture()
         recipe = json.loads((self.root / "recipe.json").read_text())
-        recipe["invocation"] = {"argv": ["/old/engine", "--port", "19001"],
+        recipe["invocation"] = {"argv": ["/old/engine", "--model", "/old/model", "--port", "19001"],
                                 "cwd": str(source_root), "environment": {}}
         (self.root / "recipe.json").write_text(json.dumps(recipe))
         self.manifest["finalization"]["recipe"] = self.ref(self.root / "recipe.json")
@@ -1309,6 +1309,8 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         from urllib.parse import urlsplit
         self.assertEqual(urlsplit(baseline["base_url"]).port, baseline_port)
         self.assertEqual(served_manifest["server_policy"], "arm")
+        for config in builds:
+            self.assertFalse(any("/old/model" in argument for argument in config["invocation"]["argv"]))
         self.assertFalse(any("/old/model" in argument for argument in candidate["launch"]["argv"]))
         self.assertTrue(any(argument.startswith("--model=") for argument in candidate["launch"]["argv"]))
         self.assertEqual(candidate["warmup_request"]["model"], candidate["model"])
