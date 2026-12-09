@@ -64,8 +64,10 @@ class OptimizationPromptTests(unittest.TestCase):
         self.assertNotIn('"after"', str(messages))
         user = messages[1]["content"]
         self.assertIn("Contract: Metal has no std namespace", user)
+        self.assertIn("Never spell the MLX bf16 scalar type as `bfloat16`", messages[0]["content"])
+        self.assertIn("unqualified pointer type is a compile error", messages[0]["content"])
         self.assertIn("never invent identifiers such as threadgroup_size", user)
-        self.assertIn("const device bfloat4* for bfloat16", user)
+        self.assertIn("const device bfloat4* for bf16 vectors", user)
         self.assertIn("never qualify a local automatic variable with device/threadgroup", user)
         self.assertLess(user.index("Contract:"), user.index("Current complete function:"))
 
