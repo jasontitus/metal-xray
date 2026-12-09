@@ -18,6 +18,7 @@ import statistics
 import subprocess
 import sys
 import time
+import warnings
 
 from . import engine_adapter as adapter
 from .capture import _integer, _json, _object, _save, _sha, _text
@@ -161,6 +162,8 @@ def _suitable(state):
 
 def _wait_nominal(timeout=90):
     """Cool down before a served sample; a persistent unsuitable state is inconclusive."""
+    if sys.platform != "darwin":
+        raise ValueError("served thermal or power state is unavailable or unsuitable")
     started = time.monotonic()
     while True:
         state = host_state()
@@ -184,6 +187,7 @@ def _start_server(prepared, output):
 def _prime_server(prepared, process, case, output):
     manifest, _, _, _, endpoint, _ = prepared
     if case["cache_policy"] == "warm":
+        output.mkdir(mode=0o700, parents=True, exist_ok=True)
         request = _case_request(manifest, case)
         timeout = manifest.get("timeouts", {}).get("request", 60)
         prime = adapter._http(endpoint, "POST", "/chat/completions", dict(request, max_tokens=1), timeout)
@@ -251,6 +255,18 @@ def _robust_cv(values):
     return 1.4826 * statistics.median(abs(value - median) for value in values) / median
 
 
+def _cache_disabled(argv):
+    def value(flag):
+        for index, argument in enumerate(argv):
+            if argument == flag and index + 1 < len(argv):
+                return argv[index + 1]
+            if argument.startswith(flag + "="):
+                return argument.split("=", 1)[1]
+        return None
+
+    return value("--prefix-cache-entries") == "0" and value("--prefix-cache-disk") == "0"
+
+
 def _inspect_phase(rows, rounds, metric, controls=False):
     ratios, values = [], [[], []]
     identities = set()
@@ -280,12 +296,14 @@ def _inspect_phase(rows, rounds, metric, controls=False):
         raise ValueError("served outputs or actual work differ across comparison arms")
     cvs = [statistics.pstdev(v) / statistics.mean(v) for v in values]
     robust_cvs = [_robust_cv(v) for v in values]
-    if max(robust_cvs) > (0.10 if controls else 0.12):
+    if max(robust_cvs if controls else cvs) > (0.10 if controls else 0.12):
         raise ValueError("served variability exceeds noise gate")
-    interval = paired_uncertainty(ratios, robust=True)
-    if controls and (interval["lower"] < 0.98 or interval["upper"] > 1.02):
+    interval = paired_uncertainty(ratios)
+    robust_interval = paired_uncertainty(ratios, robust=True)
+    if controls and (robust_interval["lower"] < 0.98 or robust_interval["upper"] > 1.02):
         raise ValueError("served A/A interval is outside [0.98,1.02]")
-    return {"uncertainty": interval, "noise_cv": cvs, "robust_cv": robust_cvs, "paired_ratios": ratios,
+    return {"uncertainty": interval, "robust_uncertainty": robust_interval,
+            "noise_cv": cvs, "robust_cv": robust_cvs, "paired_ratios": ratios,
             "median": [statistics.median(v) for v in values], "work_identity": list(next(iter(identities)))}
 
 
@@ -308,14 +326,14 @@ def _aggregate_uncertainty(cases):
         logs = [math.log(value) for value in ratios]
         rng = random.Random(0)
         count = len(logs)
-        samples = sorted(statistics.median([logs[rng.randrange(count)] for _ in range(count)])
+        samples = sorted(sum(logs[rng.randrange(count)] for _ in range(count)) / count
                          for _ in range(4096))
         lower.append(samples[int(4096 * tail)])
         upper.append(samples[min(4095, math.ceil(4096 * (1 - tail)) - 1)])
-        estimates.append(statistics.median(logs))
+        estimates.append(statistics.mean(logs))
     return {"lower": math.exp(statistics.mean(lower)), "upper": math.exp(statistics.mean(upper)),
             "estimate": math.exp(statistics.mean(estimates)), "confidence": 0.95,
-            "method": "bonferroni_casewise_paired_round_log_median_bootstrap",
+            "method": "bonferroni_casewise_paired_round_log_bootstrap",
             "cases": len(cases)}
 
 
@@ -419,6 +437,12 @@ def _load(path):
         prepared.append(item)
     if prepared[0][0]["model"] != prepared[1][0]["model"]:
         raise ValueError("served arms must name the same model")
+    if value.get("server_policy", "sample") == "arm":
+        if any(case.get("cache_policy") != "cold" for case in value["cases"]):
+            raise ValueError("arm server policy requires cold-cache cases")
+        for item in prepared:
+            if not _cache_disabled(item[0]["launch"]["argv"]):
+                raise ValueError("arm server policy requires disabled engine prefix cache")
     if models[0][1] != models[1][1]:
         raise ValueError("served arms must use identical complete model identities")
     if _warmup_policy(prepared[0][0]) != _warmup_policy(prepared[1][0]):
@@ -507,6 +531,17 @@ def run_served_experiment(manifest_path, output):
         return _request_sample(prepared[arm], servers[arm][1], case, location)
 
     try:
+        if policy == "arm":
+            for arm in (0, 1):
+                server_dir = output / "servers" / ("arm-%d" % arm)
+                context, endpoint = _start_server(prepared[arm], server_dir)
+                process = context.__enter__()
+                try:
+                    adapter.ready_engine(process, endpoint, prepared[arm][0], server_dir)
+                except BaseException:
+                    context.__exit__(*sys.exc_info())
+                    raise
+                servers[arm] = (context, process, None)
         for stage in ("screen", "confirm"):
             cases = []
             report["stages"][stage] = cases
@@ -572,6 +607,9 @@ def run_served_experiment(manifest_path, output):
         raise
     finally:
         for context, _, _ in servers.values():
-            context.__exit__(None, None, None)
+            try:
+                context.__exit__(None, None, None)
+            except Exception as exc:
+                warnings.warn("served server cleanup failed: " + str(exc), RuntimeWarning)
     _save(output / "result.json", report)
     return report

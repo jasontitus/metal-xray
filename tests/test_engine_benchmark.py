@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import warnings
 from unittest.mock import patch
 
 from metal_xray import engine_benchmark as bench
@@ -357,7 +358,19 @@ class ServedAcceptanceTests(unittest.TestCase):
         info = bench._inspect_phase(rows, 8, "tokens_per_second", controls=True)
         self.assertLess(info["uncertainty"]["lower"], 1.02)
         self.assertGreater(info["uncertainty"]["upper"], 0.98)
-        self.assertEqual(info["uncertainty"]["method"], "paired_round_log_median_bootstrap")
+        self.assertEqual(info["robust_uncertainty"]["method"], "paired_round_log_median_bootstrap")
+
+    def test_mean_interval_rejects_a_single_large_regression_round(self):
+        ratios = [1.1] * 7 + [0.5]
+        mean = bench.paired_uncertainty(ratios)
+        robust = bench.paired_uncertainty(ratios, robust=True)
+        self.assertLess(mean["lower"], 0.98)
+        self.assertGreater(robust["lower"], 1.0)
+
+    def test_non_darwin_thermal_state_fails_immediately(self):
+        with patch.object(bench.sys, "platform", "linux"):
+            with self.assertRaisesRegex(ValueError, "thermal or power"):
+                bench._wait_nominal()
 
     def test_output_work_cache_and_host_must_match(self):
         mutations = [lambda r: r[1]["sample"]["responses"][0].update(output_sha256="other"),
@@ -395,6 +408,60 @@ class ServedAcceptanceTests(unittest.TestCase):
             self.assertEqual(execute.call_count, 60)
             self.assertNotIn("confirm", report["stages"])
 
+    def test_cleanup_closes_remaining_servers_after_one_failure(self):
+        with tempfile.TemporaryDirectory() as raw:
+            output = Path(raw) / "run"
+            manifest = {"cases": [{"id": "case"}], "metric": "tokens_per_second", "server_policy": "arm"}
+            prepared = [("manifest-0",), ("manifest-1",)]
+            sample = copy.deepcopy(self.rows()[0]["sample"])
+            sample["rss_after_bytes"] = 100
+
+            class Context:
+                def __init__(self, fail):
+                    self.fail = fail
+                    self.entered = 0
+                    self.exited = 0
+
+                def __enter__(self):
+                    self.entered += 1
+                    return object()
+
+                def __exit__(self, *args):
+                    self.exited += 1
+                    if self.fail:
+                        raise RuntimeError("cleanup failed")
+
+            contexts = [Context(True), Context(False)]
+
+            def start(item, out):
+                out.mkdir(parents=True, exist_ok=True)
+                return contexts[0 if item is prepared[0] else 1], "http://127.0.0.1:1/v1"
+
+            with patch.object(bench, "_load", return_value=(manifest, prepared, [], [], 5)), \
+                    patch.object(bench, "_wait_nominal", lambda *a, **k: None), \
+                    patch.object(bench, "_start_server", side_effect=start), \
+                    patch.object(bench.adapter, "ready_engine", lambda *a, **k: None), \
+                    patch.object(bench, "_prime_server", lambda *a, **k: None), \
+                    patch.object(bench, "_request_sample", return_value=sample):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    report = bench.run_served_experiment("unused", output)
+            self.assertTrue(report["ok"], report)
+            self.assertEqual([context.exited for context in contexts], [1, 1])
+            self.assertTrue(any(issubclass(item.category, RuntimeWarning) for item in caught))
+
+    def test_prime_server_creates_its_case_directory(self):
+        with tempfile.TemporaryDirectory() as raw:
+            server_dir = Path(raw) / "arm-0"
+            server_dir.mkdir()
+            case = {"cache_policy": "warm", "id": "case", "request": {"messages": [{"role": "user", "content": "x"}]}}
+            prepared = ({"launch": {"env": {}}, "model": "model", "timeouts": {}},
+                        [], None, None, "http://127.0.0.1:1/v1", None)
+            with patch.object(bench.adapter, "_http", return_value={"ok": True}), \
+                    patch.object(bench.adapter, "_completion", lambda *a, **k: None):
+                bench._prime_server(prepared, object(), case, server_dir / case["id"])
+            self.assertTrue((server_dir / "case" / "prime.json").is_file())
+
     def test_arm_policy_starts_two_servers_and_reuses_them(self):
         with tempfile.TemporaryDirectory() as raw:
             output = Path(raw) / "run"
@@ -422,16 +489,23 @@ class ServedAcceptanceTests(unittest.TestCase):
                 out.mkdir(parents=True, exist_ok=True)
                 return contexts[0 if item is prepared[0] else 1], "http://127.0.0.1:1/v1"
 
+            seen = []
+
+            def request(item, process, case, location):
+                seen.append(tuple(context.entered for context in contexts))
+                return sample
+
             with patch.object(bench, "_load", return_value=(manifest, prepared, [], [], 5)), \
                     patch.object(bench, "_wait_nominal", lambda *a, **k: None), \
                     patch.object(bench, "_start_server", side_effect=start) as start_server, \
                     patch.object(bench.adapter, "ready_engine", lambda *a, **k: None), \
                     patch.object(bench, "_prime_server", lambda *a, **k: None), \
-                    patch.object(bench, "_request_sample", return_value=sample) as request:
+                    patch.object(bench, "_request_sample", side_effect=request) as request_mock:
                 report = bench.run_served_experiment("unused", output)
             self.assertTrue(report["ok"], report)
             self.assertEqual(start_server.call_count, 2)
-            self.assertEqual(request.call_count, 60)
+            self.assertEqual(request_mock.call_count, 60)
+            self.assertEqual(seen[0], (1, 1))
             self.assertEqual([c.entered for c in contexts], [1, 1])
             self.assertEqual([c.exited for c in contexts], [1, 1])
 

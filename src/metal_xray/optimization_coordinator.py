@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -1024,28 +1025,14 @@ def _evidence(attempts, result, runtime_seen):
 
 
 
-def _baseline_cache_root():
-    override = os.environ.get("METAL_XRAY_CACHE_DIR")
-    return Path(override) if override else Path.home() / ".cache" / "metal-xray" / "engine-builds"
-
-
-def _relocate_build_receipt(build, old_root, new_root):
-    """Rewrite a cached build receipt so its absolute paths name the new root."""
-    receipt = build / "build-receipt.json"
-    if not receipt.is_file():
-        return
-
-    def rewrite(value):
-        if isinstance(value, str):
-            return value.replace(str(old_root), str(new_root))
-        if isinstance(value, list):
-            return [rewrite(item) for item in value]
-        if isinstance(value, dict):
-            return {key: rewrite(item) for key, item in value.items()}
-        return value
-
-    data = rewrite(json.loads(receipt.read_bytes()))
-    receipt.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+def _free_port(exclude):
+    for _ in range(32):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        if port != exclude:
+            return port
+    raise ValueError("could not allocate a distinct baseline port")
 
 
 def _finalize(manifest, finalist, directory, budget):
@@ -1057,18 +1044,24 @@ def _finalize(manifest, finalist, directory, budget):
     recipe["model"] = model
 
     def invocation_port(argv):
-        for index, argument in enumerate(argv[:-1]):
-            if argument == "--port":
+        for index, argument in enumerate(argv):
+            if argument == "--port" and index + 1 < len(argv):
                 return int(argv[index + 1])
+            if argument.startswith("--port="):
+                return int(argument.split("=", 1)[1])
         return None
 
     def set_port(argv, port):
-        for index, argument in enumerate(argv[:-1]):
-            if argument == "--port":
+        for index, argument in enumerate(argv):
+            if argument == "--port" and index + 1 < len(argv):
                 argv[index + 1] = str(port)
+            elif argument.startswith("--port="):
+                argv[index] = "--port=" + str(port)
 
     candidate_port = invocation_port(recipe.get("invocation", {}).get("argv", []))
-    baseline_port = candidate_port + 1 if candidate_port is not None else None
+    if candidate_port is not None and not 1 <= candidate_port <= 65535:
+        raise ValueError("candidate port is outside 1..65535")
+    baseline_port = _free_port(candidate_port) if candidate_port is not None else None
     baseline_recipe = deepcopy(recipe)
     if baseline_port is not None:
         set_port(baseline_recipe["invocation"]["argv"], baseline_port)
@@ -1088,19 +1081,7 @@ def _finalize(manifest, finalist, directory, budget):
     with budget.guard(directory, budget.deadline, manifest["budgets"]["total_bytes"]):
         engine_build.run_recipe(candidate_recipe, build)
         baseline_build = directory / "baseline-build"
-        cache_root = _baseline_cache_root()
-        cache_key = hashlib.sha256(json.dumps(baseline_recipe, sort_keys=True, allow_nan=False).encode()).hexdigest()
-        cached = cache_root / cache_key
-        budget.save(directory / "baseline-cache.json",
-                    {"hit": cached.is_dir(), "key": cache_key, "root": str(cached)})
-        if cached.is_dir():
-            shutil.copytree(cached, baseline_build)
-            _relocate_build_receipt(baseline_build, cached, baseline_build)
-        else:
-            engine_build.run_recipe(baseline_recipe_path, baseline_build)
-            cache_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            shutil.copytree(baseline_build, cached)
-            _relocate_build_receipt(cached, baseline_build, cached)
+        engine_build.run_recipe(baseline_recipe_path, baseline_build)
         template_path = Path(config["candidate_manifest"]["path"])
         template = provenance._read_json(template_path)
 
@@ -1121,10 +1102,16 @@ def _finalize(manifest, finalist, directory, budget):
             if isinstance(request, dict):
                 request["model"] = model["id"]
                 request["stream"] = False
+            warmup = adapter.get("warmup_request")
+            if isinstance(warmup, dict):
+                warmup["model"] = model["id"]
+                warmup["stream"] = False
             argv = adapter["launch"]["argv"]
-            for index, argument in enumerate(argv[:-1]):
-                if argument == "--model":
+            for index, argument in enumerate(argv):
+                if argument == "--model" and index + 1 < len(argv):
                     argv[index + 1] = model["path"]
+                elif argument.startswith("--model="):
+                    argv[index] = "--model=" + model["path"]
             launch = adapter["launch"]
             launch["cwd"] = str((adapter_path.parent / launch.get("cwd", ".")).resolve())
             for artifact in adapter.get("artifacts", []):
@@ -1141,9 +1128,14 @@ def _finalize(manifest, finalist, directory, budget):
             set_port(baseline_adapter["launch"]["argv"], baseline_port)
             if baseline_adapter.get("base_url"):
                 parts = urlsplit(baseline_adapter["base_url"])
+                host = parts.hostname or "127.0.0.1"
+                if ":" in host:
+                    host = "[%s]" % host
                 baseline_adapter["base_url"] = urlunsplit(parts._replace(
-                    netloc="%s:%d" % (parts.hostname or "127.0.0.1", baseline_port)))
-            benchmark["server_policy"] = "arm"
+                    netloc="%s:%d" % (host, baseline_port)))
+            if (engine_benchmark._cache_disabled(template["launch"]["argv"])
+                    and all(case.get("cache_policy") == "cold" for case in benchmark["cases"])):
+                benchmark["server_policy"] = "arm"
         baseline_manifest = directory / "baseline-engine.json"
         budget.save(baseline_manifest, baseline_adapter)
         baseline_receipt = provenance._read_json(baseline_build / "build-receipt.json")

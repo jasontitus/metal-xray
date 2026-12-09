@@ -106,8 +106,8 @@ def _execute(payload: dict, host: str) -> dict:
 def paired_uncertainty(ratios: list, *, robust: bool = False) -> dict:
     """Deterministic percentile bootstrap of complete round log ratios.
 
-    ``robust`` bootstraps the median instead of the mean, so one cold-start
-    outlier cannot widen the interval past the control gate.
+    ``robust`` bootstraps the median instead of the mean; with at least seven
+    rounds one cold-start outlier no longer widens the control interval.
     """
     if len(ratios) < 5 or not all(_positive(x) for x in ratios):
         raise ValueError("five positive paired round ratios are required")

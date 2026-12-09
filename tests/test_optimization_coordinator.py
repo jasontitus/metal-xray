@@ -1140,8 +1140,6 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
     def finalization_fixture(self):
-        os.environ["METAL_XRAY_CACHE_DIR"] = str(self.root / "engine-build-cache")
-        self.addCleanup(os.environ.pop, "METAL_XRAY_CACHE_DIR", None)
         source_root = self.root / "engine-source"
         source_root.mkdir()
         (source_root / "baseline.metal").write_text(self.source)
@@ -1266,25 +1264,9 @@ class OptimizationCoordinatorTests(unittest.TestCase):
                 self.assertEqual(report["accepted_optimization"], accepted)
                 self.assertEqual(report["verdict"], verdict)
                 self.assertEqual(self.run_coordinator(resume=True), report)
-        self.assertEqual(len(builds), 4)
+        self.assertEqual(len(builds), 6)
         self.assertEqual(len(comparisons), 3)
         self.assertEqual((source_root / "baseline.metal").read_text(), self.source)
-
-    def test_baseline_build_is_cached_across_finalizations(self):
-        builds, comparisons, response, build, served, _ = self.finalization_fixture()
-        cache = self.root / "cache"
-        response.update(ok=True, accepted_optimization=True, verdict="SERVED_VERIFIED_FASTER",
-                        evidence_kind="owned_uninstrumented_http")
-        with patch.object(coordinator, "_baseline_cache_root", return_value=cache), \
-                patch.object(coordinator.engine_build, "run_recipe", side_effect=build), \
-                patch.object(coordinator.engine_benchmark, "run_served_experiment", side_effect=served):
-            self.output = self.root / "final-one"
-            self.run_coordinator()
-            first = len(builds)
-            self.output = self.root / "final-two"
-            self.run_coordinator()
-        self.assertEqual(first, 2)
-        self.assertEqual(len(builds), 3)
 
     def test_finalization_allocates_a_distinct_baseline_port(self):
         builds, comparisons, response, build, served, source_root = self.finalization_fixture()
@@ -1295,7 +1277,10 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.manifest["finalization"]["recipe"] = self.ref(self.root / "recipe.json")
         template = json.loads((self.root / "engine-template.json").read_text())
         template["base_url"] = "http://127.0.0.1:19001"
-        template["launch"]["argv"] = ["{build}/source/built-engine", "--model", "/old/model", "--port", "19001"]
+        template["launch"]["argv"] = ["{build}/source/built-engine", "--model=/old/model", "--port", "19001",
+                                      "--prefix-cache-entries", "0", "--prefix-cache-disk", "0"]
+        template["warmup_request"] = {"model": "old-model", "stream": True,
+                                      "messages": [{"role": "user", "content": "x"}]}
         (self.root / "engine-template.json").write_text(json.dumps(template))
         self.manifest["finalization"]["candidate_manifest"] = self.ref(self.root / "engine-template.json")
         response.update(ok=True, accepted_optimization=True, verdict="SERVED_VERIFIED_FASTER",
@@ -1307,16 +1292,49 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         served_manifest = comparisons[0]
         candidate = json.loads(Path(served_manifest["candidate"]["manifest"]).read_text())
         baseline = json.loads(Path(served_manifest["baseline"]["manifest"]).read_text())
-        self.assertEqual(candidate["launch"]["argv"][candidate["launch"]["argv"].index("--port") + 1], "19001")
-        self.assertEqual(baseline["launch"]["argv"][baseline["launch"]["argv"].index("--port") + 1], "19002")
+        candidate_port = int(candidate["launch"]["argv"][candidate["launch"]["argv"].index("--port") + 1])
+        baseline_port = int(baseline["launch"]["argv"][baseline["launch"]["argv"].index("--port") + 1])
+        self.assertEqual(candidate_port, 19001)
+        self.assertNotEqual(baseline_port, candidate_port)
+        self.assertTrue(1 <= baseline_port <= 65535)
+        from urllib.parse import urlsplit
+        self.assertEqual(urlsplit(baseline["base_url"]).port, baseline_port)
         self.assertEqual(served_manifest["server_policy"], "arm")
+        self.assertFalse(any("/old/model" in argument for argument in candidate["launch"]["argv"]))
+        self.assertTrue(any(argument.startswith("--model=") for argument in candidate["launch"]["argv"]))
+        self.assertEqual(candidate["warmup_request"]["model"], candidate["model"])
+        self.assertFalse(candidate["warmup_request"]["stream"])
+
+    def test_finalization_rewrites_an_ipv6_baseline_url(self):
+        builds, comparisons, response, build, served, source_root = self.finalization_fixture()
+        recipe = json.loads((self.root / "recipe.json").read_text())
+        recipe["invocation"] = {"argv": ["/old/engine", "--port", "19001"],
+                                "cwd": str(source_root), "environment": {}}
+        (self.root / "recipe.json").write_text(json.dumps(recipe))
+        self.manifest["finalization"]["recipe"] = self.ref(self.root / "recipe.json")
+        template = json.loads((self.root / "engine-template.json").read_text())
+        template["base_url"] = "http://[::1]:19001/v1"
+        template["launch"]["argv"] = ["{build}/source/built-engine", "--model", "/old/model", "--port", "19001"]
+        (self.root / "engine-template.json").write_text(json.dumps(template))
+        self.manifest["finalization"]["candidate_manifest"] = self.ref(self.root / "engine-template.json")
+        response.update(ok=True, accepted_optimization=True, verdict="SERVED_VERIFIED_FASTER",
+                        evidence_kind="owned_uninstrumented_http")
+        with patch.object(coordinator.engine_build, "run_recipe", side_effect=build), \
+                patch.object(coordinator.engine_benchmark, "run_served_experiment", side_effect=served):
+            report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        baseline = json.loads(Path(comparisons[0]["baseline"]["manifest"]).read_text())
+        self.assertTrue(baseline["base_url"].startswith("http://[::1]:"))
+        self.assertNotEqual(baseline["base_url"], "http://[::1]:19001/v1")
+        from metal_xray.engine_adapter import _endpoint
+        _endpoint(baseline["base_url"])
 
     def test_successful_finalization_final_inventory_deadline_revokes_acceptance_and_resumes(self):
         _, comparisons, response, build, served, _ = self.finalization_fixture()
         response.update(ok=True, accepted_optimization=True, verdict="SERVED_VERIFIED_FASTER",
                         evidence_kind="owned_uninstrumented_http")
         original_inventory = coordinator._inventory
-        for interrupted, expected_builds in ((False, 2), (True, 1)):
+        for interrupted in (False, True):
             with self.subTest(interrupted=interrupted):
                 self.output = self.root / ("interrupted-final-hash" if interrupted else "completed-final-hash")
                 now = [0.0]
@@ -1344,7 +1362,7 @@ class OptimizationCoordinatorTests(unittest.TestCase):
                     with patch.object(coordinator, "time", clock), \
                             patch.object(coordinator, "_inventory", side_effect=inventory):
                         report = self.run_coordinator()
-                    self.assertEqual(build_call.call_count, expected_builds)
+                    self.assertEqual(build_call.call_count, 2)
                     served_call.assert_called_once()
                     self.assertEqual(len(final_inventories), 1, "failed hashing must never be retried")
                     self.assertFalse(report["ok"])

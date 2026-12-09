@@ -307,12 +307,16 @@ corpus budgets may reach 16 GiB; each capture remains limited to 2 GiB.
 
 Served experiments declare `version: 1`, `baseline` and `candidate` objects with
 engine `manifest` and `build_receipt` paths, shared `model_artifacts` records,
-`rounds` (at least five), and `cases`. Each case provides `id`, a deterministic
-text `request`, fixed `completion_tokens` matching `request.max_tokens`,
+`rounds` (at least five), optional `screen_rounds`/`confirm_rounds`, optional
+`server_policy`, and `cases`. Each case provides `id`, a deterministic text
+`request`, fixed `completion_tokens` matching `request.max_tokens`,
 `concurrency`, `cache_policy` (`cold` or `warm`), and exact `cached_tokens`.
 The objective `metric` is `tokens_per_second`, `ttft_ms`, or `latency_ms`.
-Every sample starts a fresh owned process; startup/warmup is outside request
-timing, while warm-cache cases explicitly prime the same request.
+`server_policy: "sample"` (default) starts a fresh owned process for every
+sample, so startup/warmup is outside request timing; `server_policy: "arm"`
+starts one owned server per arm and reuses it, and is accepted only for
+cold-cache cases whose launch disables the engine prefix cache. Warm-cache
+cases explicitly prime the same request.
 Build receipts must bind the complete launch argv, working directory and explicit
 environment; ambient environment variables are not inherited. Each invocation
 must select its receipt-backed model with `--model`. Both arms require identical
@@ -476,7 +480,7 @@ invents facts.
 
 `candidates_per_iteration` sets the evaluation batch size (1–64); `iterations`
 sets the number of batches. `proposer.concurrency` separately limits active model
-requests (1–4). For a quick first run use two iterations of five candidates;
+requests (1–8). For a quick first run use two iterations of five candidates;
 larger searches can use batches of 10 or 20 without restarting replay for each
 candidate. Every valid candidate is screened before ranking; the first correct
 proposal does not end the batch.
