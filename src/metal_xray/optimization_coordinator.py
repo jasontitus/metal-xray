@@ -21,6 +21,7 @@ import signal
 import subprocess
 import threading
 import time
+from urllib.parse import urlsplit, urlunsplit
 
 from . import capture_search, capture_provenance as provenance, engine_adapter as adapter
 from . import engine_build, engine_benchmark, engine_diagnostics
@@ -189,7 +190,7 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
     identity_cache.check()
     proposer = _fields(value["proposer"], ("base_url", "model", "launch", "request", "tokenizer"),
                        ("concurrency", "artifacts", "max_prompt_tokens"), "proposer")
-    proposer["concurrency"] = _integer(proposer.get("concurrency", 4), "proposer concurrency", maximum=4)
+    proposer["concurrency"] = _integer(proposer.get("concurrency", 4), "proposer concurrency", maximum=8)
     proposer["tokenizer"] = str((path.parent / _text(proposer["tokenizer"], "tokenizer directory")).resolve(strict=True))
     pack = Path(proposer["tokenizer"])
     if not pack.is_dir():
@@ -1023,6 +1024,30 @@ def _evidence(attempts, result, runtime_seen):
 
 
 
+def _baseline_cache_root():
+    override = os.environ.get("METAL_XRAY_CACHE_DIR")
+    return Path(override) if override else Path.home() / ".cache" / "metal-xray" / "engine-builds"
+
+
+def _relocate_build_receipt(build, old_root, new_root):
+    """Rewrite a cached build receipt so its absolute paths name the new root."""
+    receipt = build / "build-receipt.json"
+    if not receipt.is_file():
+        return
+
+    def rewrite(value):
+        if isinstance(value, str):
+            return value.replace(str(old_root), str(new_root))
+        if isinstance(value, list):
+            return [rewrite(item) for item in value]
+        if isinstance(value, dict):
+            return {key: rewrite(item) for key, item in value.items()}
+        return value
+
+    data = rewrite(json.loads(receipt.read_bytes()))
+    receipt.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
 def _finalize(manifest, finalist, directory, budget):
     config = manifest["finalization"]
     directory.mkdir(mode=0o700)
@@ -1030,7 +1055,23 @@ def _finalize(manifest, finalist, directory, budget):
     recipe = engine_build._resolve_recipe(provenance._read_json(recipe_path), recipe_path.parent)
     model = {"id": manifest["proposer"]["model"], "path": str(Path(manifest["proposer"]["tokenizer"]))}
     recipe["model"] = model
+
+    def invocation_port(argv):
+        for index, argument in enumerate(argv[:-1]):
+            if argument == "--port":
+                return int(argv[index + 1])
+        return None
+
+    def set_port(argv, port):
+        for index, argument in enumerate(argv[:-1]):
+            if argument == "--port":
+                argv[index + 1] = str(port)
+
+    candidate_port = invocation_port(recipe.get("invocation", {}).get("argv", []))
+    baseline_port = candidate_port + 1 if candidate_port is not None else None
     baseline_recipe = deepcopy(recipe)
+    if baseline_port is not None:
+        set_port(baseline_recipe["invocation"]["argv"], baseline_port)
     overlay = recipe.setdefault("overlay", {})
     target = config["overlay_target"]
     if target in overlay or recipe.get("generated_overlay"):
@@ -1047,7 +1088,19 @@ def _finalize(manifest, finalist, directory, budget):
     with budget.guard(directory, budget.deadline, manifest["budgets"]["total_bytes"]):
         engine_build.run_recipe(candidate_recipe, build)
         baseline_build = directory / "baseline-build"
-        engine_build.run_recipe(baseline_recipe_path, baseline_build)
+        cache_root = _baseline_cache_root()
+        cache_key = hashlib.sha256(json.dumps(baseline_recipe, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        cached = cache_root / cache_key
+        budget.save(directory / "baseline-cache.json",
+                    {"hit": cached.is_dir(), "key": cache_key, "root": str(cached)})
+        if cached.is_dir():
+            shutil.copytree(cached, baseline_build)
+            _relocate_build_receipt(baseline_build, cached, baseline_build)
+        else:
+            engine_build.run_recipe(baseline_recipe_path, baseline_build)
+            cache_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            shutil.copytree(baseline_build, cached)
+            _relocate_build_receipt(cached, baseline_build, cached)
         template_path = Path(config["candidate_manifest"]["path"])
         template = provenance._read_json(template_path)
 
@@ -1083,8 +1136,16 @@ def _finalize(manifest, finalist, directory, budget):
         budget.save(candidate_manifest, candidate_adapter)
         benchmark_path = Path(config["benchmark"]["path"])
         benchmark = provenance._read_json(benchmark_path)
+        baseline_adapter = bind_model(expand(template, baseline_build), template_path)
+        if baseline_port is not None:
+            set_port(baseline_adapter["launch"]["argv"], baseline_port)
+            if baseline_adapter.get("base_url"):
+                parts = urlsplit(baseline_adapter["base_url"])
+                baseline_adapter["base_url"] = urlunsplit(parts._replace(
+                    netloc="%s:%d" % (parts.hostname or "127.0.0.1", baseline_port)))
+            benchmark["server_policy"] = "arm"
         baseline_manifest = directory / "baseline-engine.json"
-        budget.save(baseline_manifest, bind_model(expand(template, baseline_build), template_path))
+        budget.save(baseline_manifest, baseline_adapter)
         baseline_receipt = provenance._read_json(baseline_build / "build-receipt.json")
         benchmark["baseline"] = {"manifest": str(baseline_manifest),
                                  "build_receipt": str(baseline_build / "build-receipt.json")}

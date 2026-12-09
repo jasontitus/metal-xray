@@ -395,6 +395,67 @@ class ServedAcceptanceTests(unittest.TestCase):
             self.assertEqual(execute.call_count, 60)
             self.assertNotIn("confirm", report["stages"])
 
+    def test_arm_policy_starts_two_servers_and_reuses_them(self):
+        with tempfile.TemporaryDirectory() as raw:
+            output = Path(raw) / "run"
+            manifest = {"cases": [{"id": "case"}], "metric": "tokens_per_second",
+                        "server_policy": "arm"}
+            prepared = [("manifest-0",), ("manifest-1",)]
+            sample = copy.deepcopy(self.rows()[0]["sample"])
+            sample["rss_after_bytes"] = 100
+
+            class Context:
+                def __init__(self):
+                    self.entered = 0
+                    self.exited = 0
+
+                def __enter__(self):
+                    self.entered += 1
+                    return object()
+
+                def __exit__(self, *args):
+                    self.exited += 1
+
+            contexts = [Context(), Context()]
+
+            def start(item, out):
+                out.mkdir(parents=True, exist_ok=True)
+                return contexts[0 if item is prepared[0] else 1], "http://127.0.0.1:1/v1"
+
+            with patch.object(bench, "_load", return_value=(manifest, prepared, [], [], 5)), \
+                    patch.object(bench, "_start_server", side_effect=start) as start_server, \
+                    patch.object(bench.adapter, "ready_engine", lambda *a, **k: None), \
+                    patch.object(bench, "_prime_server", lambda *a, **k: None), \
+                    patch.object(bench, "_request_sample", return_value=sample) as request:
+                report = bench.run_served_experiment("unused", output)
+            self.assertTrue(report["ok"], report)
+            self.assertEqual(start_server.call_count, 2)
+            self.assertEqual(request.call_count, 60)
+            self.assertEqual([c.entered for c in contexts], [1, 1])
+            self.assertEqual([c.exited for c in contexts], [1, 1])
+
+    def test_stage_rounds_use_declared_counts(self):
+        with tempfile.TemporaryDirectory() as raw:
+            output = Path(raw) / "run"
+            manifest = {"cases": [{"id": "case"}], "metric": "tokens_per_second",
+                        "screen_rounds": 5, "confirm_rounds": 8}
+            prepared = [object(), object()]
+
+            def execute(arm, case, location):
+                sample = copy.deepcopy(self.rows()[0]["sample"])
+                sample["rss_after_bytes"] = 100
+                if "comparison" in location.parts and arm is prepared[1]:
+                    sample["tokens_per_second"] = 12
+                return sample
+
+            with patch.object(bench, "_load", return_value=(manifest, prepared, [], [], 5)), \
+                    patch.object(bench, "_wait_nominal", lambda *a, **k: None), \
+                    patch.object(bench, "_run_sample", side_effect=execute) as run:
+                report = bench.run_served_experiment("unused", output)
+            self.assertTrue(report["ok"], report)
+            self.assertTrue(report["accepted_optimization"], report)
+            self.assertEqual(run.call_count, 60 + 96)
+
     def test_failed_confirmation_never_accepts_screened_candidate(self):
         with tempfile.TemporaryDirectory() as raw:
             output = Path(raw) / "run"

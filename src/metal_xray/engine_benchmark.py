@@ -171,35 +171,46 @@ def _wait_nominal(timeout=90):
         time.sleep(2)
 
 
-def _run_sample(prepared, case, output):
+def _start_server(prepared, output):
     manifest, command, cwd, _, endpoint, _ = prepared
     adapter._port_free(endpoint)
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     environment = dict(manifest["launch"].get("env", {}))
     _clean_environment(environment)
     _check_artifacts(prepared)
+    return adapter.owned_process(command, cwd, environment, output), endpoint
+
+
+def _prime_server(prepared, process, case, output):
+    manifest, _, _, _, endpoint, _ = prepared
+    if case["cache_policy"] == "warm":
+        request = _case_request(manifest, case)
+        timeout = manifest.get("timeouts", {}).get("request", 60)
+        prime = adapter._http(endpoint, "POST", "/chat/completions", dict(request, max_tokens=1), timeout)
+        adapter._completion(prime, manifest["model"])
+        _save(output / "prime.json", prime)
+
+
+def _request_sample(prepared, process, case, output):
+    manifest, command, cwd, _, endpoint, _ = prepared
+    output.mkdir(mode=0o700, parents=True, exist_ok=True)
     request = _case_request(manifest, case)
     timeout = manifest.get("timeouts", {}).get("request", 60)
     _save(output / "request.json", request)
-    with adapter.owned_process(command, cwd, environment, output) as process:
-        adapter.ready_engine(process, endpoint, manifest, output)
-        if case["cache_policy"] == "warm":
-            prime = adapter._http(endpoint, "POST", "/chat/completions", dict(request, max_tokens=1), timeout)
-            adapter._completion(prime, manifest["model"])
-            _save(output / "prime.json", prime)
-        if not adapter._owned_listener(endpoint, process):
-            raise ValueError("served endpoint ownership changed")
-        before = host_state()
-        start = time.monotonic()
-        with ThreadPoolExecutor(max_workers=case["concurrency"]) as pool:
-            futures = [pool.submit(stream_completion, endpoint, request, timeout)
-                       for _ in range(case["concurrency"])]
-            responses = [future.result() for future in futures]
-        elapsed = time.monotonic() - start
-        after = host_state()
-        rss = _rss(process)
-        if not adapter._owned_listener(endpoint, process):
-            raise ValueError("served endpoint ownership changed")
+    _check_artifacts(prepared)
+    if not adapter._owned_listener(endpoint, process):
+        raise ValueError("served endpoint ownership changed")
+    before = host_state()
+    start = time.monotonic()
+    with ThreadPoolExecutor(max_workers=case["concurrency"]) as pool:
+        futures = [pool.submit(stream_completion, endpoint, request, timeout)
+                   for _ in range(case["concurrency"])]
+        responses = [future.result() for future in futures]
+    elapsed = time.monotonic() - start
+    after = host_state()
+    rss = _rss(process)
+    if not adapter._owned_listener(endpoint, process):
+        raise ValueError("served endpoint ownership changed")
     _check_artifacts(prepared)
     for response in responses:
         usage = response["usage"]
@@ -214,6 +225,14 @@ def _run_sample(prepared, case, output):
               "latency_ms": statistics.mean(r["latency_ms"] for r in responses)}
     _save(output / "sample.json", result)
     return result
+
+
+def _run_sample(prepared, case, output):
+    context, endpoint = _start_server(prepared, output)
+    with context as process:
+        adapter.ready_engine(process, endpoint, prepared[0], output)
+        _prime_server(prepared, process, case, output)
+        return _request_sample(prepared, process, case, output)
 
 
 def _sample_with_retry(run, arm, case, location):
@@ -365,11 +384,17 @@ def _bind_receipt(item, receipt):
 def _load(path):
     path = Path(path).resolve(strict=True)
     value = _object(_json(path), "served experiment")
-    if set(value) - {"version", "baseline", "candidate", "rounds", "metric", "cases", "model_artifacts", "max_memory_ratio"}:
+    if set(value) - {"version", "baseline", "candidate", "rounds", "screen_rounds", "confirm_rounds",
+                     "metric", "cases", "model_artifacts", "max_memory_ratio", "server_policy"}:
         raise ValueError("unknown served experiment field")
     if type(value.get("version")) is not int or value["version"] != 1:
         raise ValueError("unsupported served experiment version")
     rounds = _integer(value.get("rounds", 5), "served rounds", 5, 20)
+    for key in ("screen_rounds", "confirm_rounds"):
+        if key in value:
+            _integer(value[key], "served " + key, 5, 20)
+    if value.get("server_policy", "sample") not in ("sample", "arm"):
+        raise ValueError("unsupported served server policy")
     if value.get("metric", "tokens_per_second") not in ("tokens_per_second", "ttft_ms", "latency_ms"):
         raise ValueError("unsupported served objective")
     limit = value.get("max_memory_ratio", 1.05)
@@ -459,10 +484,33 @@ def run_served_experiment(manifest_path, output):
                               "Receipt model trees are verified; undeclared engine-side model substitution is outside this audit.",
                               "A/A controls and thermal state constrain noise, not exclusive host ownership."]}
     metric = manifest.get("metric", "tokens_per_second")
+    policy = manifest.get("server_policy", "sample")
+    servers = {}
+
+    def run_sample(arm, case, location):
+        if policy != "arm":
+            return _run_sample(prepared[arm], case, location)
+        server_dir = output / "servers" / ("arm-%d" % arm)
+        if arm not in servers:
+            context, endpoint = _start_server(prepared[arm], server_dir)
+            try:
+                process = context.__enter__()
+                adapter.ready_engine(process, endpoint, prepared[arm][0], server_dir)
+                _prime_server(prepared[arm], process, case, server_dir / case["id"])
+            except BaseException:
+                context.__exit__(*sys.exc_info())
+                raise
+            servers[arm] = (context, process, case["id"])
+        elif servers[arm][2] != case["id"]:
+            _prime_server(prepared[arm], servers[arm][1], case, server_dir / case["id"])
+            servers[arm] = (servers[arm][0], servers[arm][1], case["id"])
+        return _request_sample(prepared[arm], servers[arm][1], case, location)
+
     try:
         for stage in ("screen", "confirm"):
             cases = []
             report["stages"][stage] = cases
+            stage_rounds = manifest.get(stage + "_rounds", rounds)
             for case in manifest["cases"]:
                 case_report = {"id": case["id"], "phases": {}, "eligible": False}
                 cases.append(case_report)
@@ -470,21 +518,21 @@ def run_served_experiment(manifest_path, output):
                 for phase in ("before", "comparison", "after"):
                     rows = []
                     case_report["phases"][phase] = rows
-                    for round_index in range(rounds):
+                    for round_index in range(stage_rounds):
                         order = (0, 1, 1, 0) if round_index % 2 == 0 else (1, 0, 0, 1)
                         for position, arm in enumerate(order):
                             actual_arm = arm if phase == "comparison" else 0
                             location = output / stage / case["id"] / phase / f"{round_index}-{position}"
                             _wait_nominal()
                             sample, retried, retry_error = _sample_with_retry(
-                                _run_sample, prepared[actual_arm], case, location)
+                                run_sample, actual_arm, case, location)
                             row = {"round": round_index, "position": position, "arm": arm, "sample": sample}
                             if retried:
                                 row["retried"] = True
                                 row["retry_error"] = retry_error
                             rows.append(row)
                             _save(output / "result.json", report)
-                    infos[phase] = _inspect_phase(rows, rounds, metric, controls=phase != "comparison")
+                    infos[phase] = _inspect_phase(rows, stage_rounds, metric, controls=phase != "comparison")
                 if any(info["work_identity"] != infos["before"]["work_identity"] for info in infos.values()):
                     raise ValueError("actual work changed across served controls")
                 drift = statistics.mean(infos["before"]["median"]) / statistics.mean(infos["after"]["median"])
@@ -522,5 +570,8 @@ def run_served_experiment(manifest_path, output):
         report.update(ok=False, accepted_optimization=False, verdict="INTERRUPTED")
         _save(output / "result.json", report)
         raise
+    finally:
+        for context, _, _ in servers.values():
+            context.__exit__(None, None, None)
     _save(output / "result.json", report)
     return report
