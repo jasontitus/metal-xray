@@ -896,10 +896,10 @@ def _await_nominal(directory, budget, deadline):
             if evidence["initial"] is None:
                 evidence["initial"] = state
             evidence["last"] = state
-            if state.get("low_power") is False and state.get("thermal") in ("nominal", "fair"):
+            if state == {"thermal": "nominal", "low_power": False}:
                 evidence["ready"] = True
                 return
-            if state.get("low_power") is not False or state.get("thermal") not in ("serious", "critical"):
+            if state.get("low_power") is not False or state.get("thermal") not in ("fair", "serious", "critical"):
                 raise ValueError("thermal/power state unavailable or unsuitable for replay")
             time.sleep(min(1.0, remaining - 1))
     finally:
