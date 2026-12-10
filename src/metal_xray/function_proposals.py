@@ -9,7 +9,7 @@ _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 _NUMBER = re.compile(r"(?:[0-9]|\.[0-9])(?:'[0-9A-Za-z]|[eEpP][+-]|[A-Za-z_0-9.])*")
 _OPERATORS = re.compile(r"%:%:|>>=|<<=|<=>|->\*|\.\.\.|##|::|->|\.\*|\+\+|--|<<|>>|<=|>=|==|!=|&&|\|\||\+=|-=|\*=|/=|%=|&=|\|=|\^=|<:(?!:(?![:>]))|:>|<%|%>|%:")
 _FORBIDDEN = {"#", "##", "%:", "%:%:", "<%", "%>", "<:", ":>", "\\"}
-_INTERFACE = {"kernel", "vertex", "fragment", "extern", "namespace", "template", "typedef", "using"}
+_INTERFACE = {"kernel", "vertex", "fragment", "extern", "namespace", "template", "typedef"}
 _CONTROL = {"if", "for", "while", "switch", "catch", "constexpr"}
 
 

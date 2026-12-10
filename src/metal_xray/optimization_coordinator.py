@@ -403,9 +403,23 @@ def _atomic(path, value):
 def _active_elapsed(root, identity, started, resume):
     """Checkpoint active invocation time, never the wall time between invocations."""
     pending = root / "active-elapsed.json"
-    if pending.exists():
-        raise ValueError("unfinished elapsed accounting cannot be resumed")
     checkpoints = sorted(root.glob("elapsed-*.json"))
+    if pending.exists():
+        if not resume:
+            raise ValueError("unfinished elapsed accounting cannot be resumed")
+        record = _fields(_json(pending.read_bytes()), ("identity",), name="active elapsed")
+        if record["identity"] != identity:
+            raise ValueError("elapsed accounting drift")
+        # The interrupted invocation's exact active span is unrecoverable; charge
+        # the marker's age as a conservative lower bound and close the marker so
+        # resume proceeds without silently resetting the budget.
+        previous = _json(checkpoints[-1].read_bytes())["elapsed_seconds"] if checkpoints else 0.0
+        interrupted = max(0.0, time.time() - pending.stat().st_mtime)
+        _atomic(root / f"elapsed-{len(checkpoints):03d}.json",
+                {"identity": identity, "elapsed_seconds": previous + interrupted,
+                 "completed_rounds": len(list(root.glob("round-*.json")))})
+        pending.unlink()
+        checkpoints = sorted(root.glob("elapsed-*.json"))
     elapsed = 0
     completed = 0
     for index, path in enumerate(checkpoints):

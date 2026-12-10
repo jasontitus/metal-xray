@@ -436,10 +436,15 @@ class OptimizationCoordinatorTests(unittest.TestCase):
                     (self.output / "elapsed-000.json").unlink()
                 self.requests.clear()
                 self.searches.clear()
-                with self.assertRaisesRegex(ValueError, "elapsed accounting"):
+                if unfinished:
+                    # A leftover pending marker is recoverable on resume.
                     self.run_coordinator(resume=True)
-                self.assertFalse(self.requests)
-                self.assertFalse(self.searches)
+                    self.assertTrue(self.requests)
+                else:
+                    with self.assertRaisesRegex(ValueError, "elapsed accounting"):
+                        self.run_coordinator(resume=True)
+                    self.assertFalse(self.requests)
+                    self.assertFalse(self.searches)
 
     def test_completed_legacy_terminal_needs_no_elapsed_credit(self):
         report = self.run_coordinator()
@@ -1885,6 +1890,33 @@ class LocalTokenizerCountTests(unittest.TestCase):
         with patch.dict(sys.modules, {"transformers": SimpleNamespace(AutoTokenizer=factory)}):
             with self.assertRaisesRegex(ValueError, "could not be loaded locally"):
                 coordinator._token_counter({"tokenizer": "/local/model"})
+
+
+class ActiveElapsedRecoveryTests(unittest.TestCase):
+    def test_resume_closes_leftover_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "active-elapsed.json").write_text(json.dumps({"identity": "x"}))
+            with coordinator._active_elapsed(root, "x", time.monotonic(), True) as elapsed:
+                self.assertGreaterEqual(elapsed, 0.0)
+            self.assertFalse((root / "active-elapsed.json").exists())
+            self.assertEqual(len(list(root.glob("elapsed-*.json"))), 2)
+
+    def test_resume_rejects_foreign_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "active-elapsed.json").write_text(json.dumps({"identity": "y"}))
+            with self.assertRaises(ValueError):
+                with coordinator._active_elapsed(root, "x", time.monotonic(), True):
+                    pass
+
+    def test_non_resume_rejects_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "active-elapsed.json").write_text(json.dumps({"identity": "x"}))
+            with self.assertRaises(ValueError):
+                with coordinator._active_elapsed(root, "x", time.monotonic(), False):
+                    pass
 
 
 if __name__ == "__main__":
