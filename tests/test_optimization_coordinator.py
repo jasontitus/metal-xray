@@ -1835,6 +1835,208 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertFalse(self.requests)
         self.assertFalse(self.searches)
 
+    def test_wrong_manifest_resume_does_not_mutate_leftover_marker(self):
+        original_atomic = coordinator._atomic
+        def fail_checkpoint(path, value):
+            if path.name == "elapsed-000.json":
+                raise OSError("crash before elapsed")
+            original_atomic(path, value)
+            if path.name == "round-000.json":
+                raise KeyboardInterrupt()
+        with patch.object(coordinator, "_atomic", side_effect=fail_checkpoint):
+            with self.assertRaises(OSError):
+                self.run_coordinator()
+        marker = self.output / "active-elapsed.json"
+        self.assertTrue(marker.is_file())
+        before = marker.read_bytes()
+        other = self.root / "other-manifest.json"
+        altered = copy.deepcopy(self.manifest)
+        altered["iterations"] = 3
+        other.write_text(json.dumps(altered))
+        with self.assertRaisesRegex(ValueError, "identity drift"):
+            coordinator.run_optimization(other, self.output, resume=True)
+        self.assertEqual(marker.read_bytes(), before)
+        self.assertEqual(list(self.output.glob("elapsed-*.json")), [])
+
+    def test_mid_round_generation_resume_reuses_completed_responses_and_refuses_mid_search(self):
+        self.manifest.update(iterations=1, candidates_per_iteration=4)
+        self.manifest["proposer"]["concurrency"] = 1
+        def interrupt_on_third(prompt, result):
+            if prompt["proposal"] >= 2:
+                raise KeyboardInterrupt()
+            return result
+        self.response_override = interrupt_on_third
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_coordinator()
+        self.assertTrue((self.output / "round-000" / "generation" / "r000-c00-response.json").is_file())
+        self.assertTrue((self.output / "round-000" / "generation" / "r000-c01-response.json").is_file())
+        self.assertFalse((self.output / "round-000" / "search").exists())
+
+        self.response_override = None
+        self.requests.clear()
+        report = self.run_coordinator(resume=True)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(report["rounds"][0]["counts"]["attempted"], 4)
+
+        search_root = self.root / "mid-search-run"
+        self.output = search_root
+        self.manifest.update(iterations=1, candidates_per_iteration=2)
+        with patch.object(coordinator, "_run_search", side_effect=KeyboardInterrupt()):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_coordinator()
+        (search_root / "round-000" / "search").mkdir(exist_ok=True)
+        with self.assertRaisesRegex(ValueError, "unfinished round cannot be resumed"):
+            self.run_coordinator(resume=True)
+
+    def test_replay_source_decouples_jit_replay_from_repo_overlay_and_relative_diagnostics(self):
+        self.manifest.update(iterations=1, candidates_per_iteration=2)
+        jit_prefix = "#include <metal_stdlib>\n#include <metal_math>\nusing namespace metal;\n"
+        jit_suffix = "\n// JIT instantiation\n"
+        jit_text = jit_prefix + self.source + jit_suffix
+        jit_path = self.root / "captured_jit.metal"
+        jit_path.write_text(jit_text)
+        orig_span = self.manifest["scope"]["spans"][0]
+        shift = len(jit_prefix)
+        self.manifest["target"]["replay_source"] = {"path": str(jit_path), "sha256": coordinator._sha(jit_path.read_bytes())}
+        self.manifest["target"]["replay_scope"] = {
+            "spans": [{"start": orig_span["start"] + shift, "end": orig_span["end"] + shift}],
+            "max_source_bytes": 65536,
+        }
+        tu = self.root / "wrapper.metal"
+        tu.write_text('#include "baseline.metal"\n')
+        self.manifest["diagnostics"] = {
+            "include_dirs": ["."], "function": "scale", "metal_std": "metal3.1",
+            "translation_unit": {"path": "wrapper.metal", "sha256": coordinator._sha(tu.read_bytes())},
+            "target_file": "baseline.metal", "defines": ["BM=16"],
+        }
+        seen_diag = []
+        fake_air = SimpleNamespace(available=True, barriers_total=0, barriers_in_loop=0, device_barriers=0,
+                                   est_live_regs_32b=16, bank_conflict_arrays=[], max_loop_depth=1,
+                                   loop_vec_coalesced_loads=1, loop_scalar_coalesced_loads=0,
+                                   loop_strided_or_gather_loads=0, loop_uniform_bytes_per_iter=0,
+                                   loop_coalesced_bytes_per_iter=16, loop_gather_bytes_per_iter=0,
+                                   loop_store_bytes_per_iter=16, loop_fp32_ops=4, loop_fp16_bf16_ops=0,
+                                   loop_tg_loads=0, loop_tg_stores=0)
+        def fake_air_evidence(source_path, **kwargs):
+            seen_diag.append((Path(source_path), kwargs))
+            return {"ok": True, "air": fake_air}
+        with patch.object(coordinator.engine_diagnostics, "air_evidence", side_effect=fake_air_evidence):
+            report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertTrue(seen_diag)
+        self.assertEqual(seen_diag[0][1]["translation_unit"], str(tu.resolve()))
+        self.assertEqual(seen_diag[0][1]["target_file"], "baseline.metal")
+        self.assertEqual(seen_diag[0][1]["defines"], ["BM=16"])
+        self.assertEqual(seen_diag[0][1]["include_dirs"], [str(self.root.resolve())])
+        attempt = report["rounds"][0]["attempts"][0]
+        self.assertTrue(attempt["candidate"]["source"]["path"].endswith("-replay.metal"))
+        self.assertIn("#include <metal_math>", Path(attempt["candidate"]["source"]["path"]).read_text())
+        self.assertIn("overlay_source", attempt)
+        self.assertNotIn("#include <metal_math>", Path(attempt["overlay_source"]["path"]).read_text())
+
+        bad_jit = self.root / "bad_jit.metal"
+        bad_jit.write_text(jit_text.replace("2.0f", "9.0f"))
+        self.manifest["target"]["replay_source"] = {"path": str(bad_jit), "sha256": coordinator._sha(bad_jit.read_bytes())}
+        self.output = self.root / "bad-replay-run"
+        with self.assertRaisesRegex(ValueError, "replay_source target function differs"):
+            self.run_coordinator()
+
+
+    def test_owned_server_mid_round_resume_rotates_log_and_warmup_and_heartbeats(self):
+        with tempfile.TemporaryDirectory() as directory:
+            gen = Path(directory)
+            (gen / "server.log").write_bytes(b"first-run\n")
+            (gen / "warmup-000-request.json").write_bytes(b"{}")
+            (gen / "warmup-000-response.json").write_bytes(b"{}")
+            proposer = {
+                "base_url": "http://127.0.0.1:18080/v1",
+                "model": "local-inkling",
+                "launch": {"argv": ["true"], "cwd": directory, "environment": {}},
+            }
+            server = coordinator._OwnedServer(proposer, gen)
+            server.resume = True
+            heartbeats = []
+            server.heartbeat = lambda: heartbeats.append(1)
+            fake_proc = SimpleNamespace(pid=99999, poll=lambda: None, wait=lambda timeout=None: 0, returncode=0)
+            def fake_http(endpoint, method, suffix, body, deadline, maximum, destination=None):
+                if suffix == "/models":
+                    return {"data": [{"id": "local-inkling"}]}
+                if destination is not None:
+                    destination.write_bytes(b'{"choices":[]}')
+                return {"model": "local-inkling", "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+            with patch.object(coordinator.adapter, "_port_free"), \
+                 patch.object(coordinator.adapter, "_owned_listener", return_value=True), \
+                 patch.object(coordinator.adapter, "_completion"), \
+                 patch.object(coordinator, "_http", side_effect=fake_http), \
+                 patch.object(coordinator.subprocess, "Popen", return_value=fake_proc), \
+                 patch.object(coordinator.os, "killpg", side_effect=ProcessLookupError):
+                with server:
+                    server.ready(time.monotonic() + 10.0, 1024 * 1024)
+            self.assertTrue((gen / "server-resume-000.log").is_file())
+            self.assertTrue((gen / "warmup-001-request.json").is_file())
+            self.assertTrue((gen / "warmup-001-response.json").is_file())
+            self.assertTrue(heartbeats)
+
+    def test_tampered_mid_round_resume_aborts_without_writing_receipts(self):
+        self.manifest.update(iterations=1, candidates_per_iteration=2)
+        self.manifest["proposer"]["concurrency"] = 1
+        def interrupt_on_second(prompt, result):
+            if prompt["proposal"] >= 1:
+                raise KeyboardInterrupt()
+            return result
+        self.response_override = interrupt_on_second
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_coordinator()
+        req0 = self.output / "round-000" / "generation" / "r000-c00-request.json"
+        tampered = json.loads(req0.read_text())
+        tampered["seed"] = 999999
+        req0.write_text(json.dumps(tampered))
+        self.response_override = None
+        with self.assertRaisesRegex(ValueError, "request identity drift"):
+            self.run_coordinator(resume=True)
+        self.assertFalse((self.output / "round-000.json").exists())
+        self.assertFalse((self.output / "optimization.json").exists())
+
+    def test_wrong_manifest_clean_resume_does_not_create_elapsed_checkpoint(self):
+        self.manifest.update(iterations=1, candidates_per_iteration=1)
+        self.run_coordinator()
+        self.assertFalse((self.output / "active-elapsed.json").exists())
+        before = sorted(p.name for p in self.output.glob("elapsed-*.json"))
+        other = self.root / "wrong-clean-resume.json"
+        altered = copy.deepcopy(self.manifest)
+        altered["iterations"] = 2
+        other.write_text(json.dumps(altered))
+        with self.assertRaisesRegex(ValueError, "identity drift"):
+            coordinator.run_optimization(other, self.output, resume=True)
+        after = sorted(p.name for p in self.output.glob("elapsed-*.json"))
+        self.assertEqual(before, after)
+
+    def test_verify_receipt_rejects_mismatched_overlay_body_under_replay_source(self):
+        self.manifest.update(iterations=1, candidates_per_iteration=1)
+        jit_text = "#include <metal_math>\n" + self.source
+        jit_path = self.root / "jit_check.metal"
+        jit_path.write_text(jit_text)
+        open_brace = jit_text.index("{") + 1
+        close_brace = jit_text.rindex("}")
+        self.manifest["target"]["replay_source"] = {"path": str(jit_path), "sha256": coordinator._sha(jit_path.read_bytes())}
+        self.manifest["target"]["replay_scope"] = {"spans": [{"start": open_brace, "end": close_brace}], "max_source_bytes": 10000}
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        # Tamper overlay_source file + round receipt sha256 + artifacts to point to different body
+        round_dir = self.output / "round-000"
+        receipt_path = self.output / "round-000.json"
+        receipt = json.loads(receipt_path.read_text())
+        overlay_path = Path(receipt["attempts"][0]["overlay_source"]["path"])
+        before = overlay_path.read_text()
+        mutated = before.replace("0.0f", "7.0f")
+        self.assertNotEqual(before, mutated)
+        overlay_path.write_text(mutated)
+        receipt["attempts"][0]["overlay_source"]["sha256"] = coordinator._sha(overlay_path.read_bytes())
+        receipt["artifacts"] = coordinator._inventory(round_dir)
+        receipt_path.write_text(json.dumps(receipt))
+        with self.assertRaisesRegex(ValueError, "function body mismatch"):
+            self.run_coordinator(resume=True)
 
 class LocalTokenizerCountTests(unittest.TestCase):
     def test_token_count_is_ids_not_mapping_keys(self):
@@ -1917,6 +2119,59 @@ class ActiveElapsedRecoveryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 with coordinator._active_elapsed(root, "x", time.monotonic(), False):
                     pass
+
+    def test_resume_refuses_corrupt_or_gapped_checkpoints_without_unlinking_marker(self):
+        for name, content in (
+            ("elapsed-000.json", json.dumps({"identity": "x", "completed_rounds": 0})),
+            ("elapsed-001.json", json.dumps({"identity": "x", "elapsed_seconds": 1.0, "completed_rounds": 0})),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / name).write_text(content)
+                marker = root / "active-elapsed.json"
+                marker.write_text(json.dumps({"identity": "x", "active_seconds": 2.0}))
+                with self.assertRaises(ValueError):
+                    with coordinator._active_elapsed(root, "x", time.monotonic(), True):
+                        pass
+                self.assertTrue(marker.exists())
+
+    def test_resume_refuses_symlinked_marker_and_cleans_stale_pending_temp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            outside = root / "outside.json"
+            outside.write_text(json.dumps({"identity": "x", "active_seconds": 0.0}))
+            (root / "active-elapsed.json").symlink_to(outside)
+            with self.assertRaises(ValueError):
+                with coordinator._active_elapsed(root, "x", time.monotonic(), True):
+                    pass
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "active-elapsed.json").write_text(json.dumps({"identity": "x", "active_seconds": 3.0}))
+            stale = root / "elapsed-000.json.pending"
+            stale.write_text("partial")
+            with coordinator._active_elapsed(root, "x", time.monotonic(), True) as elapsed:
+                self.assertAlmostEqual(elapsed, 3.0)
+            self.assertFalse(stale.exists())
+
+    def test_heartbeat_recovery_ignores_offline_sleep_and_respects_round_floor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker = root / "active-elapsed.json"
+            marker.write_text(json.dumps({"identity": "x", "active_seconds": 17.5}))
+            old_time = time.time() - 36000
+            os.utime(marker, (old_time, old_time))
+            with coordinator._active_elapsed(root, "x", time.monotonic(), True) as elapsed:
+                self.assertAlmostEqual(elapsed, 17.5)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            marker = root / "active-elapsed.json"
+            marker.write_text(json.dumps({"identity": "x"}))
+            future = time.time() + 3600
+            os.utime(marker, (future, future))
+            (root / "round-000.json").write_text(json.dumps({"elapsed_seconds": 12.0}))
+            with coordinator._active_elapsed(root, "x", time.monotonic(), True) as elapsed:
+                self.assertGreaterEqual(elapsed, 12.0)
 
 
 if __name__ == "__main__":

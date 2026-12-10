@@ -266,7 +266,8 @@ def cmd_engine_workflow(args: argparse.Namespace) -> int:
                                 ProfileConfig(seconds=args.seconds, native_metal=args.native_metal))
     elif args.cmd == "shader-profile":
         from .engine_profile import shader_profile
-        report = shader_profile(args.manifest, args.output, args.prompt, args.seconds)
+        report = shader_profile(args.manifest, args.output, args.prompt, args.seconds,
+                                max_tokens=args.max_tokens)
     elif args.cmd == "capture-corpus":
         from .capture_corpus import run_corpus
         report = run_corpus(args.manifest, args.output)
@@ -453,6 +454,7 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "shader-profile":
             command.add_argument("--prompt", required=True)
             command.add_argument("--seconds", type=int, default=10)
+            command.add_argument("--max-tokens", type=int, default=128)
         command.add_argument("--output", required=True, help="New private evidence directory")
         command.set_defaults(func=cmd_engine_workflow)
 

@@ -7,7 +7,10 @@ speedup, or a correctness result.
 """
 from __future__ import annotations
 
+import re
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +18,7 @@ from .air_analyzer import parse_air_llvm_ir
 
 
 _MAX_ERROR = 300
+_DEFINE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:=[A-Za-z0-9_./+-]+)?$")
 
 
 def _first_error(stderr: str) -> str:
@@ -25,17 +29,67 @@ def _first_error(stderr: str) -> str:
     return (lines[0] if lines else "Metal compiler failed")[:_MAX_ERROR]
 
 
+def _validate_target_file(target_file: str) -> Path:
+    if not isinstance(target_file, str) or not target_file or "\x00" in target_file:
+        raise ValueError("diagnostics target_file must be a relative path")
+    rel = Path(target_file)
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+        raise ValueError("diagnostics target_file must stay relative without '..'")
+    return rel
+
+
+def _validate_defines(defines: Any) -> list[str]:
+    if defines is None:
+        return []
+    if not isinstance(defines, list) or len(defines) > 64:
+        raise ValueError("diagnostics defines must be a bounded list")
+    flags = []
+    for item in defines:
+        if not isinstance(item, str) or not _DEFINE.fullmatch(item):
+            raise ValueError("invalid diagnostics macro define: " + repr(item))
+        flags.append("-D" + item)
+    return flags
+
+
 def air_evidence(source_path: Any, *, include_dirs: list, function: str, metal_std: str,
-                 timeout: int = 30) -> dict:
-    """Compile one frozen file locally and parse the selected AIR entrypoint."""
+                 translation_unit: Any = None, target_file: str | None = None,
+                 defines: list[str] | None = None, timeout: int = 30) -> dict:
+    """Compile one frozen file or header overlay locally and parse the selected AIR entrypoint."""
     path = Path(source_path).resolve(strict=True)
     roots = [str(Path(root).resolve(strict=True)) for root in include_dirs]
-    command = ["xcrun", "metal", f"-std={metal_std}", *(f"-I{root}" for root in roots),
-               "-S", "-emit-llvm", "-o", "-", str(path)]
     try:
-        process = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.SubprocessError) as exc:
+        define_flags = _validate_defines(defines)
+        rel_target = _validate_target_file(target_file) if target_file is not None else None
+    except ValueError as exc:
         return {"ok": False, "error": str(exc)[:_MAX_ERROR]}
+    if (rel_target is None) != (translation_unit is None):
+        return {"ok": False, "error": "diagnostics translation_unit and target_file must be specified together"}
+    with tempfile.TemporaryDirectory(prefix="metal-xray-air-overlay-") as temp:
+        effective_roots = list(roots)
+        compile_target = path
+        if translation_unit is not None:
+            tu_source = Path(translation_unit).resolve(strict=True)
+            # Copy the translation unit into an isolated subdir so Clang's
+            # current-file-directory include rule cannot bypass the overlay root.
+            tu_dir = Path(temp) / "_tu"
+            tu_dir.mkdir(parents=True, exist_ok=True)
+            compile_target = tu_dir / tu_source.name
+            shutil.copyfile(tu_source, compile_target)
+            overlay = Path(temp) / rel_target
+            overlay.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, overlay)
+            effective_roots.insert(0, temp)
+            tu_parent = str(tu_source.parent)
+            if tu_parent not in effective_roots:
+                effective_roots.append(tu_parent)
+        language = ["-x", "metal"] if compile_target.suffix != ".metal" else []
+        command = ["xcrun", "metal", *language, f"-std={metal_std}",
+                   *(f"-I{root}" for root in effective_roots), *define_flags,
+                   "-S", "-emit-llvm", "-o", "-", str(compile_target)]
+        try:
+            process = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"ok": False, "error": str(exc)[:_MAX_ERROR]}
     if process.returncode != 0 or not process.stdout.strip():
         return {"ok": False, "error": _first_error(process.stderr)}
     try:
@@ -47,7 +101,6 @@ def air_evidence(source_path: Any, *, include_dirs: list, function: str, metal_s
     if not air.available:
         return {"ok": False, "error": "; ".join(air.limitations)[:_MAX_ERROR]}
     return {"ok": True, "air": air}
-
 
 def air_facts(evidence: dict) -> dict | None:
     """Concrete facts that decide whether a hypothesis direction applies."""

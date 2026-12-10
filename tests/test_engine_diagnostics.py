@@ -88,6 +88,46 @@ class CompileTests(unittest.TestCase):
         self.assertIn("-std=metal3.1", command)
         self.assertIn("-I" + str(Path(directory).resolve()), command)
 
+    def test_header_overlay_translation_unit_and_defines_are_passed_safely(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            header = root / "kernel.h"
+            header.write_text("template<typename T> kernel void k() {}\n")
+            tu = root / "kernel.metal"
+            tu.write_text('#include "sub/kernel.h"\n')
+            completed = SimpleNamespace(returncode=0, stdout="define void @k()", stderr="")
+            with patch.object(engine_diagnostics.subprocess, "run", return_value=completed) as run, \
+                    patch.object(engine_diagnostics, "parse_air_llvm_ir", return_value=air()):
+                result = engine_diagnostics.air_evidence(
+                    header, include_dirs=[directory], function="k", metal_std="metal3.1",
+                    translation_unit=tu, target_file="sub/kernel.h", defines=["BM=16"])
+                self.assertTrue(result["ok"])
+                command = run.call_args[0][0]
+                self.assertTrue(command[-1].endswith("/_tu/kernel.metal"))
+                self.assertNotEqual(command[-1], str(tu.resolve()))
+                self.assertIn("-DBM=16", command)
+                inc = [arg for arg in command if arg.startswith("-I")]
+                self.assertEqual(len(inc), 2)
+                self.assertEqual(inc[1], "-I" + str(root.resolve()))
+
+                header_direct = engine_diagnostics.air_evidence(
+                    header, include_dirs=[directory], function="k", metal_std="metal3.1")
+                self.assertTrue(header_direct["ok"])
+                self.assertIn("-x", run.call_args[0][0])
+                self.assertIn("metal", run.call_args[0][0])
+
+            bad_pair = engine_diagnostics.air_evidence(
+                header, include_dirs=[directory], function="k", metal_std="metal3.1",
+                translation_unit=tu)
+            self.assertFalse(bad_pair["ok"])
+            bad_target = engine_diagnostics.air_evidence(
+                header, include_dirs=[directory], function="k", metal_std="metal3.1",
+                translation_unit=tu, target_file="../escape.h")
+            self.assertFalse(bad_target["ok"])
+            bad_define = engine_diagnostics.air_evidence(
+                header, include_dirs=[directory], function="k", metal_std="metal3.1",
+                defines=["FOO;rm -rf /"])
+            self.assertFalse(bad_define["ok"])
 
 if __name__ == "__main__":
     unittest.main()

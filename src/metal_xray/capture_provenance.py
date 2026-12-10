@@ -258,14 +258,17 @@ def _constant_identity(constants):
 def seal_compilation(*, source_root, source, dependencies, compiler, linker, sdk,
                      compile_flags, link_flags, environment, captured_library,
                      entrypoint, constants, output, compile_mode="air",
-                     library_inputs=None, unit_index=0):
+                     library_inputs=None, unit_index=0, target_file=None):
     """Freeze an explicit offline compilation and prove its captured-library match.
 
     ``dependencies`` names every non-system include relative to ``source_root``.
-    ``library_inputs`` supplies the other already-built units in linker order;
-    the rebuilt source unit is inserted at ``unit_index``. ``compile_mode`` is
-    ``metallib`` for Cooler's direct-to-library units, ``air`` for -c builds.
-    All flags are caller-supplied; only output, SDK and depfile plumbing is added.
+    ``target_file`` optionally identifies a declared header/source file in
+    ``source``/``dependencies`` that candidate builds substitute while still
+    compiling ``source``. ``library_inputs`` supplies the other already-built
+    units in linker order; the rebuilt source unit is inserted at ``unit_index``.
+    ``compile_mode`` is ``metallib`` for Cooler's direct-to-library units,
+    ``air`` for -c builds. All flags are caller-supplied; only output, SDK and
+    depfile plumbing is added.
     """
     root = Path(source_root).resolve(strict=True)
     output = Path(output).resolve()
@@ -278,18 +281,26 @@ def seal_compilation(*, source_root, source, dependencies, compiler, linker, sdk
     _constant_identity(constants)
     if not isinstance(dependencies, list) or any(not isinstance(name, str) for name in dependencies):
         raise ValueError("dependencies must be a list of source-relative paths")
-    names = sorted(set([source, *dependencies]))
+    source_name = str(_relative(source))
+    names = sorted(set([source_name, *(str(_relative(name)) for name in dependencies)]))
+    target_name = None
+    if target_file is not None:
+        target_name = str(_relative(target_file))
+        if target_name not in names:
+            raise ValueError("target_file must be the sealed source or a declared dependency")
     originals = {name: _fingerprint(_inside(root, name)) for name in names}
     library_inputs = [] if library_inputs is None else library_inputs
     if not isinstance(library_inputs, list) or type(unit_index) is not int or not 0 <= unit_index <= len(library_inputs):
         raise ValueError("invalid ordered library inputs/unit_index")
     manifest = {"version": 1, "kind": "metal-compilation", "source_root": str(root),
-                "source": str(_relative(source)), "originals": originals,
+                "source": source_name, "originals": originals,
                 "compiler": _fingerprint(compiler), "linker": _fingerprint(linker),
                 "sdk": _sdk_record(sdk), "compile_flags": _flags(compile_flags, "compile_flags"),
                 "link_flags": _flags(link_flags, "link_flags"), "environment": _environment(environment),
                 "compile_mode": compile_mode, "unit_index": unit_index,
                 "entrypoint": entrypoint, "constants": constants}
+    if target_name is not None:
+        manifest["target_file"] = target_name
     captured = _fingerprint(captured_library)
     additional = [_fingerprint(path) for path in library_inputs]
     output.mkdir(parents=True, exist_ok=False)
@@ -325,8 +336,10 @@ def seal_compilation(*, source_root, source, dependencies, compiler, linker, sdk
         if not (resolved.is_relative_to(Path(manifest["sdk"]["path"])) or resolved.is_relative_to(toolchain)):
             raise ValueError("undeclared source dependency: " + path)
         manifest["system_dependencies"].append(_fingerprint(path))
-    if str(workspace / source) not in deps:
+    if str(workspace / source_name) not in deps:
         raise ValueError("compiler dependency rule omits source")
+    if target_name is not None and str(workspace / target_name) not in deps:
+        raise ValueError("compiler dependency rule omits target_file")
     if _sha256(baseline) != captured["sha256"]:
         raise ValueError("baseline rebuild does not match captured metallib")
     manifest["baseline"] = _fingerprint(baseline)
@@ -340,7 +353,7 @@ def seal_from_manifest(recipe_path, output):
     recipe = _read_json(recipe_path)
     required = {"source_root", "source", "dependencies", "compiler", "linker", "sdk", "compile_flags",
                 "link_flags", "environment", "captured_library", "entrypoint", "constants"}
-    optional = {"compile_mode", "library_inputs", "unit_index"}
+    optional = {"compile_mode", "library_inputs", "unit_index", "target_file"}
     if not isinstance(recipe, dict) or not required <= recipe.keys() or recipe.keys() - required - optional:
         raise ValueError("invalid Metal compilation recipe fields")
     for key in ("source_root", "compiler", "linker", "sdk", "captured_library"):
@@ -371,6 +384,10 @@ def verify_compilation(manifest_path, *, deadline=None):
         raise ValueError("compilation files must contain its source")
     for name in manifest["files"]:
         _relative(name)
+    if "target_file" in manifest:
+        target_name = str(_relative(manifest["target_file"]))
+        if target_name != manifest["target_file"] or target_name not in manifest["files"]:
+            raise ValueError("compilation target_file must be a declared file")
     if not isinstance(manifest["library_inputs"], list) or not isinstance(manifest["system_dependencies"], list):
         raise ValueError("compilation dependencies must be lists")
     if (manifest["compile_mode"] not in ("air", "metallib") or type(manifest["unit_index"]) is not int or
@@ -503,11 +520,12 @@ def _prepare_candidate(manifest_path, candidate_source, output, deadline, budget
     allowed.update(item["path"] for item in manifest["system_dependencies"])
     if baseline_deps is not None and baseline_deps - allowed:
         raise ValueError("baseline has unsealed dependencies")
+    target_name = manifest.get("target_file", manifest["source"])
     if budget is None:
-        shutil.copyfile(candidate, workspace / manifest["source"])
+        shutil.copyfile(candidate, workspace / target_name)
     else:
-        budget.copy(candidate, workspace / manifest["source"])
-    if _sha256(workspace / manifest["source"], deadline=deadline) != candidate_record["sha256"]:
+        budget.copy(candidate, workspace / target_name)
+    if _sha256(workspace / target_name, deadline=deadline) != candidate_record["sha256"]:
         raise ValueError("candidate source changed while freezing")
     if compilation_cache is not None:
         compilation_cache.counters["candidate_build_attempts"] += 1
@@ -520,17 +538,18 @@ def _prepare_candidate(manifest_path, candidate_source, output, deadline, budget
     if compilation_cache is not None:
         compilation_cache.check_tools(manifest)
     for name, record in manifest["files"].items():
-        expected = candidate_record["sha256"] if name == manifest["source"] else record["sha256"]
+        expected = candidate_record["sha256"] if name == target_name else record["sha256"]
         if _sha256(workspace / name, deadline=deadline) != expected:
             raise ValueError("candidate build inputs changed during compilation")
     artifact = _fingerprint(library, deadline=deadline)
     proof_path = output / "candidate-provenance.json"
     proof = {"version": 1, "kind": "metal-candidate", "compilation_manifest": _fingerprint(manifest_path, deadline=deadline),
              "baseline_sha256": baseline_hash, "baseline_rebuild": _fingerprint(baseline, deadline=deadline),
-             "candidate_source": _fingerprint(workspace / manifest["source"], deadline=deadline),
+             "candidate_source": _fingerprint(workspace / target_name, deadline=deadline),
              "artifact": artifact, "entrypoint": manifest["entrypoint"], "constants": manifest["constants"],
              "baseline_argv": baseline_argv, "candidate_argv": argv}
-    _remaining(deadline)
+    if target_name != manifest["source"]:
+        proof["target_file"] = target_name
     _write_sealed(proof_path, proof)
     candidate = {"library_kind": "metallib", "artifact": artifact["path"], "sha256": artifact["sha256"],
                  "metadata": {"provenance_manifest": str(proof_path), "provenance_sha256": _sha256(proof_path, deadline=deadline),
@@ -591,6 +610,10 @@ def _verify_candidate(candidate, *, timeout=60, budget=None, compilation_cache=N
         raise ValueError("candidate metadata contradicts proof: constants")
     if _constant_identity(proof["constants"]) != _constant_identity(compilation["constants"]):
         raise ValueError("candidate proof contradicts compilation: constants")
+    expected_target = compilation.get("target_file", compilation["source"])
+    expected_proof_target = expected_target if expected_target != compilation["source"] else None
+    if (expected_proof_target is None and "target_file" in proof) or proof.get("target_file") != expected_proof_target:
+        raise ValueError("candidate proof contradicts compilation: target_file")
     if compilation_cache is not None:
         compilation_cache.check_tools(compilation)
     locally_built = compilation_cache is not None and _json_bytes(candidate) in compilation_cache.local_candidates

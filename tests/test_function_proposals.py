@@ -245,10 +245,25 @@ class FunctionProposalTests(unittest.TestCase):
 
     def test_interface_declarations_inside_body_are_rejected(self):
         for body in ("kernel void extra() {}", "extern int x;", "namespace nested {}",
-                     "template<typename T> void f() {}", "typedef int index;", "using index = int;",
+                     "template<typename T> void f() {}", "typedef int index;",
+                     "using namespace metal;", "using metal::exp;", "using enum Mode;",
+                     "using S = struct { int x; };",
                      "void helper() {}", "float helper(int x) { return x; }"):
             with self.subTest(body=body), self.assertRaises(ValueError):
                 self.apply(self.header + "{" + body + "}")
+
+    def test_local_using_type_aliases_and_member_qualifiers_are_allowed(self):
+        body = " using acc_t = float; using T4 = vec<float, 4>; acc_t v = out[i]; out[i] = v; "
+        patched = self.apply(self.header + "{" + body + "}")
+        self.assertIn("using acc_t = float;", patched)
+        method = "struct Loader {\n  void load_unsafe() const thread {\n    x = 1;\n  }\n};\n"
+        open_pos = method.index("{", method.index("load_unsafe"))
+        close_pos = method.index("}", open_pos)
+        scope = {"spans": [{"start": open_pos + 1, "end": close_pos}], "max_source_bytes": 65536}
+        extracted = target_function(method, scope)
+        self.assertIn("void load_unsafe() const thread", extracted)
+        updated = apply_function(_fenced("void load_unsafe() const thread {\n    x = 2;\n  }"), method, scope)
+        self.assertIn("x = 2;", updated)
 
     def test_unbalanced_and_truncated_functions_are_rejected(self):
         for function in (self.function[:-1], self.function + "}", self.header + ";",

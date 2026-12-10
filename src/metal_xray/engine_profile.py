@@ -614,40 +614,121 @@ def _artifacts(output):
 
 
 
-def _process_pid(node):
-    """Exact pid from a <process> cell; display labels are not identity."""
-    if node is None:
+_FORBIDDEN_PROFILE_ENV = ("DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "METAL_CAPTURE_ENABLED")
+
+
+def _check_clean_environment(environment, label):
+    forbidden = [key for key in environment
+                 if key.startswith("METAL_XRAY_CAPTURE_") or key in _FORBIDDEN_PROFILE_ENV]
+    if forbidden:
+        raise ValueError(f"{label} refuses instrumentation environment: " + ", ".join(sorted(forbidden)))
+
+
+def _write_private(path, text):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(text)
+
+
+def _terminate_process_group(process, grace=5.0):
+    deadline = time.monotonic() + grace
+    try:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+    finally:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+
+def _parse_positive_pid(value, label="shader profile process"):
+    if type(value) is bool:
+        raise ValueError(f"{label} must be a positive integer pid")
+    if isinstance(value, int):
+        if value <= 0:
+            raise ValueError(f"{label} must be a positive integer pid")
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isascii() and text.isdigit() and int(text) > 0:
+            return int(text)
+    raise ValueError(f"{label} must be a positive integer pid")
+
+
+def _process_pid(node, resolve):
+    """Exact pid from a <process> cell; <pid> element is authoritative over fmt."""
+    if node is None or node.tag == "sentinel":
         return None
     child = node.find("pid")
-    if child is not None and child.text and child.text.strip().isdigit():
-        return int(child.text.strip())
+    if child is not None:
+        resolved = resolve(child)
+        if resolved is None or resolved.tag == "sentinel":
+            return None
+        text = (resolved.text or "").strip()
+        return int(text) if text.isascii() and text.isdigit() and int(text) > 0 else None
     label = node.get("fmt") or node.text or ""
     match = re.search(r"\(\s*(?:pid:\s*)?(\d+)\s*\)\s*$", label)
-    return int(match.group(1)) if match else None
+    if not match:
+        return None
+    digits = match.group(1)
+    return int(digits) if digits.isascii() and digits.isdigit() and int(digits) > 0 else None
 
 
 def parse_shader_intervals(text, pid=None):
     """Aggregate sampled kernels filtered to the exact launched process pid."""
-    root = ET.fromstring(text)
-    references = {element.get("id"): element for element in root.iter() if element.get("id")}
-    schema = root.find(".//schema")
-    if schema is None:
-        raise ValueError("shader interval table lacks a schema")
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        raise ValueError("invalid shader interval XML") from exc
+    resolve = _xml_reference_resolver(root)
+    schemas = root.findall(".//schema")
+    if len(schemas) != 1:
+        raise ValueError("shader interval table must contain exactly one schema")
+    schema = schemas[0]
+    schema_name = schema.get("name")
+    if schema_name is not None:
+        if schema_name != "metal-shader-profiler-intervals":
+            raise ValueError("unexpected shader interval schema: " + schema_name)
+    else:
+        table = root.find(".//table")
+        if table is None or table.get("schema") != "metal-shader-profiler-intervals":
+            raise ValueError("unexpected shader interval table schema")
     columns = [column.findtext("mnemonic") for column in schema.findall("col")]
+    if len(set(columns)) != len(columns):
+        raise ValueError("shader interval schema has duplicate columns")
     required = {"name", "start", "duration", "process"}
     if not required <= set(columns):
         raise ValueError("shader interval table lacks required columns")
-    if pid is not None:
-        try:
-            pid = int(pid)
-        except (TypeError, ValueError):
-            raise ValueError("shader profile process must be an integer pid") from None
+    expected_pid = None if pid is None else _parse_positive_pid(pid)
     aggregate = {}
     matched = excluded = 0
     for row in root.iter("row"):
-        values = {name: (references[cell.get("ref")] if cell.get("ref") else cell)
-                  for name, cell in zip(columns, list(row))}
-        if pid is not None and _process_pid(values.get("process")) != pid:
+        cells = list(row)
+        if len(cells) != len(columns):
+            raise ValueError("shader interval row does not match schema columns")
+        values = {}
+        for name, cell in zip(columns, cells):
+            resolved = resolve(cell)
+            values[name] = None if (resolved is None or resolved.tag == "sentinel") else resolved
+        if expected_pid is not None and _process_pid(values.get("process"), resolve) != expected_pid:
             excluded += 1
             continue
         name_node = values.get("name")
@@ -658,8 +739,10 @@ def parse_shader_intervals(text, pid=None):
         try:
             start = int(values["start"].text)
             duration = int(values["duration"].text)
-        except (AttributeError, TypeError, ValueError):
-            raise ValueError("shader interval lacks numeric start or duration")
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise ValueError("shader interval lacks numeric start or duration") from None
+        if start < 0 or duration < 0:
+            raise ValueError("shader interval has negative start or duration")
         aggregate.setdefault(name, [0, 0])
         aggregate[name][0] += 1
         aggregate[name][1] += duration
@@ -673,22 +756,40 @@ def parse_shader_intervals(text, pid=None):
             "matched_rows": matched, "excluded_rows": excluded}
 
 
-def _prompt_argv(command, prompt, max_tokens=128):
-    """Turn an adapter launch into a one-shot prompt command for shader tracing."""
-    if not isinstance(prompt, str) or not prompt:
-        raise ValueError("shader profile requires a nonempty prompt")
+def _prompt_argv(command, prompt, max_tokens=128, *, engine_name="mlx-serve"):
+    """Turn an mlx-serve adapter launch into a one-shot prompt command for shader tracing."""
+    if engine_name != "mlx-serve":
+        raise ValueError("shader profile prompt mode currently supports only mlx-serve")
+    if not isinstance(prompt, str) or not prompt or "\x00" in prompt:
+        raise ValueError("shader profile requires a nonempty prompt without NUL")
+    if type(max_tokens) is not int or not 1 <= max_tokens <= 4096:
+        raise ValueError("shader profile max_tokens must be an integer in [1, 4096]")
+    if not command:
+        raise ValueError("shader profile requires a launch command")
+    strip_value_flags = ("--host", "--port", "--max-concurrent",
+                         "--shutdown-persist-secs", "--log-file", "--max-tokens")
     argv = [command[0]]
     index = 1
     while index < len(command):
         argument = command[index]
-        if argument in ("--serve", "--no-plugins", "--no-vision"):
+        if argument == "--serve":
             index += 1
             continue
-        if argument in ("--host", "--port", "--max-concurrent", "--shutdown-persist-secs", "--log-file"):
+        if argument == "--prompt":
+            if index + 1 >= len(command):
+                raise ValueError("missing value for --prompt")
             index += 2
             continue
-        if argument == "--max-tokens":
+        if argument.startswith("--prompt="):
+            index += 1
+            continue
+        if argument in strip_value_flags:
+            if index + 1 >= len(command) or command[index + 1].startswith("-"):
+                raise ValueError("missing value for " + argument)
             index += 2
+            continue
+        if any(argument.startswith(flag + "=") for flag in strip_value_flags):
+            index += 1
             continue
         argv.append(argument)
         index += 1
@@ -696,37 +797,52 @@ def _prompt_argv(command, prompt, max_tokens=128):
     return argv
 
 
-def _launched_process(trace):
-    """Launched target identity and exit from the TOC; never a display label."""
-    export = subprocess.run(["xcrun", "xctrace", "export", "--input", str(trace), "--toc"],
-                            capture_output=True, text=True, timeout=60)
+def _launched_process(trace, output=None):
+    """Launched target identity and exit from the single-run TOC; never a display label."""
+    try:
+        export = subprocess.run(["xcrun", "xctrace", "export", "--input", str(trace), "--toc"],
+                                capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        if output is not None:
+            _write_private(Path(output) / "export.log", "xctrace TOC export timed out\n")
+        raise ValueError("trace target export timed out; see export.log") from exc
+    if output is not None:
+        _write_private(Path(output) / "toc.xml", export.stdout or "")
+        if export.returncode:
+            _write_private(Path(output) / "export.log", export.stderr or "")
     if export.returncode:
         raise ValueError("trace target export failed; see export.log")
-    root = ET.fromstring(export.stdout)
-    node = root.find(".//process[@type='launched']")
+    try:
+        root = ET.fromstring(export.stdout)
+    except ET.ParseError as exc:
+        raise ValueError("invalid trace TOC XML") from exc
+    runs = root.findall("run")
+    if len(runs) != 1:
+        raise ValueError("trace TOC must contain exactly one run")
+    node = runs[0].find("info/target/process[@type='launched']")
     if node is None:
         raise ValueError("trace lacks a launched target process")
-    pid = (node.get("pid") or "").strip()
-    if not pid.isdigit():
-        raise ValueError("launched target lacks an integer pid")
-    return {"pid": int(pid), "exit_status": node.get("return-exit-status"),
-            "termination_reason": node.get("termination-reason"), "name": node.get("name")}
+    pid = _parse_positive_pid(node.get("pid"), "launched target")
+    end_reason = runs[0].findtext("info/summary/end-reason")
+    return {"pid": pid, "exit_status": node.get("return-exit-status"),
+            "termination_reason": node.get("termination-reason"), "name": node.get("name"),
+            "end_reason": end_reason}
 
 
-def shader_profile(manifest_path, output, prompt, seconds=10):
+def shader_profile(manifest_path, output, prompt, seconds=10, max_tokens=128):
     """Rank Metal kernels by sampled GPU time from a prompt-mode trace."""
     if sys.platform != "darwin" or not shutil.which("xcrun"):
         raise ValueError("shader profiling requires macOS and Xcode xctrace")
     if type(seconds) is not int or not 1 <= seconds <= 120:
         raise ValueError("shader profile seconds must be an integer in [1, 120]")
+    if type(max_tokens) is not int or not 1 <= max_tokens <= 4096:
+        raise ValueError("shader profile max_tokens must be an integer in [1, 4096]")
     manifest, command, cwd, executable_hash, endpoint, frozen = engine._manifest(Path(manifest_path))
     if manifest.get("capture"):
         raise ValueError("shader profile cannot use capture options")
     environment = {**os.environ, **manifest["launch"].get("env", {})}
-    forbidden = [key for key in environment if key.startswith("METAL_XRAY_CAPTURE_")]
-    if forbidden:
-        raise ValueError("shader profile refuses instrumentation environment: " + ", ".join(sorted(forbidden)))
-    argv = _prompt_argv(command, prompt)
+    _check_clean_environment(environment, "shader profile")
+    argv = _prompt_argv(command, prompt, max_tokens=max_tokens, engine_name=manifest.get("engine"))
     output = Path(output).absolute()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     _save(output / "manifest.json", manifest)
@@ -736,36 +852,67 @@ def shader_profile(manifest_path, output, prompt, seconds=10):
               "--no-prompt", "--output", str(trace), "--launch", "--", *argv]
     _save(output / "record-command.json", {"argv": record, "cwd": str(cwd),
                                            "executable_sha256": executable_hash})
-    process = subprocess.Popen(record, cwd=cwd, env=environment, stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    record_log = output / "record.log"
+    fd = os.open(record_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     try:
-        log, _ = process.communicate(timeout=seconds + 180)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.communicate()
-        raise ValueError("xctrace record timed out; see record.log") from None
-    (output / "record.log").write_text(log or "")
+        os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "wb") as log_stream:
+        process = subprocess.Popen(record, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
+                                   stdout=log_stream, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            process.wait(timeout=seconds + 180)
+        except BaseException as exc:
+            _terminate_process_group(process)
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise ValueError("xctrace record timed out; see record.log") from None
+            raise
     if process.returncode:
         raise ValueError("xctrace record failed; see record.log")
-    target = _launched_process(trace)
-    if target["exit_status"] not in (None, "0") or (
-            target["termination_reason"] and "exit(0)" not in target["termination_reason"]):
+    if _sha(command[0]) != executable_hash:
+        raise ValueError("launch executable changed during shader profile")
+    for original, resolved, digest in frozen:
+        if original.resolve(strict=True) != resolved or _sha(resolved) != digest:
+            raise ValueError("declared artifact changed during shader profile")
+    target = _launched_process(trace, output)
+    clean_exit = (target["exit_status"] == "0"
+                  and (target["termination_reason"] or "").strip() == "exit(0)")
+    time_limited = (target["exit_status"] in (None, "0")
+                    and bool(target.get("end_reason") and "time limit" in target["end_reason"].lower()))
+    scope = "sampled Metal shader profiler intervals from one prompt-mode run; not an acceptance benchmark"
+    limitations = [
+        "Shader profiler intervals are statistical GPU samples, not exact total kernel runtime or served throughput.",
+        "Prompt-mode offline execution omits HTTP serving, scheduling, and concurrency overhead.",
+        "Native traces may contain environment metadata and must remain private.",
+    ]
+    if time_limited:
+        limitations.append("Recording stopped at --time-limit before prompt completion; kernel shares reflect the sampled window only.")
+    if not (clean_exit or time_limited):
         report = {"version": 1, "kind": "shader_profile", "ok": False, "prompt": prompt,
+                  "max_tokens": max_tokens, "executable_sha256": executable_hash,
                   "process": target, "reason": "launched target did not exit cleanly",
-                  "record": record, "total_seconds": 0.0, "kernels": [],
-                  "matched_rows": 0, "excluded_rows": 0}
+                  "record": record, "scope": scope, "limitations": limitations,
+                  "total_seconds": 0.0, "kernels": [], "matched_rows": 0, "excluded_rows": 0}
         _save(output / "shader-profile.json", report)
         return report
     xpath = '/trace-toc/run[1]/data/table[@schema="metal-shader-profiler-intervals"]'
-    export = subprocess.run(["xcrun", "xctrace", "export", "--input", str(trace), "--xpath", xpath],
-                            capture_output=True, text=True, timeout=60)
-    (output / "shader-intervals.xml").write_text(export.stdout)
-    (output / "export.log").write_text(export.stderr)
+    try:
+        export = subprocess.run(["xcrun", "xctrace", "export", "--input", str(trace), "--xpath", xpath],
+                                capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        _write_private(output / "export.log", "shader interval export timed out\n")
+        raise ValueError("shader interval export timed out; see export.log") from exc
+    _write_private(output / "shader-intervals.xml", export.stdout or "")
+    _write_private(output / "export.log", export.stderr or "")
     if export.returncode:
         raise ValueError("shader interval export failed; see export.log")
     intervals = parse_shader_intervals(export.stdout, target["pid"])
     report = {"version": 1, "kind": "shader_profile", "prompt": prompt,
-              "process": target, "record": record, **intervals}
+              "max_tokens": max_tokens, "executable_sha256": executable_hash,
+              "process": target, "record": record, "scope": scope, "limitations": limitations,
+              **intervals}
     if not intervals["kernels"] or not intervals["matched_rows"]:
         report.update(ok=False, reason="no shader samples matched the launched process")
     else:
@@ -783,10 +930,7 @@ def profile_engine(manifest_path, output, config=None):
     if manifest.get("capture"):
         raise ValueError("production profile cannot use capture options")
     environment = {**os.environ, **manifest["launch"].get("env", {})}
-    forbidden = [key for key in environment if key.startswith("METAL_XRAY_CAPTURE_")
-                 or key in ("DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "METAL_CAPTURE_ENABLED")]
-    if forbidden:
-        raise ValueError("production profile refuses instrumentation environment: " + ", ".join(sorted(forbidden)))
+    _check_clean_environment(environment, "production profile")
     engine._port_free(endpoint)
     output = Path(output).absolute()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)

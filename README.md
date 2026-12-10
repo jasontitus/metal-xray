@@ -244,6 +244,10 @@ the engine. Capture and replay never report an accepted served optimization.
 metal-xray engine-profile production-engine.json --seconds 2 --native-metal \
   --output results/profile
 
+# Rank Metal kernels by sampled GPU shader-profiler share from a prompt-mode run.
+metal-xray shader-profile production-engine.json --prompt "Explain Metal barriers." \
+  --seconds 10 --max-tokens 128 --output results/shader-profile
+
 # Exact frozen allocation state; reset before every timed sample.
 metal-xray capture-benchmark results/owned-capture/capture --rounds 5
 metal-xray capture-benchmark results/owned-capture/capture \
@@ -275,14 +279,17 @@ Native traces may contain environment values and must remain private.
 
 Compilation recipes explicitly name `source_root`, `source`, `dependencies`,
 `compiler`, `linker`, `sdk`, `compile_flags`, `link_flags`, `environment`,
-`captured_library`, `entrypoint`, and `constants`. All input paths resolve from
-the recipe. The rebuilt baseline must match the captured metallib byte-for-byte.
-Cooler's multi-unit libraries use `compile_mode: "metallib"`, ordered
-`library_inputs`, and `unit_index`; an unknown release library cannot be converted
-into source-backed evidence by asserting a compiler version.
-Prepared candidates are independently recompiled during verification; a
-self-consistent receipt alone is not compiler proof. Recorded toolchains and
-dependencies must remain available. Compilation and replay share one deadline.
+`captured_library`, `entrypoint`, and `constants` (plus optional `target_file`
+when candidates replace a declared header dependency rather than the top-level
+translation unit). All input paths resolve from the recipe. The rebuilt baseline
+must match the captured metallib byte-for-byte, and `target_file` must appear in
+the compiler dependency graph. Cooler's multi-unit libraries use
+`compile_mode: "metallib"`, ordered `library_inputs`, and `unit_index`; an
+unknown release library cannot be converted into source-backed evidence by
+asserting a compiler version. Prepared candidates are independently recompiled
+during verification; a self-consistent receipt alone is not compiler proof.
+Recorded toolchains and dependencies must remain available. Compilation and
+replay share one deadline.
 
 Build recipes declare `version: 1`, `engine` (`cooler` or `mlx-serve`),
 `source_root`, named `tools`, explicit `environment`, build `commands`, and named
@@ -430,12 +437,13 @@ decisions.
 
 The version-2 optimizer manifest supplies `proposer` (endpoint, model, explicit
 launch, local `tokenizer` directory and generation settings), a hashed
-`target.source` and optional sealed `target.provenance`, exactly one complete
+`target.source` (plus optional `target.provenance` for sealed metallibs, or
+`target.replay_source` and `target.replay_scope` when JIT capture replay uses a
+separate self-contained source from the repo overlay file), exactly one complete
 function-body span in `scope`, fixed training `cases`, separate `held_out_cases`,
 iteration/candidate counts, time/storage `budgets`, capture `search` controls,
 and a required compact `context` digest whose first nonblank line is the concrete
 target diagnostic.
-`scope` contains `spans` and `max_source_bytes`; literal-edit `max_edits` is removed.
 Version-1 literal-edit optimizer manifests are rejected rather than silently
 reinterpreted; earlier receipts remain separate evidence.
 
@@ -467,12 +475,18 @@ Optional `diagnostics` replaces static guesses with compiler evidence:
 "diagnostics": {
   "include_dirs": ["/absolute/mlx-source-root"],
   "function": "rmsbfloat16",
-  "metal_std": "metal3.1"
+  "metal_std": "metal3.1",
+  "translation_unit": "optional/enclosing.metal",
+  "target_file": "optional/relative/header.h",
+  "defines": ["BM=32"]
 }
 ```
 
-The coordinator compiles the frozen source file locally with `xcrun metal`, parses
-the selected AIR entrypoint, and appends bounded barrier, live-register,
+`include_dirs` and optional `translation_unit` resolve relative to the manifest.
+When `translation_unit` and `target_file` are given together, the coordinator
+overlays the current best candidate at `target_file` inside an isolated include
+root and compiles the enclosing translation unit locally with `xcrun metal`,
+parsing the selected AIR entrypoint and appending bounded barrier, live-register,
 bank-conflict, loop-access and bottleneck-class lines to the prompt. Evidence is
 compiler-derived static fact, never measured occupancy or speedup. When AIR reports
 no conflicting threadgroup arrays, the inapplicable bank-conflict direction is
@@ -495,13 +509,16 @@ failure evidence: use at least 2 MiB (4 MiB is a useful starting point).
 
 Each round retains generation responses, rejected proposals and real replay
 evidence. Duplicate source proposals do not get another timing draw. Completed
-rounds can resume only against matching identities. Resume does not reset the
+rounds can resume only against matching identities; a round interrupted during
+proposal generation (before GPU search starts) also resumes by reusing verified
+retained responses and generating only remaining proposals. Periodic active-time
+heartbeats bound uncharged work across interruptions, and resume never resets the
 total active-time budget: input verification and evidence publication count too.
-An interrupted round without a completed receipt, or incomplete time accounting,
-is refused rather than silently repeating measurements. Training feedback never
-contains held-out results. One final candidate is selected for fresh held-out
-confirmation; exploratory rankings and repeated round confirmations do not prove
-an engine improvement.
+Interrupted GPU search/finalization phases, incomplete time accounting, or any
+identity/content drift abort cleanly rather than silently repeating measurements.
+Training feedback never contains held-out results. One final candidate is selected
+for fresh held-out confirmation; exploratory rankings and repeated round
+confirmations do not prove an engine improvement.
 
 Optional trusted `finalization` inputs bind an isolated engine build recipe,
 the candidate's source-overlay target/preimage, a candidate launch manifest and

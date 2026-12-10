@@ -11,6 +11,7 @@ _OPERATORS = re.compile(r"%:%:|>>=|<<=|<=>|->\*|\.\.\.|##|::|->|\.\*|\+\+|--|<<|
 _FORBIDDEN = {"#", "##", "%:", "%:%:", "<%", "%>", "<:", ":>", "\\"}
 _INTERFACE = {"kernel", "vertex", "fragment", "extern", "namespace", "template", "typedef"}
 _CONTROL = {"if", "for", "while", "switch", "catch", "constexpr"}
+_QUALIFIERS = {"const", "thread", "device", "noexcept", "volatile"}
 
 
 @dataclass(frozen=True)
@@ -200,12 +201,17 @@ def _header(tokens):
         raise ValueError("expected exactly one function signature")
     pairs = _pairs(tokens)
     last = len(tokens) - 1
-    # Metal permits both leading attributes and trailing [[kernel]] attributes.
-    while last >= 0 and tokens[last].value == "]":
-        first = pairs[last]
-        if first + 1 >= last or tokens[first + 1].value != "[":
-            raise ValueError("unsupported function suffix")
-        last = first - 1
+    # Metal permits trailing [[kernel]] attributes and member qualifiers (const/thread/device).
+    while last >= 0:
+        if tokens[last].value == "]":
+            first = pairs[last]
+            if first + 1 >= last or tokens[first + 1].value != "[":
+                raise ValueError("unsupported function suffix")
+            last = first - 1
+        elif not tokens[last].literal and tokens[last].value in _QUALIFIERS:
+            last -= 1
+        else:
+            break
     if last < 0 or tokens[last].value != ")":
         raise ValueError("missing complete function parameter list")
     first = pairs[last]
@@ -320,6 +326,13 @@ def apply_function(text: str, source: str, scope: dict) -> str:
         raise ValueError("body string and character literals are not permitted")
     if any(token.value in _INTERFACE for token in body):
         raise ValueError("entrypoint/interface declarations are not permitted")
+    for index, token in enumerate(body):
+        if token.value == "using":
+            if (index + 2 >= len(body)
+                    or body[index + 1].literal or not _IDENTIFIER.fullmatch(body[index + 1].value)
+                    or body[index + 1].value in _INTERFACE or body[index + 1].value in _CONTROL
+                    or body[index + 2].value != "="):
+                raise ValueError("entrypoint/interface declarations are not permitted")
     if any(token.value in ("struct", "class", "union", "enum") for token in body):
         raise ValueError("local type definitions are not permitted in the function body")
     if any(token.value == "[[" for token in body) or any(

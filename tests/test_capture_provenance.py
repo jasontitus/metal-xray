@@ -122,6 +122,33 @@ class MetalProvenanceTests(unittest.TestCase):
         result = provenance.seal_from_manifest(recipe, self.root / "from-json")
         self.assertEqual(result["captured_library"]["sha256"], provenance._sha256(self.captured))
 
+    def test_target_file_substitutes_header_dependency_and_verifies(self):
+        self.options["target_file"] = "value.h"
+        manifest = self.seal()
+        replacement_header = self.root / "replacement.h"
+        replacement_header.write_text("#define VALUE 3.0f\n")
+        result = provenance.prepare_candidate(manifest, replacement_header, self.root / "header-candidate")
+        verified = provenance.verify_candidate(self.root / "header-candidate/candidate.json")
+        self.assertEqual(verified, result)
+        self.assertNotEqual(result["sha256"], provenance._sha256(self.captured))
+        # Tampering with proof["target_file"] must be rejected even if resealed.
+        proof_path = Path(result["metadata"]["provenance_manifest"])
+        tampered = json.loads(proof_path.read_text())
+        tampered.pop("seal_sha256")
+        tampered["target_file"] = "unit.metal"
+        provenance._write_sealed(proof_path, tampered)
+        bad_candidate = copy.deepcopy(result)
+        bad_candidate["metadata"]["provenance_sha256"] = provenance._sha256(proof_path)
+        with self.assertRaisesRegex(ValueError, "target_file"):
+            provenance.verify_candidate(bad_candidate)
+        # Sealing an unused dependency header as target_file must fail.
+        (self.source / "unused.h").write_text("#define UNUSED 1\n")
+        with self.assertRaisesRegex(ValueError, "omits target_file"):
+            provenance.seal_compilation(**{**self.options, "dependencies": ["value.h", "unused.h"],
+                                           "target_file": "unused.h", "output": self.root / "unused-target"})
+        with self.assertRaisesRegex(ValueError, "target_file"):
+            provenance.seal_compilation(**{**self.options, "target_file": "missing.h",
+                                           "output": self.root / "bad-target"})
     def test_cooler_direct_metallib_stitch_preserves_other_units(self):
         other = self.source / "other.metal"
         other.write_text('#include <metal_stdlib>\nusing namespace metal;\n'

@@ -220,13 +220,15 @@ class MeasurementTests(unittest.TestCase):
                   'const char *quoted = "\\\"/*";\n'
                   '// continued comment \\\n#include "comment.h"\n'
                   '/* #include "block-comment.h" */\n')
+        source += "#include <metal_simdgroup>\n#include <metal_math>\n"
         source += "constant uint count = 1'024;\n"
         measurement.validate_source(source)
         with self.assertRaisesRegex(ValueError, "source include dependency"):
             measurement.validate_source(source + '#include "real.h"\n')
+        with self.assertRaisesRegex(ValueError, "source include dependency"):
+            measurement.validate_source(source + '#include <other_sdk_header>\n')
         with self.assertRaisesRegex(ValueError, "conditional/external"):
             measurement.validate_source('#if __has_include("real.h")\n#endif')
-
     def test_request_rejects_nonobject_payload(self):
         for payload in ([], None, "request", 1):
             with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, "request must be an object"):

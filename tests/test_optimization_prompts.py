@@ -70,14 +70,19 @@ class OptimizationPromptTests(unittest.TestCase):
         self.assertIn("Contract: Metal has no std namespace", user)
         self.assertIn("Never spell the MLX bf16 scalar type as `bfloat16`", messages[0]["content"])
         self.assertIn("unqualified pointer type is a compile error", messages[0]["content"])
-        self.assertIn("never hardcode half, bfloat, half4 or bfloat4", messages[0]["content"])
-        self.assertIn("never vector<...>", messages[0]["content"])
-        self.assertIn("never introduce atomics", messages[0]["content"])
+        self.assertIn("Never introduce atomics", messages[0]["content"])
         self.assertIn("do not redeclare the entrypoint", messages[0]["content"])
         self.assertIn("never invent identifiers such as threadgroup_size", user)
-        self.assertIn("const device bfloat4* for bf16 vectors", user)
+        self.assertNotIn("template over T", user)
         self.assertIn("never qualify a local automatic variable with device/threadgroup", user)
         self.assertLess(user.index("Contract:"), user.index("Current complete function:"))
+
+        templated = "template <typename T>\nkernel void scale(device T* out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n    out[i] = out[i] * T(2);\n}"
+        t_user = build_messages(templated, DIGEST, "", HYPOTHESIS)[1]["content"]
+        self.assertIn("template over T", t_user)
+        self.assertIn("never hardcode half, bfloat, half4, or bfloat4", t_user)
+        self.assertIn("never vector<...>", t_user)
+        self.assertNotIn("const device bfloat4*", t_user)
 
     def test_function_is_opaque_even_with_comments_unicode_and_blank_lines(self):
         function = FUNCTION.replace("    out", "    // Keep opaque source: λ\n\n    out") + "\n"

@@ -479,16 +479,16 @@ class ProfileOwnershipTests(unittest.TestCase):
 
 
 class ShaderProfileTests(unittest.TestCase):
-    XML = """<trace-toc><run number="1"><data><table schema="metal-shader-profiler-intervals">
-<schema><col><mnemonic>start</mnemonic></col><col><mnemonic>duration</mnemonic></col>
+    XML = """<trace-query-result><node><schema name="metal-shader-profiler-intervals">
+<col><mnemonic>start</mnemonic></col><col><mnemonic>duration</mnemonic></col>
 <col><mnemonic>name</mnemonic></col><col><mnemonic>process</mnemonic></col></schema>
-<row><start>10</start><duration>100</duration><name fmt="affine_qmv_fast (1)"/><process fmt="mlx-serve (pid: 42)"/></row>
-<row><start>20</start><duration>300</duration><name fmt="sdpa_vector (2)"/><process fmt="mlx-serve (pid: 42)"/></row>
-<row><start>30</start><duration>600</duration><name fmt="affine_qmv_fast (1)"/><process fmt="mlx-serve (pid: 42)"/></row>
-<row><start>40</start><duration>999</duration><name fmt="other"/><process fmt="python (pid: 7)"/></row>
-</table></data></run></trace-toc>"""
+<row><start>10</start><duration>100</duration><name fmt="affine_qmv_fast (1)"/><process id="p1" fmt="mlx-serve (42)"><pid id="pid42">42</pid></process></row>
+<row><start>20</start><duration>300</duration><name fmt="sdpa_vector (2)"/><process ref="p1"/></row>
+<row><start>30</start><duration>600</duration><name fmt="affine_qmv_fast (1)"/><process fmt="mlx-serve (42)"><pid ref="pid42"/></process></row>
+<row><start>40</start><duration>999</duration><name fmt="other"/><process fmt="python (7)"><pid id="pid7">7</pid></process></row>
+</node></trace-query-result>"""
 
-    def test_parse_matches_exact_pid_and_reports_counts(self):
+    def test_parse_matches_exact_pid_including_refs_and_reports_counts(self):
         info = profile.parse_shader_intervals(self.XML, 42)
         self.assertAlmostEqual(info["total_seconds"], 1e-6)
         self.assertEqual([k["name"] for k in info["kernels"]], ["affine_qmv_fast", "sdpa_vector"])
@@ -498,12 +498,37 @@ class ShaderProfileTests(unittest.TestCase):
         self.assertEqual(info["matched_rows"], 3)
         self.assertEqual(info["excluded_rows"], 1)
 
-    def test_parse_accepts_integer_string_pid(self):
-        self.assertEqual(profile.parse_shader_intervals(self.XML, "42")["matched_rows"], 3)
+    def test_parse_pid_element_overrides_spoofed_fmt_label(self):
+        xml = """<trace-query-result><node><schema name="metal-shader-profiler-intervals">
+<col><mnemonic>start</mnemonic></col><col><mnemonic>duration</mnemonic></col>
+<col><mnemonic>name</mnemonic></col><col><mnemonic>process</mnemonic></col></schema>
+<row><start>10</start><duration>100</duration><name fmt="spoof"/><process fmt="fake (42)"><pid id="pid7">7</pid></process></row>
+</node></trace-query-result>"""
+        info = profile.parse_shader_intervals(xml, 42)
+        self.assertEqual(info["matched_rows"], 0)
+        self.assertEqual(info["excluded_rows"], 1)
+        self.assertEqual(info["kernels"], [])
 
-    def test_parse_rejects_label_as_identity(self):
+    def test_parse_accepts_integer_string_pid_and_rejects_invalid_pids(self):
+        self.assertEqual(profile.parse_shader_intervals(self.XML, "42")["matched_rows"], 3)
+        for bad in ("mlx-serve", True, False, 0, -1, "0", "²"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                profile.parse_shader_intervals(self.XML, bad)
+
+    def test_parse_rejects_negative_duration_missing_ref_and_malformed_xml(self):
+        bad_duration = self.XML.replace("<duration>100</duration>", "<duration>-5</duration>")
+        bad_ref = self.XML.replace('ref="pid42"', 'ref="missing"')
+        bad_schema = self.XML.replace("metal-shader-profiler-intervals", "wrong-schema")
+        for xml in (bad_duration, bad_ref, bad_schema, "<trace-query-result><unclosed>"):
+            with self.assertRaises(ValueError):
+                profile.parse_shader_intervals(xml, 42)
+        unnamed_no_table = self.XML.replace(' name="metal-shader-profiler-intervals"', "")
         with self.assertRaises(ValueError):
-            profile.parse_shader_intervals(self.XML, "mlx-serve")
+            profile.parse_shader_intervals(unnamed_no_table, 42)
+        sentinel_xml = self.XML.replace('<name fmt="sdpa_vector (2)"/>', '<sentinel/>')
+        parsed = profile.parse_shader_intervals(sentinel_xml, 42)
+        self.assertEqual([k["name"] for k in parsed["kernels"]], ["affine_qmv_fast"])
+
 
     def test_parse_wrong_pid_is_empty_not_success(self):
         info = profile.parse_shader_intervals(self.XML, 99)
@@ -511,83 +536,177 @@ class ShaderProfileTests(unittest.TestCase):
         self.assertEqual(info["matched_rows"], 0)
         self.assertEqual(info["excluded_rows"], 4)
 
-    def test_prompt_argv_removes_serve_options(self):
+    def test_prompt_argv_handles_equals_flags_and_preserves_vision_plugins(self):
         argv = profile._prompt_argv([
-            "/engine", "--model", "/pack", "--serve", "--host", "127.0.0.1",
-            "--port", "18461", "--ctx-size", "512", "--max-tokens", "4", "--no-pld",
-        ], "hello", 128)
+            "/engine", "--model", "/pack", "--serve", "--host=127.0.0.1",
+            "--port", "18461", "--ctx-size", "512", "--max-tokens=4",
+            "--prompt", "old", "--no-pld", "--no-vision", "--no-plugins",
+        ], "hello", 16)
         self.assertNotIn("--serve", argv)
-        self.assertNotIn("--host", argv)
+        self.assertNotIn("--host=127.0.0.1", argv)
         self.assertNotIn("--port", argv)
-        self.assertNotIn("4", argv)
+        self.assertNotIn("18461", argv)
+        self.assertNotIn("--max-tokens=4", argv)
+        self.assertNotIn("old", argv)
         self.assertIn("--no-pld", argv)
-        self.assertEqual(argv[-4:], ["--prompt", "hello", "--max-tokens", "128"])
+        self.assertIn("--no-vision", argv)
+        self.assertIn("--no-plugins", argv)
+        self.assertEqual(argv[-4:], ["--prompt", "hello", "--max-tokens", "16"])
+
+    def test_prompt_argv_rejects_missing_value_and_unsupported_engine(self):
+        with self.assertRaises(ValueError):
+            profile._prompt_argv(["/engine", "--port", "--model", "/pack"], "hi", 16)
+        with self.assertRaises(ValueError):
+            profile._prompt_argv(["/engine", "--model", "/pack"], "hi", 16, engine_name="cooler")
 
     def manifest(self):
-        return {"launch": {"env": {}}, "engine": "test", "backend": "metal"}
+        return {"launch": {"env": {}}, "engine": "mlx-serve", "backend": "metal"}
 
-    def launch(self, output, target, export=""):
-        popen = SimpleNamespace(communicate=lambda timeout: ("log", ""), returncode=0, pid=123)
+    def launch(self, output, target, export="", *, wait_side_effect=None, sha_values=None):
+        def wait(timeout=None):
+            if wait_side_effect is not None and timeout is not None and timeout > 10:
+                raise wait_side_effect
+            return 0
+        popen = SimpleNamespace(wait=wait, returncode=0, pid=123)
         run = SimpleNamespace(returncode=0, stdout=export, stderr="")
-        return [patch.object(profile.engine, "_manifest",
+        shas = iter(sha_values) if sha_values is not None else None
+        sha_mock = (lambda path: next(shas)) if shas is not None else (lambda path: "sha")
+        return [patch.dict(os.environ, {}, clear=True),
+                patch.object(profile.engine, "_manifest",
                              return_value=(self.manifest(), ["/bin/engine"], Path("/tmp"), "sha", None, [])),
                 patch.object(profile.subprocess, "Popen", return_value=popen),
                 patch.object(profile, "_launched_process", return_value=target),
-                patch.object(profile.subprocess, "run", return_value=run)]
+                patch.object(profile.subprocess, "run", return_value=run),
+                patch.object(profile, "_sha", side_effect=sha_mock)]
 
-    def test_shader_profile_rejects_capture(self):
-        manifest = {"capture": {"enabled": True}, "launch": {"env": {}}}
-        with tempfile.TemporaryDirectory() as directory, \
-             patch.object(profile.engine, "_manifest",
-                          return_value=(manifest, ["/bin/engine"], Path("/tmp"), "sha", None, [])):
-            with self.assertRaises(ValueError):
-                profile.shader_profile("m", Path(directory) / "out", "p")
+    def test_shader_profile_rejects_capture_and_instrumentation_env(self):
+        for manifest in (
+            {"capture": {"enabled": True}, "launch": {"env": {}}, "engine": "mlx-serve"},
+            {"launch": {"env": {"DYLD_INSERT_LIBRARIES": "/tmp/hook.dylib"}}, "engine": "mlx-serve"},
+            {"launch": {"env": {"METAL_CAPTURE_ENABLED": "1"}}, "engine": "mlx-serve"},
+        ):
+            with tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {}, clear=True), \
+                 patch.object(profile.engine, "_manifest",
+                              return_value=(manifest, ["/bin/engine"], Path("/tmp"), "sha", None, [])):
+                with self.assertRaises(ValueError):
+                    profile.shader_profile("m", Path(directory) / "out", "p")
 
-    def test_shader_profile_reports_target_failure(self):
-        target = {"pid": 42, "exit_status": "1", "termination_reason": "crash", "name": "engine"}
+    def test_shader_profile_reports_target_failure_and_allows_time_limit_stop(self):
+        bad = {"pid": 42, "exit_status": "1", "termination_reason": "crash", "name": "engine", "end_reason": None}
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "out"
-            patches = self.launch(output, target)
-            with patches[0], patches[1], patches[2], patches[3]:
+            with ExitStack() as stack:
+                for cm in self.launch(output, bad):
+                    stack.enter_context(cm)
                 report = profile.shader_profile("m", output, "p")
         self.assertFalse(report["ok"])
         self.assertIn("did not exit cleanly", report["reason"])
 
-    def test_shader_profile_empty_samples_is_not_success(self):
-        target = {"pid": 42, "exit_status": "0", "termination_reason": "exit(0)", "name": "engine"}
-        other = self.XML.replace("(pid: 42)", "(pid: 7)")
+        timed = {"pid": 42, "exit_status": None, "termination_reason": None, "name": "engine",
+                 "end_reason": "Time limit reached"}
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "out"
-            patches = self.launch(output, target, other)
-            with patches[0], patches[1], patches[2], patches[3]:
+            with ExitStack() as stack:
+                for cm in self.launch(output, timed, self.XML):
+                    stack.enter_context(cm)
+                report = profile.shader_profile("m", output, "p")
+        self.assertTrue(report["ok"])
+        self.assertIn("scope", report)
+        self.assertTrue(any("time-limit" in item for item in report["limitations"]))
+
+        crashed_at_limit = {"pid": 42, "exit_status": "1", "termination_reason": "exit(1)",
+                            "name": "engine", "end_reason": "Time limit reached"}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            with ExitStack() as stack:
+                for cm in self.launch(output, crashed_at_limit, self.XML):
+                    stack.enter_context(cm)
+                report = profile.shader_profile("m", output, "p")
+        self.assertFalse(report["ok"])
+
+    def test_shader_profile_kills_process_group_on_timeout_and_interrupt(self):
+        target = {"pid": 42, "exit_status": "0", "termination_reason": "exit(0)", "name": "engine", "end_reason": None}
+        for exc, expected in (
+            (profile.subprocess.TimeoutExpired("xcrun", 190), ValueError),
+            (KeyboardInterrupt(), KeyboardInterrupt),
+        ):
+            killed = []
+            with tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "out"
+                with ExitStack() as stack:
+                    for cm in self.launch(output, target, wait_side_effect=exc):
+                        stack.enter_context(cm)
+                    stack.enter_context(patch.object(profile.os, "killpg",
+                                                     side_effect=lambda p, s: killed.append((p, s))))
+                    with self.assertRaises(expected):
+                        profile.shader_profile("m", output, "p")
+                self.assertTrue(killed)
+                self.assertTrue((output / "record.log").is_file())
+                self.assertEqual((output / "record.log").stat().st_mode & 0o777, 0o600)
+
+    def test_shader_profile_detects_executable_drift(self):
+        target = {"pid": 42, "exit_status": "0", "termination_reason": "exit(0)", "name": "engine", "end_reason": None}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            with ExitStack() as stack:
+                for cm in self.launch(output, target, self.XML, sha_values=["different-sha"]):
+                    stack.enter_context(cm)
+                with self.assertRaisesRegex(ValueError, "executable changed"):
+                    profile.shader_profile("m", output, "p")
+
+    def test_shader_profile_empty_samples_is_not_success(self):
+        target = {"pid": 42, "exit_status": "0", "termination_reason": "exit(0)", "name": "engine", "end_reason": None}
+        other = self.XML.replace("<pid id=\"pid42\">42</pid>", "<pid id=\"pid42\">7</pid>")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            with ExitStack() as stack:
+                for cm in self.launch(output, target, other):
+                    stack.enter_context(cm)
                 report = profile.shader_profile("m", output, "p")
         self.assertFalse(report["ok"])
         self.assertIn("no shader samples", report["reason"])
 
-    def test_launched_process_reads_toc_attributes(self):
+    def test_launched_process_reads_single_run_toc_and_writes_export_log_on_failure(self):
         toc = ('<trace-toc><run number="1"><info><target>'
                '<process type="launched" pid="77131" return-exit-status="0" '
-               'termination-reason="exit(0)" name="mlx-serve"/></target></info></run></trace-toc>')
+               'termination-reason="exit(0)" name="mlx-serve"/></target>'
+               '<summary><end-reason>Target app exited</end-reason></summary></info></run></trace-toc>')
         run = SimpleNamespace(returncode=0, stdout=toc, stderr="")
-        with patch.object(profile.subprocess, "run", return_value=run):
-            target = profile._launched_process(Path("/tmp/trace"))
-        self.assertEqual(target["pid"], 77131)
-        self.assertEqual(target["exit_status"], "0")
-        self.assertEqual(target["name"], "mlx-serve")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            with patch.object(profile.subprocess, "run", return_value=run):
+                target = profile._launched_process(Path("/tmp/trace"), output)
+            self.assertEqual(target["pid"], 77131)
+            self.assertEqual(target["exit_status"], "0")
+            self.assertEqual(target["name"], "mlx-serve")
+            self.assertEqual(target["end_reason"], "Target app exited")
+            self.assertEqual((output / "toc.xml").stat().st_mode & 0o777, 0o600)
 
-    def test_launched_process_rejects_missing_target(self):
-        run = SimpleNamespace(returncode=0, stdout="<trace-toc><run/></trace-toc>", stderr="")
-        with patch.object(profile.subprocess, "run", return_value=run):
-            with self.assertRaises(ValueError):
-                profile._launched_process(Path("/tmp/trace"))
+            failed = SimpleNamespace(returncode=1, stdout="", stderr="xctrace boom")
+            with patch.object(profile.subprocess, "run", return_value=failed):
+                with self.assertRaises(ValueError):
+                    profile._launched_process(Path("/tmp/trace"), output)
+            self.assertEqual((output / "export.log").read_text(), "xctrace boom")
+            self.assertEqual((output / "export.log").stat().st_mode & 0o777, 0o600)
+
+    def test_launched_process_rejects_missing_target_multi_run_and_bad_xml(self):
+        for xml in (
+            "<trace-toc><run/></trace-toc>",
+            "<trace-toc><run/><run/></trace-toc>",
+            "<trace-toc><unclosed>",
+        ):
+            run = SimpleNamespace(returncode=0, stdout=xml, stderr="")
+            with patch.object(profile.subprocess, "run", return_value=run):
+                with self.assertRaises(ValueError):
+                    profile._launched_process(Path("/tmp/trace"))
 
     def test_cli_shader_profile_failure_exits_2(self):
         with patch.object(profile, "shader_profile", return_value={"ok": False, "reason": "no samples"}):
             with tempfile.TemporaryDirectory() as directory:
                 with redirect_stdout(io.StringIO()):
-                    code = main(["shader-profile", "m", "--output", directory, "--prompt", "p"])
+                    code = main(["shader-profile", "m", "--output", directory, "--prompt", "p", "--max-tokens", "4"])
         self.assertEqual(code, 2)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,8 +24,17 @@ def _positive(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
 
 
+_STANDARD_METAL_HEADERS = frozenset({
+    "metal_stdlib", "metal_math", "metal_simdgroup", "metal_simdgroup_matrix",
+    "metal_integer", "metal_compute", "metal_atomic", "metal_pack", "metal_common",
+    "metal_relational", "metal_types", "metal_numeric", "metal_packed_numeric",
+    "metal_packed_vector", "metal_type_traits", "metal_utility", "metal_uniform",
+    "metal_quadgroup", "metal_matrix", "metal_geometric", "metal_limits",
+})
+
+
 def validate_source(text: str) -> None:
-    """Require self-contained MSL except the identified SDK's metal_stdlib."""
+    """Require self-contained MSL except identified Apple standard Metal headers."""
     if not isinstance(text, str):
         raise ValueError("Metal source must be text")
     # Inspect inactive branches too: later specialization must not unfreeze a
@@ -36,13 +45,14 @@ def validate_source(text: str) -> None:
     plain = mask_comments(plain)
     marker = r"(?:#|%:)"
     directive = r"\s*" + marker + r"\s*(include|include_next|import|embed)\b"
+    standard = re.compile(r"\s*" + marker + r"\s*include\s*<([A-Za-z0-9_]+)>\s*")
     for line, code_line in zip(plain.splitlines(), code.splitlines()):
         if re.match(directive, line) and re.match(directive, code_line):
-            if not re.fullmatch(r"\s*" + marker + r"\s*include\s*<metal_stdlib>\s*", line):
+            match = standard.fullmatch(line)
+            if match is None or match.group(1) not in _STANDARD_METAL_HEADERS:
                 raise ValueError("mutable or unresolved source include dependency; provide self-contained MSL")
     if re.search(r"\b__has_include(?:_next)?\b", code):
         raise ValueError("conditional/external include dependencies are unsupported")
-
 
 def validate_request(payload: dict, rounds: int) -> None:
     """Reject requests that cannot establish same-input, fixed-work parity."""

@@ -34,6 +34,9 @@ _RESERVE = 1024 * 1024
 _MAX_EXTERNAL_ARTIFACT_BYTES = 128 * 1024**3
 
 
+class _ResumeIntegrityError(ValueError):
+    """Tampered or incompatible mid-round resume state; must abort cleanly."""
+
 class _InputIdentities:
     """Run-private digests pinned to open files and their original path bindings."""
 
@@ -244,9 +247,14 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
                 raise ValueError("invalid reasoning_effort")
         elif type(number) not in (int, float) or not math.isfinite(number):
             raise ValueError("invalid generation parameter: " + key)
-    target = _fields(value["target"], ("source",), ("provenance",), "target")
-    for key in target:
-        target[key] = _reference(path.parent, target[key], _MAX_EXTERNAL_ARTIFACT_BYTES, identity_cache)
+    target = _fields(value["target"], ("source",), ("provenance", "replay_source", "replay_scope"), "target")
+    if ("replay_source" in target) != ("replay_scope" in target):
+        raise ValueError("target replay_source and replay_scope must be specified together")
+    if "replay_source" in target and "provenance" in target:
+        raise ValueError("target replay_source is mutually exclusive with metallib provenance")
+    for key in ("source", "provenance", "replay_source"):
+        if key in target:
+            target[key] = _reference(path.parent, target[key], _MAX_EXTERNAL_ARTIFACT_BYTES, identity_cache)
     scope = _fields(value["scope"], ("spans", "max_source_bytes"), name="source scope")
     _integer(scope["max_source_bytes"], "max_source_bytes", maximum=limits["generation_bytes"] // 2)
     if not isinstance(scope["spans"], list) or len(scope["spans"]) != 1:
@@ -258,16 +266,33 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
         raise ValueError("target source changed while reading")
     if len(source.encode()) > scope["max_source_bytes"]:
         raise ValueError("baseline exceeds source budget")
+    target_fn = target_function(source, scope)
+    if "replay_source" in target:
+        replay_scope = _fields(target["replay_scope"], ("spans", "max_source_bytes"), name="replay scope")
+        _integer(replay_scope["max_source_bytes"], "max_source_bytes", maximum=limits["generation_bytes"] // 2)
+        if not isinstance(replay_scope["spans"], list) or len(replay_scope["spans"]) != 1:
+            raise ValueError("replay scope needs exactly one complete function body")
+        if Path(target["replay_source"]["path"]).stat().st_size > replay_scope["max_source_bytes"]:
+            raise ValueError("replay baseline exceeds source budget")
+        replay_source = Path(target["replay_source"]["path"]).read_bytes().decode("utf-8")
+        if _sha(replay_source.encode()) != target["replay_source"]["sha256"]:
+            raise ValueError("replay source changed while reading")
+        if len(replay_source.encode()) > replay_scope["max_source_bytes"]:
+            raise ValueError("replay baseline exceeds source budget")
+        replay_fn = target_function(replay_source, replay_scope)
+        if strip_comments(target_fn).split() != strip_comments(replay_fn).split():
+            raise ValueError("replay_source target function differs from target.source")
     diagnostics = value.get("diagnostics")
     if diagnostics is not None:
-        diagnostics = _fields(diagnostics, ("include_dirs", "function", "metal_std"), name="diagnostics")
+        diagnostics = _fields(diagnostics, ("include_dirs", "function", "metal_std"),
+                              ("translation_unit", "target_file", "defines"), name="diagnostics")
         roots = diagnostics["include_dirs"]
         if not isinstance(roots, list) or not 1 <= len(roots) <= 16:
             raise ValueError("diagnostics.include_dirs must contain 1..16 directories")
         resolved = []
         for root in roots:
             try:
-                directory = Path(_text(root, "diagnostics include directory")).resolve(strict=True)
+                directory = (path.parent / _text(root, "diagnostics include directory")).resolve(strict=True)
             except OSError as exc:
                 raise ValueError("diagnostics include directory is unavailable: " + str(exc)) from exc
             if not directory.is_dir():
@@ -277,8 +302,16 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
         if not re.fullmatch(r"metal[0-9]+\.[0-9]+", _text(diagnostics["metal_std"], "diagnostics metal_std")):
             raise ValueError("invalid diagnostics metal_std")
         diagnostics["include_dirs"] = resolved
+        if "translation_unit" in diagnostics:
+            diagnostics["translation_unit"] = _reference(
+                path.parent, diagnostics["translation_unit"], _MAX_EXTERNAL_ARTIFACT_BYTES, identity_cache)
+        if "target_file" in diagnostics:
+            if "translation_unit" not in diagnostics:
+                raise ValueError("diagnostics target_file requires translation_unit")
+            engine_diagnostics._validate_target_file(diagnostics["target_file"])
+        if "defines" in diagnostics:
+            engine_diagnostics._validate_defines(diagnostics["defines"])
         value["diagnostics"] = diagnostics
-    target_function(source, scope)
     search = _fields(value.get("search", {}), (), ("screen_rounds", "confirm_rounds"), "search controls")
     value["search"] = {"screen_rounds": _integer(search.get("screen_rounds", 2), "screen rounds", maximum=5),
                        "confirm_rounds": _integer(search.get("confirm_rounds", 5), "confirmation rounds", minimum=5, maximum=100)}
@@ -399,30 +432,57 @@ def _atomic(path, value):
         os.close(descriptor)
 
 
+def _fsync_dir(directory):
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _heartbeat_elapsed(root, identity, started, lock):
+    """Atomically refresh active_seconds in active-elapsed.json during long phases."""
+    temp = root / "active-elapsed.json.hb"
+    target = root / "active-elapsed.json"
+    with lock:
+        if temp.is_symlink() or target.is_symlink():
+            raise ValueError("elapsed accounting drift")
+        payload = _bytes({"identity": identity, "active_seconds": max(0.0, time.monotonic() - started)})
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except BaseException:
+            os.close(fd)
+            raise
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, target)
+        _fsync_dir(root)
+
 @contextmanager
 def _active_elapsed(root, identity, started, resume):
     """Checkpoint active invocation time, never the wall time between invocations."""
     pending = root / "active-elapsed.json"
-    checkpoints = sorted(root.glob("elapsed-*.json"))
-    if pending.exists():
-        if not resume:
-            raise ValueError("unfinished elapsed accounting cannot be resumed")
-        record = _fields(_json(pending.read_bytes()), ("identity",), name="active elapsed")
-        if record["identity"] != identity:
+    if pending.is_symlink() or (pending.exists() and not pending.is_file()):
+        raise ValueError("elapsed accounting drift")
+    stale_temps = [root / "active-elapsed.json.pending", root / "active-elapsed.json.hb",
+                   *root.glob("elapsed-*.json.pending")]
+    for temp in stale_temps:
+        if temp.is_symlink():
             raise ValueError("elapsed accounting drift")
-        # The interrupted invocation's exact active span is unrecoverable; charge
-        # the marker's age as a conservative lower bound and close the marker so
-        # resume proceeds without silently resetting the budget.
-        previous = _json(checkpoints[-1].read_bytes())["elapsed_seconds"] if checkpoints else 0.0
-        interrupted = max(0.0, time.time() - pending.stat().st_mtime)
-        _atomic(root / f"elapsed-{len(checkpoints):03d}.json",
-                {"identity": identity, "elapsed_seconds": previous + interrupted,
-                 "completed_rounds": len(list(root.glob("round-*.json")))})
-        pending.unlink()
-        checkpoints = sorted(root.glob("elapsed-*.json"))
-    elapsed = 0
+        if temp.exists():
+            if not resume:
+                raise ValueError("unfinished elapsed accounting cannot be resumed")
+            temp.unlink()
+            _fsync_dir(root)
+    checkpoints = sorted(root.glob("elapsed-*.json"))
+    elapsed = 0.0
     completed = 0
     for index, path in enumerate(checkpoints):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("elapsed accounting drift")
         record = _fields(_json(path.read_bytes()), ("identity", "elapsed_seconds", "completed_rounds"),
                          name="elapsed accounting")
         seconds = record["elapsed_seconds"]
@@ -432,27 +492,62 @@ def _active_elapsed(root, identity, started, resume):
                 or type(count) is not int or count < completed):
             raise ValueError("elapsed accounting drift")
         elapsed, completed = seconds, count
+    round_paths = sorted(root.glob("round-*.json"))
+    for index, path in enumerate(round_paths):
+        if path.is_symlink() or not path.is_file() or path.name != f"round-{index:03d}.json":
+            raise ValueError("elapsed accounting drift")
+    if len(round_paths) < completed:
+        raise ValueError("elapsed accounting drift")
+    if pending.exists():
+        if not resume:
+            raise ValueError("unfinished elapsed accounting cannot be resumed")
+        record = _fields(_json(pending.read_bytes()), ("identity",), ("active_seconds", "started_unix"),
+                         name="active elapsed")
+        if record["identity"] != identity:
+            raise ValueError("elapsed accounting drift")
+        completed_floor = 0.0
+        for path in round_paths[completed:]:
+            receipt = _json(path.read_bytes())
+            secs = receipt.get("elapsed_seconds", 0.0)
+            if type(secs) in (int, float) and math.isfinite(secs) and secs > 0:
+                completed_floor += secs
+        if "active_seconds" in record:
+            heartbeat = record["active_seconds"]
+            if type(heartbeat) not in (int, float) or not math.isfinite(heartbeat) or heartbeat < 0:
+                raise ValueError("elapsed accounting drift")
+            recovered = max(float(heartbeat), completed_floor)
+        else:
+            wall_now = getattr(time, "time", None)
+            wall_age = max(0.0, wall_now() - pending.stat().st_mtime) if wall_now is not None else 0.0
+            recovered = max(completed_floor, wall_age)
+        _atomic(root / f"elapsed-{len(checkpoints):03d}.json",
+                {"identity": identity, "elapsed_seconds": elapsed + recovered,
+                 "completed_rounds": len(round_paths)})
+        pending.unlink()
+        _fsync_dir(root)
+        elapsed = elapsed + recovered
+        completed = len(round_paths)
+        checkpoints = sorted(root.glob("elapsed-*.json"))
     if resume and not checkpoints:
         raise ValueError("partial optimization lacks cumulative elapsed accounting")
-    if completed != len(list(root.glob("round-*.json"))):
+    if completed != len(round_paths):
         raise ValueError("round receipts lack completed elapsed accounting")
-    _atomic(pending, {"identity": identity})
+    _atomic(pending, {"identity": identity, "active_seconds": 0.0})
     try:
         yield elapsed
     finally:
         # This runs even if receipt publication succeeded and its caller was
         # interrupted before registering the round in memory. A killed process
-        # or failed checkpoint leaves the pending marker and fails closed.
+        # leaves active-elapsed.json with its latest monotonic heartbeat.
         _atomic(root / f"elapsed-{len(checkpoints):03d}.json",
-                {"identity": identity, "elapsed_seconds": elapsed + time.monotonic() - started,
+                {"identity": identity, "elapsed_seconds": elapsed + max(0.0, time.monotonic() - started),
                  "completed_rounds": len(list(root.glob("round-*.json")))})
-        pending.unlink()
-        descriptor = os.open(root, os.O_RDONLY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-
+        if pending.exists():
+            pending.unlink()
+        hb = root / "active-elapsed.json.hb"
+        if hb.exists() and not hb.is_symlink():
+            hb.unlink()
+        _fsync_dir(root)
 
 class _Budget:
     def __init__(self, root, limits, elapsed=0):
@@ -515,8 +610,11 @@ def _inputs(manifest, identity_cache=None):
             return _inputs(manifest, identity_cache)
     identity_cache.check()
     refs = [manifest["target"]["source"], *[case["capture"] for case in manifest["cases"] + manifest["held_out_cases"]]]
-    if "provenance" in manifest["target"]:
-        refs.append(manifest["target"]["provenance"])
+    for key in ("provenance", "replay_source"):
+        if key in manifest["target"]:
+            refs.append(manifest["target"][key])
+    if "diagnostics" in manifest and "translation_unit" in manifest["diagnostics"]:
+        refs.append(manifest["diagnostics"]["translation_unit"])
     refs.extend(manifest.get("finalization", {}).get(key) for key in ("recipe", "benchmark", "candidate_manifest") if key in manifest.get("finalization", {}))
     records = {}
 
@@ -575,10 +673,18 @@ def _http(endpoint, method, suffix, body, deadline, maximum, destination=None):
         response = connection.getresponse()
         data = response.read(maximum + 1)
         if destination is not None:
-            # Retain even malformed/error bodies, bounded to the declared cap.
-            with destination.open("xb") as stream:
-                os.chmod(destination, 0o600)
+            # Retain even malformed/error bodies atomically, bounded to the declared cap.
+            part = destination.with_name(destination.name + ".part")
+            with part.open("xb") as stream:
+                os.chmod(part, 0o600)
                 stream.write(data[:maximum])
+                stream.flush()
+                os.fsync(stream.fileno())
+            if destination.exists():
+                part.unlink()
+                raise ValueError("immutable response already exists: " + str(destination))
+            os.replace(part, destination)
+            _fsync_dir(destination.parent)
         if len(data) > maximum:
             raise ValueError("generation response byte budget exceeded (retained prefix)")
         if response.status != 200:
@@ -618,13 +724,31 @@ class _OwnedServer:
         self.process = None
         self.stopped = False
         self.timings = {}
+        self.resume = False
+        self.heartbeat = None
+
+    def _next_log_path(self):
+        base = self.directory / "server.log"
+        if base.is_symlink():
+            raise _ResumeIntegrityError("unfinished generation server log symlink")
+        if not self.resume or not base.exists():
+            return base
+        index = 0
+        while True:
+            candidate = self.directory / f"server-resume-{index:03d}.log"
+            if candidate.is_symlink():
+                raise _ResumeIntegrityError("unfinished generation server log symlink")
+            if not candidate.exists():
+                return candidate
+            index += 1
 
     def __enter__(self):
         adapter._port_free(self.endpoint)
         launch = self.proposer["launch"]
+        log_path = self._next_log_path()
         try:
-            with (self.directory / "server.log").open("xb") as log:
-                os.chmod(log.name, 0o600)
+            with log_path.open("xb") as log:
+                os.fchmod(log.fileno(), 0o600)
                 with _defer_cancellation():
                     self.process = subprocess.Popen(launch["argv"], cwd=launch["cwd"], env=launch["environment"],
                                                     stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
@@ -638,7 +762,21 @@ class _OwnedServer:
 
     def ready(self, deadline, maximum):
         warmup_index = 0
+        if self.resume:
+            while True:
+                prefix = "warmup-%03d" % warmup_index
+                req_p = self.directory / (prefix + "-request.json")
+                resp_p = self.directory / (prefix + "-response.json")
+                if req_p.is_symlink() or resp_p.is_symlink():
+                    raise _ResumeIntegrityError("unfinished generation warmup symlink")
+                if not req_p.exists() and not resp_p.exists():
+                    break
+                warmup_index += 1
+        last_heartbeat = time.monotonic()
         while time.monotonic() < deadline:
+            if self.heartbeat is not None and time.monotonic() - last_heartbeat >= 5.0:
+                self.heartbeat()
+                last_heartbeat = time.monotonic()
             if self.process.poll() is not None:
                 raise ValueError("owned proposer exited before model readiness")
             if adapter._owned_listener(self.endpoint, self.process):
@@ -652,7 +790,7 @@ class _OwnedServer:
                         prefix = "warmup-%03d" % warmup_index
                         warmup_index += 1
                         with (self.directory / (prefix + "-request.json")).open("xb") as stream:
-                            os.chmod(stream.name, 0o600)
+                            os.fchmod(stream.fileno(), 0o600)
                             stream.write(_bytes(request))
                         response = _http(self.endpoint, "POST", "/chat/completions", request, deadline, maximum,
                                          self.directory / (prefix + "-response.json"))
@@ -660,6 +798,8 @@ class _OwnedServer:
                             raise ValueError("warmup response must be an object")
                         adapter._completion(response, self.proposer["model"])
                         self.timings["startup_seconds"] = time.monotonic() - self.started
+                        if self.heartbeat is not None:
+                            self.heartbeat()
                         return
                 except adapter._HTTPStatusError as exc:
                     if exc.status != 503:
@@ -770,7 +910,7 @@ def _best_function(source, scope, rounds):
     chosen = _selected(rounds)
     if chosen is None or chosen.get("screening_speedup", 0) <= 1:
         return strip_comments(target_function(source, scope))
-    reference = chosen["candidate"]["source"]
+    reference = chosen.get("overlay_source", chosen["candidate"]["source"])
     candidate = Path(reference["path"]).read_bytes()
     if _sha(candidate) != reference["sha256"]:
         raise ValueError("best training candidate source identity drift")
@@ -782,16 +922,21 @@ def _best_function(source, scope, rounds):
     return strip_comments(function)
 
 
-
 def _best_source(manifest, rounds):
     """Frozen source file whose function the next prompt actually contains."""
     chosen = _selected(rounds)
+    use_overlay = ("diagnostics" in manifest and "translation_unit" in manifest["diagnostics"])
     if chosen is None or chosen.get("screening_speedup", 0) <= 1:
+        if not use_overlay and "replay_source" in manifest["target"]:
+            return Path(manifest["target"]["replay_source"]["path"])
         return Path(manifest["target"]["source"]["path"])
+    if use_overlay and "overlay_source" in chosen:
+        return Path(chosen["overlay_source"]["path"])
     return Path(chosen["candidate"]["source"]["path"])
 
 
-def _generate(manifest, source, history, iteration, directory, budget, deadline):
+def _generate(manifest, source, history, iteration, directory, budget, deadline,
+              *, replay_source=None, resume_generation=False, heartbeat=None):
     proposer = manifest["proposer"]
     count = manifest["candidates_per_iteration"]
     maximum = manifest["budgets"]["generation_bytes"]
@@ -800,6 +945,8 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline)
                 for index in range(count)]
     requests = []
     server = _OwnedServer(proposer, directory)
+    server.resume = resume_generation
+    server.heartbeat = heartbeat
     started = time.monotonic()
     failure = None
     counter = _token_counter(proposer)
@@ -808,31 +955,61 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline)
     facts = None
     if "diagnostics" in manifest:
         evidence_path = _best_source(manifest, history)
-        evidence = engine_diagnostics.air_evidence(evidence_path, **manifest["diagnostics"])
+        diag_args = dict(manifest["diagnostics"])
+        if "translation_unit" in diag_args:
+            diag_args["translation_unit"] = diag_args["translation_unit"]["path"]
+        evidence = engine_diagnostics.air_evidence(evidence_path, **diag_args)
+        if heartbeat is not None:
+            heartbeat()
         facts = engine_diagnostics.air_facts(evidence)
         lines = engine_diagnostics.digest_lines(evidence)
         first = next((line.strip() for line in digest.splitlines() if line.strip()), "")
         digest = "\n".join([first, *lines])
-        budget.save(directory.parent / "air-evidence.json", json.dumps({
+        air_payload = json.dumps({
             "source": str(evidence_path), "sha256": _sha(evidence_path.read_bytes()),
             "ok": evidence.get("ok") is True, "lines": lines,
-            "error": evidence.get("error")}, sort_keys=True).encode())
+            "error": evidence.get("error")}, sort_keys=True).encode()
+        air_path = directory.parent / "air-evidence.json"
+        if resume_generation and air_path.exists():
+            if air_path.is_symlink() or air_path.read_bytes() != air_payload:
+                raise _ResumeIntegrityError("unfinished generation air-evidence drift")
+        else:
+            budget.save(air_path, air_payload)
     tried = compact_feedback(history)
     # Reserve engine-added generation markers; verify actual reported usage too.
     prompt_limit = proposer["max_prompt_tokens"] - 32
+    replay_scope = manifest["target"].get("replay_scope")
+
+    def _apply_both(text):
+        candidate = apply_function(text, source, manifest["scope"])
+        replay_candidate = (apply_function(text, replay_source, replay_scope)
+                            if replay_source is not None else None)
+        return candidate, replay_candidate
 
     def generate(index):
         attempt = attempts[index]
         try:
             if requests[index] is None:
                 return None
-            response = _http(server.endpoint, "POST", "/chat/completions", requests[index], deadline, response_maximum,
-                             directory / (attempt["id"] + "-response.json"))
+            resp_path = directory / (attempt["id"] + "-response.json")
+            if resume_generation and resp_path.exists():
+                if resp_path.is_symlink() or not resp_path.is_file():
+                    raise _ResumeIntegrityError("unfinished generation response drift")
+                try:
+                    response = _json(resp_path.read_bytes())
+                except (ValueError, OSError) as exc:
+                    raise _ResumeIntegrityError("unfinished generation response drift") from exc
+                attempt["reused_generation"] = True
+            else:
+                response = _http(server.endpoint, "POST", "/chat/completions", requests[index], deadline,
+                                 response_maximum, resp_path)
+                if heartbeat is not None:
+                    heartbeat()
             usage, text, finish = _generation_text(response, proposer)
             attempt["usage"] = usage
             attempt["status"] = "rejected"
             try:
-                candidate = apply_function(text, source, manifest["scope"])
+                candidate, replay_candidate = _apply_both(text)
             except ValueError as exc:
                 if finish != "length":
                     raise
@@ -845,17 +1022,36 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline)
                 if rescue_tokens > prompt_limit:
                     raise ValueError("rescue prompt exceeds calibrated token budget")
                 attempt["rescue_prompt_tokens"] = rescue_tokens
-                budget.save(directory / (attempt["id"] + "-rescue-request.json"), rescue)
-                response = _http(server.endpoint, "POST", "/chat/completions", rescue, deadline, response_maximum,
-                                 directory / (attempt["id"] + "-rescue-response.json"))
+                rescue_req_path = directory / (attempt["id"] + "-rescue-request.json")
+                rescue_resp_path = directory / (attempt["id"] + "-rescue-response.json")
+                if resume_generation and rescue_req_path.exists():
+                    if rescue_req_path.is_symlink() or _json(rescue_req_path.read_bytes()) != rescue:
+                        raise _ResumeIntegrityError("unfinished generation rescue request drift")
+                else:
+                    budget.save(rescue_req_path, rescue)
+                if resume_generation and rescue_resp_path.exists():
+                    if rescue_resp_path.is_symlink() or not rescue_resp_path.is_file():
+                        raise _ResumeIntegrityError("unfinished generation rescue response drift")
+                    try:
+                        response = _json(rescue_resp_path.read_bytes())
+                    except (ValueError, OSError) as exc:
+                        raise _ResumeIntegrityError("unfinished generation rescue response drift") from exc
+                else:
+                    response = _http(server.endpoint, "POST", "/chat/completions", rescue, deadline,
+                                     response_maximum, rescue_resp_path)
+                    if heartbeat is not None:
+                        heartbeat()
                 rescue_usage, text, _ = _generation_text(response, proposer)
                 attempt["rescue_usage"] = rescue_usage
                 if not text.lstrip().startswith("```metal"):
                     text = "```metal\n" + text
-                candidate = apply_function(text, source, manifest["scope"])
+                candidate, replay_candidate = _apply_both(text)
                 attempt["rescued"] = True
-            attempt.update(status="proposed", source_sha256=_sha(candidate.encode()))
-            return candidate
+            digest_source = replay_candidate if replay_candidate is not None else candidate
+            attempt.update(status="proposed", source_sha256=_sha(digest_source.encode()))
+            return (candidate, replay_candidate)
+        except _ResumeIntegrityError:
+            raise
         except _ERRORS as exc:
             attempt["errors"].append(str(exc)[:4096])
             return None
@@ -874,19 +1070,63 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline)
                     request = {**proposer["request"], "model": proposer["model"], "stream": False,
                                "seed": seed, "messages": messages}
                     attempt.update(hypothesis=hypothesis, seed=seed, prompt_tokens=tokens)
-                    budget.save(directory / (attempt["id"] + "-request.json"), request)
+                    req_path = directory / (attempt["id"] + "-request.json")
+                    if resume_generation and req_path.exists():
+                        if req_path.is_symlink() or _json(req_path.read_bytes()) != request:
+                            raise _ResumeIntegrityError("unfinished generation request identity drift")
+                    else:
+                        budget.save(req_path, request)
                     requests.append(request)
+                except _ResumeIntegrityError:
+                    raise
                 except ValueError as exc:
                     attempt["errors"].append(str(exc)[:4096])
                     attempt["status"] = "generation_failed"
                     requests.append(None)
+            needs_server = False
+            for index in range(count):
+                if requests[index] is None:
+                    continue
+                resp_path = directory / (attempts[index]["id"] + "-response.json")
+                if resume_generation and resp_path.exists():
+                    if resp_path.is_symlink() or not resp_path.is_file():
+                        raise _ResumeIntegrityError("unfinished generation response drift")
+                    try:
+                        cached_resp = _json(resp_path.read_bytes())
+                    except (ValueError, OSError) as exc:
+                        raise _ResumeIntegrityError("unfinished generation response drift") from exc
+                    try:
+                        _, cached_text, cached_finish = _generation_text(cached_resp, proposer)
+                    except ValueError:
+                        continue
+                    if cached_finish == "length":
+                        try:
+                            _apply_both(cached_text)
+                        except ValueError:
+                            rescue_resp = directory / (attempts[index]["id"] + "-rescue-response.json")
+                            if rescue_resp.is_symlink():
+                                raise _ResumeIntegrityError("unfinished generation rescue response drift")
+                            if not rescue_resp.is_file():
+                                needs_server = True
+                                break
+                else:
+                    needs_server = True
+                    break
             with ThreadPoolExecutor(max_workers=proposer["concurrency"]) as pool:
-                with server:
-                    server.ready(deadline, response_maximum)
+                if needs_server:
+                    with server:
+                        server.ready(deadline, response_maximum)
+                        requests_started = time.monotonic()
+                        futures = [pool.submit(generate, index) for index in range(count)]
+                        candidates = [future.result() for future in futures]
+                        server.timings["requests_seconds"] = time.monotonic() - requests_started
+                else:
                     requests_started = time.monotonic()
                     futures = [pool.submit(generate, index) for index in range(count)]
                     candidates = [future.result() for future in futures]
                     server.timings["requests_seconds"] = time.monotonic() - requests_started
+    except _ResumeIntegrityError:
+        raise
     except _ERRORS as exc:
         failure = str(exc)[:4096]
         for attempt in attempts:
@@ -1077,7 +1317,7 @@ def _free_port(exclude):
     raise ValueError("could not allocate a distinct baseline port")
 
 
-def _finalize(manifest, finalist, directory, budget):
+def _finalize(manifest, finalist, directory, budget, *, overlay_source=None):
     config = manifest["finalization"]
     directory.mkdir(mode=0o700)
     recipe_path = Path(config["recipe"]["path"])
@@ -1118,7 +1358,11 @@ def _finalize(manifest, finalist, directory, budget):
     original = provenance._inside(Path(recipe["source_root"]), target)
     if provenance._sha256(original) != config["preimage_sha256"]:
         raise ValueError("engine source overlay preimage drift")
-    overlay[target] = {"source": finalist["source"]["path"], "before_sha256": config["preimage_sha256"]}
+    overlay_ref = overlay_source or finalist["source"]
+    overlay_path = Path(overlay_ref["path"])
+    if overlay_path.is_symlink() or not overlay_path.is_file() or _sha(overlay_path.read_bytes()) != overlay_ref["sha256"]:
+        raise ValueError("finalist overlay source identity drift")
+    overlay[target] = {"source": str(overlay_path), "before_sha256": config["preimage_sha256"]}
     candidate_recipe = directory / "candidate-recipe.json"
     budget.save(candidate_recipe, recipe)
     baseline_recipe_path = directory / "baseline-recipe.json"
@@ -1259,9 +1503,48 @@ def _verify_receipt(receipt, directory, manifest, runtime_seen):
             raise ValueError("round candidate/case decision drift")
     elif result is not None:
         raise ValueError("search receipt has no retained request")
+    has_replay = "replay_source" in manifest["target"]
+    base_overlay = Path(manifest["target"]["source"]["path"]).read_bytes().decode("utf-8") if has_replay else None
+    base_replay = Path(manifest["target"]["replay_source"]["path"]).read_bytes().decode("utf-8") if has_replay else None
+    dir_root = directory.resolve(strict=True)
     for attempt in receipt["attempts"]:
-        if "candidate" in attempt and attempt.get("source_sha256") != attempt["candidate"]["source"]["sha256"]:
-            raise ValueError("round candidate source identity drift")
+        if "candidate" in attempt:
+            if attempt.get("source_sha256") != attempt["candidate"]["source"]["sha256"]:
+                raise ValueError("round candidate source identity drift")
+            if has_replay:
+                overlay_ref = attempt.get("overlay_source")
+                if not isinstance(overlay_ref, dict) or set(overlay_ref) != {"path", "sha256"}:
+                    raise ValueError("round candidate missing overlay_source")
+                overlay_path = Path(overlay_ref["path"])
+                if overlay_path.is_symlink() or not overlay_path.is_file() or dir_root not in overlay_path.resolve(strict=True).parents:
+                    raise ValueError("round candidate overlay source escapes round directory")
+                overlay_bytes = overlay_path.read_bytes()
+                if _sha(overlay_bytes) != overlay_ref["sha256"]:
+                    raise ValueError("round candidate overlay source identity drift")
+                cand_path = Path(attempt["candidate"]["source"]["path"])
+                if cand_path.is_symlink() or not cand_path.is_file() or dir_root not in cand_path.resolve(strict=True).parents:
+                    raise ValueError("round candidate source escapes round directory")
+                cand_bytes = cand_path.read_bytes()
+                if _sha(cand_bytes) != attempt["candidate"]["source"]["sha256"]:
+                    raise ValueError("round candidate source identity drift")
+                o_span = manifest["scope"]["spans"][0]
+                r_span = manifest["target"]["replay_scope"]["spans"][0]
+                o_text, c_text = overlay_bytes.decode("utf-8"), cand_bytes.decode("utf-8")
+                o_pre, o_suf = base_overlay[:o_span["start"]], base_overlay[o_span["end"]:]
+                r_pre, r_suf = base_replay[:r_span["start"]], base_replay[r_span["end"]:]
+                if (not o_text.startswith(o_pre) or not o_text.endswith(o_suf)
+                        or len(o_text) < len(o_pre) + len(o_suf)
+                        or not c_text.startswith(r_pre) or not c_text.endswith(r_suf)
+                        or len(c_text) < len(r_pre) + len(r_suf)):
+                    raise ValueError("round candidate overlay/replay span drift")
+                o_body = o_text[len(o_pre):len(o_text) - len(o_suf)]
+                r_body = c_text[len(r_pre):len(c_text) - len(r_suf)]
+                if o_body != r_body:
+                    raise ValueError("round candidate overlay/replay function body mismatch")
+            elif "overlay_source" in attempt:
+                raise ValueError("unexpected overlay_source without replay_source")
+        elif "overlay_source" in attempt:
+            raise ValueError("unexpected overlay_source without candidate")
     derived = ("evidence", "artifact_sha256", "repeated_runtime_identity", "screening_speedup")
     expected = _json(_bytes(receipt["attempts"]))
     for attempt in expected:
@@ -1298,6 +1581,19 @@ def _verify_terminal(report, rounds, manifest, root):
     measured = replay or noise_limited
     served_path = root / "final" / "engine" / "served" / "result.json"
     served = _json(served_path.read_bytes()) if served_path.is_file() else None
+    if served is not None and chosen is not None and "finalization" in manifest:
+        recipe_path = root / "final" / "engine" / "candidate-recipe.json"
+        if recipe_path.is_symlink() or not recipe_path.is_file():
+            raise ValueError("terminal finalization candidate recipe missing")
+        candidate_recipe = _json(recipe_path.read_bytes())
+        expected_ref = chosen.get("overlay_source") or chosen["candidate"]["source"]
+        target_key = manifest["finalization"]["overlay_target"]
+        overlay_entry = (candidate_recipe.get("overlay") or {}).get(target_key)
+        if (not isinstance(overlay_entry, dict)
+                or overlay_entry.get("source") != expected_ref["path"]
+                or overlay_entry.get("before_sha256") != manifest["finalization"]["preimage_sha256"]
+                or _sha(Path(overlay_entry["source"]).read_bytes()) != expected_ref["sha256"]):
+            raise ValueError("terminal finalization overlay source drift")
     inconclusive = report.get("served_inconclusive") is True
     if "engine" in report:
         if inconclusive:
@@ -1402,7 +1698,12 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
             raise ValueError("optimization output is already in use") from exc
         state_path = root / "identity.json"
         if resume:
+            if state_path.is_symlink() or not state_path.is_file():
+                raise ValueError("optimization identity receipt is missing or invalid")
             identity = _json(state_path.read_bytes())
+            raw_probe = Path(manifest_path).resolve(strict=True)
+            if not raw_probe.is_file() or raw_probe.stat().st_size > 16 * 1024 * 1024 or _sha(raw_probe.read_bytes()) != identity.get("manifest_sha256"):
+                raise ValueError("optimization manifest/source/input identity drift")
         elapsed = (0 if (root / "optimization.json").exists() else
                    accounting.enter_context(_active_elapsed(root, identity["manifest_sha256"], started, resume)))
         if resume:
@@ -1421,6 +1722,7 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                     stream.write(data)
         rounds = []
         resume_runtime = set()
+        resumable_round = None
         for index in range(manifest["iterations"]):
             receipt_path = root / f"round-{index:03d}.json"
             directory = root / f"round-{index:03d}"
@@ -1433,7 +1735,15 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                 if on_progress:
                     on_progress(_round_progress(receipt, restored=True))
             elif directory.exists():
-                raise ValueError("unfinished round cannot be resumed without repeating work")
+                later = any((root / f"round-{j:03d}.json").exists() or (root / f"round-{j:03d}").exists()
+                            for j in range(index + 1, manifest["iterations"]))
+                generation_dir = directory / "generation"
+                if (not resume or later or directory.is_symlink() or not directory.is_dir()
+                        or (directory / "search").exists()
+                        or generation_dir.is_symlink() or not generation_dir.is_dir()):
+                    raise ValueError("unfinished round cannot be resumed without repeating work")
+                resumable_round = index
+                break
             else:
                 break
         final_path = root / "optimization.json"
@@ -1457,10 +1767,17 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                       "Held-out confirmation concerns captured GPU replay, never served performance.",
                       "Trusted launch/build recipes are not sandboxed; model output never supplies commands."]}
         seen = {identity["source_sha256"]}
+        replay_source = None
+        if "replay_source" in manifest["target"]:
+            replay_source = Path(manifest["target"]["replay_source"]["path"]).read_bytes().decode("utf-8")
+            seen.add(manifest["target"]["replay_source"]["sha256"])
         runtime_seen = set()
         for receipt in rounds:
             seen.update(attempt["source_sha256"] for attempt in receipt["attempts"] if "source_sha256" in attempt)
             runtime_seen.update(attempt["artifact_sha256"] for attempt in receipt["attempts"] if "artifact_sha256" in attempt)
+        heartbeat_lock = threading.Lock()
+        def heartbeat():
+            _heartbeat_elapsed(root, identity["manifest_sha256"], started, heartbeat_lock)
         try:
             for index in range(len(rounds), manifest["iterations"]):
                 budget.check()
@@ -1470,7 +1787,9 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                 if _inputs(manifest, identity_cache) != inputs:
                     raise ValueError("input identity drift before round")
                 directory = root / f"round-{index:03d}"
-                directory.mkdir(mode=0o700)
+                resuming_round = (index == resumable_round)
+                if not resuming_round:
+                    directory.mkdir(mode=0o700)
                 round_started = time.monotonic()
                 deadline = min(budget.deadline, round_started + manifest["budgets"]["iteration_seconds"])
                 receipt = {"iteration": index, "identity": identity["manifest_sha256"], "attempts": [],
@@ -1478,24 +1797,52 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                 result = None
                 try:
                     generation = directory / "generation"
-                    generation.mkdir(mode=0o700)
-                    attempts, candidates, lifecycle = _generate(manifest, source, rounds, index, generation, budget,
-                        min(deadline, time.monotonic() + manifest["budgets"]["generation_seconds"]))
+                    if resuming_round:
+                        for stale_part in generation.glob("*.part"):
+                            if stale_part.is_symlink():
+                                raise _ResumeIntegrityError("unfinished generation artifact symlink")
+                            stale_part.unlink()
+                    else:
+                        generation.mkdir(mode=0o700)
+                    attempts, candidates, lifecycle = _generate(
+                        manifest, source, rounds, index, generation, budget,
+                        min(deadline, time.monotonic() + manifest["budgets"]["generation_seconds"]),
+                        replay_source=replay_source, resume_generation=resuming_round, heartbeat=heartbeat)
+                    heartbeat()
                     receipt.update(attempts=attempts, generation=lifecycle)
                     if not any(candidate is not None for candidate in candidates):
                         receipt["errors"].extend(lifecycle["errors"])
                     admitted = []
-                    for attempt, candidate in zip(attempts, candidates):
-                        if candidate is None:
+                    for attempt, candidate_pair in zip(attempts, candidates):
+                        if candidate_pair is None:
                             continue
+                        candidate, replay_candidate = candidate_pair
                         digest = attempt["source_sha256"]
                         if digest in seen:
                             attempt.update(status="duplicate", errors=attempt["errors"] + ["source identity already attempted; no repeat timing"])
                             continue
                         seen.add(digest)
-                        path = directory / (attempt["id"] + ".metal")
-                        budget.save(path, candidate.encode())
-                        spec = {"id": attempt["id"], "hypothesis": attempt["hypothesis"], "source": {"path": str(path), "sha256": digest}}
+                        overlay_path = directory / (attempt["id"] + ".metal")
+                        overlay_bytes = candidate.encode()
+                        if resuming_round and overlay_path.exists():
+                            if overlay_path.is_symlink() or overlay_path.read_bytes() != overlay_bytes:
+                                raise _ResumeIntegrityError("unfinished round candidate content drift")
+                        else:
+                            budget.save(overlay_path, overlay_bytes)
+                        if replay_candidate is not None:
+                            replay_path = directory / (attempt["id"] + "-replay.metal")
+                            replay_bytes = replay_candidate.encode()
+                            if resuming_round and replay_path.exists():
+                                if replay_path.is_symlink() or replay_path.read_bytes() != replay_bytes:
+                                    raise _ResumeIntegrityError("unfinished round replay candidate content drift")
+                            else:
+                                budget.save(replay_path, replay_bytes)
+                            spec = {"id": attempt["id"], "hypothesis": attempt["hypothesis"],
+                                    "source": {"path": str(replay_path), "sha256": digest}}
+                            attempt["overlay_source"] = {"path": str(overlay_path), "sha256": _sha(overlay_bytes)}
+                        else:
+                            spec = {"id": attempt["id"], "hypothesis": attempt["hypothesis"],
+                                    "source": {"path": str(overlay_path), "sha256": digest}}
                         if "provenance" in manifest["target"]:
                             spec["provenance"] = manifest["target"]["provenance"]
                         attempt.update(status="evaluated", candidate=spec)
@@ -1503,6 +1850,7 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                     if admitted:
                         search_started = time.monotonic()
                         result = _run_search(manifest, admitted, manifest["cases"], directory, budget, deadline, manifest["budgets"]["iteration_bytes"])
+                        heartbeat()
                         receipt["search"] = {"ok": result.get("ok") is True, "receipt": str(directory / "search" / "search.json"),
                                              "exploratory_confirmed_candidate": result.get("confirmed_kernel_candidate")}
                         _evidence(attempts, result, runtime_seen)
@@ -1511,6 +1859,8 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                         receipt["search"]["resources"] = result.get("resources", {})
                         if not _authoritative(result):
                             receipt["errors"].append("training capture search failed: " + str(result.get("errors", []))[:4096])
+                except _ResumeIntegrityError:
+                    raise
                 except _ERRORS as exc:
                     receipt["errors"].append(str(exc)[:4096])
                     if not receipt["attempts"]:
@@ -1573,7 +1923,8 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                     report["held_out"]["noise_limited"] = True
                 if (confirmed or noise_limited) and "finalization" in manifest:
                     try:
-                        served = _finalize(manifest, finalist, final / "engine", budget)
+                        finalize_kwargs = {"overlay_source": chosen["overlay_source"]} if "overlay_source" in chosen else {}
+                        served = _finalize(manifest, finalist, final / "engine", budget, **finalize_kwargs)
                     except ValueError as exc:
                         served_receipt = final / "engine" / "served" / "result.json"
                         if not _inconclusive_served(exc) or not served_receipt.is_file():
@@ -1598,6 +1949,8 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                 report.update(confirmed_kernel_candidate=None, accepted_engine_improvement=False,
                               accepted_optimization=False, verdict="EVIDENCE_FAILED")
                 report["errors"].append("one or more optimization rounds failed operationally")
+        except _ResumeIntegrityError:
+            raise
         except (*_ERRORS, RuntimeError) as exc:
             report.update(ok=False, confirmed_kernel_candidate=None, accepted_engine_improvement=False,
                           accepted_optimization=False, verdict="EVIDENCE_FAILED")
