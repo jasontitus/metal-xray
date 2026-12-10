@@ -407,7 +407,8 @@ def _load(path):
     path = Path(path).resolve(strict=True)
     value = _object(_json(path), "served experiment")
     if set(value) - {"version", "baseline", "candidate", "rounds", "screen_rounds", "confirm_rounds",
-                     "metric", "cases", "model_artifacts", "max_memory_ratio", "server_policy"}:
+                     "metric", "cases", "model_artifacts", "max_memory_ratio", "server_policy",
+                     "sample_cooldown_seconds"}:
         raise ValueError("unknown served experiment field")
     if type(value.get("version")) is not int or value["version"] != 1:
         raise ValueError("unsupported served experiment version")
@@ -422,6 +423,9 @@ def _load(path):
     limit = value.get("max_memory_ratio", 1.05)
     if type(limit) not in (int, float) or not math.isfinite(limit) or not 1 <= limit <= 2:
         raise ValueError("invalid served memory nonregression limit")
+    cooldown = value.get("sample_cooldown_seconds", 0.0)
+    if type(cooldown) not in (int, float) or not math.isfinite(cooldown) or not 0 <= cooldown <= 30:
+        raise ValueError("invalid served sample cooldown")
     from .engine_build import verify_build_receipt
     prepared, receipts, models = [], [], []
     verified_receipts = {}
@@ -554,6 +558,7 @@ def run_served_experiment(manifest_path, output):
                 case_report = {"id": case["id"], "phases": {}, "eligible": False}
                 cases.append(case_report)
                 infos = {}
+                cooldown = float(manifest.get("sample_cooldown_seconds", 0.0))
                 for phase in ("before", "comparison", "after"):
                     rows = []
                     case_report["phases"][phase] = rows
@@ -570,6 +575,8 @@ def run_served_experiment(manifest_path, output):
                                 row["retried"] = True
                                 row["retry_error"] = retry_error
                             rows.append(row)
+                            if cooldown > 0:
+                                time.sleep(cooldown)
                     infos[phase] = _inspect_phase(rows, stage_rounds, metric, controls=phase != "comparison")
                     _save(output / "result.json", report)
                 if any(info["work_identity"] != infos["before"]["work_identity"] for info in infos.values()):

@@ -656,6 +656,14 @@ class ServedAcceptanceTests(unittest.TestCase):
                 self.assertFalse(report["accepted_optimization"])
                 self.assertNotIn("confirm", report["stages"])
 
+    def test_sample_cooldown_seconds_validation(self):
+        with tempfile.TemporaryDirectory() as raw:
+            manifest = Path(raw) / "bad.json"
+            for bad in (-0.1, 31.0, True, "1.0"):
+                manifest.write_text(json.dumps({"version": 1, "rounds": 5, "sample_cooldown_seconds": bad}))
+                with self.assertRaisesRegex(ValueError, "cooldown"):
+                    bench._load(manifest)
+
 
 if __name__ == "__main__":
     unittest.main()
