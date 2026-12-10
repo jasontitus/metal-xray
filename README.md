@@ -266,7 +266,12 @@ metal-xray engine-benchmark served-experiment.json --output results/served
 ```
 
 Capture benchmarks retain ordered before/after A/A and ABBA/BAAB GPU timestamps,
-thermal state, exact parity and uncertainty. Snapshot copies are not timed.
+thermal state, exact parity and uncertainty. Snapshot copies and verification are
+not timed: large oracle buffers (`>= 64 KiB`, within the 2 GiB resident budget)
+are checked byte-for-byte on the GPU, unchanged read-only buffers skip redundant
+host resets, and timed sessions run an 8-dispatch untimed DVFS warmup. Standard
+Apple Metal 3.2/4.0 SDK headers (including `<metal_logging>`, `<metal_tensor>`,
+and `<metal_cooperative_tensor>`) are accepted in self-contained MSL captures.
 These are isolated GPU-duration comparisons, not engine throughput predictions.
 Production profiles wait for recording readiness and retain process identity and
 request windows. Native trace epochs can align GPU/encoding intervals and raw
@@ -295,8 +300,10 @@ Build recipes declare `version: 1`, `engine` (`cooler` or `mlx-serve`),
 `source_root`, named `tools`, explicit `environment`, build `commands`, and named
 `artifacts` including `executable`. Arguments support `{source}`, `{output}` and
 `{tool:NAME}`. `metal_xray.engine_build.cooler_recipe` and `mlx_serve_recipe`
-construct the reviewed engine build sequences. Builds use a new copied tree;
-overlays require preimage hashes. Receipts bind source, tools and artifacts.
+construct the reviewed engine build sequences (auto-scaling `-j` parallelism via
+optional `jobs`, defaulting to `max(2, cpu_count - 2)`). Builds use a new copied
+tree excluding transient build caches and macOS `.DS_Store` metadata; overlays
+require preimage hashes. Receipts bind source, tools and artifacts.
 Optional capability probes must actually return their expected JSON.
 Served receipts also resolve the native Mach-O dependency closure and audit its
 libraries for known capture hooks. Unsupported loader overrides fail closed.
@@ -315,14 +322,18 @@ corpus budgets may reach 16 GiB; each capture remains limited to 2 GiB.
 Served experiments declare `version: 1`, `baseline` and `candidate` objects with
 engine `manifest` and `build_receipt` paths, shared `model_artifacts` records,
 `rounds` (at least five), optional `screen_rounds`/`confirm_rounds`, optional
-`server_policy`, and `cases`. Each case provides `id`, a deterministic text
+`server_policy`, optional `sample_cooldown_seconds` (`0..30`, slept symmetrically
+between samples outside request timing to prevent laptop sustained-power
+throttling), and `cases`. Each case provides `id`, a deterministic text
 `request`, fixed `completion_tokens` matching `request.max_tokens`,
 `concurrency`, `cache_policy` (`cold` or `warm`), and exact `cached_tokens`.
 The objective `metric` is `tokens_per_second`, `ttft_ms`, or `latency_ms`.
 `server_policy: "sample"` (default) starts a fresh owned process for every
 sample, so startup/warmup is outside request timing; `server_policy: "arm"`
 starts one owned server per arm and reuses it, and is accepted only for
-cold-cache cases whose launch disables the engine prefix cache. Warm-cache
+cold-cache cases whose launch disables the engine prefix cache. Both arms prime
+prefill and decode paths with two untimed requests before timed rounds, and
+single-concurrency requests avoid thread-pool wrapper overhead. Warm-cache
 cases explicitly prime the same request. Finalization builds both arms with
 the proposer's pack; the engine recipe's declared model is replaced by that
 model under test and recorded in both build receipts.
@@ -416,6 +427,11 @@ contain private input/weight bytes and require their recorded toolchain for
 source-backed recompilation.
 
 ### Drive recorded searches with a local model
+
+For a complete end-to-end setup and usage walkthrough with the trained
+Inkling-2-Mini Metal-Loop adapter (`r4`/`r5`/`r6`), see
+[`docs/adapter-workflow.md`](docs/adapter-workflow.md) and
+[`docs/training-alignment.md`](docs/training-alignment.md).
 
 ```bash
 metal-xray optimize-engine optimizer.json --output results/optimization-001
