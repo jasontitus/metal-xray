@@ -332,3 +332,16 @@ class RuntimeClosureTests(unittest.TestCase):
         self.assertEqual(upgraded["instrumentation"], "capture")
         self.assertIn(str(external), upgraded["instrumentation_audit"]["matches"])
         self.assertEqual(build.verify_build_receipt(self.receipt_path)["instrumentation"], "capture")
+
+    def test_source_snapshot_excludes_finder_ds_store_metadata(self):
+        (self.original / ".DS_Store").write_bytes(b"finder-metadata-v1")
+        sub = self.original / "nested"
+        sub.mkdir(exist_ok=True)
+        (sub / ".DS_Store").write_bytes(b"finder-metadata-v2")
+        receipt = self.run_recipe()
+        self.assertNotIn(".DS_Store", receipt["original_files"])
+        self.assertNotIn("nested/.DS_Store", receipt["original_files"])
+        self.assertNotIn(".DS_Store", receipt["frozen_sources"])
+        self.assertNotIn("nested/.DS_Store", receipt["frozen_sources"])
+        self.assertFalse((self.output / "source" / ".DS_Store").exists())
+        self.assertFalse((self.output / "source" / "nested" / ".DS_Store").exists())

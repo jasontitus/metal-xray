@@ -23,7 +23,7 @@ from .capture_provenance import (_absolute_file_name, _environment, _fingerprint
                                  _read_json, _relative, _sha256, _verify_file, _write_sealed)
 
 _EXCLUDED = {".git", ".zig-cache", ".zig-global-cache", ".ccache", "__pycache__",
-             ".zig-toolchain", "zig-out", "build-capture", "node_modules"}
+             ".zig-toolchain", "zig-out", "build-capture", "node_modules", ".DS_Store"}
 _CAPTURE_MARKERS = (b"metal_xray_capture_event", b"METAL_XRAY_CAPTURE_", b"mxray_event",
                     b"mxray_cooler_event", b"capture_mlx_support.h", b"capture_hook.h")
 _TOKEN = re.compile(r"\{([^{}]+)\}")
