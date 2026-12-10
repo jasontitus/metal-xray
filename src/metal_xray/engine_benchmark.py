@@ -25,6 +25,15 @@ from .capture import _integer, _json, _object, _save, _sha, _text
 from .measurement import paired_uncertainty
 
 
+_HIGHER_IS_BETTER_METRICS = ("tokens_per_second", "prefill_tok_per_sec", "decode_tok_per_sec")
+_LOWER_IS_BETTER_METRICS = ("ttft_ms", "latency_ms")
+_SUPPORTED_METRICS = _HIGHER_IS_BETTER_METRICS + _LOWER_IS_BETTER_METRICS
+_SECONDARY_METRICS = ("prefill_tok_per_sec", "decode_tok_per_sec", "ttft_ms", "latency_ms", "tokens_per_second")
+_LADDER_VOCAB = (
+    "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+    "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
+)
+
 def host_state():
     """Read public macOS thermal/power state without dispatching GPU work."""
     if sys.platform != "darwin":
@@ -198,6 +207,37 @@ def _prime_server(prepared, process, case, output):
         adapter._completion(prime, manifest["model"])
     _save(output / "prime.json", prime)
 
+
+def _phase_throughputs(responses, concurrency):
+    """Compute honest prefill and decode token rates from observed SSE timings."""
+    uncached_per_req = [
+        r["usage"]["prompt_tokens"] - r["usage"]["prompt_tokens_details"]["cached_tokens"]
+        for r in responses
+    ]
+    if concurrency == 1:
+        r = responses[0]
+        uncached = uncached_per_req[0]
+        ct = r["usage"]["completion_tokens"]
+        chunks = r.get("text_chunk_times_ms") or []
+        ttft_ms = r["ttft_ms"]
+        prefill_tok_per_sec = (
+            uncached / (ttft_ms / 1000.0) if (uncached > 0 and ttft_ms > 0) else None
+        )
+        decode_ms = r["latency_ms"] - ttft_ms
+        decode_tok_per_sec = (
+            (ct - 1) / (decode_ms / 1000.0)
+            if (ct > 1 and len(chunks) >= 2 and decode_ms > 0)
+            else None
+        )
+        return prefill_tok_per_sec, decode_tok_per_sec
+    max_ttft_ms = max(r["ttft_ms"] for r in responses)
+    prefill_tok_per_sec = (
+        sum(uncached_per_req) / (max_ttft_ms / 1000.0)
+        if (all(u > 0 for u in uncached_per_req) and max_ttft_ms > 0)
+        else None
+    )
+    return prefill_tok_per_sec, None
+
 def _request_sample(prepared, process, case, output):
     manifest, command, cwd, _, endpoint, _ = prepared
     output.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -226,9 +266,12 @@ def _request_sample(prepared, process, case, output):
             raise ValueError("served comparison did not perform declared fixed token work")
         if usage["prompt_tokens_details"]["cached_tokens"] != case["cached_tokens"]:
             raise ValueError("served cache state differs from declared case")
+    prefill_tok_per_sec, decode_tok_per_sec = _phase_throughputs(responses, case["concurrency"])
     result = {"responses": responses, "host_before": before, "host_after": after,
               "rss_after_bytes": rss, "batch_latency_ms": elapsed * 1000,
               "tokens_per_second": sum(r["usage"]["completion_tokens"] for r in responses) / elapsed,
+              "prefill_tok_per_sec": prefill_tok_per_sec,
+              "decode_tok_per_sec": decode_tok_per_sec,
               "ttft_ms": statistics.mean(r["ttft_ms"] for r in responses),
               "latency_ms": statistics.mean(r["latency_ms"] for r in responses)}
     _save(output / "sample.json", result)
@@ -274,6 +317,7 @@ def _cache_disabled(argv):
 def _inspect_phase(rows, rounds, metric, controls=False):
     ratios, values = [], [[], []]
     identities = set()
+    phase_samples = [[], []]
     for round_index in range(rounds):
         order = (0, 1, 1, 0) if round_index % 2 == 0 else (1, 0, 0, 1)
         pair = [[], []]
@@ -289,13 +333,14 @@ def _inspect_phase(rows, rounds, metric, controls=False):
                 usage = response["usage"]
                 identities.add((response["output_sha256"], response["finish_reason"], usage["prompt_tokens"],
                                 usage["completion_tokens"], usage["prompt_tokens_details"]["cached_tokens"]))
-            value = sample[metric]
-            if not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            value = sample.get(metric)
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
                 raise ValueError("invalid served timing sample")
             pair[arm].append(value)
             values[arm].append(value)
+            phase_samples[arm].append(sample)
         a, b = (statistics.mean(p) for p in pair)
-        ratios.append(b / a if metric == "tokens_per_second" else a / b)
+        ratios.append(b / a if metric in _HIGHER_IS_BETTER_METRICS else a / b)
     if len(identities) != 1:
         raise ValueError("served outputs or actual work differ across comparison arms")
     cvs = [statistics.pstdev(v) / statistics.mean(v) for v in values]
@@ -306,10 +351,40 @@ def _inspect_phase(rows, rounds, metric, controls=False):
     robust_interval = paired_uncertainty(ratios, robust=True)
     if controls and (robust_interval["lower"] < 0.98 or robust_interval["upper"] > 1.02):
         raise ValueError("served A/A interval is outside [0.98,1.02]")
+    secondary_metrics = {}
+    for sec_metric in _SECONDARY_METRICS:
+        sec_values = [[], []]
+        valid = True
+        for arm in (0, 1):
+            for sample in phase_samples[arm]:
+                sec_value = sample.get(sec_metric)
+                if type(sec_value) not in (int, float) or not math.isfinite(sec_value) or sec_value <= 0:
+                    valid = False
+                    break
+                sec_values[arm].append(sec_value)
+            if not valid:
+                break
+        if valid and sec_values[0] and sec_values[1]:
+            medians = [statistics.median(v) for v in sec_values]
+            b_med, c_med = medians[0], medians[1]
+            if (type(b_med) in (int, float) and type(c_med) in (int, float)
+                    and math.isfinite(b_med) and math.isfinite(c_med)
+                    and b_med > 0 and c_med > 0):
+                speedup = c_med / b_med if sec_metric in _HIGHER_IS_BETTER_METRICS else b_med / c_med
+            else:
+                speedup = None
+            secondary_metrics[sec_metric] = {
+                "median": medians,
+                "min": [min(v) for v in sec_values],
+                "speedup": speedup,
+            }
     return {"uncertainty": interval, "robust_uncertainty": robust_interval,
             "noise_cv": cvs, "robust_cv": robust_cvs, "paired_ratios": ratios,
-            "median": [statistics.median(v) for v in values], "work_identity": list(next(iter(identities)))}
-
+            "median": [statistics.median(v) for v in values],
+            "min": [min(v) for v in values],
+            "max": [max(v) for v in values],
+            "secondary_metrics": secondary_metrics,
+            "work_identity": list(next(iter(identities)))}
 
 def _warmup_policy(manifest):
     if not manifest.get("warmup", True):
@@ -418,7 +493,8 @@ def _load(path):
             _integer(value[key], "served " + key, 5, 20)
     if value.get("server_policy", "sample") not in ("sample", "arm"):
         raise ValueError("unsupported served server policy")
-    if value.get("metric", "tokens_per_second") not in ("tokens_per_second", "ttft_ms", "latency_ms"):
+    metric = value.get("metric", "tokens_per_second")
+    if metric not in _SUPPORTED_METRICS:
         raise ValueError("unsupported served objective")
     limit = value.get("max_memory_ratio", 1.05)
     if type(limit) not in (int, float) or not math.isfinite(limit) or not 1 <= limit <= 2:
@@ -487,6 +563,10 @@ def _load(path):
             raise ValueError("explicit cold or warm cache policy required")
         if (case["cache_policy"] == "cold") != (case["cached_tokens"] == 0):
             raise ValueError("cache policy and expected cached tokens disagree")
+        if metric == "decode_tok_per_sec" and (case["completion_tokens"] < 2 or case["concurrency"] != 1):
+            raise ValueError("decode_tok_per_sec requires completion_tokens >= 2 and concurrency == 1")
+        if metric == "prefill_tok_per_sec" and case["concurrency"] != 1:
+            raise ValueError("prefill_tok_per_sec requires concurrency == 1")
     if value.get("server_policy", "sample") == "arm":
         if any(case.get("cache_policy") != "cold" for case in cases):
             raise ValueError("arm server policy requires cold-cache cases")
@@ -507,7 +587,9 @@ def run_served_experiment(manifest_path, output):
     output = Path(output).absolute()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     _save(output / "manifest.json", manifest)
+    metric = manifest.get("metric", "tokens_per_second")
     report = {"ok": False, "accepted_optimization": False, "verdict": "EVIDENCE_FAILED",
+              "metric": metric,
               "evidence_kind": "owned_uninstrumented_http", "builds": receipts, "stages": {},
               "comparison_kind": "same-build-control" if control_only else "candidate",
               "limitations": ["TTFT is first client-observed text, including transport buffering.",
@@ -515,7 +597,6 @@ def run_served_experiment(manifest_path, output):
                               "RSS sums the owned process group after each batch; shared pages may be counted twice and GPU peaks are not measured.",
                               "Receipt model trees are verified; undeclared engine-side model substitution is outside this audit.",
                               "A/A controls and thermal state constrain noise, not exclusive host ownership."]}
-    metric = manifest.get("metric", "tokens_per_second")
     policy = manifest.get("server_policy", "sample")
     servers = {}
 
@@ -627,3 +708,152 @@ def run_served_experiment(manifest_path, output):
                     pass
     _save(output / "result.json", report)
     return report
+
+
+def context_ladder_cases(*, rungs=(512, 2048, 4096), decode_tokens=128,
+                         prefill_completion_tokens=4, cache_policy="cold",
+                         cached_tokens=0, concurrency=1) -> list[dict]:
+    """Build deterministic served-benchmark cases spanning approximate prompt-token rungs.
+
+    Rung sizes are approximate prompt token targets (one space-delimited ASCII word
+    per target token) rather than tokenizer-exact counts, paired with one dedicated
+    decode case. Output conforms strictly to _load()'s served-experiment case schema.
+    """
+    if isinstance(rungs, (str, bytes)) or not hasattr(rungs, "__iter__"):
+        raise ValueError("rungs must be a non-empty sequence of positive integers")
+    rung_list = list(rungs)
+    if not rung_list or len(rung_list) > 31:
+        raise ValueError("rungs must contain 1..31 prompt targets")
+    seen_rungs = set()
+    for rung in rung_list:
+        if type(rung) is not int or rung < 1:
+            raise ValueError("each rung must be a positive integer")
+        if rung in seen_rungs:
+            raise ValueError("rungs must be unique")
+        seen_rungs.add(rung)
+    _integer(decode_tokens, "decode tokens", 1, 4096)
+    _integer(prefill_completion_tokens, "prefill completion tokens", 1, 4096)
+    _integer(concurrency, "concurrency", 1, 16)
+    _integer(cached_tokens, "expected cached tokens", 0)
+    if cache_policy not in ("cold", "warm"):
+        raise ValueError("explicit cold or warm cache policy required")
+    if (cache_policy == "cold") != (cached_tokens == 0):
+        raise ValueError("cache policy and expected cached tokens disagree")
+    cases = []
+    vocab_len = len(_LADDER_VOCAB)
+    for rung in rung_list:
+        body = " ".join(_LADDER_VOCAB[index % vocab_len] for index in range(rung))
+        prompt = (
+            f"Context ladder prefill probe (approx {rung} tokens). "
+            f"Reply briefly after reading: {body}"
+        )
+        cases.append({
+            "id": f"prefill_approx_{rung}",
+            "request": {
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": prefill_completion_tokens,
+                "temperature": 0,
+            },
+            "completion_tokens": prefill_completion_tokens,
+            "cached_tokens": cached_tokens,
+            "cache_policy": cache_policy,
+            "concurrency": concurrency,
+        })
+    cases.append({
+        "id": f"decode_{decode_tokens}",
+        "request": {
+            "messages": [{
+                "role": "user",
+                "content": (
+                    f"Write a continuous numbered list from 1 to {decode_tokens * 2} "
+                    "with one short English sentence per item."
+                ),
+            }],
+            "max_tokens": decode_tokens,
+            "temperature": 0,
+        },
+        "completion_tokens": decode_tokens,
+        "cached_tokens": cached_tokens,
+        "cache_policy": cache_policy,
+        "concurrency": concurrency,
+    })
+    return cases
+
+
+def render_markdown_table(report: dict) -> str:
+    """Render a PR-ready Markdown comparison table from a served experiment report."""
+    if not isinstance(report, dict):
+        raise ValueError("served report must be an object")
+    lines = [
+        "| Case | Stage | Runs/arm | Baseline Median (min) | Candidate Median (min) | Speedup | 95% CI | Verdict |",
+        "| --- | --- | ---: | ---: | ---: | ---: | --- | --- |",
+    ]
+    stages = report.get("stages")
+    if not isinstance(stages, dict):
+        stages = {}
+    ordered_stages = [name for name in ("screen", "confirm") if name in stages]
+    ordered_stages.extend(name for name in stages if name not in ordered_stages)
+    overall_verdict = str(report.get("verdict", "UNKNOWN"))
+    control_only = report.get("comparison_kind") == "same-build-control"
+
+    def is_finite_num(value):
+        return type(value) in (int, float) and math.isfinite(value)
+
+    def fmt_pair(comp, arm):
+        if not isinstance(comp, dict):
+            return "n/a"
+        medians = comp.get("median")
+        if not isinstance(medians, (list, tuple)) or len(medians) <= arm or not is_finite_num(medians[arm]):
+            return "n/a"
+        mins = comp.get("min")
+        if isinstance(mins, (list, tuple)) and len(mins) > arm and is_finite_num(mins[arm]):
+            return f"{medians[arm]:.2f} ({mins[arm]:.2f})"
+        return f"{medians[arm]:.2f}"
+
+    for stage in ordered_stages:
+        cases = stages.get(stage)
+        if not isinstance(cases, list):
+            continue
+        for case in cases:
+            if not isinstance(case, dict):
+                continue
+            case_id = str(case.get("id", "unknown")).replace("|", "\\|")
+            summaries = case.get("summaries") if isinstance(case.get("summaries"), dict) else {}
+            comp = summaries.get("comparison") if isinstance(summaries.get("comparison"), dict) else None
+            phases = case.get("phases") if isinstance(case.get("phases"), dict) else {}
+            comp_rows = phases.get("comparison") if isinstance(phases.get("comparison"), list) else None
+            if comp_rows:
+                runs_per_arm = str(sum(1 for row in comp_rows if isinstance(row, dict) and row.get("arm") == 0))
+            elif comp and isinstance(comp.get("paired_ratios"), list):
+                runs_per_arm = str(2 * len(comp["paired_ratios"]))
+            else:
+                runs_per_arm = "n/a"
+            uncertainty = case.get("uncertainty")
+            if not isinstance(uncertainty, dict) and isinstance(comp, dict):
+                uncertainty = comp.get("uncertainty")
+            estimate = uncertainty.get("estimate") if isinstance(uncertainty, dict) else None
+            if is_finite_num(estimate):
+                speedup = f"{estimate:.3f}x"
+            else:
+                speedup = "n/a"
+            lower = uncertainty.get("lower") if isinstance(uncertainty, dict) else None
+            upper = uncertainty.get("upper") if isinstance(uncertainty, dict) else None
+            if is_finite_num(lower) and is_finite_num(upper):
+                ci = f"[{lower:.3f}x, {upper:.3f}x]"
+            else:
+                ci = "n/a"
+            if not case.get("eligible"):
+                row_verdict = overall_verdict
+            elif control_only:
+                row_verdict = "SAME_BUILD_CONTROL"
+            elif case.get("verified_gain"):
+                row_verdict = "VERIFIED_GAIN"
+            else:
+                row_verdict = "NO_VERIFIED_GAIN"
+            lines.append(
+                f"| {case_id} | {stage} | {runs_per_arm} | {fmt_pair(comp, 0)} | "
+                f"{fmt_pair(comp, 1)} | {speedup} | {ci} | {row_verdict} |"
+            )
+    lines.append("")
+    lines.append(f"Overall verdict: `{overall_verdict}`")
+    return "\n".join(lines)

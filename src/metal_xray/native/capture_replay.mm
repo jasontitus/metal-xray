@@ -39,6 +39,117 @@ static uint64_t number(id value, uint64_t maximum = UINT64_MAX) {
     require(!errno && end && !*end && n <= maximum, "integer outside supported range");
     return n;
 }
+static double finite_double(id value) {
+    require([value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID(), "expected finite number");
+    double d = [value doubleValue];
+    require(std::isfinite(d), "expected finite number");
+    return d;
+}
+static uint64_t integer_strict(id value, uint64_t maximum = UINT64_MAX) {
+    require([value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID(), "expected unsigned integer");
+    require(!CFNumberIsFloatType((__bridge CFNumberRef)value), "expected integer");
+    return number(value, maximum);
+}
+enum class ToleranceDtype { BF16, F16, F32 };
+struct BufferTolerance {
+    ToleranceDtype dtype = ToleranceDtype::F32;
+    size_t elem_size = 4;
+    double atol = 0.0;
+    double rtol = 0.0;
+    bool has_max_ulp = false;
+    uint64_t max_ulp = 0;
+};
+struct ObservedError {
+    double max_abs_err = 0.0;
+    double max_rel_err = 0.0;
+    uint64_t max_ulp_err = 0;
+    uint64_t elements_differing = 0;
+    void merge(const ObservedError &other) {
+        if (std::isfinite(other.max_abs_err) && other.max_abs_err > max_abs_err) max_abs_err = other.max_abs_err;
+        if (std::isfinite(other.max_rel_err) && other.max_rel_err > max_rel_err) max_rel_err = other.max_rel_err;
+        if (other.max_ulp_err > max_ulp_err) max_ulp_err = other.max_ulp_err;
+        elements_differing += other.elements_differing;
+    }
+    NSDictionary *to_json() const {
+        return @{
+            @"max_abs_err": @(std::isfinite(max_abs_err) ? max_abs_err : 0.0),
+            @"max_rel_err": @(std::isfinite(max_rel_err) ? max_rel_err : 0.0),
+            @"max_ulp_err": @(max_ulp_err),
+            @"elements_differing": @(elements_differing)
+        };
+    }
+};
+struct DecodedFloat {
+    double value;
+    int64_t ordered;
+    bool is_nan;
+    bool is_inf;
+    bool sign;
+};
+static DecodedFloat decode_bf16(uint16_t b) {
+    bool sign = (b >> 15) != 0;
+    uint32_t exp = (b >> 7) & 0xFFu;
+    uint32_t frac = b & 0x7Fu;
+    bool is_nan = (exp == 0xFFu && frac != 0);
+    bool is_inf = (exp == 0xFFu && frac == 0);
+    double val = 0.0;
+    if (!is_nan && !is_inf) {
+        if (exp == 0) {
+            val = std::ldexp((double)frac, -133);
+            if (sign) val = -val;
+        } else {
+            uint32_t u = ((uint32_t)b) << 16;
+            float f = 0.0f;
+            std::memcpy(&f, &u, sizeof(f));
+            val = (double)f;
+        }
+    }
+    int64_t mag = (int64_t)(b & 0x7FFFu);
+    int64_t ordered = sign ? -mag : mag;
+    return {val, ordered, is_nan, is_inf, sign};
+}
+static DecodedFloat decode_f16(uint16_t b) {
+    bool sign = (b >> 15) != 0;
+    uint32_t exp = (b >> 10) & 0x1Fu;
+    uint32_t frac = b & 0x3FFu;
+    bool is_nan = (exp == 0x1Fu && frac != 0);
+    bool is_inf = (exp == 0x1Fu && frac == 0);
+    double val = 0.0;
+    if (!is_nan && !is_inf) {
+        if (exp == 0) val = std::ldexp((double)frac, -24);
+        else val = std::ldexp((double)(1024u + frac), (int)exp - 25);
+        if (sign) val = -val;
+    }
+    int64_t mag = (int64_t)(b & 0x7FFFu);
+    int64_t ordered = sign ? -mag : mag;
+    return {val, ordered, is_nan, is_inf, sign};
+}
+static DecodedFloat decode_f32(uint32_t b) {
+    bool sign = (b >> 31) != 0;
+    uint32_t exp = (b >> 23) & 0xFFu;
+    uint32_t frac = b & 0x7FFFFFu;
+    bool is_nan = (exp == 0xFFu && frac != 0);
+    bool is_inf = (exp == 0xFFu && frac == 0);
+    double val = 0.0;
+    if (!is_nan && !is_inf) {
+        if (exp == 0) {
+            val = std::ldexp((double)frac, -149);
+            if (sign) val = -val;
+        } else {
+            float f = 0.0f;
+            std::memcpy(&f, &b, sizeof(f));
+            val = (double)f;
+        }
+    }
+    int64_t mag = (int64_t)(b & 0x7FFFFFFFu);
+    int64_t ordered = sign ? -mag : mag;
+    return {val, ordered, is_nan, is_inf, sign};
+}
+static id format_decoded_for_json(const DecodedFloat &d) {
+    if (d.is_nan) return @"nan";
+    if (d.is_inf) return d.sign ? @"-inf" : @"inf";
+    return std::isfinite(d.value) ? (id)@(d.value) : (id)@"nonfinite";
+}
 static NSString *hex(const void *bytes, size_t size) {
     static const char digits[] = "0123456789abcdef";
     std::string output(size * 2, '0'); const uint8_t *p = static_cast<const uint8_t *>(bytes);
@@ -153,7 +264,7 @@ static bool constants_equal(id left_value, id right_value) {
     return remaining.empty();
 }
 struct Constant { NSUInteger index; MTLDataType type; NSData *bytes; };
-struct Library { NSDictionary *description; NSData *bytes; id<MTLLibrary> object; };
+struct Library { NSDictionary *description; NSDictionary *effective_description; NSData *bytes; id<MTLLibrary> object; };
 struct Pipeline { NSDictionary *description; std::vector<Constant> constants; id<MTLComputePipelineState> object[2]; NSArray *arguments[2]; };
 struct Candidate {
     std::string pipeline;
@@ -270,6 +381,27 @@ static NSDictionary *replay(NSDictionary *request) {
             require(ids.insert(str(identifier)).second, "duplicate search candidate id");
         }
     }
+    NSDictionary *compile_options = nil;
+    NSString *override_math_mode = nil;
+    NSNumber *override_language_version = nil;
+    if (request[@"compile_options"] && request[@"compile_options"] != [NSNull null]) {
+        compile_options = object(request[@"compile_options"]);
+        require(compile_options.count > 0, "compile_options must specify math_mode or language_version");
+        for (id key in compile_options) {
+            require([key isKindOfClass:NSString.class] &&
+                    ([key isEqual:@"math_mode"] || [key isEqual:@"language_version"]),
+                    "unknown compile_options key");
+        }
+        if (compile_options[@"math_mode"]) {
+            override_math_mode = string(compile_options[@"math_mode"]);
+            require([@[@"safe", @"relaxed", @"fast"] containsObject:override_math_mode], "unsupported compile_options math_mode");
+        }
+        if (compile_options[@"language_version"]) {
+            uint64_t lv = integer_strict(compile_options[@"language_version"], UINT32_MAX);
+            require(lv >= 1, "compile_options language_version must be positive");
+            override_language_version = @(lv);
+        }
+    }
     uint64_t capture_loads = 0, buffer_allocations = 0, baseline_compilations = 0;
     uint64_t candidate_compilations = 0, candidate_cache_hits = 0;
     uint64_t candidate_artifact_cache_hits = 0, retained_candidate_bytes = 0, retained_candidate_bytes_peak = 0;
@@ -328,13 +460,59 @@ static NSDictionary *replay(NSDictionary *request) {
                 if (i + 1 != count) account_bytes(resident_bytes, number(object(object(image)[@"expected"])[@"size_bytes"]));
         }
     } else require(!scope[@"oracle"] || [scope[@"oracle"] isEqual:@"final-window"], "missing per-step checkpoints");
+    bool has_source_library = false;
+    bool has_metallib_library = false;
     for (id value in array(bundle[@"libraries"])) {
         NSDictionary *description = object(value); std::string identifier = str(string(description[@"id"]));
         NSString *kind = string(description[@"kind"]);
         require([kind isEqual:@"source"] || [kind isEqual:@"metallib"], "unsupported library kind");
-        if ([kind isEqual:@"source"]) validate_options(description);
-        Library library; library.description = description; library.bytes = artifact(root, description[@"artifact"]);
+        NSDictionary *effective = description;
+        if ([kind isEqual:@"source"]) {
+            has_source_library = true;
+            validate_options(description);
+            if (compile_options) {
+                NSMutableDictionary *merged = [description mutableCopy];
+                if (override_math_mode) merged[@"math_mode"] = override_math_mode;
+                if (override_language_version) merged[@"language_version"] = override_language_version;
+                validate_options(merged);
+                effective = merged;
+            }
+        } else {
+            has_metallib_library = true;
+        }
+        Library library; library.description = description; library.effective_description = effective; library.bytes = artifact(root, description[@"artifact"]);
         require(library.bytes.length && libraries.emplace(identifier, library).second, "duplicate or empty library");
+    }
+    if (compile_options) {
+        require(!has_metallib_library, "compile_options override is unsupported for metallib captures");
+        require(has_source_library, "compile_options override requires at least one source library");
+    }
+    id effective_compile_options = [NSNull null];
+    if (has_source_library) {
+        NSMutableDictionary *per_lib = [NSMutableDictionary dictionary];
+        NSString *common_mode = nil;
+        NSNumber *common_ver = nil;
+        bool same_mode = true, same_ver = true;
+        for (const auto &entry : libraries) {
+            if (![entry.second.effective_description[@"kind"] isEqual:@"source"]) continue;
+            NSString *m = entry.second.effective_description[@"math_mode"];
+            NSNumber *v = @(number(entry.second.effective_description[@"language_version"]));
+            per_lib[text(entry.first)] = @{@"math_mode": m, @"language_version": v};
+            if (!common_mode) { common_mode = m; common_ver = v; }
+            else {
+                if (![common_mode isEqual:m]) same_mode = false;
+                if (![common_ver isEqual:v]) same_ver = false;
+            }
+        }
+        if (same_mode && same_ver) {
+            effective_compile_options = @{@"math_mode": common_mode, @"language_version": common_ver};
+        } else {
+            effective_compile_options = @{
+                @"math_mode": same_mode ? (id)common_mode : (id)[NSNull null],
+                @"language_version": same_ver ? (id)common_ver : (id)[NSNull null],
+                @"libraries": per_lib
+            };
+        }
     }
     for (id value in array(bundle[@"pipelines"])) {
         NSDictionary *description = object(value); std::string identifier = str(string(description[@"id"]));
@@ -361,6 +539,54 @@ static NSDictionary *replay(NSDictionary *request) {
         b.initial_equals_expected = [init_sha isEqual:exp_sha] &&
             equal_bytes(static_cast<const uint8_t *>(b.initial.bytes), static_cast<const uint8_t *>(b.expected.bytes), size);
         require(buffers.emplace(identifier, b).second, "duplicate buffer id");
+    }
+    std::map<std::string, BufferTolerance> tolerances;
+    id normalized_tolerance = [NSNull null];
+    NSString *correctness_mode = @"byte_exact";
+    if (request[@"tolerance"] && request[@"tolerance"] != [NSNull null]) {
+        NSDictionary *tol_obj = object(request[@"tolerance"]);
+        require(tol_obj.count == 1 && tol_obj[@"buffers"] != nil, "tolerance must contain only 'buffers'");
+        NSDictionary *tol_buffers = object(tol_obj[@"buffers"]);
+        require(tol_buffers.count > 0, "tolerance.buffers must be non-empty");
+        NSMutableDictionary *norm_buffers = [NSMutableDictionary dictionary];
+        for (id key in tol_buffers) {
+            NSString *buf_name = string(key);
+            std::string buf_id = str(buf_name);
+            require(buffers.count(buf_id) == 1, "tolerance buffer does not exist in capture");
+            NSDictionary *spec = object(tol_buffers[buf_name]);
+            for (id skey in spec) {
+                require([skey isKindOfClass:NSString.class] &&
+                        ([skey isEqual:@"dtype"] || [skey isEqual:@"atol"] || [skey isEqual:@"rtol"] || [skey isEqual:@"max_ulp"]),
+                        "unknown tolerance buffer spec key");
+            }
+            NSString *dtype_str = string(spec[@"dtype"]);
+            BufferTolerance bt;
+            if ([dtype_str isEqual:@"bf16"]) { bt.dtype = ToleranceDtype::BF16; bt.elem_size = 2; }
+            else if ([dtype_str isEqual:@"f16"]) { bt.dtype = ToleranceDtype::F16; bt.elem_size = 2; }
+            else if ([dtype_str isEqual:@"f32"]) { bt.dtype = ToleranceDtype::F32; bt.elem_size = 4; }
+            else throw Failure("unsupported tolerance dtype");
+            require(buffers.at(buf_id).initial.length % bt.elem_size == 0, "tolerance buffer size is not divisible by element size");
+            if (spec[@"atol"]) {
+                bt.atol = finite_double(spec[@"atol"]);
+                require(bt.atol >= 0.0 && bt.atol <= 1.0, "tolerance atol must be in [0.0, 1.0]");
+            }
+            if (spec[@"rtol"]) {
+                bt.rtol = finite_double(spec[@"rtol"]);
+                require(bt.rtol >= 0.0 && bt.rtol <= 1.0, "tolerance rtol must be in [0.0, 1.0]");
+            }
+            if (spec[@"max_ulp"] && spec[@"max_ulp"] != [NSNull null]) {
+                bt.max_ulp = integer_strict(spec[@"max_ulp"], 16);
+                bt.has_max_ulp = true;
+            }
+            require(bt.atol > 0.0 || bt.rtol > 0.0 || bt.has_max_ulp,
+                    "tolerance buffer spec must specify atol > 0, rtol > 0, or max_ulp");
+            tolerances.emplace(buf_id, bt);
+            NSMutableDictionary *norm_spec = [@{@"dtype": dtype_str, @"atol": @(bt.atol), @"rtol": @(bt.rtol)} mutableCopy];
+            if (bt.has_max_ulp) norm_spec[@"max_ulp"] = @(bt.max_ulp);
+            norm_buffers[buf_name] = norm_spec;
+        }
+        normalized_tolerance = @{@"buffers": norm_buffers};
+        correctness_mode = @"typed_tolerance";
     }
     for (id value in array(bundle[@"steps"])) {
         NSDictionary *description = object(value); Step step;
@@ -533,7 +759,7 @@ static NSDictionary *replay(NSDictionary *request) {
     require(device != nil, "captured Metal device is unavailable");
     for (auto &entry : libraries) {
         Library &library = entry.second;
-        if ([library.description[@"kind"] isEqual:@"source"]) library.object = compile_source(device, library.bytes, library.description);
+        if ([library.effective_description[@"kind"] isEqual:@"source"]) library.object = compile_source(device, library.bytes, library.effective_description);
         else {
             NSData *owner = library.bytes;
             dispatch_data_t data = dispatch_data_create(owner.bytes, owner.length, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ (void)owner; });
@@ -630,8 +856,8 @@ static NSDictionary *replay(NSDictionary *request) {
                 NSDictionary *identity = @{@"kind":candidate.kind, @"sha256":candidate.digest,
                     @"device":@(device.registryID), @"function":pipeline.description[@"function"],
                     @"constants":constants,
-                    @"language_version":original.description[@"language_version"] ?: [NSNull null],
-                    @"math_mode":original.description[@"math_mode"] ?: [NSNull null]};
+                    @"language_version":original.effective_description[@"language_version"] ?: [NSNull null],
+                    @"math_mode":original.effective_description[@"math_mode"] ?: [NSNull null]};
                 std::string key = str(sha256([NSJSONSerialization dataWithJSONObject:identity options:NSJSONWritingSortedKeys error:nil]));
                 auto cached = candidate_cache.find(key);
                 if (cached != candidate_cache.end()) {
@@ -640,7 +866,7 @@ static NSDictionary *replay(NSDictionary *request) {
                     ++candidate_cache_hits;
                 } else {
                     id<MTLLibrary> replacement;
-                    if ([candidate.kind isEqual:@"source"]) replacement = compile_source(device, candidate.bytes, original.description);
+                    if ([candidate.kind isEqual:@"source"]) replacement = compile_source(device, candidate.bytes, original.effective_description);
                     else {
                         NSData *owner = candidate.bytes;
                         dispatch_data_t data = dispatch_data_create(owner.bytes, owner.length, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ (void)owner; });
@@ -726,6 +952,7 @@ static NSDictionary *replay(NSDictionary *request) {
         }
     }
     uint64_t mismatch_count = 0, steps_replayed = 0, total_checked = 0;
+    ObservedError total_observed_error;
     NSMutableArray *mismatches = [NSMutableArray array], *executions = [NSMutableArray array];
     auto reset_buffers = [&]() {
         for (auto &entry : buffers) {
@@ -839,6 +1066,7 @@ static NSDictionary *replay(NSDictionary *request) {
         reset_buffers();
         mark_dirty();
         uint64_t sample_mismatches = 0, checked = 0;
+        ObservedError sample_obs;
         uint64_t executed_steps = 0;
         double gpu_us = 0;
         double previous_gpu_end = 0;
@@ -895,6 +1123,71 @@ static NSDictionary *replay(NSDictionary *request) {
                     }
                 }
             };
+            auto compare_tolerant = [&](const std::string &name, const uint8_t *actual, const uint8_t *expected,
+                                        NSUInteger length, const BufferTolerance &tol) {
+                const size_t count = length / tol.elem_size;
+                for (size_t idx = 0; idx < count; ++idx) {
+                    DecodedFloat da, de;
+                    if (tol.dtype == ToleranceDtype::F32) {
+                        uint32_t ba = 0, be = 0;
+                        std::memcpy(&ba, actual + idx * 4, 4);
+                        std::memcpy(&be, expected + idx * 4, 4);
+                        if (ba == be) continue;
+                        da = decode_f32(ba);
+                        de = decode_f32(be);
+                    } else if (tol.dtype == ToleranceDtype::F16) {
+                        uint16_t ba = 0, be = 0;
+                        std::memcpy(&ba, actual + idx * 2, 2);
+                        std::memcpy(&be, expected + idx * 2, 2);
+                        if (ba == be) continue;
+                        da = decode_f16(ba);
+                        de = decode_f16(be);
+                    } else {
+                        uint16_t ba = 0, be = 0;
+                        std::memcpy(&ba, actual + idx * 2, 2);
+                        std::memcpy(&be, expected + idx * 2, 2);
+                        if (ba == be) continue;
+                        da = decode_bf16(ba);
+                        de = decode_bf16(be);
+                    }
+                    ++sample_obs.elements_differing;
+                    bool ok = false;
+                    uint64_t ulp = 0;
+                    if (da.is_nan || de.is_nan) {
+                        ok = (da.is_nan && de.is_nan);
+                    } else if (da.is_inf || de.is_inf) {
+                        ok = (da.is_inf && de.is_inf && da.sign == de.sign);
+                    } else {
+                        ulp = (uint64_t)std::llabs(da.ordered - de.ordered);
+                        if (ulp > sample_obs.max_ulp_err) sample_obs.max_ulp_err = ulp;
+                        double abs_err = std::fabs(da.value - de.value);
+                        if (std::isfinite(abs_err) && abs_err > sample_obs.max_abs_err) sample_obs.max_abs_err = abs_err;
+                        if (de.value != 0.0) {
+                            double rel_err = abs_err / std::fabs(de.value);
+                            if (std::isfinite(rel_err) && rel_err > sample_obs.max_rel_err) sample_obs.max_rel_err = rel_err;
+                        }
+                        double bound = tol.atol + tol.rtol * std::fabs(de.value);
+                        if (tol.atol == 0.0 && tol.rtol == 0.0 && tol.has_max_ulp) {
+                            ok = (ulp <= tol.max_ulp);
+                        } else if (!tol.has_max_ulp) {
+                            ok = std::isfinite(abs_err) && (abs_err <= bound);
+                        } else {
+                            ok = std::isfinite(abs_err) && ((std::fabs(de.value) <= tol.atol && abs_err <= tol.atol) || (abs_err <= bound && ulp <= tol.max_ulp));
+                        }
+                    }
+                    if (!ok) {
+                        ++errors;
+                        if (mismatches.count < 16) {
+                            NSMutableDictionary *row = [@{@"repeat":@(repeat), @"buffer":text(name),
+                                @"offset":@(idx * tol.elem_size), @"element_index":@(idx),
+                                @"expected":format_decoded_for_json(de), @"actual":format_decoded_for_json(da),
+                                @"ulp":@(ulp)} mutableCopy];
+                            if (!checkpoints.empty()) row[@"step"] = @(step);
+                            [mismatches addObject:row];
+                        }
+                    }
+                }
+            };
             for (size_t idx = 0; idx < gpu_checked.size(); ++idx) {
                 const auto &entry = gpu_checked[idx];
                 Buffer &buffer = buffers.at(entry.first);
@@ -910,7 +1203,9 @@ static NSDictionary *replay(NSDictionary *request) {
                     }
                     continue;
                 }
-                record_mismatches(entry.first, actual, expected, len);
+                auto tol_it = tolerances.find(entry.first);
+                if (tol_it != tolerances.end()) compare_tolerant(entry.first, actual, expected, len, tol_it->second);
+                else record_mismatches(entry.first, actual, expected, len);
             }
             for (const auto &entry : cpu_checked) {
                 Buffer &buffer = buffers.at(entry.first);
@@ -923,7 +1218,9 @@ static NSDictionary *replay(NSDictionary *request) {
                     }
                     continue;
                 }
-                record_mismatches(entry.first, actual, expected, entry.second.length);
+                auto tol_it = tolerances.find(entry.first);
+                if (tol_it != tolerances.end()) compare_tolerant(entry.first, actual, expected, entry.second.length, tol_it->second);
+                else record_mismatches(entry.first, actual, expected, entry.second.length);
             }
             sample_mismatches += errors; checked += extent;
             [step_results addObject:@{@"step":@(step), @"ok":@(errors == 0), @"bytes_checked":@(extent), @"mismatch_count":@(errors)}];
@@ -975,11 +1272,13 @@ static NSDictionary *replay(NSDictionary *request) {
             compare(oracle, steps.size() - 1);
         }
         steps_replayed += executed_steps; mismatch_count += sample_mismatches; total_checked += checked;
+        if (!search || sample_mismatches == 0) total_observed_error.merge(sample_obs);
         return @{@"ok":@(sample_mismatches == 0), @"correctness_eligible":@(sample_mismatches == 0),
             @"timing_ok":@(timing_ok), @"gpu_us":@(gpu_us), @"bytes_checked":@(checked),
             @"mismatch_count":@(sample_mismatches), @"step_results":step_results,
             @"reset_before_execute":@YES, @"command_times":command_times,
-            @"thermal_state_before":thermal_before, @"thermal_state_after":thermal_state()};
+            @"thermal_state_before":thermal_before, @"thermal_state_after":thermal_state(),
+            @"observed_error":sample_obs.to_json()};
     };
     NSMutableDictionary *phases = [NSMutableDictionary dictionary];
     NSDictionary *baseline_correctness = nil;
@@ -1061,10 +1360,15 @@ static NSDictionary *replay(NSDictionary *request) {
         @"device":@{@"name":device.name, @"registry_id":@(device.registryID)}, @"steps_replayed":@(steps_replayed),
         @"bytes_checked":@(total_checked), @"mismatch_count":@(mismatch_count), @"limitations":limitations,
         @"oracle":checkpoints.empty() ? @"final-window" : @"per-step-known-allocations",
-        @"executions":executions, @"timing_scope":checkpoints.empty() ? @"whole-window-command-buffer" : @"sum-of-per-step-command-buffers"} mutableCopy];
+        @"executions":executions, @"timing_scope":checkpoints.empty() ? @"whole-window-command-buffer" : @"sum-of-per-step-command-buffers",
+        @"correctness_mode":correctness_mode, @"tolerance":normalized_tolerance,
+        @"observed_error":total_observed_error.to_json(),
+        @"effective_compile_options":effective_compile_options} mutableCopy];
     if (rounds) result[@"benchmark"] = @{@"rounds":@(rounds), @"phases":phases, @"candidate_supplied":@(!candidates.empty())};
     if (mismatch_count) {
-        result[@"error"] = @"allocation bytes differ from capture oracle";
+        result[@"error"] = [correctness_mode isEqual:@"typed_tolerance"]
+            ? @"allocation values exceed typed tolerance against capture oracle"
+            : @"allocation bytes differ from capture oracle";
         result[@"mismatches"] = mismatches;
     }
     if (search) {
@@ -1089,6 +1393,9 @@ static NSDictionary *replay(NSDictionary *request) {
 static NSDictionary *failed(NSString *message) {
     return @{@"ok":@NO, @"correctness_eligible":@NO, @"backend":[NSNull null], @"device":[NSNull null],
         @"steps_replayed":@0, @"bytes_checked":@0, @"mismatch_count":@0, @"error":message,
+        @"correctness_mode":@"byte_exact", @"tolerance":[NSNull null],
+        @"observed_error":@{@"max_abs_err":@0.0, @"max_rel_err":@0.0, @"max_ulp_err":@0, @"elements_differing":@0},
+        @"effective_compile_options":[NSNull null],
         @"limitations":@[@"No correctness claim is made for an invalid or unsupported capture."]};
 }
 } // namespace

@@ -99,6 +99,8 @@ class AIRKernelProfile:
     loop_fp16_bf16_ops: int = 0
     loop_int_bitops: int = 0
     loop_fdiv_transcendentals: int = 0
+    loop_dtype_conversions: int = 0
+    called_helpers_analyzed: list[str] = field(default_factory=list)
 
     # AIR backward-liveness proxy (not allocated GPU registers) and optional PSO reflection.
     est_live_regs_32b: int = 0
@@ -299,7 +301,14 @@ def _preprocessed_specialization_evidence(preprocessed: str | None, error: str |
     return evidence
 
 
-def _compile_provenance(code: str, requested_std: str | None, toolchain: dict[str, Any], host: str) -> dict[str, Any]:
+def _compile_provenance(
+    code: str,
+    requested_std: str | None,
+    toolchain: dict[str, Any],
+    host: str,
+    *,
+    fast_math: bool = True,
+) -> dict[str, Any]:
     std = _detect_metal_std(code, requested_std)
     # The string API has no source-root/include-path contract. Even macro includes
     # and conditional includes must disable reuse rather than hash just the MSL.
@@ -307,13 +316,15 @@ def _compile_provenance(code: str, requested_std: str | None, toolchain: dict[st
     complete_toolchain = all(toolchain.get(k) for k in (
         "compiler_path", "compiler_version", "compiler_sha256", "sdk_path", "sdk_version", "sdk_build",
     ))
+    extra_flags = [] if fast_math else ["-fno-fast-math"]
     return {
         "requested_metal_std": requested_std,
         "effective_metal_std": std,
+        "fast_math": bool(fast_math),
         "source_sha256": hashlib.sha256(code.encode("utf-8")).hexdigest(),
         "specialization_evidence": _preprocessed_specialization_evidence(None, "Preprocessing has not succeeded"),
-        "options": [f"-std={std}", *_COMPILE_OPTIONS],
-        "preprocessing_options": [f"-std={std}", *_PREPROCESS_OPTIONS],
+        "options": [f"-std={std}", *extra_flags, *_COMPILE_OPTIONS],
+        "preprocessing_options": [f"-std={std}", *extra_flags, *_PREPROCESS_OPTIONS],
         "toolchain": toolchain,
         "host": host,
         "dependencies": {
@@ -380,6 +391,7 @@ def compile_msl_batch_to_air(
     *,
     remote_hosts: tuple[str, ...] = DEFAULT_REMOTE_COMPILER_HOSTS,
     allow_remote: bool = True,
+    fast_math: bool = True,
 ) -> list[tuple[str | None, str, str | None]]:
     """Compile exact standards; the backend string also exposes `.provenance`.
 
@@ -394,8 +406,13 @@ def compile_msl_batch_to_air(
         results: list[tuple[str | None, str, str | None]] = []
         cache_dir = _get_air_cache_dir()
         for code, requested in items:
-            provenance = _compile_provenance(code, requested, toolchain, "local")
-            preprocessed, preprocess_error = _run_single_local_preprocess(code, provenance["effective_metal_std"])
+            provenance = _compile_provenance(code, requested, toolchain, "local", fast_math=fast_math)
+            if fast_math:
+                preprocessed, preprocess_error = _run_single_local_preprocess(code, provenance["effective_metal_std"])
+            else:
+                preprocessed, preprocess_error = _run_single_local_preprocess(
+                    code, provenance["effective_metal_std"], fast_math=False
+                )
             provenance["specialization_evidence"] = _preprocessed_specialization_evidence(preprocessed, preprocess_error)
             provenance["cache_eligible"] = provenance["cache_eligible"] and provenance["specialization_evidence"]["status"] != "unavailable"
             key = _cache_key(provenance)
@@ -418,7 +435,10 @@ def compile_msl_batch_to_air(
                 except (OSError, ValueError, KeyError, TypeError):
                     pass
             if ir is None:
-                ir, err = _run_single_local_xcrun(code, provenance["effective_metal_std"])
+                if fast_math:
+                    ir, err = _run_single_local_xcrun(code, provenance["effective_metal_std"])
+                else:
+                    ir, err = _run_single_local_xcrun(code, provenance["effective_metal_std"], fast_math=False)
                 provenance["compile_succeeded"] = ir is not None
                 provenance["error"] = err
                 if ir and provenance["cache_eligible"]:
@@ -455,7 +475,12 @@ def compile_msl_batch_to_air(
             "    out.append({'ir':ir, 'err':None if ir else (p.stderr[-2000:] or 'Compiler produced no AIR'), 'toolchain':toolchain, 'specialization_evidence':evidence})\n"
             "sys.stdout.write(json.dumps(out))\n"
         )
-        payload = [{"code": code, "std": _detect_metal_std(code, std), "options": _COMPILE_OPTIONS, "preprocess_options": _PREPROCESS_OPTIONS} for code, std in items]
+        remote_compile_opts = _COMPILE_OPTIONS if fast_math else ["-fno-fast-math", *_COMPILE_OPTIONS]
+        remote_preprocess_opts = _PREPROCESS_OPTIONS if fast_math else ["-fno-fast-math", *_PREPROCESS_OPTIONS]
+        payload = [
+            {"code": code, "std": _detect_metal_std(code, std), "options": remote_compile_opts, "preprocess_options": remote_preprocess_opts}
+            for code, std in items
+        ]
         for host in _select_polite_remote_host(remote_hosts):
             try:
                 batch_outs: list[dict[str, Any]] = []
@@ -473,7 +498,7 @@ def compile_msl_batch_to_air(
                     raise ValueError("Incomplete remote compiler response")
                 results = []
                 for (code, requested), res in zip(items, batch_outs):
-                    provenance = _compile_provenance(code, requested, res["toolchain"], host)
+                    provenance = _compile_provenance(code, requested, res["toolchain"], host, fast_math=fast_math)
                     provenance["specialization_evidence"] = res["specialization_evidence"]
                     ir, err = res["ir"], res["err"]
                     provenance["compile_succeeded"] = ir is not None
@@ -486,7 +511,7 @@ def compile_msl_batch_to_air(
 
     results = []
     for code, requested in items:
-        provenance = _compile_provenance(code, requested, toolchain, "local")
+        provenance = _compile_provenance(code, requested, toolchain, "local", fast_math=fast_math)
         err = "xcrun metal unavailable in current environment"
         provenance["error"] = err
         results.append((None, _CompileBackend("static_msl_fallback", provenance), err))
@@ -498,14 +523,17 @@ def compile_msl_to_air(
     *,
     metal_std: str | None = None,
     allow_remote: bool = True,
+    fast_math: bool = True,
 ) -> tuple[str | None, str, str | None]:
-    return compile_msl_batch_to_air([(code, metal_std)], allow_remote=allow_remote)[0]
+    return compile_msl_batch_to_air(
+        [(code, metal_std)], allow_remote=allow_remote, fast_math=fast_math
+    )[0]
 
-
-def _run_single_local_preprocess(code: str, std: str) -> tuple[str | None, str | None]:
+def _run_single_local_preprocess(code: str, std: str, *, fast_math: bool = True) -> tuple[str | None, str | None]:
+    extra_flags = [] if fast_math else ["-fno-fast-math"]
     try:
         process = subprocess.run(
-            ["xcrun", "metal", f"-std={std}", *_PREPROCESS_OPTIONS],
+            ["xcrun", "metal", f"-std={std}", *extra_flags, *_PREPROCESS_OPTIONS],
             input=code, capture_output=True, text=True, timeout=15,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -515,10 +543,11 @@ def _run_single_local_preprocess(code: str, std: str) -> tuple[str | None, str |
     return None, process.stderr[-2000:] or "Preprocessing failed"
 
 
-def _run_single_local_xcrun(code: str, std: str) -> tuple[str | None, str | None]:
+def _run_single_local_xcrun(code: str, std: str, *, fast_math: bool = True) -> tuple[str | None, str | None]:
+    extra_flags = [] if fast_math else ["-fno-fast-math"]
     try:
         p = subprocess.run(
-            ["xcrun", "metal", f"-std={std}", *_COMPILE_OPTIONS],
+            ["xcrun", "metal", f"-std={std}", *extra_flags, *_COMPILE_OPTIONS],
             input=code, capture_output=True, text=True, timeout=15,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -549,12 +578,28 @@ _TYPE_BYTE_MAP = {
 }
 
 _TG_GLOBAL_RE = re.compile(r"^@(\S+)\s*=.*?addrspace\(3\)\s+global\s+(.+?)(?:,\s*align\s+\d+)?\s*$")
-_DEFINE_RE = re.compile(r"^define\s+(?:[\w_]+\s+)*void\s+@([A-Za-z0-9_$.]+)\((.*)\)")
+_DEFINE_RE = re.compile(r'^define\s+[^@]+@("[^"]+"|[A-Za-z0-9_$.]+)\s*\(')
+_CALL_RE = re.compile(r'^(?:(?:tail|musttail|notail)\s+)?call\s+[^@]+@("[^"]+"|[A-Za-z0-9_$.]+)\s*\(')
+_LOAD_ADDRSPACE_RE = re.compile(
+    r"load\s+(?:atomic\s+|volatile\s+)*(.+?),\s*"
+    r"(?:(?:[^,]*?\s+)?addrspace\((\d+)\)\*(?!\*)\s*|ptr\s+addrspace\((\d+)\)\s+)"
+    r'(%[A-Za-z0-9_$.]+|@(?:"[^"]+"|[A-Za-z0-9_$.]+))'
+)
+_LOAD_GENERIC_RE = re.compile(
+    r"load\s+(?:atomic\s+|volatile\s+)*(.+?),\s*"
+    r'([^,]+?)\s*(%[A-Za-z0-9_$.]+|@(?:"[^"]+"|[A-Za-z0-9_$.]+))'
+)
+_STORE_ADDRSPACE_RE = re.compile(
+    r"store\s+(?:atomic\s+|volatile\s+)*(.+?)\s+(?:%[A-Za-z0-9_$.]+|<[^>]+>|\S+),\s*"
+    r"(?:(?:[^,]*?\s+)?addrspace\((\d+)\)\*(?!\*)\s*|ptr\s+addrspace\((\d+)\)\s+)"
+    r'(%[A-Za-z0-9_$.]+|@(?:"[^"]+"|[A-Za-z0-9_$.]+))'
+)
 _MD_NODE_RE = re.compile(r"^!(\d+)\s*=\s*(?:distinct\s+)?!\{(.*)\}\s*$")
 _BR_LABELS_RE = re.compile(r"label\s+%([A-Za-z0-9_$.]+)")
 _VEC_TYPE_RE = re.compile(r"<\s*(\d+)\s*x\s*([a-zA-Z0-9_]+)\s*>")
 _SSA_REG_RE = re.compile(r"%[A-Za-z0-9_$.]+")
-
+_MAX_HELPER_CALL_DEPTH = 2
+_MAX_HELPER_CALL_EXPANSIONS = 32
 
 def _ir_type_bytes(ty_str: str) -> tuple[int, int]:
     """Return `(total_bytes, vector_lanes)` for an LLVM IR scalar/vector/array type."""
@@ -637,215 +682,99 @@ def _reg_width_32b(rhs: str) -> int:
     return 1
 
 
-def parse_air_llvm_ir(
-    ir_text: str,
-    *,
-    function_name: str | None = None,
-    backend_tag: str = "xcrun_air",
-    metal_std: str = "metal3.1",
-    original_msl: str = "",
-) -> AIRKernelProfile:
-    """Parse Apple AIR LLVM IR (`air64`) into a verified `AIRKernelProfile`."""
-    lines = ir_text.splitlines()
+def _unquote_ir_sym(sym: str) -> str:
+    return sym[1:-1] if len(sym) >= 2 and sym[0] == '"' and sym[-1] == '"' else sym
 
-    md_nodes: dict[str, str] = {}
-    kernel_md_roots: list[str] = []
-    for line in lines:
-        if line.startswith("!air.kernel"):
-            kernel_md_roots = re.findall(r"!(\d+)", line)
-        m = _MD_NODE_RE.match(line)
-        if m:
-            md_nodes[m.group(1)] = m.group(2)
 
-    kernel_arg_mds: dict[str, list[str]] = {}
-    for root_id in kernel_md_roots:
-        body = md_nodes.get(root_id, "")
-        fn_m = re.search(r"@([A-Za-z0-9_$.]+)", body)
-        refs = re.findall(r"!(\d+)", body)
-        if fn_m and refs:
-            fn = fn_m.group(1)
-            arg_list_body = md_nodes.get(refs[-1], "")
-            arg_ids = re.findall(r"!(\d+)", arg_list_body)
-            kernel_arg_mds[fn] = [md_nodes.get(aid, "") for aid in arg_ids]
-
-    func_blocks: dict[str, tuple[str, list[str]]] = {}
-    idx = 0
-    while idx < len(lines):
-        dm = _DEFINE_RE.match(lines[idx])
-        if dm:
-            fn_name = dm.group(1)
-            sig_args = dm.group(2)
-            body_lines: list[str] = []
-            idx += 1
-            while idx < len(lines) and lines[idx].strip() != "}":
-                body_lines.append(lines[idx])
-                idx += 1
-            func_blocks[fn_name] = (sig_args, body_lines)
-        idx += 1
-
-    if function_name is not None and function_name not in func_blocks:
-        raise ValueError(f"Requested function {function_name!r} is absent from AIR; available: {sorted(func_blocks)}")
-    chosen_fn = function_name
-    if chosen_fn is None:
-        kernels = [name for name in kernel_arg_mds if name in func_blocks]
-        choices = kernels or list(func_blocks)
-        if len(choices) != 1:
-            raise ValueError(f"Select an exact AIR function; available: {choices}")
-        chosen_fn = choices[0]
-
-    prof = AIRKernelProfile(
-        function_name=chosen_fn or (function_name or "unknown"),
-        compile_backend=str(backend_tag),
-        metal_std=metal_std,
-        uses_bf16=any(token in (func_blocks[chosen_fn][0] + "\n".join(func_blocks[chosen_fn][1]) + " ".join(kernel_arg_mds.get(chosen_fn, []))) for token in ("bfloat", "bf16")),
-    )
-    provenance = dict(getattr(backend_tag, "provenance", {}))
-    if lines and lines[0].startswith(_PROVENANCE_PREFIX):
-        provenance = json.loads(lines[0][len(_PROVENANCE_PREFIX):])
-    prof.compile_provenance = provenance or {
-        "origin": "supplied_air", "compiler_identity_available": False,
-        "requested_metal_std": metal_std, "effective_metal_std": None,
-    }
-    if provenance.get("effective_metal_std"):
-        prof.metal_std = provenance["effective_metal_std"]
-    prof.available = True
-    prof.eligible_for_ranking = bool(provenance.get("compile_succeeded"))
-    prof.evidence_kind = "compiler_derived_static"
-    prof.field_evidence = {
-        name: "compiler_derived_static" for name in prof.__dataclass_fields__
-        if name.startswith(("loop_", "outer_")) or name in {
-            "buffers", "thread_attrs", "static_tg_bytes", "private_alloca_bytes",
-            "num_basic_blocks", "num_loops", "max_loop_depth", "barriers_total",
-            "barriers_in_loop", "device_barriers", "global_atomics", "tg_atomics",
-            "simd_collectives", "mma_ops", "metal4_tensor_ops", "max_vec_load_bytes",
-        }
-    }
-    prof.field_evidence.update({
-        "est_live_regs_32b": "modeled_from_air_liveness_not_hardware_registers",
-        "bank_conflict_arrays": "static_layout_hypothesis_not_measured_conflicts",
-        "pso_max_threads_per_tg": "reflection_if_supplied_not_occupancy",
-        "pso_static_tg_bytes": "reflection_if_supplied_not_runtime_usage",
-        "uses_bf16": "selected_function_air_type_hint",
-    })
-    for name in prof.field_evidence:
-        if "coalesced" in name or "gather" in name or "uniform" in name:
-            prof.field_evidence[name] = "modeled_from_static_air_affine_accesses"
-    specialization = provenance.get("specialization_evidence", {"status": "unavailable"})
-    prof.specialization_identity = {
-        "function_name": chosen_fn,
-        "air_sha256": hashlib.sha256(("\n".join(lines[1:]) if lines and lines[0].startswith(_PROVENANCE_PREFIX) else ir_text.rstrip("\n")).encode("utf-8")).hexdigest(),
-        "source_sha256": provenance.get("source_sha256") or (hashlib.sha256(original_msl.encode("utf-8")).hexdigest() if original_msl else None),
-        "function_constants": specialization["status"],
-        "preprocessed_sha256": specialization.get("preprocessed_sha256"),
-    }
-    prof.limitations = [
-        "AIR is compiler-derived static evidence, not executed GPU machine code or timing.",
-        "AIR liveness estimates are not allocated hardware registers; reflection caps do not measure occupancy.",
-        "Static instruction counts do not establish dynamic execution frequency or causal stalls.",
-    ]
-    if not provenance:
-        prof.limitations.append("Compiler, SDK and source-build correspondence are unavailable for supplied AIR.")
-    source_hash = hashlib.sha256(original_msl.encode("utf-8")).hexdigest() if original_msl else None
-    if source_hash and provenance.get("source_sha256") and source_hash != provenance["source_sha256"]:
-        raise ValueError("Supplied MSL does not match the compiled AIR source identity")
-    if specialization["status"] != "materialized_or_absent":
-        prof.eligible_for_ranking = False
-        if specialization["status"] == "unresolved":
-            prof.limitations.append("Unresolved function constants: specialize before ranking this pipeline.")
-        else:
-            prof.limitations.append("Specialization evidence unavailable: " + str(specialization.get("error") or "successful compiler preprocessing is required"))
-
-    for line in lines:
-        gm = _TG_GLOBAL_RE.match(line.strip())
-        if gm:
-            sym, ty_part = gm.group(1), gm.group(2)
-            if chosen_fn and chosen_fn not in sym and len(func_blocks) > 1:
-                continue
-            ty_clean = re.sub(r"\s+(?:undef|zeroinitializer|poison)\s*$", "", ty_part.strip())
-            dims, elem_ty, nbytes = _parse_tg_array_shape(ty_clean)
-            clean_name = sym.split("E")[-1] if "E" in sym else sym
-            prof.static_tg_bytes += nbytes
-            prof.tg_arrays.append({"name": clean_name, "dims": dims, "elem_type": elem_ty, "bytes": nbytes})
-            inner = dims[-1] if len(dims) >= 2 else (dims[0] if dims else 0)
-            eb, _ = _ir_type_bytes(elem_ty)
-            if nbytes >= 512 and inner >= 32 and (inner & (inner - 1)) == 0 and eb in (2, 4):
-                prof.bank_conflict_arrays.append(f"{clean_name}{dims}")
-
-    sig_str, body_lines = func_blocks[chosen_fn]
-
-    sig_params: list[str] = []
-    if sig_str.strip():
-        depth = 0
-        cur_p: list[str] = []
-        for ch in sig_str:
-            if ch in "<(":
-                depth += 1
-            elif ch in ">)":
-                depth -= 1
-            if ch == "," and depth == 0:
-                sig_params.append("".join(cur_p).strip())
-                cur_p = []
-            else:
-                cur_p.append(ch)
-        if cur_p:
-            sig_params.append("".join(cur_p).strip())
-
-    ir_param_names: list[str] = []
-    for i, p in enumerate(sig_params):
-        pm = re.search(r"(%[A-Za-z0-9_$.]+)\s*$", p)
-        ir_param_names.append(pm.group(1) if pm else f"%{i}")
-
-    stride_state: dict[str, int] = {}
-    vec_thread_pos_regs: set[str] = set()
-    buffer_ssa_to_name: dict[str, str] = {}
-
-    for arg_md in kernel_arg_mds.get(chosen_fn, []):
-        idx_m = re.match(r"i32\s+(\d+)", arg_md.strip())
-        if not idx_m:
+def _extract_paren_contents(text: str, open_idx: int) -> str:
+    depth = 0
+    in_quote = False
+    for i in range(open_idx, len(text)):
+        ch = text[i]
+        if ch == '"':
+            in_quote = not in_quote
             continue
-        arg_i = int(idx_m.group(1))
-        ir_reg = ir_param_names[arg_i] if arg_i < len(ir_param_names) else f"%{arg_i}"
-        name_m = re.search(r'!"air\.arg_name",\s*!"([^"]+)"', arg_md)
-        ty_m = re.search(r'!"air\.arg_type_name",\s*!"([^"]+)"', arg_md)
-        arg_name = name_m.group(1) if name_m else ir_reg
-        ty_name = ty_m.group(1) if ty_m else "unknown"
+        if in_quote:
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : i]
+    return text[open_idx + 1 :]
 
-        if '!"air.buffer"' in arg_md:
-            loc_m = re.search(r'!"air\.location_index",\s*i32\s+(\d+)', arg_md)
-            as_m = re.search(r'!"air\.address_space",\s*i32\s+(\d+)', arg_md)
-            sz_m = re.search(r'!"air\.arg_type_size",\s*i32\s+(\d+)', arg_md)
-            access = "read_write" if '!"air.read_write"' in arg_md else ("write" if '!"air.write"' in arg_md else "read")
-            addr_sp = int(as_m.group(1)) if as_m else 1
-            b_arg = AIRBufferArg(
-                ir_arg=ir_reg,
-                location_index=int(loc_m.group(1)) if loc_m else arg_i,
-                name=arg_name,
-                type_name=ty_name,
-                addrspace=addr_sp,
-                access=access,
-                elem_bytes=int(sz_m.group(1)) if sz_m else 4,
-            )
-            prof.buffers.append(b_arg)
-            if addr_sp == 1:
-                buffer_ssa_to_name[ir_reg] = arg_name
-        else:
-            for attr_key in (
-                "thread_index_in_threadgroup",
-                "thread_position_in_threadgroup",
-                "thread_index_in_simdgroup",
-                "simdgroup_index_in_threadgroup",
-                "thread_position_in_grid",
-                "threadgroup_position_in_grid",
-            ):
-                if f'!"air.{attr_key}"' in arg_md:
-                    prof.thread_attrs[ir_reg] = attr_key
-                    if attr_key in ("threadgroup_position_in_grid", "simdgroup_index_in_threadgroup"):
-                        stride_state[ir_reg] = 0
-                    elif attr_key in ("thread_position_in_threadgroup", "thread_position_in_grid") and ty_name.endswith(("2", "3")):
-                        vec_thread_pos_regs.add(ir_reg)
-                        stride_state[ir_reg] = 1
-                    else:
-                        stride_state[ir_reg] = 1
+
+def _split_top_level_commas(text: str) -> list[str]:
+    if not text.strip():
+        return []
+    parts: list[str] = []
+    depth = 0
+    in_quote = False
+    cur: list[str] = []
+    for ch in text:
+        if ch == '"':
+            in_quote = not in_quote
+            cur.append(ch)
+            continue
+        if not in_quote:
+            if ch in "<([{":
+                depth += 1
+            elif ch in ">)]}":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                parts.append("".join(cur).strip())
+                cur = []
+                continue
+        cur.append(ch)
+    if cur:
+        parts.append("".join(cur).strip())
+    return parts
+
+
+def _parse_ir_param_names(sig_str: str) -> list[str]:
+    params = _split_top_level_commas(sig_str)
+    names: list[str] = []
+    for i, p in enumerate(params):
+        pm = re.search(r"(%[A-Za-z0-9_$.]+)\s*$", p)
+        names.append(pm.group(1) if pm else f"%{i}")
+    return names
+
+
+def _is_ir_pointer_type(ty_str: str) -> bool:
+    t = ty_str.strip()
+    return t.endswith("*") or t == "ptr" or t.startswith("ptr ")
+
+
+def _parse_load_insn(rhs: str) -> tuple[str, int, str] | None:
+    lm = _LOAD_ADDRSPACE_RE.match(rhs)
+    if lm:
+        return lm.group(1).strip(), int(lm.group(2) or lm.group(3)), lm.group(4)
+    gm = _LOAD_GENERIC_RE.match(rhs)
+    if gm:
+        return gm.group(1).strip(), 0, gm.group(3)
+    return None
+
+
+@dataclass
+class _AnalyzedIRFunction:
+    name: str
+    sig_str: str
+    ir_param_names: list[str]
+    blocks: list[tuple[str, list[str]]]
+    block_labels: list[str]
+    label_set: set[str]
+    natural_loops: list[set[str]]
+    block_loop_depth: dict[str, int]
+    max_loop_depth: int
+    private_alloca_bytes: int
+    est_live_regs_32b: int
+    uses_bf16: bool
+
+
+def _analyze_ir_function(name: str, sig_str: str, body_lines: list[str]) -> _AnalyzedIRFunction:
+    ir_param_names = _parse_ir_param_names(sig_str)
+    uses_bf16 = any(tok in (sig_str + "\n".join(body_lines)) for tok in ("bfloat", "bf16"))
 
     blocks: list[tuple[str, list[str]]] = []
     cur_label = str(len(ir_param_names))
@@ -865,9 +794,13 @@ def parse_air_llvm_ir(
     if cur_insns:
         blocks.append((cur_label, cur_insns))
 
-    prof.num_basic_blocks = len(blocks)
     if not blocks:
-        return prof
+        return _AnalyzedIRFunction(
+            name=name, sig_str=sig_str, ir_param_names=ir_param_names,
+            blocks=[], block_labels=[], label_set=set(),
+            natural_loops=[], block_loop_depth={}, max_loop_depth=0,
+            private_alloca_bytes=0, est_live_regs_32b=0, uses_bf16=uses_bf16,
+        )
 
     block_labels = [lbl for lbl, _ in blocks]
     label_set = set(block_labels)
@@ -907,30 +840,113 @@ def parse_air_llvm_ir(
                         stack.append(p)
 
     natural_loops = list(loops_by_header.values())
-    prof.num_loops = len(natural_loops)
-    block_loop_depth: dict[str, int] = {
+    block_loop_depth = {
         lbl: sum(1 for lp in natural_loops if lbl in lp) for lbl in block_labels
     }
-    prof.max_loop_depth = max(block_loop_depth.values(), default=0)
+    max_loop_depth = max(block_loop_depth.values(), default=0)
 
-    ptr_origin: dict[str, str] = dict(buffer_ssa_to_name)
     def_width_32b: dict[str, int] = {r: 1 for r in ir_param_names}
+    private_alloca_bytes = 0
+    use_sets: dict[str, set[str]] = {}
+    def_sets: dict[str, set[str]] = {}
+    block_insns_parsed: dict[str, list[tuple[str | None, list[str]]]] = {}
+
+    for lbl, insns in blocks:
+        u_blk: set[str] = set()
+        d_blk: set[str] = set()
+        parsed_list: list[tuple[str | None, list[str]]] = []
+        for ins in insns:
+            lhs_m = re.match(r"^(%[A-Za-z0-9_$.]+)\s*=\s*(.+)$", ins)
+            lhs = lhs_m.group(1) if lhs_m else None
+            rhs = lhs_m.group(2) if lhs_m else ins
+            if lhs:
+                def_width_32b[lhs] = _reg_width_32b(rhs)
+                if rhs.startswith("alloca "):
+                    am = re.match(r"alloca\s+(.+?)(?:,\s*align\s+\d+)?$", rhs)
+                    if am:
+                        ab, _ = _ir_type_bytes(am.group(1))
+                        private_alloca_bytes += ab
+            if rhs.startswith("phi "):
+                used = re.findall(r"\[\s*(%[A-Za-z0-9_$.]+)\s*,", rhs)
+            else:
+                used = [r for r in _SSA_REG_RE.findall(rhs) if r[1:] not in label_set]
+            for r in used:
+                if r not in d_blk:
+                    u_blk.add(r)
+            if lhs:
+                d_blk.add(lhs)
+            parsed_list.append((lhs, used))
+        use_sets[lbl] = u_blk
+        def_sets[lbl] = d_blk
+        block_insns_parsed[lbl] = parsed_list
+
+    live_in: dict[str, set[str]] = {lbl: set() for lbl in block_labels}
+    live_out: dict[str, set[str]] = {lbl: set() for lbl in block_labels}
+    changed = True
+    while changed:
+        changed = False
+        for lbl in reversed(block_labels):
+            new_out: set[str] = set()
+            for s in succs[lbl]:
+                new_out |= live_in[s]
+            new_in = use_sets[lbl] | (new_out - def_sets[lbl])
+            if new_out != live_out[lbl] or new_in != live_in[lbl]:
+                live_out[lbl] = new_out
+                live_in[lbl] = new_in
+                changed = True
+
+    peak_regs = 0
+    for lbl in block_labels:
+        live_now = set(live_out[lbl])
+        cur_regs = sum(def_width_32b.get(r, 1) for r in live_now)
+        peak_regs = max(peak_regs, cur_regs)
+        for lhs, used in reversed(block_insns_parsed[lbl]):
+            if lhs and lhs in live_now:
+                live_now.remove(lhs)
+            for r in used:
+                live_now.add(r)
+            cur_regs = sum(def_width_32b.get(r, 1) for r in live_now)
+            peak_regs = max(peak_regs, cur_regs)
+
+    return _AnalyzedIRFunction(
+        name=name,
+        sig_str=sig_str,
+        ir_param_names=ir_param_names,
+        blocks=blocks,
+        block_labels=block_labels,
+        label_set=label_set,
+        natural_loops=natural_loops,
+        block_loop_depth=block_loop_depth,
+        max_loop_depth=max_loop_depth,
+        private_alloca_bytes=private_alloca_bytes,
+        est_live_regs_32b=peak_regs + (private_alloca_bytes // 4),
+        uses_bf16=uses_bf16,
+    )
+
+
+def _compute_stride_state(
+    fn_info: _AnalyzedIRFunction,
+    initial_stride: dict[str, int],
+    initial_ptr_origin: dict[str, str],
+    base_buffer_ssas: set[str],
+    vec_thread_pos_regs: set[str],
+    *,
+    is_helper: bool,
+    prof: AIRKernelProfile,
+    caller_depth: int = 0,
+) -> tuple[dict[str, int], dict[str, str]]:
+    stride_state: dict[str, int] = dict(initial_stride)
+    ptr_origin: dict[str, str] = dict(initial_ptr_origin)
+    label_set = fn_info.label_set
 
     for pass_idx in range(3):
-        for lbl, insns in blocks:
+        for lbl, insns in fn_info.blocks:
+            effective_depth = caller_depth + fn_info.block_loop_depth.get(lbl, 0)
             for ins in insns:
                 lhs_m = re.match(r"^(%[A-Za-z0-9_$.]+)\s*=\s*(.+)$", ins)
                 if not lhs_m:
                     continue
                 lhs, rhs = lhs_m.group(1), lhs_m.group(2)
-                if pass_idx == 0:
-                    def_width_32b[lhs] = _reg_width_32b(rhs)
-                    if rhs.startswith("alloca "):
-                        am = re.match(r"alloca\s+(.+?)(?:,\s*align\s+\d+)?$", rhs)
-                        if am:
-                            ab, _ = _ir_type_bytes(am.group(1))
-                            prof.private_alloca_bytes += ab
-
                 if rhs.startswith("phi "):
                     ops_used = re.findall(r"\[\s*(%[A-Za-z0-9_$.]+)\s*,", rhs)
                 else:
@@ -996,177 +1012,452 @@ def parse_air_llvm_ir(
                         stride_state[lhs] = max_st
                 elif rhs.startswith(("add ", "sub ", "or ")):
                     stride_state[lhs] = max_st
-                    if pass_idx == 0 and block_loop_depth.get(lbl, 0) > 0 and rhs.startswith("add "):
+                    if pass_idx == 0 and effective_depth > 0 and rhs.startswith("add "):
                         step_m = re.search(r",\s*(\d+)\s*$", rhs)
                         if step_m:
                             st_val = int(step_m.group(1))
                             if 16 <= st_val <= 4096:
                                 prof.loop_step_hint = max(prof.loop_step_hint, st_val)
                 elif rhs.startswith("load "):
-                    if "addrspace(2)" in rhs:
+                    parsed_load = _parse_load_insn(rhs)
+                    if parsed_load and parsed_load[1] == 2:
                         stride_state[lhs] = 0
+                    elif parsed_load is None and "addrspace(2)" in rhs:
+                        stride_state[lhs] = 0
+                    elif is_helper and parsed_load and parsed_load[1] == 0 and _is_ir_pointer_type(parsed_load[0]):
+                        stride_state[lhs] = max(1, max_st)
                     else:
                         stride_state[lhs] = 3 if max_st >= 1 else 0
                 elif rhs.startswith("getelementptr"):
                     idx_ops = ops_used[1:] if len(ops_used) >= 2 else ops_used
                     idx_st = max((stride_state.get(r, 0) for r in idx_ops), default=0)
                     base_st = stride_state.get(ops_used[0], 0) if ops_used else 0
-                    stride_state[lhs] = max(base_st if ops_used and ops_used[0] not in buffer_ssa_to_name else 0, idx_st)
+                    stride_state[lhs] = max(base_st if ops_used and ops_used[0] not in base_buffer_ssas else 0, idx_st)
                 else:
                     stride_state[lhs] = max_st
 
-    use_sets: dict[str, set[str]] = {}
-    def_sets: dict[str, set[str]] = {}
-    block_insns_parsed: dict[str, list[tuple[str | None, list[str]]]] = {}
+    return stride_state, ptr_origin
 
-    for lbl, insns in blocks:
-        u_blk: set[str] = set()
-        d_blk: set[str] = set()
-        parsed_list: list[tuple[str | None, list[str]]] = []
-        for ins in insns:
-            lhs_m = re.match(r"^(%[A-Za-z0-9_$.]+)\s*=\s*(.+)$", ins)
-            lhs = lhs_m.group(1) if lhs_m else None
-            rhs = lhs_m.group(2) if lhs_m else ins
-            if rhs.startswith("phi "):
-                used = re.findall(r"\[\s*(%[A-Za-z0-9_$.]+)\s*,", rhs)
-            else:
-                used = [r for r in _SSA_REG_RE.findall(rhs) if r[1:] not in label_set]
-            for r in used:
-                if r not in d_blk:
-                    u_blk.add(r)
-            if lhs:
-                d_blk.add(lhs)
-            parsed_list.append((lhs, used))
-        use_sets[lbl] = u_blk
-        def_sets[lbl] = d_blk
-        block_insns_parsed[lbl] = parsed_list
 
-    live_in: dict[str, set[str]] = {lbl: set() for lbl in block_labels}
-    live_out: dict[str, set[str]] = {lbl: set() for lbl in block_labels}
-    changed = True
-    while changed:
-        changed = False
-        for lbl in reversed(block_labels):
-            new_out: set[str] = set()
-            for s in succs[lbl]:
-                new_out |= live_in[s]
-            new_in = use_sets[lbl] | (new_out - def_sets[lbl])
-            if new_out != live_out[lbl] or new_in != live_in[lbl]:
-                live_out[lbl] = new_out
-                live_in[lbl] = new_in
-                changed = True
+def parse_air_llvm_ir(
+    ir_text: str,
+    *,
+    function_name: str | None = None,
+    backend_tag: str = "xcrun_air",
+    metal_std: str = "metal3.1",
+    original_msl: str = "",
+) -> AIRKernelProfile:
+    """Parse Apple AIR LLVM IR (`air64`) into a verified `AIRKernelProfile`."""
+    lines = ir_text.splitlines()
 
-    peak_regs = 0
-    for lbl in block_labels:
-        live_now = set(live_out[lbl])
-        cur_regs = sum(def_width_32b.get(r, 1) for r in live_now)
-        peak_regs = max(peak_regs, cur_regs)
-        for lhs, used in reversed(block_insns_parsed[lbl]):
-            if lhs and lhs in live_now:
-                live_now.remove(lhs)
-            for r in used:
-                live_now.add(r)
-            cur_regs = sum(def_width_32b.get(r, 1) for r in live_now)
-            peak_regs = max(peak_regs, cur_regs)
+    md_nodes: dict[str, str] = {}
+    kernel_md_roots: list[str] = []
+    for line in lines:
+        if line.startswith("!air.kernel"):
+            kernel_md_roots = re.findall(r"!(\d+)", line)
+        m = _MD_NODE_RE.match(line)
+        if m:
+            md_nodes[m.group(1)] = m.group(2)
 
-    prof.est_live_regs_32b = peak_regs + (prof.private_alloca_bytes // 4)
+    kernel_arg_mds: dict[str, list[str]] = {}
+    for root_id in kernel_md_roots:
+        body = md_nodes.get(root_id, "")
+        fn_m = re.search(r'@("[^"]+"|[A-Za-z0-9_$.]+)', body)
+        refs = re.findall(r"!(\d+)", body)
+        if fn_m and refs:
+            fn = _unquote_ir_sym(fn_m.group(1))
+            arg_list_body = md_nodes.get(refs[-1], "")
+            arg_ids = re.findall(r"!(\d+)", arg_list_body)
+            kernel_arg_mds[fn] = [md_nodes.get(aid, "") for aid in arg_ids]
+
+    func_blocks: dict[str, tuple[str, list[str]]] = {}
+    idx = 0
+    while idx < len(lines):
+        dm = _DEFINE_RE.match(lines[idx])
+        if dm:
+            fn_name = _unquote_ir_sym(dm.group(1))
+            sig_args = _extract_paren_contents(lines[idx], dm.end() - 1)
+            body_lines: list[str] = []
+            idx += 1
+            while idx < len(lines) and lines[idx].strip() != "}":
+                body_lines.append(lines[idx])
+                idx += 1
+            func_blocks[fn_name] = (sig_args, body_lines)
+        idx += 1
+
+    requested_fn = _unquote_ir_sym(function_name) if function_name is not None else None
+    if requested_fn is not None and requested_fn not in func_blocks:
+        raise ValueError(f"Requested function {function_name!r} is absent from AIR; available: {sorted(func_blocks)}")
+    chosen_fn = requested_fn
+    if chosen_fn is None:
+        kernels = [name for name in kernel_arg_mds if name in func_blocks]
+        choices = kernels or list(func_blocks)
+        if len(choices) != 1:
+            raise ValueError(f"Select an exact AIR function; available: {choices}")
+        chosen_fn = choices[0]
+
+    prof = AIRKernelProfile(
+        function_name=chosen_fn or (function_name or "unknown"),
+        compile_backend=str(backend_tag),
+        metal_std=metal_std,
+        uses_bf16=any(token in (func_blocks[chosen_fn][0] + "\n".join(func_blocks[chosen_fn][1]) + " ".join(kernel_arg_mds.get(chosen_fn, []))) for token in ("bfloat", "bf16")),
+    )
+    provenance = dict(getattr(backend_tag, "provenance", {}))
+    if lines and lines[0].startswith(_PROVENANCE_PREFIX):
+        provenance = json.loads(lines[0][len(_PROVENANCE_PREFIX):])
+    prof.compile_provenance = provenance or {
+        "origin": "supplied_air", "compiler_identity_available": False,
+        "requested_metal_std": metal_std, "effective_metal_std": None,
+    }
+    if provenance.get("effective_metal_std"):
+        prof.metal_std = provenance["effective_metal_std"]
+    prof.available = True
+    prof.eligible_for_ranking = bool(provenance.get("compile_succeeded"))
+    prof.evidence_kind = "compiler_derived_static"
+    prof.field_evidence = {
+        name: "compiler_derived_static" for name in prof.__dataclass_fields__
+        if name.startswith(("loop_", "outer_")) or name in {
+            "buffers", "thread_attrs", "static_tg_bytes", "private_alloca_bytes",
+            "num_basic_blocks", "num_loops", "max_loop_depth", "barriers_total",
+            "barriers_in_loop", "device_barriers", "global_atomics", "tg_atomics",
+            "simd_collectives", "mma_ops", "metal4_tensor_ops", "max_vec_load_bytes",
+            "called_helpers_analyzed",
+        }
+    }
+    prof.field_evidence.update({
+        "est_live_regs_32b": "modeled_from_air_liveness_not_hardware_registers",
+        "bank_conflict_arrays": "static_layout_hypothesis_not_measured_conflicts",
+        "pso_max_threads_per_tg": "reflection_if_supplied_not_occupancy",
+        "pso_static_tg_bytes": "reflection_if_supplied_not_runtime_usage",
+        "uses_bf16": "selected_function_air_type_hint",
+    })
+    for name in prof.field_evidence:
+        if "coalesced" in name or "gather" in name or "uniform" in name:
+            prof.field_evidence[name] = "modeled_from_static_air_affine_accesses"
+    specialization = provenance.get("specialization_evidence", {"status": "unavailable"})
+    prof.specialization_identity = {
+        "function_name": chosen_fn,
+        "air_sha256": hashlib.sha256(("\n".join(lines[1:]) if lines and lines[0].startswith(_PROVENANCE_PREFIX) else ir_text.rstrip("\n")).encode("utf-8")).hexdigest(),
+        "source_sha256": provenance.get("source_sha256") or (hashlib.sha256(original_msl.encode("utf-8")).hexdigest() if original_msl else None),
+        "function_constants": specialization["status"],
+        "preprocessed_sha256": specialization.get("preprocessed_sha256"),
+    }
+    prof.limitations = [
+        "AIR is compiler-derived static evidence, not executed GPU machine code or timing.",
+        "AIR liveness estimates are not allocated hardware registers; reflection caps do not measure occupancy.",
+        "Static instruction counts do not establish dynamic execution frequency or causal stalls.",
+    ]
+    if not provenance:
+        prof.limitations.append("Compiler, SDK and source-build correspondence are unavailable for supplied AIR.")
+    source_hash = hashlib.sha256(original_msl.encode("utf-8")).hexdigest() if original_msl else None
+    if source_hash and provenance.get("source_sha256") and source_hash != provenance["source_sha256"]:
+        raise ValueError("Supplied MSL does not match the compiled AIR source identity")
+    if specialization["status"] != "materialized_or_absent":
+        prof.eligible_for_ranking = False
+        if specialization["status"] == "unresolved":
+            prof.limitations.append("Unresolved function constants: specialize before ranking this pipeline.")
+        else:
+            prof.limitations.append("Specialization evidence unavailable: " + str(specialization.get("error") or "successful compiler preprocessing is required"))
+
+    for line in lines:
+        gm = _TG_GLOBAL_RE.match(line.strip())
+        if gm:
+            sym, ty_part = gm.group(1), gm.group(2)
+            if chosen_fn and chosen_fn not in sym and len(func_blocks) > 1:
+                continue
+            ty_clean = re.sub(r"\s+(?:undef|zeroinitializer|poison)\s*$", "", ty_part.strip())
+            dims, elem_ty, nbytes = _parse_tg_array_shape(ty_clean)
+            clean_name = sym.split("E")[-1] if "E" in sym else sym
+            prof.static_tg_bytes += nbytes
+            prof.tg_arrays.append({"name": clean_name, "dims": dims, "elem_type": elem_ty, "bytes": nbytes})
+            inner = dims[-1] if len(dims) >= 2 else (dims[0] if dims else 0)
+            eb, _ = _ir_type_bytes(elem_ty)
+            if nbytes >= 512 and inner >= 32 and (inner & (inner - 1)) == 0 and eb in (2, 4):
+                prof.bank_conflict_arrays.append(f"{clean_name}{dims}")
+
+    sig_str, body_lines = func_blocks[chosen_fn]
+    kernel_info = _analyze_ir_function(chosen_fn, sig_str, body_lines)
+    ir_param_names = kernel_info.ir_param_names
+
+    stride_state: dict[str, int] = {}
+    vec_thread_pos_regs: set[str] = set()
+    buffer_ssa_to_name: dict[str, str] = {}
+
+    for arg_md in kernel_arg_mds.get(chosen_fn, []):
+        idx_m = re.match(r"i32\s+(\d+)", arg_md.strip())
+        if not idx_m:
+            continue
+        arg_i = int(idx_m.group(1))
+        ir_reg = ir_param_names[arg_i] if arg_i < len(ir_param_names) else f"%{arg_i}"
+        name_m = re.search(r'!"air\.arg_name",\s*!"([^"]+)"', arg_md)
+        ty_m = re.search(r'!"air\.arg_type_name",\s*!"([^"]+)"', arg_md)
+        arg_name = name_m.group(1) if name_m else ir_reg
+        ty_name = ty_m.group(1) if ty_m else "unknown"
+
+        if '!"air.buffer"' in arg_md:
+            loc_m = re.search(r'!"air\.location_index",\s*i32\s+(\d+)', arg_md)
+            as_m = re.search(r'!"air\.address_space",\s*i32\s+(\d+)', arg_md)
+            sz_m = re.search(r'!"air\.arg_type_size",\s*i32\s+(\d+)', arg_md)
+            access = "read_write" if '!"air.read_write"' in arg_md else ("write" if '!"air.write"' in arg_md else "read")
+            addr_sp = int(as_m.group(1)) if as_m else 1
+            b_arg = AIRBufferArg(
+                ir_arg=ir_reg,
+                location_index=int(loc_m.group(1)) if loc_m else arg_i,
+                name=arg_name,
+                type_name=ty_name,
+                addrspace=addr_sp,
+                access=access,
+                elem_bytes=int(sz_m.group(1)) if sz_m else 4,
+            )
+            prof.buffers.append(b_arg)
+            if addr_sp == 1:
+                buffer_ssa_to_name[ir_reg] = arg_name
+        else:
+            for attr_key in (
+                "thread_index_in_threadgroup",
+                "thread_position_in_threadgroup",
+                "thread_index_in_simdgroup",
+                "simdgroup_index_in_threadgroup",
+                "thread_position_in_grid",
+                "threadgroup_position_in_grid",
+            ):
+                if f'!"air.{attr_key}"' in arg_md:
+                    prof.thread_attrs[ir_reg] = attr_key
+                    if attr_key in ("threadgroup_position_in_grid", "simdgroup_index_in_threadgroup"):
+                        stride_state[ir_reg] = 0
+                    elif attr_key in ("thread_position_in_threadgroup", "thread_position_in_grid") and ty_name.endswith(("2", "3")):
+                        vec_thread_pos_regs.add(ir_reg)
+                        stride_state[ir_reg] = 1
+                    else:
+                        stride_state[ir_reg] = 1
+
+    prof.num_basic_blocks = len(kernel_info.blocks)
+    if not kernel_info.blocks:
+        return prof
+
+    prof.num_loops = len(kernel_info.natural_loops)
+    prof.max_loop_depth = kernel_info.max_loop_depth
+    prof.private_alloca_bytes = kernel_info.private_alloca_bytes
+    prof.est_live_regs_32b = kernel_info.est_live_regs_32b
+
+    kernel_base_buffers = set(buffer_ssa_to_name)
+    kernel_stride, kernel_ptr_origin = _compute_stride_state(
+        kernel_info,
+        stride_state,
+        buffer_ssa_to_name,
+        kernel_base_buffers,
+        vec_thread_pos_regs,
+        is_helper=False,
+        prof=prof,
+    )
 
     buf_loops_touched: dict[str, set[int]] = {b.name: set() for b in prof.buffers if b.addrspace == 1}
+    helper_cache: dict[str, _AnalyzedIRFunction] = {}
+    analyzed_helpers: set[str] = set()
+    expansions_remaining = [_MAX_HELPER_CALL_EXPANSIONS]
 
-    for lbl, insns in blocks:
-        depth = block_loop_depth.get(lbl, 0)
-        in_loop = depth > 0
-        loop_ids = {li for li, lp in enumerate(natural_loops) if lbl in lp}
+    def _fold_function_metrics(
+        fn_info: _AnalyzedIRFunction,
+        fn_stride: dict[str, int],
+        fn_ptr_origin: dict[str, str],
+        fn_base_buffers: set[str],
+        fn_vec_pos: set[str],
+        caller_depth: int,
+        caller_loop_ids: set[int],
+        call_depth: int,
+        call_stack: frozenset[str],
+    ) -> None:
+        for lbl, insns in fn_info.blocks:
+            effective_depth = caller_depth + fn_info.block_loop_depth.get(lbl, 0)
+            in_loop = effective_depth > 0
+            if effective_depth > prof.max_loop_depth:
+                prof.max_loop_depth = effective_depth
+            loop_ids = (
+                caller_loop_ids
+                if call_depth > 0
+                else {li for li, lp in enumerate(fn_info.natural_loops) if lbl in lp}
+            )
 
-        for ins in insns:
-            if "@air.wg.barrier" in ins:
-                prof.barriers_total += 1
-                if in_loop:
-                    prof.barriers_in_loop += 1
-                bm = re.search(r"@air\.wg\.barrier\(i32\s+(\d+)", ins)
-                if bm and (int(bm.group(1)) & 1):
-                    prof.device_barriers += 1
-                continue
+            for ins in insns:
+                if "@air.wg.barrier" in ins:
+                    prof.barriers_total += 1
+                    if in_loop:
+                        prof.barriers_in_loop += 1
+                    bm = re.search(r"@air\.wg\.barrier\(i32\s+(\d+)", ins)
+                    if bm and (int(bm.group(1)) & 1):
+                        prof.device_barriers += 1
+                    continue
 
-            if any(k in ins for k in ("@air.simd_", "@air.quad_")):
-                prof.simd_collectives += 1
+                if any(k in ins for k in ("@air.simd_", "@air.quad_")):
+                    prof.simd_collectives += 1
 
-            if any(k in ins for k in ("simdgroup_matrix", "simdgroup_multiply_accumulate", "mpp", "tensor_ops", "cooperative_tensor")):
-                prof.mma_ops += 1
-                if any(k in ins for k in ("mpp", "tensor_ops", "cooperative_tensor")):
-                    prof.metal4_tensor_ops += 1
+                if any(k in ins for k in ("simdgroup_matrix", "simdgroup_multiply_accumulate", "mpp", "tensor_ops", "cooperative_tensor")):
+                    prof.mma_ops += 1
+                    if any(k in ins for k in ("mpp", "tensor_ops", "cooperative_tensor")):
+                        prof.metal4_tensor_ops += 1
 
-            if "atomicrmw" in ins or "cmpxchg" in ins or "@air.atomic." in ins:
-                if "addrspace(3)" in ins or "local." in ins:
-                    prof.tg_atomics += 1
-                else:
-                    prof.global_atomics += 1
-
-            if "= load " in ins or ins.startswith("load "):
-                rhs = ins.split("=", 1)[-1].strip() if "=" in ins else ins
-                lm = re.match(r"load\s+(?:atomic\s+|volatile\s+)*(.+?),\s*.+?addrspace\((\d+)\)\*\s*(%[A-Za-z0-9_$.]+|@[A-Za-z0-9_$.]+)", rhs)
-                if lm:
-                    loaded_ty, addr_sp_s, ptr_reg = lm.group(1), lm.group(2), lm.group(3)
-                    addr_sp = int(addr_sp_s)
-                    nbytes, lanes = _ir_type_bytes(loaded_ty)
-                    if addr_sp == 1:
-                        prof.max_vec_load_bytes = max(prof.max_vec_load_bytes, nbytes)
-                        bname = ptr_origin.get(ptr_reg)
-                        if bname and loop_ids:
-                            buf_loops_touched.setdefault(bname, set()).update(loop_ids)
-                        if not in_loop:
-                            prof.outer_global_loads += 1
-                        else:
-                            st = stride_state.get(ptr_reg, 1)
-                            if st == 0:
-                                prof.loop_uniform_loads += 1
-                                prof.loop_uniform_bytes_per_iter += nbytes
-                            elif st >= 2 or (nbytes == 1 and lanes == 1):
-                                prof.loop_strided_or_gather_loads += 1
-                                prof.loop_gather_bytes_per_iter += nbytes
-                            else:
-                                prof.loop_coalesced_bytes_per_iter += nbytes
-                                if lanes >= 2 or nbytes >= 8:
-                                    prof.loop_vec_coalesced_loads += 1
-                                else:
-                                    prof.loop_scalar_coalesced_loads += 1
-                    elif addr_sp == 3 and in_loop:
-                        prof.loop_tg_loads += 1
-                continue
-
-            if ins.startswith("store "):
-                sm = re.match(r"store\s+(?:atomic\s+|volatile\s+)*(.+?)\s+(?:%[A-Za-z0-9_$.]+|\S+),\s*.+?addrspace\((\d+)\)\*\s*(%[A-Za-z0-9_$.]+|@[A-Za-z0-9_$.]+)", ins)
-                if sm:
-                    stored_ty, addr_sp = sm.group(1), int(sm.group(2))
-                    nbytes, _ = _ir_type_bytes(stored_ty)
-                    if addr_sp == 1:
-                        if in_loop:
-                            prof.loop_global_stores += 1
-                            prof.loop_store_bytes_per_iter += nbytes
-                        else:
-                            prof.outer_global_stores += 1
-                    elif addr_sp == 3 and in_loop:
-                        prof.loop_tg_stores += 1
-                continue
-
-            if in_loop:
-                weight = 2 if depth >= 2 else 1
-                if any(op in ins for op in ("fadd ", "fsub ", "fmul ", "@air.fma", "@air.dot")):
-                    vm = _VEC_TYPE_RE.search(ins)
-                    vlanes = int(vm.group(1)) if vm else 1
-                    if "half" in ins or "bfloat" in ins or "f16" in ins or "bf16" in ins:
-                        prof.loop_fp16_bf16_ops += vlanes * weight
+                if "atomicrmw" in ins or "cmpxchg" in ins or "@air.atomic." in ins:
+                    if "addrspace(3)" in ins or "local." in ins:
+                        prof.tg_atomics += 1
                     else:
-                        prof.loop_fp32_ops += vlanes * weight
-                elif any(op in ins for op in ("fdiv ", "@air.fast_rsqrt", "@air.rsqrt", "@air.exp", "@air.log", "@air.sin", "@air.cos", "@air.tanh")):
-                    prof.loop_fdiv_transcendentals += weight
-                elif any(op in ins for op in ("lshr ", "ashr ", "shl ", "and ", "or ", "xor ")):
-                    if "i64" not in ins:
-                        prof.loop_int_bitops += weight
+                        prof.global_atomics += 1
 
+                if "= load " in ins or ins.startswith("load "):
+                    lhs_load = re.match(r"^%[A-Za-z0-9_$.]+\s*=\s*(.+)$", ins)
+                    rhs = lhs_load.group(1) if lhs_load else ins
+                    lm = _LOAD_ADDRSPACE_RE.match(rhs)
+                    if lm:
+                        loaded_ty = lm.group(1).strip()
+                        addr_sp = int(lm.group(2) or lm.group(3))
+                        ptr_reg = lm.group(4)
+                        nbytes, lanes = _ir_type_bytes(loaded_ty)
+                        if addr_sp == 1:
+                            prof.max_vec_load_bytes = max(prof.max_vec_load_bytes, nbytes)
+                            bname = fn_ptr_origin.get(ptr_reg)
+                            if bname and loop_ids:
+                                buf_loops_touched.setdefault(bname, set()).update(loop_ids)
+                            if not in_loop:
+                                prof.outer_global_loads += 1
+                            else:
+                                st = fn_stride.get(ptr_reg, 1)
+                                if st == 0:
+                                    prof.loop_uniform_loads += 1
+                                    prof.loop_uniform_bytes_per_iter += nbytes
+                                elif st >= 2 or (nbytes == 1 and lanes == 1):
+                                    prof.loop_strided_or_gather_loads += 1
+                                    prof.loop_gather_bytes_per_iter += nbytes
+                                else:
+                                    prof.loop_coalesced_bytes_per_iter += nbytes
+                                    if lanes >= 2 or nbytes >= 8:
+                                        prof.loop_vec_coalesced_loads += 1
+                                    else:
+                                        prof.loop_scalar_coalesced_loads += 1
+                        elif addr_sp == 3 and in_loop:
+                            prof.loop_tg_loads += 1
+                    continue
+
+                if ins.startswith("store "):
+                    sm = _STORE_ADDRSPACE_RE.match(ins)
+                    if sm:
+                        stored_ty = sm.group(1).strip()
+                        addr_sp = int(sm.group(2) or sm.group(3))
+                        nbytes, _ = _ir_type_bytes(stored_ty)
+                        if addr_sp == 1:
+                            if in_loop:
+                                prof.loop_global_stores += 1
+                                prof.loop_store_bytes_per_iter += nbytes
+                            else:
+                                prof.outer_global_stores += 1
+                        elif addr_sp == 3 and in_loop:
+                            prof.loop_tg_stores += 1
+                    continue
+
+                if in_loop:
+                    weight = 2 if effective_depth >= 2 else 1
+                    if any(op in ins for op in ("fpext ", "fptrunc ", "@air.convert.f.")):
+                        prof.loop_dtype_conversions += weight
+                    elif any(op in ins for op in ("fadd ", "fsub ", "fmul ", "@air.fma", "@air.dot")):
+                        vm = _VEC_TYPE_RE.search(ins)
+                        vlanes = int(vm.group(1)) if vm else 1
+                        if "half" in ins or "bfloat" in ins or "f16" in ins or "bf16" in ins:
+                            prof.loop_fp16_bf16_ops += vlanes * weight
+                        else:
+                            prof.loop_fp32_ops += vlanes * weight
+                    elif any(op in ins for op in ("fdiv ", "@air.fast_rsqrt", "@air.rsqrt", "@air.exp", "@air.log", "@air.sin", "@air.cos", "@air.tanh")):
+                        prof.loop_fdiv_transcendentals += weight
+                    elif any(op in ins for op in ("lshr ", "ashr ", "shl ", "and ", "or ", "xor ")):
+                        if "i64" not in ins:
+                            prof.loop_int_bitops += weight
+
+                lhs_call = re.match(r"^%[A-Za-z0-9_$.]+\s*=\s*(.+)$", ins)
+                call_rhs = lhs_call.group(1) if lhs_call else ins
+                cm = _CALL_RE.match(call_rhs)
+                if not cm:
+                    continue
+                callee = _unquote_ir_sym(cm.group(1))
+                if (
+                    callee not in func_blocks
+                    or callee == chosen_fn
+                    or callee.startswith(("air.", "llvm."))
+                    or call_depth >= _MAX_HELPER_CALL_DEPTH
+                    or callee in call_stack
+                    or expansions_remaining[0] <= 0
+                ):
+                    continue
+                expansions_remaining[0] -= 1
+                callee_info = helper_cache.get(callee)
+                if callee_info is None:
+                    h_sig, h_body = func_blocks[callee]
+                    callee_info = _analyze_ir_function(callee, h_sig, h_body)
+                    helper_cache[callee] = callee_info
+                first_visit = callee not in analyzed_helpers
+                analyzed_helpers.add(callee)
+                if first_visit and callee_info.natural_loops:
+                    prof.num_loops += len(callee_info.natural_loops)
+                if callee_info.uses_bf16:
+                    prof.uses_bf16 = True
+                prof.est_live_regs_32b = max(prof.est_live_regs_32b, callee_info.est_live_regs_32b)
+                prof.private_alloca_bytes = max(prof.private_alloca_bytes, callee_info.private_alloca_bytes)
+                prof.max_loop_depth = max(prof.max_loop_depth, effective_depth + callee_info.max_loop_depth)
+
+                call_args = _split_top_level_commas(_extract_paren_contents(call_rhs, cm.end() - 1))
+                child_init_stride: dict[str, int] = {}
+                child_ptr_origin: dict[str, str] = {}
+                child_base_buffers: set[str] = set()
+                child_vec_pos: set[str] = set()
+                for arg_i, arg_s in enumerate(call_args):
+                    if arg_i >= len(callee_info.ir_param_names):
+                        break
+                    param_name = callee_info.ir_param_names[arg_i]
+                    am = re.search(r"(%[A-Za-z0-9_$.]+)\s*$", arg_s)
+                    if not am:
+                        continue
+                    arg_reg = am.group(1)
+                    if arg_reg in fn_stride:
+                        child_init_stride[param_name] = fn_stride[arg_reg]
+                    if arg_reg in fn_ptr_origin:
+                        child_ptr_origin[param_name] = fn_ptr_origin[arg_reg]
+                    if arg_reg in fn_base_buffers and fn_stride.get(arg_reg, 0) == 0:
+                        child_base_buffers.add(param_name)
+                    if arg_reg in fn_vec_pos:
+                        child_vec_pos.add(param_name)
+
+                child_stride, child_origin = _compute_stride_state(
+                    callee_info,
+                    child_init_stride,
+                    child_ptr_origin,
+                    child_base_buffers,
+                    child_vec_pos,
+                    is_helper=True,
+                    prof=prof,
+                    caller_depth=effective_depth,
+                )
+                _fold_function_metrics(
+                    callee_info,
+                    child_stride,
+                    child_origin,
+                    child_base_buffers,
+                    child_vec_pos,
+                    effective_depth,
+                    loop_ids,
+                    call_depth + 1,
+                    call_stack | {callee},
+                )
+
+    _fold_function_metrics(
+        kernel_info,
+        kernel_stride,
+        kernel_ptr_origin,
+        kernel_base_buffers,
+        vec_thread_pos_regs,
+        0,
+        set(),
+        0,
+        frozenset({chosen_fn}),
+    )
+
+    prof.called_helpers_analyzed = sorted(analyzed_helpers)
     prof.multi_pass_buffers = sorted(b for b, lset in buf_loops_touched.items() if len(lset) >= 2)
-
-
     return prof
 
 

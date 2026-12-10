@@ -226,7 +226,7 @@ def _fields(value, allowed, required, name):
 def _manifest(path):
     value = api._json(path)
     _finite(value)
-    _fields(value, ("version", "cases", "candidates", "screen_rounds", "confirm_rounds", "budgets"),
+    _fields(value, ("version", "cases", "candidates", "screen_rounds", "confirm_rounds", "budgets", "math_mode", "tolerance"),
             ("version", "cases", "candidates"), "search manifest")
     if type(value["version"]) is not int or value["version"] != 1:
         raise ValueError("unsupported search manifest version")
@@ -242,8 +242,10 @@ def _manifest(path):
                 raise ValueError("invalid or duplicate " + name + " id")
             ids.add(ident)
             if name == "cases":
-                _fields(row, ("id", "capture", "pipeline"), ("id", "capture", "pipeline"), "case")
+                _fields(row, ("id", "capture", "pipeline", "tolerance"), ("id", "capture", "pipeline"), "case")
                 api._text(row["pipeline"], "pipeline")
+                if "tolerance" in row and row["tolerance"] is not None:
+                    row["tolerance"] = api.normalize_tolerance(row["tolerance"])
             else:
                 _fields(row, ("id", "hypothesis", "source", "provenance", "prepared"),
                         ("id", "hypothesis"), "candidate")
@@ -263,6 +265,8 @@ def _manifest(path):
     budgets = _fields(value.get("budgets", {}), ("max_seconds", "max_bytes"), (), "budgets")
     value["budgets"] = {"max_seconds": api._integer(budgets.get("max_seconds", 600), "max_seconds", 1, 3600),
                         "max_bytes": api._integer(budgets.get("max_bytes", 2 * 1024**3), "max_bytes", 1, 16 * 1024**3)}
+    value["math_mode"] = api.validate_math_mode(value.get("math_mode"))
+    value["tolerance"] = api.normalize_tolerance(value.get("tolerance"))
     return value
 
 
@@ -321,6 +325,9 @@ def _screen(row, rounds, coverage):
     if row.get("ok") is not True:
         raise ValueError(str(row.get("error", "native candidate failed")))
     _sample(row["correctness"], coverage, timed=False)
+    obs_records = []
+    if "observed_error" in row["correctness"]:
+        obs_records.append(row["correctness"]["observed_error"])
     rows = row["ordered_samples"]
     if len(rows) != rounds * 4:
         raise ValueError("incomplete screening rounds")
@@ -338,14 +345,18 @@ def _screen(row, rounds, coverage):
                 previous = _sample(sample, coverage, previous)
             except _ThermalStateError as exc:
                 thermal_error, previous = exc, exc.previous
+            if "observed_error" in sample:
+                obs_records.append(sample["observed_error"])
             pair[index].append(sample["gpu_us"])
         ratios.append(statistics.mean(pair[0]) / statistics.mean(pair[1]))
     if thermal_error is not None:
         raise thermal_error
-    return {"paired_ratios": ratios, "screening_speedup": math.exp(statistics.mean(map(math.log, ratios)))}
+    result = {"paired_ratios": ratios, "screening_speedup": math.exp(statistics.mean(map(math.log, ratios)))}
+    if obs_records:
+        result["observed_error"] = api.merge_observed_error(obs_records)
+    return result
 
-
-def _thermal_confirmation_only(result, rounds, coverage):
+def _thermal_confirmation_only(result, rounds, coverage, *, expected_tolerance=None, expected_math_mode=None):
     """Revalidate all nonthermal gates; normalized copies never authorize a win."""
     if result.get("eligible") is not True and result.get("error") not in (
             "sample thermal state unavailable or non-nominal", "thermal state unavailable or non-nominal"):
@@ -368,7 +379,8 @@ def _thermal_confirmation_only(result, rounds, coverage):
         return False
     checked = _evaluate_benchmark(
         {**raw, "benchmark": {**benchmark, "phases": phases}}, rounds=rounds, coverage=coverage,
-        provenance=result["provenance"], candidate_supplied=True)
+        provenance=result["provenance"], candidate_supplied=True,
+        expected_tolerance=expected_tolerance, expected_math_mode=expected_math_mode)
     return checked["eligible"] is True
 
 
@@ -501,19 +513,22 @@ def _append(database, report, deadline, max_growth):
         with database.open("xb"):
             pass
     database.chmod(0o600)
-    with sqlite3.connect(str(database), timeout=min(2.0, max(0.01, deadline - time.monotonic()))) as connection:
-        publication_deadline = max(deadline, time.monotonic() + 2)
-        connection.set_progress_handler(lambda: int(time.monotonic() >= publication_deadline), 1000)
-        page_size = connection.execute("PRAGMA page_size").fetchone()[0]
-        pages = connection.execute("PRAGMA page_count").fetchone()[0]
-        connection.execute("PRAGMA max_page_count=%d" % (pages + max_growth // page_size))
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute("CREATE TABLE IF NOT EXISTS capture_search_runs (run_id TEXT PRIMARY KEY, manifest_sha256 TEXT NOT NULL, report_json TEXT NOT NULL)")
-        connection.execute("CREATE TABLE IF NOT EXISTS capture_search_outcomes (run_id TEXT NOT NULL, candidate_id TEXT NOT NULL, outcome_json TEXT NOT NULL, PRIMARY KEY(run_id,candidate_id))")
-        pending = _archive_report(report)
-        connection.execute("INSERT INTO capture_search_runs VALUES (?,?,?)", (report["run_id"], report["manifest_sha256"], json.dumps(pending, allow_nan=False)))
-        connection.executemany("INSERT INTO capture_search_outcomes VALUES (?,?,?)", [(report["run_id"], row["id"], json.dumps(row, allow_nan=False)) for row in report["candidates"]])
-
+    connection = sqlite3.connect(str(database), timeout=min(2.0, max(0.01, deadline - time.monotonic())))
+    try:
+        with connection:
+            publication_deadline = max(deadline, time.monotonic() + 2)
+            connection.set_progress_handler(lambda: int(time.monotonic() >= publication_deadline), 1000)
+            page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+            pages = connection.execute("PRAGMA page_count").fetchone()[0]
+            connection.execute("PRAGMA max_page_count=%d" % (pages + max_growth // page_size))
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("CREATE TABLE IF NOT EXISTS capture_search_runs (run_id TEXT PRIMARY KEY, manifest_sha256 TEXT NOT NULL, report_json TEXT NOT NULL)")
+            connection.execute("CREATE TABLE IF NOT EXISTS capture_search_outcomes (run_id TEXT NOT NULL, candidate_id TEXT NOT NULL, outcome_json TEXT NOT NULL, PRIMARY KEY(run_id,candidate_id))")
+            pending = _archive_report(report)
+            connection.execute("INSERT INTO capture_search_runs VALUES (?,?,?)", (report["run_id"], report["manifest_sha256"], json.dumps(pending, allow_nan=False)))
+            connection.executemany("INSERT INTO capture_search_outcomes VALUES (?,?,?)", [(report["run_id"], row["id"], json.dumps(row, allow_nan=False)) for row in report["candidates"]])
+    finally:
+        connection.close()
 
 def _publication_status(report, started, deadline):
     now = time.monotonic()
@@ -528,14 +543,17 @@ def _publication_status(report, started, deadline):
 def _complete_row(database, report, started, deadline):
     # Store evidence plus a proposed receipt identity, never an archived success.
     _secure_database(database)
-    with sqlite3.connect(str(database), timeout=2) as connection:
-        terminal_deadline = time.monotonic() + 2
-        connection.set_progress_handler(lambda: int(time.monotonic() >= terminal_deadline), 1000)
-        _publication_status(report, started, deadline)
-        report["publication_complete"] = True
-        connection.execute("UPDATE capture_search_runs SET report_json=? WHERE run_id=?",
-                           (json.dumps(_archive_report(report, receipt=True), allow_nan=False), report["run_id"]))
-
+    connection = sqlite3.connect(str(database), timeout=2)
+    try:
+        with connection:
+            terminal_deadline = time.monotonic() + 2
+            connection.set_progress_handler(lambda: int(time.monotonic() >= terminal_deadline), 1000)
+            _publication_status(report, started, deadline)
+            report["publication_complete"] = True
+            connection.execute("UPDATE capture_search_runs SET report_json=? WHERE run_id=?",
+                               (json.dumps(_archive_report(report, receipt=True), allow_nan=False), report["run_id"]))
+    finally:
+        connection.close()
 
 def _publish_json(path, report, maximum):
     data = _encoded(report)
@@ -573,20 +591,29 @@ def run_capture_search(manifest_path, output, *, database=None):
                  "native_batches": 0, "native": []}
     compilation = provenance._RunCompilationCache(output / "compilation-cache", deadline, budget=generation)
     resources["compilation"] = compilation.counters
+    any_tolerant_manifest = (manifest["tolerance"] is not None or
+                             any(row.get("tolerance") is not None for row in manifest["cases"]))
+    limitations = [
+        "Exploratory rankings are not statistical acceptance evidence.",
+        "Confirmation concerns isolated captured GPU replay, never served performance.",
+        ("Typed numeric tolerance applied to declared output buffers; not byte-exact."
+         if any_tolerant_manifest
+         else "Only recorded allocation bytes and dispatches are covered."),
+        "Verification caching is private to this run; no persistent compilation trust.",
+        "Sealed toolchains are caller-supplied, not publisher-authenticated.",
+    ]
     report = {"version": 1, "kind": "capture_candidate_search", "ok": False,
               "run_id": uuid.uuid4().hex, "database": str(database), "manifest_sha256": api._sha(manifest_path),
               "budgets": budgets, "screen_rounds": manifest["screen_rounds"], "confirm_rounds": manifest["confirm_rounds"],
+              "correctness_mode": "typed_tolerance" if any_tolerant_manifest else "byte_exact",
+              "tolerance": manifest["tolerance"], "math_mode": manifest["math_mode"],
               "accepted_optimization": False, "confirmed_kernel_candidate": None,
               "selected_finalist": None, "ranking": [], "confirmation": [], "controls": [],
               "cases": [{"id": row["id"], "ok": False, "errors": []} for row in manifest["cases"]],
               "candidates": [{"id": row["id"], "hypothesis": row["hypothesis"], "identity": _fingerprint(row),
                               "ok": False, "control_only": False, "cases": [], "errors": []} for row in manifest["candidates"]],
               "resources": resources, "errors": [],
-              "limitations": ["Exploratory rankings are not statistical acceptance evidence.",
-                              "Confirmation concerns isolated captured GPU replay, never served performance.",
-                              "Only recorded allocation bytes and dispatches are covered.",
-                              "Verification caching is private to this run; no persistent compilation trust.",
-                              "Sealed toolchains are caller-supplied, not publisher-authenticated."]}
+              "limitations": limitations}
     cases, candidates = [], {}
     cache = _VerifiedCandidates(retention, deadline, resources, generation, compilation)
     try:
@@ -611,14 +638,23 @@ def run_capture_search(manifest_path, output, *, database=None):
                 if pair in pairs:
                     raise ValueError("duplicate input/workload cases do not establish required breadth")
                 pairs.add(pair)
+                case_tolerance = spec.get("tolerance") if spec.get("tolerance") is not None else manifest["tolerance"]
+                case_tolerance = api.normalize_tolerance(case_tolerance, capture)
+                api.validate_math_mode(manifest["math_mode"], capture)
                 row.update(capture={"path": str(frozen.relative_to(output)), "sha256": retention.digest(frozen)},
-                           input_identity=pair[0], workload_identity=pair[1])
+                           input_identity=pair[0], workload_identity=pair[1],
+                           correctness_mode="typed_tolerance" if case_tolerance is not None else "byte_exact",
+                           tolerance=case_tolerance)
                 cases.append({"id": spec["id"], "path": frozen, "capture": capture, "coverage": coverage,
-                              "selected": selected, "library": library, "row": row})
+                              "selected": selected, "library": library, "row": row, "tolerance": case_tolerance})
             except _ERRORS as exc:
                 row["errors"].append(str(exc))
         if len(cases) != len(manifest["cases"]):
             raise ValueError("required case preparation failed")
+        if any(api.math_mode_overridden(case["capture"], manifest["math_mode"]) for case in cases):
+            report["limitations"].append(
+                f"Compile math_mode overridden to '{manifest['math_mode']}' (differs from captured mode); applied symmetrically to baseline and candidates."
+            )
         prepared_cache = {}
         for spec, row in zip(manifest["candidates"], report["candidates"]):
             try:
@@ -702,12 +738,21 @@ def run_capture_search(manifest_path, output, *, database=None):
                 request = {"bundle": str(case["path"]), "bundle_sha256": api._sha(case["path"]),
                            "search": {"rounds": manifest["screen_rounds"], "candidates": [
                                {"id": ident, "candidate": _bind(candidate, case)} for ident, candidate in candidates.items()]}}
+                if manifest["math_mode"] is not None:
+                    request["compile_options"] = {"math_mode": manifest["math_mode"]}
+                if case["tolerance"] is not None:
+                    request["tolerance"] = case["tolerance"]
                 raw = _invoke(tools, request, deadline)
                 resources["native_batches"] += 1
                 retention.save(case["path"].parent / "screening.json", raw, deadline=deadline)
                 retention.unchanged()
                 if raw.get("ok") is not True:
                     raise ValueError(str(raw.get("error", "native baseline/session failure")))
+                mode, tol = api.verify_tolerance_contract(raw, case["tolerance"])
+                eff_opts = api.verify_effective_compile_options(raw, manifest["math_mode"])
+                obs_err = api.validate_observed_error(raw["observed_error"])
+                row.update(correctness_mode=mode, tolerance=tol, observed_error=obs_err,
+                           effective_compile_options=eff_opts)
                 search = raw["search"]
                 if type(search.get("rounds")) is not int or search["rounds"] != manifest["screen_rounds"]:
                     raise ValueError("native search round identity mismatch")
@@ -778,26 +823,49 @@ def run_capture_search(manifest_path, output, *, database=None):
                         raise TimeoutError("insufficient confirmation deadline")
                     options = ({"candidate_source": candidate["source"]} if "source" in candidate else
                                {"candidate_manifest": candidate, "_candidate_verifier": cache.verify})
+                    if manifest["math_mode"] is not None:
+                        options["math_mode"] = manifest["math_mode"]
+                    if case["tolerance"] is not None:
+                        options["tolerance"] = case["tolerance"]
                     result = controlled_compare_capture(case["path"], pipeline=case["selected"]["id"],
                                                         rounds=manifest["confirm_rounds"], timeout=remaining, **options)
                     retention.save(case["path"].parent / "confirmation.json", result, deadline=deadline)
                     retention.unchanged()
                     api._remaining(deadline)
+                    expected_mode = "typed_tolerance" if case["tolerance"] is not None else "byte_exact"
+                    raw_confirm = result.get("raw")
+                    if (not isinstance(raw_confirm, dict)
+                            or raw_confirm.get("ok") is not True
+                            or raw_confirm.get("correctness_eligible") is not True):
+                        raise ValueError(str(
+                            result.get("error")
+                            or (raw_confirm.get("error") if isinstance(raw_confirm, dict) else None)
+                            or "fresh controlled confirmation failed"
+                        ))
+                    confirm_mode, confirm_tol = api.verify_tolerance_contract(raw_confirm, case["tolerance"])
+                    api.verify_effective_compile_options(raw_confirm, manifest["math_mode"])
+                    confirm_obs = api.validate_observed_error(raw_confirm["observed_error"])
+                    if result.get("correctness_mode") != expected_mode or result.get("tolerance") != case["tolerance"]:
+                        raise ValueError("confirmation report correctness_mode or tolerance mismatch")
                     previous = 0.0
                     thermal_error = None
                     for phase in ("before", "measurement", "after"):
-                        native = result["raw"]["benchmark"]["phases"][phase]
+                        native = raw_confirm["benchmark"]["phases"][phase]
                         for sample in native["ordered_samples"]:
                             try:
                                 previous = _sample(sample, case["coverage"], previous)
                             except _ThermalStateError as exc:
                                 thermal_error, previous = exc, exc.previous
                     if thermal_error is not None or result.get("eligible") is not True or result.get("ok") is not True:
-                        if _thermal_confirmation_only(result, manifest["confirm_rounds"], case["coverage"]):
+                        if _thermal_confirmation_only(result, manifest["confirm_rounds"], case["coverage"],
+                                                      expected_tolerance=case["tolerance"],
+                                                      expected_math_mode=manifest["math_mode"]):
                             raise _ThermalStateError(previous)
                         raise ValueError(str(result.get("error", "fresh controlled confirmation failed")))
                     confirmation.update(ok=True, verdict=result["verdict"], uncertainty=result["uncertainty"],
                                         paired_ratios=result["paired_ratios"],
+                                        correctness_mode=confirm_mode, tolerance=confirm_tol,
+                                        observed_error=confirm_obs,
                                         controls={phase: {key: value for key, value in control.items() if key != "raw"}
                                                   for phase, control in result["controls"].items()})
                 except _ERRORS as exc:

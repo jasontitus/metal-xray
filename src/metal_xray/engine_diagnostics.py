@@ -19,6 +19,195 @@ from .air_analyzer import parse_air_llvm_ir
 
 _MAX_ERROR = 300
 _DEFINE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:=[A-Za-z0-9_./+-]+)?$")
+_MAX_HELPER_SIG = 120
+_COMMENT_OR_STRING_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/',
+    re.S,
+)
+_PRIORITY_HELPER_RE = re.compile(
+    r"Loader|Half|Block|Tile|MMA|Dequant|Pack|Unpack|use_|gemm_loop",
+    re.IGNORECASE,
+)
+_STRUCT_DECL_RE = re.compile(r"^(?:struct|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_FUNC_QUAL_RE = re.compile(r"\b(?:static\s+inline|inline|METAL_FUNC)\b")
+_ATTR_RE = re.compile(r"\[\[.*?\]\]|__attribute__\s*\(\(.*?\)\)")
+_PP_DIRECTIVE_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _strip_comments_preserving_splices(source: str) -> str:
+    joined = re.sub(r"\\\r?\n", "", source)
+    def _repl(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        if tok.startswith("//"):
+            return ""
+        if tok.startswith("/*"):
+            return "\n" * tok.count("\n")
+        return tok
+    return _COMMENT_OR_STRING_RE.sub(_repl, joined)
+
+
+def _strip_leading_template(header: str) -> str:
+    text = header.lstrip()
+    while text.startswith("template"):
+        rest = text[len("template"):].lstrip()
+        if not rest.startswith("<"):
+            break
+        angle = 0
+        paren = 0
+        end = -1
+        for i, ch in enumerate(rest):
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif paren == 0:
+                if ch == "<":
+                    angle += 1
+                elif ch == ">":
+                    angle -= 1
+                    if angle == 0:
+                        end = i + 1
+                        break
+        if end < 0:
+            break
+        text = rest[end:].lstrip()
+    return text
+
+
+def _extract_top_level_headers(cleaned: str) -> list[str]:
+    headers: list[str] = []
+    brace_stack: list[str] = []
+    paren_depth = 0
+    buf: list[str] = []
+    pp_stack: list[tuple[list[str], int, list[str]]] = []
+    at_line_start = True
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        if at_line_start:
+            j = i
+            while j < n and cleaned[j] in (" ", "\t", "\r"):
+                j += 1
+            if j < n and cleaned[j] == "#":
+                end = cleaned.find("\n", j)
+                if end == -1:
+                    end = n
+                dm = _PP_DIRECTIVE_RE.match(cleaned[j + 1 : end])
+                if dm:
+                    kw = dm.group(1)
+                    if kw in ("if", "ifdef", "ifndef"):
+                        pp_stack.append((list(brace_stack), paren_depth, list(buf)))
+                    elif kw in ("elif", "elifdef", "elifndef", "else"):
+                        if pp_stack:
+                            saved_braces, saved_paren, saved_buf = pp_stack[-1]
+                            brace_stack = list(saved_braces)
+                            paren_depth = saved_paren
+                            buf = list(saved_buf)
+                    elif kw == "endif":
+                        if pp_stack:
+                            pp_stack.pop()
+                if "other" not in brace_stack and buf:
+                    buf.append("\n")
+                i = end + 1 if end < n else n
+                at_line_start = True
+                continue
+            at_line_start = False
+        ch = cleaned[i]
+        if ch == "\n":
+            if "other" not in brace_stack:
+                buf.append(ch)
+            at_line_start = True
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            start = i
+            i += 1
+            while i < n:
+                if cleaned[i] == "\\":
+                    i += 2
+                    continue
+                if cleaned[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            if "other" not in brace_stack:
+                buf.append(cleaned[start:i])
+            continue
+        if "other" not in brace_stack:
+            if ch == "(":
+                paren_depth += 1
+                buf.append(ch)
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+                buf.append(ch)
+            elif ch == ";" and paren_depth == 0:
+                buf.clear()
+            elif ch == "{" and paren_depth == 0:
+                hdr = " ".join("".join(buf).split())
+                buf.clear()
+                if re.match(r"^(?:inline\s+)?namespace\b", hdr):
+                    brace_stack.append("namespace")
+                else:
+                    brace_stack.append("other")
+                    if hdr:
+                        headers.append(hdr)
+            elif ch == "}":
+                buf.clear()
+                if brace_stack:
+                    brace_stack.pop()
+            else:
+                buf.append(ch)
+        else:
+            if ch == "{":
+                brace_stack.append("other")
+            elif ch == "}":
+                if brace_stack:
+                    brace_stack.pop()
+        i += 1
+    return headers
+
+
+def discover_sibling_helpers(
+    source_path: Any,
+    *,
+    target_function_name: str | None = None,
+    max_helpers: int = 6,
+) -> list[str]:
+    """Discover top-level template structs/classes and inline helpers in the same TU."""
+    if max_helpers <= 0:
+        return []
+    try:
+        raw = Path(source_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    stripped = _strip_comments_preserving_splices(raw)
+    candidates: list[tuple[int, int, str, str]] = []
+    seen_names: set[str] = set()
+    for idx, hdr in enumerate(_extract_top_level_headers(stripped)):
+        decl_body = _strip_leading_template(hdr)
+        decl_clean = _ATTR_RE.sub(" ", decl_body).strip()
+        name: str | None = None
+        sm = _STRUCT_DECL_RE.match(decl_clean)
+        if sm:
+            name = sm.group(1)
+        elif _FUNC_QUAL_RE.search(decl_clean) and not re.search(r"\bkernel\b", decl_clean):
+            lparen = decl_clean.find("(")
+            if lparen > 0:
+                prefix = decl_clean[:lparen].strip()
+                id_m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", prefix)
+                if id_m:
+                    name = id_m.group(1)
+        if not name or name == target_function_name or name in seen_names:
+            continue
+        seen_names.add(name)
+        sig = " ".join(hdr.split())
+        if len(sig) > _MAX_HELPER_SIG:
+            sig = sig[: _MAX_HELPER_SIG - 3].rstrip() + "..."
+        priority = 0 if _PRIORITY_HELPER_RE.search(name) else 1
+        candidates.append((priority, idx, name, sig))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return [sig for _, _, _, sig in candidates[:max_helpers]]
 
 
 def _first_error(stderr: str) -> str:
@@ -53,7 +242,8 @@ def _validate_defines(defines: Any) -> list[str]:
 
 def air_evidence(source_path: Any, *, include_dirs: list, function: str, metal_std: str,
                  translation_unit: Any = None, target_file: str | None = None,
-                 defines: list[str] | None = None, timeout: int = 30) -> dict:
+                 defines: list[str] | None = None, timeout: int = 30,
+                 fast_math: bool = True, discover_helpers: bool = True) -> dict:
     """Compile one frozen file or header overlay locally and parse the selected AIR entrypoint."""
     path = Path(source_path).resolve(strict=True)
     roots = [str(Path(root).resolve(strict=True)) for root in include_dirs]
@@ -83,7 +273,8 @@ def air_evidence(source_path: Any, *, include_dirs: list, function: str, metal_s
             if tu_parent not in effective_roots:
                 effective_roots.append(tu_parent)
         language = ["-x", "metal"] if compile_target.suffix != ".metal" else []
-        command = ["xcrun", "metal", *language, f"-std={metal_std}",
+        fast_math_flags = [] if fast_math else ["-fno-fast-math"]
+        command = ["xcrun", "metal", *language, f"-std={metal_std}", *fast_math_flags,
                    *(f"-I{root}" for root in effective_roots), *define_flags,
                    "-S", "-emit-llvm", "-o", "-", str(compile_target)]
         try:
@@ -100,7 +291,10 @@ def air_evidence(source_path: Any, *, include_dirs: list, function: str, metal_s
         return {"ok": False, "error": str(exc)[:_MAX_ERROR]}
     if not air.available:
         return {"ok": False, "error": "; ".join(air.limitations)[:_MAX_ERROR]}
-    return {"ok": True, "air": air}
+    result: dict[str, Any] = {"ok": True, "air": air, "fast_math": bool(fast_math)}
+    if discover_helpers:
+        result["sibling_helpers"] = discover_sibling_helpers(path, target_function_name=function)
+    return result
 
 def air_facts(evidence: dict) -> dict | None:
     """Concrete facts that decide whether a hypothesis direction applies."""
@@ -122,6 +316,7 @@ def _bottleneck(air):
     gather = air.loop_strided_or_gather_loads
     barriers = air.barriers_total
     device = getattr(air, "device_barriers", 0) or 0
+    convs = getattr(air, "loop_dtype_conversions", 0) or 0
     threadgroup = max(0, barriers - device)
     if not vectorized and (scalar or gather) and threadgroup:
         tag = "MEMORY_COALESCING_AND_SYNC"
@@ -144,6 +339,10 @@ def _bottleneck(air):
         tag = "REGISTER_PRESSURE"
         directive = ("Shorten live ranges and avoid oversized vector temporaries; keep exact "
                      "arithmetic order.")
+    elif convs >= 8:
+        tag = "DTYPE_CONVERSION_OVERHEAD"
+        directive = ("Keep hot-loop tile values in native half/bfloat or use a native half loader "
+                     "instead of repeated per-element fpext/fptrunc conversions.")
     else:
         tag = "INSTRUCTION_MIX"
         directive = ("Simplify invariant indexing and unroll small constant loops without changing "
@@ -152,29 +351,42 @@ def _bottleneck(air):
     facts = "vec_coalesced=%d, %dB/iter %s, strided_or_gather=%d, barriers=%d, regs=%d" % (
         vectorized, air.loop_coalesced_bytes_per_iter, load_label, gather, barriers,
         air.est_live_regs_32b)
+    if convs > 0:
+        facts += ", convs=%d" % convs
     return ["Bottleneck: %s (%s)" % (tag, facts), "Directive: " + directive]
 
 
-def digest_lines(evidence: dict, *, limit: int = 9) -> list[str]:
+def digest_lines(evidence: dict, *, limit: int = 9, sibling_helpers: list[str] | None = None) -> list[str]:
     """Render bounded compiler facts; no invented register, occupancy or speedup claim."""
     if not evidence.get("ok"):
         return ["AIR unavailable: " + str(evidence.get("error", "unknown compiler failure"))[:_MAX_ERROR]]
     air = evidence["air"]
     conflicts = getattr(air, "bank_conflict_arrays", None) or []
+    convs = getattr(air, "loop_dtype_conversions", 0) or 0
+    raw_helpers = evidence.get("sibling_helpers") if sibling_helpers is None else sibling_helpers
+    helpers = [" ".join(str(item).split()) for item in (raw_helpers or []) if str(item).strip()]
     lines = [
         "AIR evidence: compiler-generated Metal IR; static counts only, not measured occupancy or speedup.",
         "Barriers: total=%s in_loop=%s device=%s" % (
             air.barriers_total, air.barriers_in_loop, air.device_barriers),
-        "Live registers: est_32b=%s" % air.est_live_regs_32b,
-        "Threadgroup bank conflicts: arrays=%d" % len(conflicts),
+    ]
+    if helpers:
+        lines.append("Live registers: est_32b=%s | Bank conflict arrays: %d" % (
+            air.est_live_regs_32b, len(conflicts)))
+    else:
+        lines.append("Live registers: est_32b=%s" % air.est_live_regs_32b)
+        lines.append("Threadgroup bank conflicts: arrays=%d" % len(conflicts))
+    lines.extend([
         "Loops: max_depth=%s vec_coalesced=%s scalar_coalesced=%s strided_or_gather=%s" % (
             air.max_loop_depth, air.loop_vec_coalesced_loads,
             air.loop_scalar_coalesced_loads, air.loop_strided_or_gather_loads),
         "Loop bytes/iter: uniform=%s coalesced=%s gather=%s stores=%s" % (
             air.loop_uniform_bytes_per_iter, air.loop_coalesced_bytes_per_iter,
             air.loop_gather_bytes_per_iter, air.loop_store_bytes_per_iter),
-        "Loop ops: fp32=%s half_bf16=%s tg_loads=%s tg_stores=%s" % (
-            air.loop_fp32_ops, air.loop_fp16_bf16_ops, air.loop_tg_loads, air.loop_tg_stores),
-    ]
+        "Loop ops: fp32=%s half_bf16=%s convs=%s tg_loads=%s tg_stores=%s" % (
+            air.loop_fp32_ops, air.loop_fp16_bf16_ops, convs, air.loop_tg_loads, air.loop_tg_stores),
+    ])
+    if helpers:
+        lines.append("Sibling helpers in TU: " + "; ".join(helpers))
     lines.extend(_bottleneck(air))
     return lines[:limit]

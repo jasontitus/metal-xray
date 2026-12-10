@@ -2038,6 +2038,342 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "function body mismatch"):
             self.run_coordinator(resume=True)
 
+    def test_multispan_proposal_runs_end_to_end_and_resumes_cleanly(self):
+        multi = (
+            "static inline float helper_load(device const float* p, uint i) {\n"
+            "    return p[i] * 1.0f;\n"
+            "}\n\n"
+            "kernel void scale(device float* out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+            "    float x = helper_load(out, i);\n"
+            "    out[i] = x * 2.0f;\n"
+            "}\n"
+        )
+        source_path = self.root / "baseline.metal"
+        source_path.write_text(multi)
+        self.source = multi
+        h_open = multi.index("{") + 1
+        h_close = multi.index("}")
+        k_open = multi.index("{", h_close) + 1
+        k_close = multi.rindex("}")
+        self.manifest["target"]["source"] = self.ref(source_path)
+        self.manifest["scope"]["spans"] = [
+            {"start": h_open, "end": h_close},
+            {"start": k_open, "end": k_close},
+        ]
+        self.manifest.update(iterations=2, candidates_per_iteration=1)
+
+        def multi_reply(prompt, result):
+            idx = prompt["iteration"]
+            block1 = (
+                "static inline float helper_load(device const float* p, uint i) {\n"
+                f"    return p[i] + {idx}.0f * 0.0f;\n"
+                "}"
+            )
+            block2 = (
+                "kernel void scale(device float* out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+                "    float x = helper_load(out, i);\n"
+                f"    out[i] = (x + x) + {idx}.0f * 0.0f;\n"
+                "}"
+            )
+            content = f"```metal\n{block1}\n```\n\n```metal\n{block2}\n```"
+            result["choices"][0]["message"]["content"] = content
+            return result
+
+        self.response_override = multi_reply
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["verdict"], "HELD_OUT_REPLAY_CONFIRMED")
+        # Round 1 prompt must carry both updated functions from round 0 best
+        r1_prompt = self.requests[-1]["messages"][-1]["content"]
+        self.assertIn("helper_load", r1_prompt)
+        self.assertIn("kernel void scale", r1_prompt)
+        self.assertIn("x + x", r1_prompt)
+        # Resume after completion must verify both round receipts and terminal without re-running
+        calls_before = len(self.requests)
+        resumed = self.run_coordinator(resume=True)
+        self.assertEqual(resumed["verdict"], report["verdict"])
+        self.assertEqual(len(self.requests), calls_before)
+
+    def test_search_math_mode_and_tolerance_propagate_and_guard_receipts(self):
+        self.manifest.update(iterations=1, candidates_per_iteration=1)
+        tol = {"buffers": {"0": {"dtype": "bf16", "atol": 1e-2, "rtol": 1e-2, "max_ulp": 2}}}
+        self.manifest["search"]["math_mode"] = "relaxed"
+        self.manifest["search"]["tolerance"] = tol
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["correctness_mode"], "typed_tolerance")
+        self.assertEqual(report["math_mode"], "relaxed")
+        self.assertEqual(report["tolerance"], tol)
+        self.assertTrue(any("Typed numeric tolerance" in item for item in report["limitations"]))
+        # Both round search and held-out search received exact math_mode and tolerance
+        self.assertEqual(len(self.searches), 2)
+        for req in self.searches:
+            self.assertEqual(req["math_mode"], "relaxed")
+            self.assertEqual(req["tolerance"], tol)
+        # 1. Tampering round-000/search-manifest.json alone must fail thermal retry request check
+        req_path = self.output / "round-000" / "search-manifest.json"
+        attempt_req_path = self.output / "round-000" / "search" / "attempt-000" / "search-manifest.json"
+        receipt_path = self.output / "round-000.json"
+        orig_req = req_path.read_bytes()
+        orig_attempt_req = attempt_req_path.read_bytes()
+        orig_receipt = receipt_path.read_bytes()
+
+        tampered = json.loads(orig_req)
+        tampered["math_mode"] = "fast"
+        req_path.write_text(json.dumps(tampered))
+        receipt = json.loads(orig_receipt)
+        receipt["artifacts"] = coordinator._inventory(self.output / "round-000")
+        receipt_path.write_text(json.dumps(receipt))
+        with self.assertRaisesRegex(ValueError, "thermal retry changed the frozen search request"):
+            self.run_coordinator(resume=True)
+
+        # 2. Tampering both round-000/search-manifest.json and attempt-000/search-manifest.json
+        #    must fail round decision drift check
+        tampered_attempt = json.loads(orig_attempt_req)
+        tampered_attempt["math_mode"] = "fast"
+        attempt_req_path.write_text(json.dumps(tampered_attempt))
+        receipt = json.loads(orig_receipt)
+        receipt["artifacts"] = coordinator._inventory(self.output / "round-000")
+        receipt_path.write_text(json.dumps(receipt))
+        with self.assertRaisesRegex(ValueError, "decision drift"):
+            self.run_coordinator(resume=True)
+
+        # 3. Restore round-000 and tamper terminal optimization.json tolerance / math_mode
+        req_path.write_bytes(orig_req)
+        attempt_req_path.write_bytes(orig_attempt_req)
+        receipt_path.write_bytes(orig_receipt)
+        term_path = self.output / "optimization.json"
+        orig_term = term_path.read_bytes()
+
+        term_tol = json.loads(orig_term)
+        term_tol["tolerance"] = {"buffers": {"0": {"dtype": "bf16", "atol": 0.5, "rtol": 0.5, "max_ulp": 2}}}
+        term_path.write_text(json.dumps(term_tol))
+        with self.assertRaisesRegex(ValueError, "terminal tolerance drift"):
+            self.run_coordinator(resume=True)
+
+        term_mm = json.loads(orig_term)
+        term_mm["math_mode"] = "fast"
+        term_path.write_text(json.dumps(term_mm))
+        with self.assertRaisesRegex(ValueError, "terminal math_mode drift"):
+            self.run_coordinator(resume=True)
+
+        term_path.write_bytes(orig_term)
+        resumed = self.run_coordinator(resume=True)
+        self.assertEqual(resumed["verdict"], report["verdict"])
+
+    def test_multispan_partial_edit_in_round1_preserves_round0_win(self):
+        multi = (
+            "static inline float helper_load(device const float* p, uint i) {\n"
+            "    return p[i] * 1.0f;\n"
+            "}\n\n"
+            "kernel void scale(device float* out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+            "    float x = helper_load(out, i);\n"
+            "    out[i] = x * 2.0f;\n"
+            "}\n"
+        )
+        source_path = self.root / "baseline.metal"
+        source_path.write_text(multi)
+        self.source = multi
+        h_open, h_close = multi.index("{") + 1, multi.index("}")
+        k_open, k_close = multi.index("{", h_close) + 1, multi.rindex("}")
+        self.manifest["target"]["source"] = self.ref(source_path)
+        self.manifest["scope"]["spans"] = [
+            {"start": h_open, "end": h_close},
+            {"start": k_open, "end": k_close},
+        ]
+        jit_prefix = "#include <metal_math>\n"
+        jit_text = jit_prefix + multi
+        jit_path = self.root / "jit_multi.metal"
+        jit_path.write_text(jit_text)
+        shift = len(jit_prefix)
+        self.manifest["target"]["replay_source"] = self.ref(jit_path)
+        self.manifest["target"]["replay_scope"] = {
+            "spans": [
+                {"start": h_open + shift, "end": h_close + shift},
+                {"start": k_open + shift, "end": k_close + shift},
+            ],
+            "max_source_bytes": 65536,
+        }
+        self.manifest.update(iterations=2, candidates_per_iteration=1)
+
+        def partial_replies(prompt, result):
+            if prompt["iteration"] == 0:
+                block = (
+                    "static inline float helper_load(device const float* p, uint i) {\n"
+                    "    return p[i] + 0.0f;\n"
+                    "}"
+                )
+            else:
+                block = (
+                    "kernel void scale(device float* out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+                    "    float x = helper_load(out, i);\n"
+                    "    out[i] = x + x;\n"
+                    "}"
+                )
+            result["choices"][0]["message"]["content"] = f"```metal\n{block}\n```"
+            return result
+
+        self.response_override = partial_replies
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        r1_overlay = (self.output / "round-001" / "r001-c00.metal").read_text()
+        r1_replay = (self.output / "round-001" / "r001-c00-replay.metal").read_text()
+        for text in (r1_overlay, r1_replay):
+            self.assertIn("p[i] + 0.0f", text)
+            self.assertIn("x + x", text)
+        self.assertIn("#include <metal_math>", r1_replay)
+        self.assertNotIn("#include <metal_math>", r1_overlay)
+        resumed = self.run_coordinator(resume=True)
+        self.assertEqual(resumed["verdict"], report["verdict"])
+
+    def test_multispan_untouched_baseline_with_typedef_and_backtick_comment_survives_round1(self):
+        multi = (
+            "static inline float helper_load(device const float* p, uint i) {\n"
+            "    // example ``` fenced comment in untouched baseline\n"
+            "    typedef float elem_t;\n"
+            "    elem_t v = p[i];\n"
+            "    return v;\n"
+            "}\n\n"
+            "kernel void scale(device float* out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+            "    float x = helper_load(out, i);\n"
+            "    out[i] = x * 2.0f;\n"
+            "}\n"
+        )
+        source_path = self.root / "baseline.metal"
+        source_path.write_text(multi)
+        self.source = multi
+        h_open, h_close = multi.index("{") + 1, multi.index("}")
+        k_open, k_close = multi.index("{", h_close) + 1, multi.rindex("}")
+        self.manifest["target"]["source"] = self.ref(source_path)
+        self.manifest["scope"]["spans"] = [
+            {"start": h_open, "end": h_close},
+            {"start": k_open, "end": k_close},
+        ]
+        self.manifest.update(iterations=2, candidates_per_iteration=1)
+
+        def edit_scale_only(prompt, result):
+            idx = prompt["iteration"]
+            block = (
+                "kernel void scale(device float* out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+                "    float x = helper_load(out, i);\n"
+                f"    out[i] = (x + x) + {idx}.0f * 0.0f;\n"
+                "}"
+            )
+            result["choices"][0]["message"]["content"] = f"```metal\n{block}\n```"
+            return result
+
+        self.response_override = edit_scale_only
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(len(report["rounds"]), 2)
+        self.assertEqual(report["rounds"][1]["counts"]["ranked"], 1)
+        r1_text = (self.output / "round-001" / "r001-c00.metal").read_text()
+        self.assertIn("typedef float elem_t;", r1_text)
+        self.assertIn("+ 1.0f * 0.0f", r1_text)
+
+    def test_multispan_partial_edit_replay_source_with_different_comments_resumes_cleanly(self):
+        overlay_multi = (
+            "static inline float helper_load(device const float* p, uint i) {\n"
+            "    // repo helper comment\n"
+            "    return p[i] * 1.0f;\n"
+            "}\n\n"
+            "kernel void scale(device float* out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+            "    float x = helper_load(out, i);\n"
+            "    out[i] = x * 2.0f;\n"
+            "}\n"
+        )
+        replay_multi = (
+            "#include <metal_math>\n"
+            "static inline float helper_load(device const float* p, uint i) {\n"
+            "  return p[i] * 1.0f;\n"
+            "}\n\n"
+            "kernel void scale(device float* out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+            "  float x = helper_load(out, i);\n"
+            "  out[i] = x * 2.0f;\n"
+            "}\n"
+        )
+        source_path = self.root / "baseline.metal"
+        source_path.write_text(overlay_multi)
+        jit_path = self.root / "jit_comments.metal"
+        jit_path.write_text(replay_multi)
+        self.source = overlay_multi
+        oh_open, oh_close = overlay_multi.index("{") + 1, overlay_multi.index("}")
+        ok_open, ok_close = overlay_multi.index("{", oh_close) + 1, overlay_multi.rindex("}")
+        rh_open, rh_close = replay_multi.index("{") + 1, replay_multi.index("}")
+        rk_open, rk_close = replay_multi.index("{", rh_close) + 1, replay_multi.rindex("}")
+        self.manifest["target"]["source"] = self.ref(source_path)
+        self.manifest["scope"]["spans"] = [
+            {"start": oh_open, "end": oh_close},
+            {"start": ok_open, "end": ok_close},
+        ]
+        self.manifest["target"]["replay_source"] = self.ref(jit_path)
+        self.manifest["target"]["replay_scope"] = {
+            "spans": [
+                {"start": rh_open, "end": rh_close},
+                {"start": rk_open, "end": rk_close},
+            ],
+            "max_source_bytes": 65536,
+        }
+        self.manifest.update(iterations=1, candidates_per_iteration=1)
+
+        def edit_scale_only(prompt, result):
+            block = (
+                "kernel void scale(device float* out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+                "    float x = helper_load(out, i);\n"
+                "    out[i] = x + x;\n"
+                "}"
+            )
+            result["choices"][0]["message"]["content"] = f"```metal\n{block}\n```"
+            return result
+
+        self.response_override = edit_scale_only
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        resumed = self.run_coordinator(resume=True)
+        self.assertEqual(resumed["verdict"], report["verdict"])
+
+        # Tampering the untouched span in ONLY overlay must still be rejected
+        round_dir = self.output / "round-000"
+        receipt_path = self.output / "round-000.json"
+        receipt = json.loads(receipt_path.read_text())
+        overlay_path = Path(receipt["attempts"][0]["overlay_source"]["path"])
+        overlay_path.write_text(overlay_path.read_text().replace("1.0f", "3.0f"))
+        receipt["attempts"][0]["overlay_source"]["sha256"] = coordinator._sha(overlay_path.read_bytes())
+        receipt["artifacts"] = coordinator._inventory(round_dir)
+        receipt_path.write_text(json.dumps(receipt))
+        with self.assertRaisesRegex(ValueError, "function body mismatch"):
+            self.run_coordinator(resume=True)
+
+    def test_diagnostics_fast_math_and_discover_helpers_validated_and_forwarded(self):
+        self.manifest.update(iterations=1, candidates_per_iteration=1)
+        inc = self.root / "inc"
+        inc.mkdir()
+        self.manifest["diagnostics"] = {
+            "include_dirs": [str(inc)],
+            "function": "scale",
+            "metal_std": "metal3.2",
+            "fast_math": False,
+            "discover_helpers": False,
+        }
+        seen = []
+
+        def fake_air(path, **kwargs):
+            seen.append((path, kwargs))
+            return {"ok": False, "error": "stubbed"}
+
+        with patch.object(coordinator.engine_diagnostics, "air_evidence", side_effect=fake_air):
+            report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(len(seen), 1)
+        self.assertIs(seen[0][1]["fast_math"], False)
+        self.assertIs(seen[0][1]["discover_helpers"], False)
+        # Non-boolean fast_math must be rejected at manifest load
+        self.manifest["diagnostics"]["fast_math"] = "false"
+        self.save_manifest()
+        with self.assertRaisesRegex(ValueError, "fast_math must be a boolean"):
+            coordinator._load(self.path)
+
+
 class LocalTokenizerCountTests(unittest.TestCase):
     def test_token_count_is_ids_not_mapping_keys(self):
         class Tokenizer:

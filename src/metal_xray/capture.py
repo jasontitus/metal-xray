@@ -17,6 +17,8 @@ from .autotuner import _ProbeFailure, _run_owned, acquire_local_gpu_lock_if_need
 
 NATIVE = Path(__file__).resolve().parent / "native"
 BACKENDS = ("mlx", "sushi-cooler")
+MATH_MODES = ("safe", "relaxed", "fast")
+TOLERANCE_DTYPES = {"bf16": 2, "f16": 2, "f32": 4}
 DEFAULT_BYTES = 64 * 1024 * 1024
 MAX_BUNDLE_BYTES = 2 * 1024 * 1024 * 1024
 MAX_REPLAY_BYTES = 2 * 1024 * 1024 * 1024
@@ -120,6 +122,134 @@ def _hex(value, name, limit=4096):
         raise ValueError(name + " must be bounded hexadecimal bytes")
     return len(value) // 2
 
+
+
+def validate_math_mode(math_mode, capture=None):
+    if math_mode is None:
+        return None
+    if type(math_mode) is not str or math_mode not in MATH_MODES:
+        raise ValueError("math_mode must be one of 'safe', 'relaxed', 'fast'")
+    if capture is not None:
+        libraries = capture.get("libraries", [])
+        if any(lib.get("kind") == "metallib" for lib in libraries):
+            raise ValueError("compile_options math_mode override is unsupported for metallib captures")
+        if not any(lib.get("kind") == "source" for lib in libraries):
+            raise ValueError("compile_options math_mode override requires at least one source library")
+    return math_mode
+
+
+def math_mode_overridden(capture, math_mode) -> bool:
+    if math_mode is None:
+        return False
+    return any(lib.get("math_mode") != math_mode for lib in capture.get("libraries", [])
+               if lib.get("kind") == "source")
+
+
+def verify_effective_compile_options(raw, requested_math_mode):
+    eff = raw.get("effective_compile_options")
+    if requested_math_mode is not None:
+        if not isinstance(eff, dict) or eff.get("math_mode") != requested_math_mode:
+            raise ValueError("native replay effective_compile_options math_mode mismatch")
+        if "libraries" in eff:
+            libs = eff["libraries"]
+            if (not isinstance(libs, dict) or not libs or
+                    any(not isinstance(row, dict) or row.get("math_mode") != requested_math_mode
+                        for row in libs.values())):
+                raise ValueError("native replay per-library effective_compile_options math_mode mismatch")
+    return eff
+
+
+def normalize_tolerance(tolerance, capture=None):
+    if tolerance is None:
+        return None
+    tol = _object(tolerance, "tolerance")
+    if set(tol) != {"buffers"}:
+        raise ValueError("tolerance must contain only 'buffers'")
+    raw_buffers = _object(tol["buffers"], "tolerance.buffers")
+    if not raw_buffers:
+        raise ValueError("tolerance.buffers must be non-empty")
+    capture_buffers = {b["id"]: b for b in capture["buffers"]} if capture is not None else None
+    normalized = {}
+    for buf_id, raw_spec in raw_buffers.items():
+        _text(buf_id, "tolerance buffer id")
+        if capture_buffers is not None and buf_id not in capture_buffers:
+            raise ValueError(f"tolerance buffer '{buf_id}' does not exist in capture")
+        spec = _object(raw_spec, f"tolerance.buffers[{buf_id}]")
+        if set(spec) - {"dtype", "atol", "rtol", "max_ulp"} or "dtype" not in spec:
+            raise ValueError("invalid tolerance buffer spec fields")
+        dtype = spec["dtype"]
+        if type(dtype) is not str or dtype not in TOLERANCE_DTYPES:
+            raise ValueError("tolerance dtype must be one of 'bf16', 'f16', 'f32'")
+        elem_size = TOLERANCE_DTYPES[dtype]
+        if capture_buffers is not None and capture_buffers[buf_id]["size_bytes"] % elem_size != 0:
+            raise ValueError(f"tolerance buffer '{buf_id}' size is not divisible by {dtype} element size ({elem_size})")
+        raw_atol = spec.get("atol", 0.0)
+        if type(raw_atol) not in (int, float) or not math.isfinite(raw_atol) or not (0.0 <= float(raw_atol) <= 1.0):
+            raise ValueError("tolerance atol must be a finite number in [0.0, 1.0]")
+        atol = float(raw_atol)
+        raw_rtol = spec.get("rtol", 0.0)
+        if type(raw_rtol) not in (int, float) or not math.isfinite(raw_rtol) or not (0.0 <= float(raw_rtol) <= 1.0):
+            raise ValueError("tolerance rtol must be a finite number in [0.0, 1.0]")
+        rtol = float(raw_rtol)
+        raw_ulp = spec.get("max_ulp")
+        max_ulp = _integer(raw_ulp, "tolerance max_ulp", 0, 16) if raw_ulp is not None else None
+        if not (atol > 0.0 or rtol > 0.0 or max_ulp is not None):
+            raise ValueError("tolerance buffer spec must specify atol > 0, rtol > 0, or max_ulp")
+        entry = {"dtype": dtype, "atol": atol, "rtol": rtol}
+        if max_ulp is not None:
+            entry["max_ulp"] = max_ulp
+        normalized[buf_id] = entry
+    return {"buffers": normalized}
+
+
+def verify_tolerance_contract(raw, expected_tolerance):
+    expected_mode = "typed_tolerance" if expected_tolerance is not None else "byte_exact"
+    actual_mode = raw.get("correctness_mode")
+    if actual_mode != expected_mode:
+        raise ValueError(f"native replay correctness_mode mismatch: expected {expected_mode!r}, got {actual_mode!r}")
+    actual_tol = raw.get("tolerance")
+    if expected_tolerance is None:
+        if actual_tol is not None:
+            raise ValueError("native replay returned tolerance metadata for byte_exact request")
+        return expected_mode, None
+    if not isinstance(actual_tol, dict):
+        raise ValueError("native replay missing tolerance metadata for typed_tolerance request")
+    normalized_actual = normalize_tolerance(actual_tol)
+    if normalized_actual != expected_tolerance:
+        raise ValueError("native replay tolerance metadata mismatch")
+    return expected_mode, normalized_actual
+
+
+def validate_observed_error(value) -> dict:
+    obj = _object(value, "observed_error")
+    if set(obj) != {"max_abs_err", "max_rel_err", "max_ulp_err", "elements_differing"}:
+        raise ValueError("invalid observed_error fields")
+    for key in ("max_abs_err", "max_rel_err"):
+        v = obj[key]
+        if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
+            raise ValueError(f"invalid observed_error.{key}")
+    for key in ("max_ulp_err", "elements_differing"):
+        _integer(obj[key], f"observed_error.{key}", 0, 2**64 - 1)
+    return {
+        "max_abs_err": float(obj["max_abs_err"]),
+        "max_rel_err": float(obj["max_rel_err"]),
+        "max_ulp_err": int(obj["max_ulp_err"]),
+        "elements_differing": int(obj["elements_differing"]),
+    }
+
+
+def merge_observed_error(records) -> dict:
+    merged = {"max_abs_err": 0.0, "max_rel_err": 0.0, "max_ulp_err": 0, "elements_differing": 0}
+    for item in records:
+        obs = validate_observed_error(item)
+        if obs["max_abs_err"] > merged["max_abs_err"]:
+            merged["max_abs_err"] = obs["max_abs_err"]
+        if obs["max_rel_err"] > merged["max_rel_err"]:
+            merged["max_rel_err"] = obs["max_rel_err"]
+        if obs["max_ulp_err"] > merged["max_ulp_err"]:
+            merged["max_ulp_err"] = obs["max_ulp_err"]
+        merged["elements_differing"] += obs["elements_differing"]
+    return merged
 
 def validate_capture(bundle, *, max_bytes=MAX_BUNDLE_BYTES, deadline=None) -> dict:
     """Validate complete replay semantics and every immutable artifact before execution."""
@@ -503,14 +633,23 @@ def capture_command(argv, output, *, backend, match="", dispatches=1,
     return report
 
 
-def replay_capture(bundle, *, candidate_source=None, candidate_manifest=None, pipeline=None, repeats=1, timeout=60) -> dict:
+def replay_capture(bundle, *, candidate_source=None, candidate_manifest=None, pipeline=None,
+                   repeats=1, timeout=60, math_mode=None, tolerance=None) -> dict:
     deadline = _deadline(timeout)
+    validate_math_mode(math_mode)
+    normalize_tolerance(tolerance)
     capture = validate_capture(bundle)
+    math_mode = validate_math_mode(math_mode, capture)
+    normalized_tolerance = normalize_tolerance(tolerance, capture)
     _integer(repeats, "repeats", 1, 100)
     path = Path(bundle)
     if path.is_dir():
         path = path / "capture.json"
     request = {"bundle": str(path.resolve(strict=True)), "repeats": repeats}
+    if math_mode is not None:
+        request["compile_options"] = {"math_mode": math_mode}
+    if normalized_tolerance is not None:
+        request["tolerance"] = normalized_tolerance
     if candidate_source is not None and candidate_manifest is not None:
         raise ValueError("choose candidate source or prepared candidate manifest")
     has_candidate = candidate_source is not None or candidate_manifest is not None
@@ -549,6 +688,25 @@ def replay_capture(bundle, *, candidate_source=None, candidate_manifest=None, pi
     report = json.loads(result.stdout)
     if not isinstance(report, dict):
         raise ValueError("invalid native replay report")
+    if report.get("ok") is True or report.get("correctness_eligible") is True:
+        verify_tolerance_contract(report, normalized_tolerance)
+        verify_effective_compile_options(report, math_mode)
+        if "observed_error" in report:
+            report["observed_error"] = validate_observed_error(report["observed_error"])
     report["accepted_optimization"] = False
-    report["scope"] = "isolated exact replay correctness; not served performance"
+    limitations = report.get("limitations")
+    if isinstance(limitations, list):
+        limitations = list(limitations)
+        if math_mode_overridden(capture, math_mode):
+            limitations.append(
+                f"Compile math_mode overridden to '{math_mode}' (differs from captured mode); applied symmetrically to baseline and candidate."
+            )
+        if normalized_tolerance is not None:
+            limitations.append("Typed numeric tolerance applied to declared output buffers; not byte-exact.")
+        report["limitations"] = limitations
+    report["scope"] = (
+        "isolated typed-tolerance replay correctness; not byte-exact or served performance"
+        if normalized_tolerance is not None
+        else "isolated exact replay correctness; not served performance"
+    )
     return report

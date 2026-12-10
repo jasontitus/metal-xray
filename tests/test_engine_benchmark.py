@@ -336,6 +336,73 @@ class ServedPreflightTests(unittest.TestCase):
         self.assertLess(interval["lower"], 1)
         cases[1]["summaries"]["comparison"]["paired_ratios"] = [1.02] * 5
         self.assertGreater(bench._aggregate_uncertainty(cases)["lower"], 1)
+    def test_context_ladder_cases_and_load_contract(self):
+        cases = bench.context_ladder_cases()
+        self.assertEqual([c["id"] for c in cases],
+                         ["prefill_approx_512", "prefill_approx_2048", "prefill_approx_4096", "decode_128"])
+        self.assertEqual(cases, bench.context_ladder_cases())
+        for case in cases:
+            self.assertEqual(case["request"]["temperature"], 0)
+            self.assertEqual(case["request"]["max_tokens"], case["completion_tokens"])
+            for forbidden in ("model", "stream", "n", "metal_xray_request_id"):
+                self.assertNotIn(forbidden, case["request"])
+
+        # Generated cases must pass _load() validation verbatim.
+        spec = {"version": 1, "baseline": {"manifest": "a.json", "build_receipt": "a-build.json"},
+                "candidate": {"manifest": "b.json", "build_receipt": "b-build.json"},
+                "cases": cases,
+                "metric": "prefill_tok_per_sec",
+                "model_artifacts": [{"path": str(self.model / "weights"), "sha256": bench._sha(self.model / "weights")}]}
+        path = self.root / "ladder.json"
+        for name in ("a-build.json", "b-build.json"):
+            (self.root / name).write_text("{}")
+        path.write_text(json.dumps(spec))
+        with patch.object(bench.adapter, "_manifest", side_effect=[self.item, self.item]), \
+                patch("metal_xray.engine_build.verify_build_receipt", side_effect=[self.receipt, self.receipt]):
+            loaded, _, _, _, _ = bench._load(path)
+        self.assertEqual(len(loaded["cases"]), 4)
+
+        # Reject warm cache without cached_tokens > 0 and cold cache with cached_tokens > 0.
+        with self.assertRaisesRegex(ValueError, "cache policy"):
+            bench.context_ladder_cases(cache_policy="warm", cached_tokens=0)
+        with self.assertRaisesRegex(ValueError, "cache policy"):
+            bench.context_ladder_cases(cache_policy="cold", cached_tokens=16)
+        warm = bench.context_ladder_cases(rungs=(256,), cache_policy="warm", cached_tokens=64)
+        self.assertEqual(warm[0]["cached_tokens"], 64)
+        for bad_kwargs in ({"rungs": ()}, {"rungs": (128, 128)}, {"rungs": tuple(range(1, 33))},
+                           {"rungs": (0,)}, {"decode_tokens": 0}, {"concurrency": 0}):
+            with self.subTest(bad_kwargs=bad_kwargs), self.assertRaises(ValueError):
+                bench.context_ladder_cases(**bad_kwargs)
+
+    def test_load_gates_for_prefill_and_decode_objectives(self):
+        base_case = {"id": "c1", "request": {"messages": [{"role": "user", "content": "x"}], "max_tokens": 2},
+                     "completion_tokens": 2, "cached_tokens": 0, "cache_policy": "cold", "concurrency": 1}
+        path = self.root / "objective.json"
+        for name in ("a-build.json", "b-build.json"):
+            (self.root / name).write_text("{}")
+
+        def load_with(metric, **case_overrides):
+            case = copy.deepcopy(base_case)
+            case.update(case_overrides)
+            case["request"]["max_tokens"] = case["completion_tokens"]
+            spec = {"version": 1, "baseline": {"manifest": "a.json", "build_receipt": "a-build.json"},
+                    "candidate": {"manifest": "b.json", "build_receipt": "b-build.json"},
+                    "metric": metric, "cases": [case],
+                    "model_artifacts": [{"path": str(self.model / "weights"), "sha256": bench._sha(self.model / "weights")}]}
+            path.write_text(json.dumps(spec))
+            with patch.object(bench.adapter, "_manifest", side_effect=[self.item, self.item]), \
+                    patch("metal_xray.engine_build.verify_build_receipt", side_effect=[self.receipt, self.receipt]):
+                return bench._load(path)
+
+        load_with("decode_tok_per_sec", completion_tokens=2, concurrency=1)
+        load_with("prefill_tok_per_sec", completion_tokens=1, concurrency=1)
+        with self.assertRaisesRegex(ValueError, "decode_tok_per_sec requires"):
+            load_with("decode_tok_per_sec", completion_tokens=1, concurrency=1)
+        with self.assertRaisesRegex(ValueError, "decode_tok_per_sec requires"):
+            load_with("decode_tok_per_sec", completion_tokens=4, concurrency=2)
+        with self.assertRaisesRegex(ValueError, "prefill_tok_per_sec requires"):
+            load_with("prefill_tok_per_sec", completion_tokens=4, concurrency=2)
+
 
 
 class ServedAcceptanceTests(unittest.TestCase):
@@ -663,6 +730,233 @@ class ServedAcceptanceTests(unittest.TestCase):
                 manifest.write_text(json.dumps({"version": 1, "rounds": 5, "sample_cooldown_seconds": bad}))
                 with self.assertRaisesRegex(ValueError, "cooldown"):
                     bench._load(manifest)
+    def test_phase_throughputs_prefill_uncached_and_decode_honesty(self):
+        def resp(prompt_tokens, cached_tokens, completion_tokens, ttft_ms, latency_ms, chunks):
+            return {
+                "ttft_ms": ttft_ms,
+                "latency_ms": latency_ms,
+                "text_chunk_times_ms": chunks,
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                },
+            }
+
+        # Prefill must subtract cached_tokens; decode uses (ct - 1) / (latency - ttft).
+        prefill, decode = bench._phase_throughputs(
+            [resp(1000, 600, 11, 200.0, 700.0, [200.0, 450.0, 700.0])], 1
+        )
+        self.assertAlmostEqual(prefill, 400 / 0.2)
+        self.assertAlmostEqual(decode, 10 / 0.5)
+
+        # 100% cache hit -> uncached == 0 -> prefill_tok_per_sec is None.
+        prefill, decode = bench._phase_throughputs(
+            [resp(1000, 1000, 5, 100.0, 500.0, [100.0, 200.0, 500.0])], 1
+        )
+        self.assertIsNone(prefill)
+        self.assertAlmostEqual(decode, 4 / 0.4)
+
+        # Single-chunk coalesced SSE -> decode_tok_per_sec is None even when ct > 1 and latency > ttft.
+        prefill, decode = bench._phase_throughputs(
+            [resp(512, 0, 10, 100.0, 105.0, [100.0])], 1
+        )
+        self.assertAlmostEqual(prefill, 512 / 0.1)
+        self.assertIsNone(decode)
+
+        # completion_tokens == 1 -> decode_tok_per_sec is None.
+        _, decode = bench._phase_throughputs(
+            [resp(512, 0, 1, 100.0, 120.0, [100.0, 120.0])], 1
+        )
+        self.assertIsNone(decode)
+
+        # Zero decode_ms -> decode_tok_per_sec is None (never clamped to 0.001 ms).
+        _, decode = bench._phase_throughputs(
+            [resp(512, 0, 5, 100.0, 100.0, [100.0, 100.0])], 1
+        )
+        self.assertIsNone(decode)
+
+        # Concurrency > 1: aggregate prefill uses uncached / max(ttft); decode is None.
+        prefill, decode = bench._phase_throughputs([
+            resp(500, 100, 8, 150.0, 500.0, [150.0, 500.0]),
+            resp(500, 100, 8, 200.0, 550.0, [200.0, 550.0]),
+        ], 2)
+        self.assertAlmostEqual(prefill, 800 / 0.2)
+        self.assertIsNone(decode)
+
+        # Verify _request_sample records prefill_tok_per_sec and decode_tok_per_sec in sample.json.
+        with tempfile.TemporaryDirectory() as raw:
+            out = Path(raw) / "sample"
+            manifest = {"model": "test", "timeouts": {"request": 5}}
+            prepared = (manifest, ["cmd"], Path(raw), "sha", _endpoint("http://127.0.0.1:9999/v1"), [])
+            case = {"id": "c1", "request": {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 5},
+                    "completion_tokens": 5, "cached_tokens": 100, "cache_policy": "warm", "concurrency": 1}
+            mock_resp = resp(500, 100, 5, 250.0, 650.0, [250.0, 450.0, 650.0])
+            mock_resp.update(finish_reason="length", output_sha256="abc")
+            with patch.object(bench.adapter, "_owned_listener", return_value=True), \
+                    patch.object(bench, "host_state", return_value={"thermal": "nominal", "low_power": False}), \
+                    patch.object(bench, "stream_completion", return_value=mock_resp), \
+                    patch.object(bench, "_rss", return_value=4096):
+                sample = bench._request_sample(prepared, object(), case, out)
+            self.assertAlmostEqual(sample["prefill_tok_per_sec"], 400 / 0.25)
+            self.assertAlmostEqual(sample["decode_tok_per_sec"], 4 / 0.4)
+            persisted = json.loads((out / "sample.json").read_text())
+            self.assertAlmostEqual(persisted["prefill_tok_per_sec"], sample["prefill_tok_per_sec"])
+            self.assertAlmostEqual(persisted["decode_tok_per_sec"], sample["decode_tok_per_sec"])
+
+    def test_inspect_phase_min_max_secondary_metrics_and_new_objectives(self):
+        # Partial fixture (only tokens_per_second and ttft_ms present):
+        partial = bench._inspect_phase(self.rows(1.2), 5, "tokens_per_second")
+        self.assertEqual(partial["min"], [10.0, 12.0])
+        self.assertEqual(partial["max"], [10.0, 12.0])
+        self.assertEqual(set(partial["secondary_metrics"]), {"tokens_per_second", "ttft_ms"})
+        self.assertEqual(partial["secondary_metrics"]["tokens_per_second"]["median"], [10.0, 12.0])
+        self.assertEqual(partial["secondary_metrics"]["tokens_per_second"]["min"], [10.0, 12.0])
+        self.assertAlmostEqual(partial["secondary_metrics"]["tokens_per_second"]["speedup"], 1.2, places=6)
+        self.assertAlmostEqual(partial["secondary_metrics"]["ttft_ms"]["speedup"], 1.2, places=6)
+
+        # Full fixture with slight deterministic spread across rounds:
+        full_rows = []
+        for round_index, factor in enumerate((0.98, 0.99, 1.0, 1.01, 1.02)):
+            order = (0, 1, 1, 0) if round_index % 2 == 0 else (1, 0, 0, 1)
+            for position, arm in enumerate(order):
+                mult = 1.25 if arm else 1.0
+                sample = {
+                    "tokens_per_second": 50.0 * factor * mult,
+                    "prefill_tok_per_sec": 1000.0 * factor * mult,
+                    "decode_tok_per_sec": 80.0 * factor * mult,
+                    "ttft_ms": 20.0 / (factor * mult),
+                    "latency_ms": 200.0 / (factor * mult),
+                    "host_before": {"thermal": "nominal", "low_power": False},
+                    "host_after": {"thermal": "nominal", "low_power": False},
+                    "responses": [{"output_sha256": "same", "finish_reason": "length", "usage": {
+                        "prompt_tokens": 512, "completion_tokens": 16,
+                        "prompt_tokens_details": {"cached_tokens": 0}}}],
+                }
+                full_rows.append({"round": round_index, "position": position, "arm": arm, "sample": sample})
+
+        for metric in ("prefill_tok_per_sec", "decode_tok_per_sec", "latency_ms"):
+            info = bench._inspect_phase(full_rows, 5, metric)
+            self.assertAlmostEqual(info["uncertainty"]["estimate"], 1.25, places=6)
+            self.assertEqual(set(info["secondary_metrics"]),
+                             {"prefill_tok_per_sec", "decode_tok_per_sec", "ttft_ms", "latency_ms", "tokens_per_second"})
+            self.assertLess(info["min"][0], info["median"][0])
+            self.assertGreater(info["max"][0], info["median"][0])
+            for sec_name, sec_entry in info["secondary_metrics"].items():
+                self.assertAlmostEqual(sec_entry["speedup"], 1.25, places=6, msg=sec_name)
+
+        # A single None in decode_tok_per_sec omits it from secondary_metrics and fails when primary.
+        broken = copy.deepcopy(full_rows)
+        broken[0]["sample"]["decode_tok_per_sec"] = None
+        info = bench._inspect_phase(broken, 5, "prefill_tok_per_sec")
+        self.assertNotIn("decode_tok_per_sec", info["secondary_metrics"])
+        self.assertIn("prefill_tok_per_sec", info["secondary_metrics"])
+        with self.assertRaisesRegex(ValueError, "invalid served timing sample"):
+            bench._inspect_phase(broken, 5, "decode_tok_per_sec")
+
+    def test_render_markdown_table(self):
+        with tempfile.TemporaryDirectory() as raw:
+            output = Path(raw) / "run"
+            manifest = {"cases": [{"id": "prefill_approx_512"}], "metric": "tokens_per_second",
+                        "screen_rounds": 5, "confirm_rounds": 6}
+            prepared = [object(), object()]
+
+            def execute(arm, case, location):
+                sample = copy.deepcopy(self.rows()[0]["sample"])
+                sample["rss_after_bytes"] = 100
+                if "comparison" in location.parts and arm is prepared[1]:
+                    sample["tokens_per_second"] = 12.0
+                return sample
+
+            with patch.object(bench, "_load", return_value=(manifest, prepared, [], [], 5)), \
+                    patch.object(bench, "_wait_nominal", lambda *a, **k: None), \
+                    patch.object(bench, "_run_sample", side_effect=execute):
+                report = bench.run_served_experiment("unused", output)
+            persisted = json.loads((output / "result.json").read_text())
+
+        table = bench.render_markdown_table(report)
+        self.assertIn("| Case | Stage | Runs/arm | Baseline Median (min) | Candidate Median (min) | Speedup | 95% CI | Verdict |", table)
+        self.assertIn("| prefill_approx_512 | screen | 10 | 10.00 (10.00) | 12.00 (12.00) | 1.200x |", table)
+        self.assertIn("| prefill_approx_512 | confirm | 12 | 10.00 (10.00) | 12.00 (12.00) | 1.200x |", table)
+        self.assertIn("VERIFIED_GAIN", table)
+        self.assertIn("Overall verdict: `SERVED_VERIFIED_FASTER`", table)
+        self.assertEqual(report["metric"], "tokens_per_second")
+        self.assertEqual(persisted["metric"], "tokens_per_second")
+
+        # Non-default primary metric is persisted into result.json.
+        with tempfile.TemporaryDirectory() as raw:
+            out_prefill = Path(raw) / "run-prefill"
+            manifest_prefill = {"cases": [{"id": "prefill_approx_512"}], "metric": "prefill_tok_per_sec",
+                                "screen_rounds": 5, "confirm_rounds": 5}
+            prepared_prefill = [object(), object()]
+
+            def exec_prefill(arm, case, location):
+                sample = copy.deepcopy(self.rows()[0]["sample"])
+                sample["prefill_tok_per_sec"] = 1200.0 if ("comparison" in location.parts and arm is prepared_prefill[1]) else 1000.0
+                sample["rss_after_bytes"] = 100
+                return sample
+
+            with patch.object(bench, "_load", return_value=(manifest_prefill, prepared_prefill, [], [], 5)), \
+                    patch.object(bench, "_wait_nominal", lambda *a, **k: None), \
+                    patch.object(bench, "_run_sample", side_effect=exec_prefill):
+                prefill_report = bench.run_served_experiment("unused", out_prefill)
+            self.assertEqual(prefill_report["metric"], "prefill_tok_per_sec")
+            self.assertEqual(json.loads((out_prefill / "result.json").read_text())["metric"], "prefill_tok_per_sec")
+
+        # Legacy report without min and failed report render cleanly.
+        legacy = {
+            "verdict": "NO_VERIFIED_GAIN",
+            "stages": {
+                "screen": [{
+                    "id": "legacy_case",
+                    "eligible": True,
+                    "verified_gain": False,
+                    "summaries": {"comparison": {
+                        "median": [100.0, 101.0],
+                        "paired_ratios": [1.01] * 5,
+                        "uncertainty": {"estimate": 1.01, "lower": 0.99, "upper": 1.03},
+                    }},
+                }]
+            },
+        }
+        legacy_md = bench.render_markdown_table(legacy)
+        self.assertIn("| legacy_case | screen | 10 | 100.00 | 101.00 | 1.010x | [0.990x, 1.030x] | NO_VERIFIED_GAIN |", legacy_md)
+
+        failed = {"verdict": "EVIDENCE_FAILED", "stages": {"screen": [{"id": "c_fail", "eligible": False}]}}
+        failed_md = bench.render_markdown_table(failed)
+        self.assertIn("| c_fail | screen | n/a | n/a | n/a | n/a | n/a | EVIDENCE_FAILED |", failed_md)
+
+        # None / non-finite / bool numeric fields never crash render_markdown_table.
+        malformed = {
+            "verdict": "NO_VERIFIED_GAIN",
+            "stages": {
+                "screen": [{
+                    "id": "null_fields_case",
+                    "eligible": True,
+                    "verified_gain": False,
+                    "uncertainty": {"estimate": None, "lower": None, "upper": 1.02},
+                    "summaries": {"comparison": {
+                        "median": [None, 12.5],
+                        "min": [9.0, None],
+                        "paired_ratios": [1.0] * 5,
+                    }},
+                }, {
+                    "id": "nonfinite_fields_case",
+                    "eligible": True,
+                    "verified_gain": False,
+                    "uncertainty": {"estimate": float("nan"), "lower": float("-inf"), "upper": float("inf")},
+                    "summaries": {"comparison": {
+                        "median": [float("inf"), True],
+                        "min": [float("nan"), 1.0],
+                        "paired_ratios": [1.0] * 5,
+                    }},
+                }],
+            },
+        }
+        malformed_md = bench.render_markdown_table(malformed)
+        self.assertIn("| null_fields_case | screen | 10 | n/a | 12.50 | n/a | n/a | NO_VERIFIED_GAIN |", malformed_md)
+        self.assertIn("| nonfinite_fields_case | screen | 10 | n/a | n/a | n/a | n/a | NO_VERIFIED_GAIN |", malformed_md)
+
 
 
 if __name__ == "__main__":

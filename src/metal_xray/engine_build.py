@@ -139,7 +139,7 @@ def _resolve_recipe(recipe, base):
     if not isinstance(recipe, dict) or recipe.get("version") != 1:
         raise ValueError("engine recipe version must be 1")
     required = {"version", "engine", "source_root", "tools", "environment", "commands", "artifacts"}
-    optional = {"inputs", "overlay", "generated_overlay", "capabilities", "model", "invocation", "runtime_dependencies"}
+    optional = {"inputs", "overlay", "generated_overlay", "capabilities", "model", "invocation", "runtime_dependencies", "verify_nax"}
     if not required <= recipe.keys() or recipe.keys() - required - optional:
         raise ValueError("invalid engine recipe fields")
     recipe = json.loads(json.dumps(recipe, allow_nan=False))
@@ -188,6 +188,11 @@ def _resolve_recipe(recipe, base):
         recipe["model"]["path"] = absolute(recipe["model"]["path"])
     if recipe.get("invocation"):
         _object(recipe["invocation"], ("argv", "environment"), "invocation")
+    if "verify_nax" in recipe:
+        if not isinstance(recipe["verify_nax"], bool):
+            raise ValueError("verify_nax must be a boolean")
+        if recipe["verify_nax"] and not {"metallib", "mlx"} <= set(recipe["artifacts"]):
+            raise ValueError("verify_nax requires metallib and mlx artifacts")
     return recipe
 
 
@@ -335,6 +340,69 @@ def _runtime_closure(executable, invocation, libraries):
             "system": {"release": os.uname().release, "version": os.uname().version},
             "images": images, "edges": [{"loader": loader, "install_name": name, "resolved": target}
                                       for (loader, name), target in sorted(edges.items())]}
+
+
+def verify_mlx_nax_artifacts(metallib_path, libmlx_path, *, min_minos=(26, 2)) -> dict:
+    """Verify AOT mlx.metallib contains NAX symbols and libmlx targets min_minos."""
+    if (not isinstance(min_minos, (tuple, list)) or len(min_minos) != 2
+            or any(type(part) is not int or part < 0 for part in min_minos)):
+        raise ValueError("min_minos must be a (major, minor) integer tuple")
+    min_minos_tuple = (min_minos[0], min_minos[1])
+    metallib = Path(metallib_path)
+    if not metallib.is_file():
+        raise ValueError("metallib artifact not found: " + str(metallib_path))
+    libmlx = Path(libmlx_path)
+    if not libmlx.is_file():
+        raise ValueError("libmlx artifact not found: " + str(libmlx_path))
+    needle = b"_nax"
+    nax_symbol_hits = 0
+    tail = b""
+    with metallib.open("rb") as stream:
+        magic = stream.read(4)
+        if magic != b"MTLB":
+            raise ValueError("metallib artifact does not have MTLB magic header: " + str(metallib))
+        while True:
+            chunk = stream.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            window = tail + chunk
+            nax_symbol_hits += window.count(needle)
+            tail = window[-(len(needle) - 1):]
+    if nax_symbol_hits <= 0:
+        raise ValueError("metallib contains no _nax symbols: " + str(metallib))
+    result = subprocess.run(
+        ["/usr/bin/otool", "-arch", platform.machine(), "-l", str(libmlx)],
+        capture_output=True, text=True, timeout=30, check=False,
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise ValueError(f"otool -l failed for {libmlx}: {detail}")
+    found_minos = []
+    in_build_version = False
+    for line in result.stdout.splitlines():
+        text = line.strip()
+        if text.startswith("cmd LC_"):
+            in_build_version = text == "cmd LC_BUILD_VERSION"
+        elif in_build_version and text.startswith("minos "):
+            raw = text[6:].strip().split()[0]
+            parts = raw.split(".")
+            if len(parts) < 2 or not all(part.isdigit() for part in parts):
+                raise ValueError("invalid LC_BUILD_VERSION minos value: " + raw)
+            found_minos.append((int(parts[0]), int(parts[1])))
+    if not found_minos:
+        raise ValueError("LC_BUILD_VERSION minos not found in " + str(libmlx))
+    lowest = min(found_minos)
+    if lowest < min_minos_tuple:
+        raise ValueError(
+            f"libmlx minos {lowest[0]}.{lowest[1]} is below required "
+            f"{min_minos_tuple[0]}.{min_minos_tuple[1]}"
+        )
+    return {
+        "verified": True,
+        "nax_symbol_hits": nax_symbol_hits,
+        "libmlx_minos": f"{lowest[0]}.{lowest[1]}",
+    }
 
 
 def run_recipe(recipe_path, output):
@@ -488,6 +556,13 @@ def run_recipe(recipe_path, output):
         if invocation["argv"][0] != artifacts["executable"]["path"]:
             raise ValueError("invocation must launch the built executable")
     runtime_closure = _runtime_closure(artifacts["executable"], invocation, runtime_libraries)
+    nax_verification = None
+    if recipe.get("verify_nax"):
+        if not {"metallib", "mlx"} <= set(artifacts):
+            raise ValueError("verify_nax requires metallib and mlx artifacts")
+        nax_verification = verify_mlx_nax_artifacts(
+            artifacts["metallib"]["path"], artifacts["mlx"]["path"]
+        )
     frozen_recipe = output / "recipe.json"
     frozen_recipe.write_text(json.dumps(recipe, sort_keys=True, indent=2) + "\n")
     receipt = {"version": 1, "kind": "engine-build", "engine": recipe["engine"],
@@ -500,6 +575,8 @@ def run_recipe(recipe_path, output):
                "runtime_closure": runtime_closure,
                "verified_capabilities": verified, "model": model, "invocation": invocation,
                "verification_scope": "build-and-explicit-probes" if verified else "build-integrity-only"}
+    if nax_verification is not None:
+        receipt["nax_verification"] = nax_verification
     receipt["instrumentation"], receipt["instrumentation_audit"] = _instrumentation_audit(receipt)
     return _write_sealed(output / "build-receipt.json", receipt)
 
@@ -555,6 +632,15 @@ def _verify_build_receipt(path, *, check_closure):
     status, audit = _instrumentation_audit(receipt)
     if status != receipt["instrumentation"] or audit != receipt["instrumentation_audit"]:
         raise ValueError("instrumentation audit changed")
+    recipe_data = _object(_read_json(receipt["recipe"]["path"]), (), "build recipe")
+    if recipe_data.get("verify_nax") or "nax_verification" in receipt:
+        _object(receipt.get("nax_verification"), ("verified", "nax_symbol_hits", "libmlx_minos"), "nax_verification")
+        _object(receipt["artifacts"], ("metallib", "mlx"), "artifacts")
+        actual_nax = verify_mlx_nax_artifacts(
+            receipt["artifacts"]["metallib"]["path"], receipt["artifacts"]["mlx"]["path"]
+        )
+        if actual_nax != receipt["nax_verification"]:
+            raise ValueError("NAX artifact verification changed")
     return receipt
 
 
@@ -631,7 +717,8 @@ def cooler_recipe(*, source_root, tools, environment, version, archs,
 def mlx_serve_recipe(*, source_root, tools, environment, fmt_directory,
                      generated_overlay=None, overlay=None, inputs=None, capabilities=None,
                      model=None, invocation=None, runtime_dependencies=None,
-                     json_directory="vendor/json", gguf_directory="vendor/gguflib", jobs=None):
+                     json_directory="vendor/json", gguf_directory="vendor/gguflib", jobs=None,
+                     metal_jit: bool | None = None, verify_nax: bool = False):
     """Reviewed MLX/MLX-C CMake builds followed by the isolated Zig server build.
 
     Explicit tools include zig, cmake, ninja, cc and cxx. fmt_directory must be
@@ -639,6 +726,13 @@ def mlx_serve_recipe(*, source_root, tools, environment, fmt_directory,
     Existing pinned MLX, MLX-C and metal-cpp sources are required; no downloads.
     Frozen json and gguflib source directories must also be supplied via inputs.
     """
+    if metal_jit is not None and not isinstance(metal_jit, bool):
+        raise ValueError("metal_jit must be a boolean or None")
+    if not isinstance(verify_nax, bool):
+        raise ValueError("verify_nax must be a boolean")
+    use_metal_jit = True if metal_jit is None else metal_jit
+    if verify_nax and use_metal_jit:
+        raise ValueError("verify_nax requires metal_jit=False (AOT mlx.metallib build)")
     _relative(fmt_directory)
     _relative(json_directory)
     _relative(gguf_directory)
@@ -649,7 +743,8 @@ def mlx_serve_recipe(*, source_root, tools, environment, fmt_directory,
               "-DCMAKE_CXX_COMPILER={tool:cxx}"]
     commands = [
         ["{tool:cmake}", "-S", "{source}/lib/mlx-src", "-B", "{output}/build/mlx", *common,
-         "-DMLX_METAL_JIT=ON", "-DMLX_BUILD_TESTS=OFF", "-DMLX_BUILD_EXAMPLES=OFF",
+         "-DMLX_METAL_JIT=ON" if use_metal_jit else "-DMLX_METAL_JIT=OFF",
+         "-DMLX_BUILD_TESTS=OFF", "-DMLX_BUILD_EXAMPLES=OFF",
          "-DMLX_BUILD_PYTHON_BINDINGS=OFF", "-DFETCHCONTENT_FULLY_DISCONNECTED=ON",
          "-DFETCHCONTENT_SOURCE_DIR_METAL_CPP={source}/lib/mlx/include/metal_cpp",
          "-DFETCHCONTENT_SOURCE_DIR_JSON={source}/" + json_directory,
@@ -663,11 +758,14 @@ def mlx_serve_recipe(*, source_root, tools, environment, fmt_directory,
         ["{tool:cmake}", "--install", "{output}/build/mlxc"],
         ["{tool:zig}", "build", "-Doptimize=ReleaseFast", "-Dunits=true", "-Dstrip=true", job_flag],
     ]
-    return {"version": 1, "engine": "mlx-serve", "source_root": str(source_root),
-            "tools": tools, "environment": environment, "commands": [{"argv": argv} for argv in commands],
-            "artifacts": {"executable": "zig-out/bin/mlx-serve", "mlx": "lib/mlx/lib/libmlx.dylib",
-                          "mlxc": "lib/mlx/lib/libmlxc.dylib", "jaccl": "lib/mlx/lib/libjaccl.dylib",
-                          "metallib": "lib/mlx/lib/mlx.metallib"},
-            "generated_overlay": generated_overlay, "overlay": overlay or {}, "inputs": inputs or {},
-            "runtime_dependencies": runtime_dependencies or {},
-            "capabilities": capabilities or {}, "model": model, "invocation": invocation}
+    recipe = {"version": 1, "engine": "mlx-serve", "source_root": str(source_root),
+              "tools": tools, "environment": environment, "commands": [{"argv": argv} for argv in commands],
+              "artifacts": {"executable": "zig-out/bin/mlx-serve", "mlx": "lib/mlx/lib/libmlx.dylib",
+                            "mlxc": "lib/mlx/lib/libmlxc.dylib", "jaccl": "lib/mlx/lib/libjaccl.dylib",
+                            "metallib": "lib/mlx/lib/mlx.metallib"},
+              "generated_overlay": generated_overlay, "overlay": overlay or {}, "inputs": inputs or {},
+              "runtime_dependencies": runtime_dependencies or {},
+              "capabilities": capabilities or {}, "model": model, "invocation": invocation}
+    if verify_nax:
+        recipe["verify_nax"] = True
+    return recipe

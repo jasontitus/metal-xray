@@ -50,7 +50,10 @@ class StaticEvidenceTests(unittest.TestCase):
         identity = patch.object(air, "_toolchain_identity", return_value=dict(TOOLCHAIN))
         identity.start()
         self.addCleanup(identity.stop)
-        preprocessor = patch.object(air, "_run_single_local_preprocess", side_effect=lambda code, standard: (code, None))
+        self._real_local_preprocess = air._run_single_local_preprocess
+        preprocessor = patch.object(
+            air, "_run_single_local_preprocess", side_effect=lambda code, standard, **kwargs: (code, None)
+        )
         preprocessor.start()
         self.addCleanup(preprocessor.stop)
 
@@ -389,6 +392,232 @@ class StaticEvidenceTests(unittest.TestCase):
         self.assertFalse(result["measured"])
         self.assertFalse(result["eligible_for_acceptance"])
         self.assertTrue(any("not compiled" in text for text in result["limitations"]))
+
+    def test_helper_traversal_folds_loop_metrics_and_handles_this_ptr(self) -> None:
+        ir_with_helpers = """\
+target triple = "air64-apple-macosx"
+%struct.Loader = type { i8 addrspace(1)*, <4 x half> addrspace(1)* }
+
+define internal fastcc <4 x bfloat> @"Fp4HalfLoader::load_step"(%struct.Loader* %this, ptr addrspace(1) %dst, float addrspace(2)* %cptr) {
+entry:
+  %local_tmp = alloca [4 x float], align 16
+  %src_field = getelementptr inbounds %struct.Loader, %struct.Loader* %this, i32 0, i32 0
+  %src_ptr = load i8 addrspace(1)*, i8 addrspace(1)** %src_field, align 8
+  %byte_val = load i8, i8 addrspace(1)* %src_ptr, align 1
+  %vec_field = getelementptr inbounds %struct.Loader, %struct.Loader* %this, i32 0, i32 1
+  %vec_ptr = load <4 x half> addrspace(1)*, <4 x half> addrspace(1)** %vec_field, align 8
+  %vh = load <4 x half>, <4 x half> addrspace(1)* %vec_ptr, align 8
+  %cval = load float, float addrspace(2)* %cptr, align 4
+  %h0 = extractelement <4 x half> %vh, i32 0
+  %f0 = fpext half %h0 to float
+  %f1 = fadd float %f0, %cval
+  %bf0 = fptrunc float %f1 to bfloat
+  %vbf = call <4 x float> @air.convert.f.v4f32.v4bf16(<4 x bfloat> undef)
+  store bfloat %bf0, ptr addrspace(1) %dst, align 2
+  call void @"sub::barrier_helper"(float addrspace(3)* null)
+  ret <4 x bfloat> undef
+}
+
+define internal void @"sub::barrier_helper"(float addrspace(3)* %tg) {
+entry:
+  %tgv = load float, float addrspace(3)* %tg, align 4
+  call void @air.wg.barrier(i32 2, i32 1)
+  ret void
+}
+
+define void @selected(i8 addrspace(1)* %src, ptr addrspace(1) %dst, float addrspace(2)* %cptr, i32 %tid) {
+entry:
+  %loader = alloca [2 x float], align 8
+  %this = bitcast [2 x float]* %loader to %struct.Loader*
+  %f0 = getelementptr inbounds %struct.Loader, %struct.Loader* %this, i32 0, i32 0
+  store i8 addrspace(1)* %src, i8 addrspace(1)** %f0, align 8
+  br label %loop
+loop:
+  %k = phi i32 [ 0, %entry ], [ %kn, %loop ]
+  %res = call fastcc <4 x bfloat> @"Fp4HalfLoader::load_step"(%struct.Loader* %this, ptr addrspace(1) %dst, float addrspace(2)* %cptr)
+  %kn = add i32 %k, 1
+  %cond = icmp slt i32 %kn, 16
+  br i1 %cond, label %loop, label %exit
+exit:
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{void (i8 addrspace(1)*, ptr addrspace(1), float addrspace(2)*, i32)* @selected, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_name", !"src", !"air.arg_type_name", !"uchar"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_name", !"dst", !"air.arg_type_name", !"ushort"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_name", !"cptr", !"air.arg_type_name", !"float"}
+!6 = !{i32 3, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint"}
+"""
+        profile = air.parse_air_llvm_ir(ir_with_helpers)
+        self.assertEqual(profile.function_name, "selected")
+        self.assertEqual(profile.called_helpers_analyzed, ["Fp4HalfLoader::load_step", "sub::barrier_helper"])
+        self.assertEqual(profile.loop_strided_or_gather_loads, 1)
+        self.assertEqual(profile.loop_vec_coalesced_loads, 1)
+        self.assertEqual(profile.loop_uniform_loads, 0)
+        self.assertEqual(profile.outer_global_loads, 0)
+        self.assertEqual(profile.outer_global_stores, 0)
+        self.assertEqual(profile.loop_global_stores, 1)
+        self.assertEqual(profile.loop_store_bytes_per_iter, 2)
+        self.assertEqual(profile.loop_dtype_conversions, 3)
+        self.assertEqual(profile.barriers_total, 1)
+        self.assertEqual(profile.barriers_in_loop, 1)
+        self.assertEqual(profile.loop_tg_loads, 1)
+        self.assertTrue(profile.uses_bf16)
+        self.assertEqual(profile.private_alloca_bytes, 16)
+        self.assertEqual(profile.field_evidence["loop_dtype_conversions"], "compiler_derived_static")
+        self.assertEqual(profile.field_evidence["called_helpers_analyzed"], "compiler_derived_static")
+
+    def test_mutual_recursion_in_helpers_terminates_safely(self) -> None:
+        recursive_ir = """\
+target triple = "air64-apple-macosx"
+define internal i32 @helper_a(i32 %x) {
+entry:
+  %r = call i32 @helper_b(i32 %x)
+  ret i32 %r
+}
+define internal i32 @helper_b(i32 %y) {
+entry:
+  %r = call i32 @helper_a(i32 %y)
+  ret i32 %r
+}
+define void @selected() {
+entry:
+  %v = call i32 @helper_a(i32 1)
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{void ()* @selected, !1, !1}
+!1 = !{}
+"""
+        profile = air.parse_air_llvm_ir(recursive_ir)
+        self.assertEqual(profile.function_name, "selected")
+        self.assertEqual(profile.called_helpers_analyzed, ["helper_a", "helper_b"])
+
+    def test_fast_math_false_passes_flag_and_changes_cache_key(self) -> None:
+        commands: list[list[str]] = []
+
+        def fake_run(command, **kwargs):
+            commands.append(list(command))
+            ir_out = IR.replace("ret void", "%strict = add i32 1, 2\n  ret void") if "-fno-fast-math" in command else IR
+            return subprocess.CompletedProcess(command, 0, ir_out, "")
+
+        with patch.object(air.subprocess, "run", side_effect=fake_run):
+            fast_ir, fast_backend, fast_err = air.compile_msl_to_air(SOURCE, metal_std="metal3.1", allow_remote=False)
+            strict_ir, strict_backend, strict_err = air.compile_msl_to_air(
+                SOURCE, metal_std="metal3.1", allow_remote=False, fast_math=False
+            )
+        self.assertIsNone(fast_err)
+        self.assertIsNone(strict_err)
+        self.assertEqual(len(commands), 2)
+        self.assertNotIn("-fno-fast-math", commands[0])
+        self.assertIn("-fno-fast-math", commands[1])
+        self.assertTrue(fast_backend.provenance["fast_math"])
+        self.assertFalse(strict_backend.provenance["fast_math"])
+        self.assertIn("-fno-fast-math", strict_backend.provenance["options"])
+        self.assertFalse(strict_backend.provenance["cache_hit"])
+        self.assertIn("%strict = add", strict_ir)
+        self.assertNotIn("%strict = add", fast_ir)
+
+        # Second strict call hits its own separate cache entry.
+        with patch.object(air.subprocess, "run", side_effect=AssertionError("expected cache hit")):
+            cached_ir, cached_backend, cached_err = air.compile_msl_to_air(
+                SOURCE, metal_std="metal3.1", allow_remote=False, fast_math=False
+            )
+        self.assertIsNone(cached_err)
+        self.assertTrue(cached_backend.provenance["cache_hit"])
+        self.assertFalse(cached_backend.provenance["fast_math"])
+        self.assertIn("%strict = add", cached_ir)
+
+    def test_fast_math_false_preprocessing_passes_flag_and_evaluates_fast_math_guard(self) -> None:
+        guarded_source = (
+            "#if !defined(__FAST_MATH__)\n"
+            "constant uint STRICT_FC [[function_constant(0)]];\n"
+            "#endif\n"
+            + SOURCE
+        )
+        local_commands: list[list[str]] = []
+
+        def fake_local_run(command, **kwargs):
+            local_commands.append(list(command))
+            if "-E" in command:
+                if "-fno-fast-math" in command:
+                    return subprocess.CompletedProcess(
+                        command, 0, "constant uint STRICT_FC [[function_constant(0)]];\n" + SOURCE, ""
+                    )
+                return subprocess.CompletedProcess(command, 0, SOURCE, "")
+            return subprocess.CompletedProcess(command, 0, IR, "")
+
+        with patch.object(air, "_run_single_local_preprocess", side_effect=self._real_local_preprocess):
+            with patch.object(air.subprocess, "run", side_effect=fake_local_run):
+                fast_ir, fast_backend, fast_err = air.compile_msl_to_air(
+                    guarded_source, metal_std="metal3.1", allow_remote=False, fast_math=True
+                )
+                strict_ir, strict_backend, strict_err = air.compile_msl_to_air(
+                    guarded_source, metal_std="metal3.1", allow_remote=False, fast_math=False
+                )
+
+        self.assertIsNone(fast_err)
+        self.assertIsNone(strict_err)
+        preprocess_cmds = [cmd for cmd in local_commands if "-E" in cmd]
+        self.assertEqual(len(preprocess_cmds), 2)
+        self.assertNotIn("-fno-fast-math", preprocess_cmds[0])
+        self.assertIn("-fno-fast-math", preprocess_cmds[1])
+        self.assertNotIn("-fno-fast-math", fast_backend.provenance["preprocessing_options"])
+        self.assertIn("-fno-fast-math", strict_backend.provenance["preprocessing_options"])
+
+        fast_profile = air.parse_air_llvm_ir(fast_ir, original_msl=guarded_source, backend_tag=fast_backend)
+        strict_profile = air.parse_air_llvm_ir(strict_ir, original_msl=guarded_source, backend_tag=strict_backend)
+        self.assertTrue(fast_profile.eligible_for_ranking)
+        self.assertEqual(fast_profile.compile_provenance["specialization_evidence"]["status"], "materialized_or_absent")
+        self.assertFalse(strict_profile.eligible_for_ranking)
+        self.assertEqual(strict_profile.compile_provenance["specialization_evidence"]["status"], "unresolved")
+
+        # Verify remote payload and remote preprocessing also receive -fno-fast-math when fast_math=False.
+        for fast_math, expected_eligible in ((True, True), (False, False)):
+            with self.subTest(remote_fast_math=fast_math):
+                captured_payloads: list[list[dict]] = []
+                remote_preprocess_cmds: list[list[str]] = []
+
+                def remote_compiler(command, **kwargs):
+                    if "-E" in command:
+                        remote_preprocess_cmds.append(list(command))
+                        if "-fno-fast-math" in command:
+                            return subprocess.CompletedProcess(
+                                command, 0, "constant uint STRICT_FC [[function_constant(0)]];\n" + SOURCE, ""
+                            )
+                        return subprocess.CompletedProcess(command, 0, SOURCE, "")
+                    if "-emit-llvm" in command:
+                        return subprocess.CompletedProcess(command, 0, IR, "")
+                    return subprocess.CompletedProcess(command, 0, "fixture-toolchain", "")
+
+                def transport(command, **kwargs):
+                    captured_payloads.append(json.loads(kwargs["input"]))
+                    output = io.StringIO()
+                    script = shlex.split(command[-1])[-1]
+                    with patch("sys.stdin", io.StringIO(kwargs["input"])), redirect_stdout(output):
+                        with patch.object(air.subprocess, "run", side_effect=remote_compiler):
+                            exec(script, {"__name__": "__main__"})
+                    return subprocess.CompletedProcess(command, 0, output.getvalue(), "")
+
+                with patch.dict(os.environ, {"METAL_XRAY_NO_REMOTE": "0"}):
+                    with patch.object(air, "_toolchain_identity", return_value={}):
+                        with patch.object(air, "_select_polite_remote_host", return_value=["fixture-host"]):
+                            with patch.object(air.subprocess, "run", side_effect=transport):
+                                text, backend, error = air.compile_msl_to_air(
+                                    guarded_source, metal_std="metal3.2", fast_math=fast_math
+                                )
+                self.assertIsNone(error)
+                self.assertEqual(len(captured_payloads), 1)
+                item = captured_payloads[0][0]
+                self.assertEqual("-fno-fast-math" in item["preprocess_options"], not fast_math)
+                self.assertEqual("-fno-fast-math" in item["options"], not fast_math)
+                self.assertEqual("-fno-fast-math" in remote_preprocess_cmds[0], not fast_math)
+                self.assertEqual("-fno-fast-math" in backend.provenance["preprocessing_options"], not fast_math)
+                profile = air.parse_air_llvm_ir(text, original_msl=guarded_source, backend_tag=backend)
+                self.assertEqual(profile.eligible_for_ranking, expected_eligible)
 
 
 if __name__ == "__main__":

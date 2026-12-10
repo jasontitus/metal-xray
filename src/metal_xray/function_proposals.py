@@ -219,23 +219,12 @@ def _header(tokens):
         raise ValueError("scope is not a complete function")
 
 
-def _scope(source, scope):
-    if not isinstance(scope, dict) or not isinstance(scope.get("spans"), list) or len(scope["spans"]) != 1:
-        raise ValueError("whole-function proposals require exactly one body span")
-    span = scope["spans"][0]
+def _single_span(source, span, tokens):
     if not isinstance(span, dict) or set(span) != {"start", "end"}:
         raise ValueError("invalid function body span")
     start, end = span["start"], span["end"]
-    budget = scope.get("max_source_bytes")
-    if type(budget) is not int or budget <= 0:
-        raise ValueError("invalid source byte budget")
     if type(start) is not int or type(end) is not int or not 0 < start <= end < len(source):
         raise ValueError("invalid function body span")
-    if len(source.encode()) > budget:
-        raise ValueError("baseline source exceeds byte budget")
-    # The untouched translation unit can contain macros, raw literals, and
-    # unrelated functions. Only the chosen function follows proposal restrictions.
-    tokens = _baseline_tokens(source)
     opening = next((i for i, token in enumerate(tokens) if token.start == start - 1 and token.value == "{"), None)
     if opening is None:
         raise ValueError("span must cover the complete function body")
@@ -261,8 +250,47 @@ def _scope(source, scope):
     body = function_tokens[opening - first + 1:-1]
     if any(token.value in ("struct", "class", "union") for token in body):
         raise ValueError("local type definitions are not permitted in the function body")
-    strip_comments(source[tokens[first].start:end + 1])
+    strip_comments(raw_function)
     return start, end, header, tokens[first].start
+
+
+def _scope(source, scope):
+    if not isinstance(scope, dict) or not isinstance(scope.get("spans"), list) or len(scope["spans"]) != 1:
+        raise ValueError("whole-function proposals require exactly one body span")
+    budget = scope.get("max_source_bytes")
+    if type(budget) is not int or budget <= 0:
+        raise ValueError("invalid source byte budget")
+    if len(source.encode()) > budget:
+        raise ValueError("baseline source exceeds byte budget")
+    # The untouched translation unit can contain macros, raw literals, and
+    # unrelated functions. Only the chosen function follows proposal restrictions.
+    tokens = _baseline_tokens(source)
+    return _single_span(source, scope["spans"][0], tokens)
+
+
+def _scopes(source, scope):
+    if not isinstance(scope, dict) or not isinstance(scope.get("spans"), list) or not 1 <= len(scope["spans"]) <= 4:
+        raise ValueError("multi-function proposals require between 1 and 4 body spans")
+    budget = scope.get("max_source_bytes")
+    if type(budget) is not int or budget <= 0:
+        raise ValueError("invalid source byte budget")
+    if len(source.encode()) > budget:
+        raise ValueError("baseline source exceeds byte budget")
+    tokens = _baseline_tokens(source)
+    parsed = [_single_span(source, span, tokens) for span in scope["spans"]]
+    parsed.sort(key=lambda item: (item[3], item[0]))
+    seen_headers = set()
+    prev_start = -1
+    prev_end = -1
+    for start, end, header, first in parsed:
+        if start <= prev_start or first <= prev_end:
+            raise ValueError("function spans must be strictly ascending and disjoint")
+        header_key = tuple((token.value, token.literal) for token in header)
+        if header_key in seen_headers:
+            raise ValueError("multi-function spans must have unique function signatures")
+        seen_headers.add(header_key)
+        prev_start, prev_end = start, end
+    return parsed
 
 
 def target_function(source: str, scope: dict) -> str:
@@ -270,6 +298,10 @@ def target_function(source: str, scope: dict) -> str:
     _, end, _, first = _scope(source, scope)
     return source[first:end + 1]
 
+
+def target_functions(source: str, scope: dict) -> list[str]:
+    """Return the original complete functions for 1..4 exact allowlisted body spans."""
+    return [source[first:end + 1] for _, end, _, first in _scopes(source, scope)]
 
 def _extract_function(text):
     opened = None
@@ -294,6 +326,62 @@ def _extract_function(text):
     if function is None or "```" in function:
         raise ValueError("expected exactly one complete metal fenced block")
     return function
+def _extract_functions(text):
+    opened = None
+    blocks = []
+    for line in re.finditer(r"[^\n]*(?:\n|$)", text):
+        fence = re.fullmatch(r"[ \t]*(`{3,}|~{3,})([^\r\n]*)\r?\n?", line.group())
+        if fence is None:
+            continue
+        marker, info = fence.group(1), fence.group(2).strip()
+        if opened is None:
+            if info == "metal" and marker != "```":
+                raise ValueError("expected a three-backtick metal fence")
+            opened = marker, info, line.end()
+        elif not info and marker[0] == opened[0][0] and len(marker) >= len(opened[0]):
+            if opened[1] == "metal":
+                if marker != "```":
+                    raise ValueError("expected three-backtick metal fenced blocks")
+                block = text[opened[2]:line.start()]
+                if "```" in block:
+                    raise ValueError("nested backtick fences are not permitted")
+                blocks.append(block)
+            opened = None
+    if opened is not None:
+        raise ValueError("unterminated fenced block")
+    if not blocks:
+        raise ValueError("expected at least one complete metal fenced block")
+    return blocks
+
+
+def _validate_body(tokens, opening, closing, pairs):
+    body = tokens[opening + 1:closing]
+    if any(token.literal for token in body):
+        raise ValueError("body string and character literals are not permitted")
+    if any(token.value in _INTERFACE for token in body):
+        raise ValueError("entrypoint/interface declarations are not permitted")
+    for index, token in enumerate(body):
+        if token.value == "using":
+            if (index + 2 >= len(body)
+                    or body[index + 1].literal or not _IDENTIFIER.fullmatch(body[index + 1].value)
+                    or body[index + 1].value in _INTERFACE or body[index + 1].value in _CONTROL
+                    or body[index + 2].value != "="):
+                raise ValueError("entrypoint/interface declarations are not permitted")
+    if any(token.value in ("struct", "class", "union", "enum") for token in body):
+        raise ValueError("local type definitions are not permitted in the function body")
+    if any(token.value == "[[" for token in body) or any(
+            tokens[index].value == "[" and tokens[index + 1].value == "["
+            for index in range(opening + 1, closing)):
+        raise ValueError("body attributes are not permitted")
+    if body and body[-1].value not in (";", "}"):
+        raise ValueError("incomplete final statement in function body")
+    for index in range(opening + 1, closing):
+        if tokens[index].value != "{" or tokens[index - 1].value != ")":
+            continue
+        parameters = pairs[index - 1]
+        name = tokens[parameters - 1].value
+        if _IDENTIFIER.fullmatch(name) and name not in _CONTROL:
+            raise ValueError("nested function definitions are not permitted")
 
 
 def apply_function(text: str, source: str, scope: dict) -> str:
@@ -321,35 +409,125 @@ def apply_function(text: str, source: str, scope: dict) -> str:
     pairs = _pairs(tokens)
     if pairs[opening] != len(tokens) - 1:
         raise ValueError("expected exactly one complete function")
-    body = tokens[opening + 1:-1]
-    if any(token.literal for token in body):
-        raise ValueError("body string and character literals are not permitted")
-    if any(token.value in _INTERFACE for token in body):
-        raise ValueError("entrypoint/interface declarations are not permitted")
-    for index, token in enumerate(body):
-        if token.value == "using":
-            if (index + 2 >= len(body)
-                    or body[index + 1].literal or not _IDENTIFIER.fullmatch(body[index + 1].value)
-                    or body[index + 1].value in _INTERFACE or body[index + 1].value in _CONTROL
-                    or body[index + 2].value != "="):
-                raise ValueError("entrypoint/interface declarations are not permitted")
-    if any(token.value in ("struct", "class", "union", "enum") for token in body):
-        raise ValueError("local type definitions are not permitted in the function body")
-    if any(token.value == "[[" for token in body) or any(
-            tokens[index].value == "[" and tokens[index + 1].value == "["
-            for index in range(opening + 1, len(tokens) - 1)):
-        raise ValueError("body attributes are not permitted")
-    if body and body[-1].value not in (";", "}"):
-        raise ValueError("incomplete final statement in function body")
-    for index in range(opening + 1, len(tokens) - 1):
-        if tokens[index].value != "{" or tokens[index - 1].value != ")":
-            continue
-        parameters = pairs[index - 1]
-        name = tokens[parameters - 1].value
-        if _IDENTIFIER.fullmatch(name) and name not in _CONTROL:
-            raise ValueError("nested function definitions are not permitted")
+    _validate_body(tokens, opening, len(tokens) - 1, pairs)
     replacement = clean[tokens[opening].end:tokens[-1].start]
     result = source[:start] + replacement + source[end:]
     if len(result.encode()) > scope["max_source_bytes"]:
         raise ValueError("candidate source exceeds byte budget")
     return result
+
+
+def apply_functions(text: str, source: str, scope: dict) -> str:
+    """Apply 1..4 fenced Metal functions matched by exact tokenized header."""
+    if isinstance(scope, dict) and isinstance(scope.get("spans"), list) and len(scope["spans"]) == 1:
+        return apply_function(text, source, scope)
+    parsed = _scopes(source, scope)
+    if not isinstance(text, str):
+        raise ValueError("proposal must be text")
+    blocks = _extract_functions(text)
+    by_header = {tuple((token.value, token.literal) for token in header): (start, end)
+                 for start, end, header, _ in parsed}
+    proposed = []
+    for block in blocks:
+        clean = strip_comments(block)
+        tokens = _tokens(clean)
+        if not tokens:
+            raise ValueError("empty metal fenced block")
+        if any(not token.literal and token.value in _FORBIDDEN for token in tokens):
+            raise ValueError("directives and lexical escapes are not permitted")
+        pairs = _pairs(tokens)
+        pos = 0
+        while pos < len(tokens):
+            opening = next((i for i in range(pos, len(tokens))
+                            if tokens[i].value == "{" and not tokens[i].literal), None)
+            if opening is None:
+                raise ValueError("expected complete function definitions with no stray tokens")
+            proposed_header = tokens[pos:opening]
+            _header(proposed_header)
+            closing = pairs[opening]
+            _validate_body(tokens, opening, closing, pairs)
+            header_key = tuple((token.value, token.literal) for token in proposed_header)
+            replacement = clean[tokens[opening].end:tokens[closing].start]
+            proposed.append((header_key, replacement))
+            pos = closing + 1
+    if not 1 <= len(proposed) <= len(parsed):
+        raise ValueError("proposed function count exceeds allowlisted spans")
+    matched = {}
+    for header_key, replacement in proposed:
+        if header_key not in by_header:
+            raise ValueError("proposed function signature does not match any allowlisted span")
+        if header_key in matched:
+            raise ValueError("duplicate proposal for the same function span")
+        matched[header_key] = (by_header[header_key], replacement)
+    result = source
+    for (start, end), replacement in sorted(matched.values(), key=lambda item: item[0][0], reverse=True):
+        result = result[:start] + replacement + result[end:]
+    if len(result.encode()) > scope["max_source_bytes"]:
+        raise ValueError("candidate source exceeds byte budget")
+    return result
+
+
+def _body_end(source: str, start: int) -> int:
+    depth = 1
+    index = start
+    while index < len(source):
+        if source.startswith("//", index):
+            index += 2
+            while index < len(source) and source[index] not in "\r\n":
+                index += 1
+        elif source.startswith("/*", index):
+            close = source.find("*/", index + 2)
+            if close < 0:
+                raise ValueError("unterminated block comment")
+            index = close + 2
+        elif _RAW.match(source, index):
+            raise ValueError("raw string literals are not supported")
+        elif source[index].isdigit() or (source[index] == "." and index + 1 < len(source)
+                                         and source[index + 1].isdigit()):
+            index = _pp_number_end(source, index)
+        elif source[index] in "\"'":
+            index = _literal_end(source, index)
+        elif source[index] == "{":
+            depth += 1
+            index += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return index
+            index += 1
+        else:
+            index += 1
+    raise ValueError("unbalanced braces in candidate function body")
+
+
+def extract_applied_bodies(base_source: str, base_scope: dict, candidate_source: str) -> tuple[list[str], dict]:
+    """Verify exterior bytes verbatim and extract updated body spans for 1..4 functions."""
+    parsed = _scopes(base_source, base_scope)
+    if not isinstance(candidate_source, str):
+        raise ValueError("candidate source must be text")
+    if len(candidate_source.encode()) > base_scope["max_source_bytes"]:
+        raise ValueError("candidate source exceeds byte budget")
+    bodies = []
+    new_spans = []
+    prev_base_end = 0
+    cand_pos = 0
+    for start, end, _, _ in parsed:
+        gap = base_source[prev_base_end:start]
+        if not candidate_source.startswith(gap, cand_pos):
+            raise ValueError("exterior bytes outside allowlisted spans were modified")
+        cand_pos += len(gap)
+        new_start = cand_pos
+        new_end = _body_end(candidate_source, new_start)
+        body = candidate_source[new_start:new_end]
+        clean_body = strip_comments(body)
+        _pairs(_tokens(clean_body))
+        bodies.append(body)
+        new_spans.append({"start": new_start, "end": new_end})
+        prev_base_end = end
+        cand_pos = new_end
+    tail = base_source[prev_base_end:]
+    if candidate_source[cand_pos:] != tail:
+        raise ValueError("exterior bytes outside allowlisted spans were modified")
+    updated_scope = {**base_scope, "spans": new_spans}
+    _scopes(candidate_source, updated_scope)
+    return bodies, updated_scope

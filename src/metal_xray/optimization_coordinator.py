@@ -24,10 +24,18 @@ import threading
 import time
 from urllib.parse import urlsplit, urlunsplit
 
-from . import capture_search, capture_provenance as provenance, engine_adapter as adapter
+from . import capture as capture_api, capture_search, capture_provenance as provenance, engine_adapter as adapter
 from . import engine_build, engine_benchmark, engine_diagnostics
-from .function_proposals import apply_function, strip_comments, target_function
-from .optimization_prompts import compact_feedback, fit_messages, hypothesis_for
+from .function_proposals import (
+    _tokens as _proposal_tokens,
+    apply_function,
+    apply_functions,
+    extract_applied_bodies,
+    strip_comments,
+    target_function,
+    target_functions,
+)
+from .optimization_prompts import compact_feedback, fit_messages, fit_multi_messages, hypothesis_for
 
 _ERRORS = (ValueError, OSError, TimeoutError, http.client.HTTPException)
 _RESERVE = 1024 * 1024
@@ -257,8 +265,8 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
             target[key] = _reference(path.parent, target[key], _MAX_EXTERNAL_ARTIFACT_BYTES, identity_cache)
     scope = _fields(value["scope"], ("spans", "max_source_bytes"), name="source scope")
     _integer(scope["max_source_bytes"], "max_source_bytes", maximum=limits["generation_bytes"] // 2)
-    if not isinstance(scope["spans"], list) or len(scope["spans"]) != 1:
-        raise ValueError("scope needs exactly one complete function body")
+    if not isinstance(scope["spans"], list) or not 1 <= len(scope["spans"]) <= 4:
+        raise ValueError("scope needs 1..4 complete function bodies")
     if Path(target["source"]["path"]).stat().st_size > scope["max_source_bytes"]:
         raise ValueError("baseline exceeds source budget")
     source = Path(target["source"]["path"]).read_bytes().decode("utf-8")
@@ -266,12 +274,12 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
         raise ValueError("target source changed while reading")
     if len(source.encode()) > scope["max_source_bytes"]:
         raise ValueError("baseline exceeds source budget")
-    target_fn = target_function(source, scope)
+    target_fns = target_functions(source, scope)
     if "replay_source" in target:
         replay_scope = _fields(target["replay_scope"], ("spans", "max_source_bytes"), name="replay scope")
         _integer(replay_scope["max_source_bytes"], "max_source_bytes", maximum=limits["generation_bytes"] // 2)
-        if not isinstance(replay_scope["spans"], list) or len(replay_scope["spans"]) != 1:
-            raise ValueError("replay scope needs exactly one complete function body")
+        if not isinstance(replay_scope["spans"], list) or len(replay_scope["spans"]) != len(scope["spans"]):
+            raise ValueError("replay scope must match target scope span count")
         if Path(target["replay_source"]["path"]).stat().st_size > replay_scope["max_source_bytes"]:
             raise ValueError("replay baseline exceeds source budget")
         replay_source = Path(target["replay_source"]["path"]).read_bytes().decode("utf-8")
@@ -279,13 +287,16 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
             raise ValueError("replay source changed while reading")
         if len(replay_source.encode()) > replay_scope["max_source_bytes"]:
             raise ValueError("replay baseline exceeds source budget")
-        replay_fn = target_function(replay_source, replay_scope)
-        if strip_comments(target_fn).split() != strip_comments(replay_fn).split():
+        replay_fns = target_functions(replay_source, replay_scope)
+        target_map = {_header_key(fn): strip_comments(fn).split() for fn in target_fns}
+        replay_map = {_header_key(fn): strip_comments(fn).split() for fn in replay_fns}
+        if target_map != replay_map:
             raise ValueError("replay_source target function differs from target.source")
     diagnostics = value.get("diagnostics")
     if diagnostics is not None:
         diagnostics = _fields(diagnostics, ("include_dirs", "function", "metal_std"),
-                              ("translation_unit", "target_file", "defines"), name="diagnostics")
+                              ("translation_unit", "target_file", "defines", "fast_math", "discover_helpers"),
+                              name="diagnostics")
         roots = diagnostics["include_dirs"]
         if not isinstance(roots, list) or not 1 <= len(roots) <= 16:
             raise ValueError("diagnostics.include_dirs must contain 1..16 directories")
@@ -311,10 +322,18 @@ def _load(path, identity_cache=None, *, elapsed=0, started=None):
             engine_diagnostics._validate_target_file(diagnostics["target_file"])
         if "defines" in diagnostics:
             engine_diagnostics._validate_defines(diagnostics["defines"])
+        for bool_key in ("fast_math", "discover_helpers"):
+            if bool_key in diagnostics and type(diagnostics[bool_key]) is not bool:
+                raise ValueError(f"diagnostics.{bool_key} must be a boolean")
         value["diagnostics"] = diagnostics
-    search = _fields(value.get("search", {}), (), ("screen_rounds", "confirm_rounds"), "search controls")
-    value["search"] = {"screen_rounds": _integer(search.get("screen_rounds", 2), "screen rounds", maximum=5),
-                       "confirm_rounds": _integer(search.get("confirm_rounds", 5), "confirmation rounds", minimum=5, maximum=100)}
+    search = _fields(value.get("search", {}), (), ("screen_rounds", "confirm_rounds", "math_mode", "tolerance"), "search controls")
+    normalized_search = {"screen_rounds": _integer(search.get("screen_rounds", 2), "screen rounds", maximum=5),
+                         "confirm_rounds": _integer(search.get("confirm_rounds", 5), "confirmation rounds", minimum=5, maximum=100)}
+    if "math_mode" in search and search["math_mode"] is not None:
+        normalized_search["math_mode"] = capture_api.validate_math_mode(search["math_mode"])
+    if "tolerance" in search and search["tolerance"] is not None:
+        normalized_search["tolerance"] = capture_api.normalize_tolerance(search["tolerance"])
+    value["search"] = normalized_search
     case_identities = []
     for name in ("cases", "held_out_cases"):
         cases = value[name]
@@ -906,22 +925,66 @@ def _generation_text(response, proposer):
     return usage, text, choice["finish_reason"]
 
 
-def _best_function(source, scope, rounds):
+def _header_key(function_source):
+    clean = strip_comments(function_source)
+    tokens = _proposal_tokens(clean)
+    opening = next((i for i, token in enumerate(tokens) if token.value == "{" and not token.literal), None)
+    if opening is None:
+        raise ValueError("missing function body")
+    return tuple((token.value, token.literal) for token in tokens[:opening])
+
+
+def _current_state(source, scope, rounds, *, replay_source=None, replay_scope=None):
     chosen = _selected(rounds)
     if chosen is None or chosen.get("screening_speedup", 0) <= 1:
-        return strip_comments(target_function(source, scope))
+        return source, scope, replay_source, replay_scope
     reference = chosen.get("overlay_source", chosen["candidate"]["source"])
-    candidate = Path(reference["path"]).read_bytes()
-    if _sha(candidate) != reference["sha256"]:
+    ref_path = Path(reference["path"])
+    if ref_path.is_symlink() or not ref_path.is_file():
         raise ValueError("best training candidate source identity drift")
-    candidate = candidate.decode("utf-8")
-    span = scope["spans"][0]
-    current_scope = {**scope, "spans": [{"start": span["start"], "end": span["end"] + len(candidate) - len(source)}]}
-    function = target_function(candidate, current_scope)
-    apply_function("```metal\n" + function + "\n```", source, scope)
-    return strip_comments(function)
+    candidate_bytes = ref_path.read_bytes()
+    if _sha(candidate_bytes) != reference["sha256"]:
+        raise ValueError("best training candidate source identity drift")
+    if len(candidate_bytes) > scope["max_source_bytes"]:
+        raise ValueError("best training candidate exceeds source budget")
+    current_source = candidate_bytes.decode("utf-8")
+    _, current_scope = extract_applied_bodies(source, scope, current_source)
+    current_replay_source = replay_source
+    current_replay_scope = replay_scope
+    if replay_source is not None:
+        replay_ref = chosen["candidate"]["source"]
+        replay_path = Path(replay_ref["path"])
+        if replay_path.is_symlink() or not replay_path.is_file():
+            raise ValueError("best training replay candidate source identity drift")
+        replay_bytes = replay_path.read_bytes()
+        if _sha(replay_bytes) != replay_ref["sha256"]:
+            raise ValueError("best training replay candidate source identity drift")
+        if len(replay_bytes) > replay_scope["max_source_bytes"]:
+            raise ValueError("best training replay candidate exceeds source budget")
+        current_replay_source = replay_bytes.decode("utf-8")
+        _, current_replay_scope = extract_applied_bodies(replay_source, replay_scope, current_replay_source)
+    return current_source, current_scope, current_replay_source, current_replay_scope
 
 
+def _validated_best_functions(source, scope, current_source, current_scope):
+    if current_source is source and current_scope is scope:
+        return [strip_comments(fn) for fn in target_functions(source, scope)]
+    functions = target_functions(current_source, current_scope)
+    baseline_functions = target_functions(source, scope)
+    modified = [cand_fn for cand_fn, base_fn in zip(functions, baseline_functions) if cand_fn != base_fn]
+    if modified:
+        fenced = "\n\n".join("```metal\n" + fn + "\n```" for fn in modified)
+        apply_functions(fenced, source, scope)
+    return [strip_comments(fn) for fn in functions]
+
+
+def _best_functions(source, scope, rounds):
+    current_source, current_scope, _, _ = _current_state(source, scope, rounds)
+    return _validated_best_functions(source, scope, current_source, current_scope)
+
+
+def _best_function(source, scope, rounds):
+    return _best_functions(source, scope, rounds)[0]
 def _best_source(manifest, rounds):
     """Frozen source file whose function the next prompt actually contains."""
     chosen = _selected(rounds)
@@ -950,7 +1013,10 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline,
     started = time.monotonic()
     failure = None
     counter = _token_counter(proposer)
-    function = _best_function(source, manifest["scope"], history)
+    replay_scope = manifest["target"].get("replay_scope")
+    current_source, current_scope, current_replay_source, current_replay_scope = _current_state(
+        source, manifest["scope"], history, replay_source=replay_source, replay_scope=replay_scope)
+    functions = _validated_best_functions(source, manifest["scope"], current_source, current_scope)
     digest = manifest["context"]
     facts = None
     if "diagnostics" in manifest:
@@ -978,12 +1044,10 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline,
     tried = compact_feedback(history)
     # Reserve engine-added generation markers; verify actual reported usage too.
     prompt_limit = proposer["max_prompt_tokens"] - 32
-    replay_scope = manifest["target"].get("replay_scope")
-
     def _apply_both(text):
-        candidate = apply_function(text, source, manifest["scope"])
-        replay_candidate = (apply_function(text, replay_source, replay_scope)
-                            if replay_source is not None else None)
+        candidate = apply_functions(text, current_source, current_scope)
+        replay_candidate = (apply_functions(text, current_replay_source, current_replay_scope)
+                            if current_replay_source is not None else None)
         return candidate, replay_candidate
 
     def generate(index):
@@ -1062,10 +1126,16 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline,
             for index, attempt in enumerate(attempts):
                 try:
                     hypothesis = hypothesis_for(iteration, index, facts)
-                    messages, tokens = fit_messages(
-                        function, digest, tried, hypothesis,
-                        lambda messages: counter(messages, reasoning_effort=proposer["request"]["reasoning_effort"]),
-                        prompt_limit)
+                    if len(functions) == 1:
+                        messages, tokens = fit_messages(
+                            functions[0], digest, tried, hypothesis,
+                            lambda messages: counter(messages, reasoning_effort=proposer["request"]["reasoning_effort"]),
+                            prompt_limit)
+                    else:
+                        messages, tokens = fit_multi_messages(
+                            functions, digest, tried, hypothesis,
+                            lambda messages: counter(messages, reasoning_effort=proposer["request"]["reasoning_effort"]),
+                            prompt_limit)
                     seed = proposer["request"]["seed"] + iteration * count + index
                     request = {**proposer["request"], "model": proposer["model"], "stream": False,
                                "seed": seed, "messages": messages}
@@ -1499,13 +1569,22 @@ def _verify_receipt(receipt, directory, manifest, runtime_seen):
     candidates = [attempt["candidate"] for attempt in receipt["attempts"] if "candidate" in attempt]
     if request_path.is_file():
         request = _json(request_path.read_bytes())
-        if request["candidates"] != candidates or request["cases"] != manifest["cases"]:
+        if (request["candidates"] != candidates or request["cases"] != manifest["cases"]
+                or request.get("math_mode") != manifest["search"].get("math_mode")
+                or request.get("tolerance") != manifest["search"].get("tolerance")):
             raise ValueError("round candidate/case decision drift")
     elif result is not None:
         raise ValueError("search receipt has no retained request")
     has_replay = "replay_source" in manifest["target"]
-    base_overlay = Path(manifest["target"]["source"]["path"]).read_bytes().decode("utf-8") if has_replay else None
-    base_replay = Path(manifest["target"]["replay_source"]["path"]).read_bytes().decode("utf-8") if has_replay else None
+    if has_replay:
+        base_overlay = Path(manifest["target"]["source"]["path"]).read_bytes().decode("utf-8")
+        base_replay = Path(manifest["target"]["replay_source"]["path"]).read_bytes().decode("utf-8")
+        o_headers = [_header_key(fn) for fn in target_functions(base_overlay, manifest["scope"])]
+        r_headers = [_header_key(fn) for fn in target_functions(base_replay, manifest["target"]["replay_scope"])]
+        base_o_bodies, _ = extract_applied_bodies(base_overlay, manifest["scope"], base_overlay)
+        base_r_bodies, _ = extract_applied_bodies(base_replay, manifest["target"]["replay_scope"], base_replay)
+        base_o_map = dict(zip(o_headers, base_o_bodies))
+        base_r_map = dict(zip(r_headers, base_r_bodies))
     dir_root = directory.resolve(strict=True)
     for attempt in receipt["attempts"]:
         if "candidate" in attempt:
@@ -1527,20 +1606,19 @@ def _verify_receipt(receipt, directory, manifest, runtime_seen):
                 cand_bytes = cand_path.read_bytes()
                 if _sha(cand_bytes) != attempt["candidate"]["source"]["sha256"]:
                     raise ValueError("round candidate source identity drift")
-                o_span = manifest["scope"]["spans"][0]
-                r_span = manifest["target"]["replay_scope"]["spans"][0]
                 o_text, c_text = overlay_bytes.decode("utf-8"), cand_bytes.decode("utf-8")
-                o_pre, o_suf = base_overlay[:o_span["start"]], base_overlay[o_span["end"]:]
-                r_pre, r_suf = base_replay[:r_span["start"]], base_replay[r_span["end"]:]
-                if (not o_text.startswith(o_pre) or not o_text.endswith(o_suf)
-                        or len(o_text) < len(o_pre) + len(o_suf)
-                        or not c_text.startswith(r_pre) or not c_text.endswith(r_suf)
-                        or len(c_text) < len(r_pre) + len(r_suf)):
-                    raise ValueError("round candidate overlay/replay span drift")
-                o_body = o_text[len(o_pre):len(o_text) - len(o_suf)]
-                r_body = c_text[len(r_pre):len(c_text) - len(r_suf)]
-                if o_body != r_body:
+                try:
+                    o_bodies, _ = extract_applied_bodies(base_overlay, manifest["scope"], o_text)
+                    r_bodies, _ = extract_applied_bodies(base_replay, manifest["target"]["replay_scope"], c_text)
+                except ValueError as exc:
+                    raise ValueError("round candidate overlay/replay span drift") from exc
+                o_map = dict(zip(o_headers, o_bodies))
+                r_map = dict(zip(r_headers, r_bodies))
+                if set(o_map) != set(r_map):
                     raise ValueError("round candidate overlay/replay function body mismatch")
+                for h in o_map:
+                    if o_map[h] != r_map[h] and not (o_map[h] == base_o_map[h] and r_map[h] == base_r_map[h]):
+                        raise ValueError("round candidate overlay/replay function body mismatch")
             elif "overlay_source" in attempt:
                 raise ValueError("unexpected overlay_source without replay_source")
         elif "overlay_source" in attempt:
@@ -1574,7 +1652,9 @@ def _verify_terminal(report, rounds, manifest, root):
     if held is not None:
         request = _json((root / "final" / "search-manifest.json").read_bytes())
         if (chosen is None or request["candidates"] != [chosen["candidate"]]
-                or request["cases"] != manifest["held_out_cases"] or selected != ident):
+                or request["cases"] != manifest["held_out_cases"] or selected != ident
+                or request.get("math_mode") != manifest["search"].get("math_mode")
+                or request.get("tolerance") != manifest["search"].get("tolerance")):
             raise ValueError("terminal held-out selection drift")
     replay = held is not None and _authoritative(held) and held.get("confirmed_kernel_candidate") == ident
     noise_limited = held is not None and not replay and _noise_limited(held)
@@ -1634,6 +1714,15 @@ def _verify_terminal(report, rounds, manifest, root):
             or report.get("accepted_engine_improvement") is not accepted
             or report.get("verdict") != verdict):
         raise ValueError("terminal acceptance decision drift")
+    expected_mode = "typed_tolerance" if "tolerance" in manifest["search"] else "byte_exact"
+    if report.get("correctness_mode") is not None and report.get("correctness_mode") != expected_mode:
+        raise ValueError("terminal correctness mode drift")
+    if "tolerance" in manifest["search"] and report.get("correctness_mode") != "typed_tolerance":
+        raise ValueError("terminal correctness mode drift")
+    if report.get("tolerance") != manifest["search"].get("tolerance"):
+        raise ValueError("terminal tolerance drift")
+    if report.get("math_mode") != manifest["search"].get("math_mode"):
+        raise ValueError("terminal math_mode drift")
 
 
 
@@ -1762,10 +1851,16 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
         report = {"version": 2, "kind": "local_optimization_coordinator", "ok": False, "identity": identity,
                   "accepted_optimization": False, "accepted_engine_improvement": False,
                   "confirmed_kernel_candidate": None, "selected_finalist": None, "rounds": rounds,
+                  "correctness_mode": "typed_tolerance" if "tolerance" in manifest["search"] else "byte_exact",
                   "errors": [], "verdict": "NO_VERIFIED_GAIN", "limitations": [
                       "Exploratory round confirmations are not aggregate acceptance evidence.",
                       "Held-out confirmation concerns captured GPU replay, never served performance.",
                       "Trusted launch/build recipes are not sandboxed; model output never supplies commands."]}
+        if "tolerance" in manifest["search"]:
+            report["tolerance"] = manifest["search"]["tolerance"]
+            report["limitations"].append("Typed numeric tolerance applied to declared capture output buffers; not byte-exact.")
+        if "math_mode" in manifest["search"]:
+            report["math_mode"] = manifest["search"]["math_mode"]
         seen = {identity["source_sha256"]}
         replay_source = None
         if "replay_source" in manifest["target"]:

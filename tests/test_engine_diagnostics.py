@@ -61,6 +61,33 @@ class DigestTests(unittest.TestCase):
                           "device_barriers": 0, "threadgroup_barriers": 3})
         self.assertIsNone(engine_diagnostics.air_facts({"ok": False, "error": "boom"}))
 
+    def test_dtype_conversion_bottleneck_and_compact_sibling_helpers_layout(self):
+        conv_air = air(
+            loop_vec_coalesced_loads=4, loop_scalar_coalesced_loads=0,
+            loop_strided_or_gather_loads=0, barriers_total=0, est_live_regs_32b=24,
+            loop_dtype_conversions=12,
+        )
+        lines = engine_diagnostics.digest_lines({"ok": True, "air": conv_air})
+        self.assertEqual(len(lines), 9)
+        self.assertIn("convs=12", lines[6])
+        self.assertTrue(lines[-2].startswith("Bottleneck: DTYPE_CONVERSION_OVERHEAD"))
+        self.assertIn("convs=12", lines[-2])
+        self.assertTrue(lines[-1].startswith("Directive:"))
+
+        with_helpers = engine_diagnostics.digest_lines({
+            "ok": True,
+            "air": conv_air,
+            "sibling_helpers": [
+                "template <typename T, int BM, int BK> struct Fp4HalfLoader",
+                "METAL_FUNC bool use_fp4_half_loader(int k)",
+            ],
+        })
+        self.assertEqual(len(with_helpers), 9)
+        self.assertIn("Live registers: est_32b=24 | Bank conflict arrays: 0", with_helpers[2])
+        self.assertTrue(any(line.startswith("Sibling helpers in TU: ") and "Fp4HalfLoader" in line for line in with_helpers))
+        self.assertTrue(with_helpers[-2].startswith("Bottleneck: DTYPE_CONVERSION_OVERHEAD"))
+        self.assertTrue(with_helpers[-1].startswith("Directive:"))
+
 
 class CompileTests(unittest.TestCase):
     def test_compiler_failure_surfaces_first_error(self):
@@ -128,6 +155,130 @@ class CompileTests(unittest.TestCase):
                 header, include_dirs=[directory], function="k", metal_std="metal3.1",
                 defines=["FOO;rm -rf /"])
             self.assertFalse(bad_define["ok"])
+
+    def test_fast_math_false_passes_fno_fast_math_flag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "kernel.metal"
+            source.write_text("kernel void k() {}\n", encoding="utf-8")
+            completed = SimpleNamespace(returncode=0, stdout="define void @k()", stderr="")
+            with patch.object(engine_diagnostics.subprocess, "run", return_value=completed) as run, \
+                    patch.object(engine_diagnostics, "parse_air_llvm_ir", return_value=air()):
+                default_res = engine_diagnostics.air_evidence(
+                    source, include_dirs=[directory], function="k", metal_std="metal3.1"
+                )
+                self.assertTrue(default_res["ok"])
+                self.assertTrue(default_res["fast_math"])
+                self.assertNotIn("-fno-fast-math", run.call_args[0][0])
+
+                strict_res = engine_diagnostics.air_evidence(
+                    source, include_dirs=[directory], function="k", metal_std="metal3.1",
+                    fast_math=False,
+                )
+                self.assertTrue(strict_res["ok"])
+                self.assertFalse(strict_res["fast_math"])
+                self.assertIn("-fno-fast-math", run.call_args[0][0])
+
+    def test_discover_sibling_helpers_handles_macro_splices_and_ranks_priority(self):
+        header_src = """\
+#define MLX_UNROLL_STEP(a, b) \\
+    do { \\
+        (a) += (b); \\
+    } while (0)
+
+// Comment decoy: struct CommentedLoader {};
+/* Block comment decoy:
+ * template <typename T> struct FakeBlockLoader {};
+ * METAL_FUNC bool use_fake_loader() { return false; }
+ */
+namespace mlx::steel {
+
+static inline int plain_clamp(int x) {
+  return x;
+}
+
+template <typename T, int BM, int BK, int BN = (1 << 4)>
+struct Fp4HalfLoader {
+  METAL_FUNC void inner_member_should_not_appear() {}
+};
+
+template <typename T>
+METAL_FUNC bool use_fp4_half_loader(int k) {
+  return k >= 32;
+}
+
+template <typename T, int A, int B, int C, int D, int E>
+static inline void dequant_very_long_signature_helper(device const T* input_buffer_alpha, device T* output_buffer_beta, int stride_gamma) {
+  (void)stride_gamma;
+}
+
+METAL_FUNC void target_kernel_helper() {}
+
+} // namespace mlx::steel
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            header = Path(directory) / "quantized.h"
+            header.write_text(header_src, encoding="utf-8")
+            helpers = engine_diagnostics.discover_sibling_helpers(
+                header, target_function_name="target_kernel_helper"
+            )
+        self.assertGreaterEqual(len(helpers), 4)
+        self.assertIn("Fp4HalfLoader", helpers[0])
+        self.assertIn("use_fp4_half_loader", helpers[1])
+        self.assertIn("dequant_very_long_signature_helper", helpers[2])
+        self.assertIn("plain_clamp", helpers[3])
+        for sig in helpers:
+            self.assertLessEqual(len(sig), 120)
+            self.assertNotIn("\n", sig)
+            self.assertNotIn("CommentedLoader", sig)
+            self.assertNotIn("FakeBlockLoader", sig)
+            self.assertNotIn("use_fake_loader", sig)
+            self.assertNotIn("inner_member_should_not_appear", sig)
+            self.assertNotIn("target_kernel_helper", sig)
+
+    def test_discover_sibling_helpers_handles_preprocessor_guarded_opening_braces(self):
+        header_src = """\
+namespace mlx::steel {
+
+#if defined(METAL_NAX)
+template <typename T>
+struct FastDequantLoader {
+#elif defined(METAL_V3)
+template <typename T>
+struct MidDequantLoader {
+#else
+template <typename T>
+struct FallbackDequantLoader {
+#endif
+  METAL_FUNC void inner_member_hidden() {}
+#ifdef EXTRA_INNER_BRANCH
+  void inner_branch_a() {
+#else
+  void inner_branch_b() {
+#endif
+    return;
+  }
+};
+
+template <typename T>
+METAL_FUNC void sibling_after_guarded_loader(device const T* src) {
+  (void)src;
+}
+
+} // namespace mlx::steel
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            header = Path(directory) / "guarded.h"
+            header.write_text(header_src, encoding="utf-8")
+            helpers = engine_diagnostics.discover_sibling_helpers(header, max_helpers=10)
+        joined = "\n".join(helpers)
+        self.assertIn("FastDequantLoader", joined)
+        self.assertIn("MidDequantLoader", joined)
+        self.assertIn("FallbackDequantLoader", joined)
+        self.assertIn("sibling_after_guarded_loader", joined)
+        for sig in helpers:
+            self.assertNotIn("inner_member_hidden", sig)
+            self.assertNotIn("inner_branch_a", sig)
+            self.assertNotIn("inner_branch_b", sig)
 
 if __name__ == "__main__":
     unittest.main()

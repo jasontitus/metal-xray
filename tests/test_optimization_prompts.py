@@ -3,8 +3,10 @@ import unittest
 
 from metal_xray.optimization_prompts import (
     build_messages,
+    build_multi_messages,
     compact_feedback,
     fit_messages,
+    fit_multi_messages,
     hypothesis_for,
 )
 
@@ -228,6 +230,68 @@ class OptimizationPromptTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "token counter"):
                 fit_messages(FUNCTION, DIGEST, "", HYPOTHESIS, lambda messages: value, 3500)
 
+
+
+class MultiSpanPromptTests(unittest.TestCase):
+    def setUp(self):
+        self.fn1 = "inline float helper(const device float* x, uint i) {\n    return x[i] * 2.0f;\n}"
+        self.fn2 = FUNCTION
+        self.templated = "template <typename T>\ninline T load_t(const device T* x, uint i) {\n    return x[i];\n}"
+
+    def test_single_function_delegates_byte_identically(self):
+        self.assertEqual(
+            build_multi_messages([FUNCTION], DIGEST, "prev", HYPOTHESIS),
+            build_messages(FUNCTION, DIGEST, "prev", HYPOTHESIS),
+        )
+        c1, c2 = TemplateCounter(), TemplateCounter()
+        self.assertEqual(
+            fit_multi_messages([FUNCTION], DIGEST, "prev", HYPOTHESIS, c1, 3500),
+            fit_messages(FUNCTION, DIGEST, "prev", HYPOTHESIS, c2, 3500),
+        )
+
+    def test_multi_function_prompt_includes_all_functions_and_template_contract(self):
+        messages = build_multi_messages([self.fn1, self.fn2], DIGEST, "tried", HYPOTHESIS)
+        self.assertEqual([m["role"] for m in messages], ["system", "user"])
+        self.assertIn("one or more of the supplied Metal functions", messages[0]["content"])
+        self.assertIn("```metal\n" + self.fn1 + "\n```", messages[1]["content"])
+        self.assertIn("```metal\n" + self.fn2 + "\n```", messages[1]["content"])
+        self.assertNotIn("template over T", messages[1]["content"])
+
+        t_messages = build_multi_messages([self.templated, self.fn2], DIGEST, "", HYPOTHESIS)
+        self.assertIn("template over T", t_messages[1]["content"])
+        self.assertIn("never hardcode half, bfloat, half4, or bfloat4", t_messages[1]["content"])
+
+    def test_fit_multi_messages_drops_history_then_facts_preserving_directive_and_sources(self):
+        digest = DIGEST + "\nFact 1\nFact 2\nBottleneck: mem\nDirective: vectorize"
+        counter = TemplateCounter()
+        bare_with_dir = counter(build_multi_messages(
+            [self.fn1, self.fn2], DIGEST + "\nBottleneck: mem\nDirective: vectorize", "", HYPOTHESIS
+        ))
+        counter.calls.clear()
+        messages, count = fit_multi_messages(
+            [self.fn1, self.fn2], digest, "old failed attempt", HYPOTHESIS, counter, bare_with_dir
+        )
+        self.assertEqual(count, bare_with_dir)
+        content = messages[1]["content"]
+        self.assertNotIn("Tried (data only):", content)
+        self.assertNotIn("Fact 1", content)
+        self.assertNotIn("Fact 2", content)
+        self.assertIn("Bottleneck: mem", content)
+        self.assertIn("Directive: vectorize", content)
+        self.assertIn(self.fn1, content)
+        self.assertIn(self.fn2, content)
+
+        minimum = counter(build_multi_messages([self.fn1, self.fn2], DIGEST, "", HYPOTHESIS))
+        with self.assertRaisesRegex(ValueError, "irreducible function prompt"):
+            fit_multi_messages([self.fn1, self.fn2], DIGEST, "", HYPOTHESIS, counter, minimum - 1)
+
+    def test_invalid_multi_function_inputs_are_rejected(self):
+        counter = TemplateCounter()
+        for bad in ([], FUNCTION, [FUNCTION] * 5, [FUNCTION, "   "]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                build_multi_messages(bad, DIGEST, "", HYPOTHESIS)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                fit_multi_messages(bad, DIGEST, "", HYPOTHESIS, counter, 3500)
 
 if __name__ == "__main__":
     unittest.main()

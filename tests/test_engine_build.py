@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from metal_xray import engine_build as build
 from metal_xray.capture_provenance import _fingerprint, _sha256, _write_sealed
@@ -200,6 +201,169 @@ class EngineBuildTests(unittest.TestCase):
         external.write_bytes(b"substituted external library")
         with self.assertRaisesRegex(ValueError, "fingerprint mismatch"):
             build.verify_build_receipt(self.output / "build-receipt.json")
+
+    def test_mlx_serve_recipe_metal_jit_and_verify_nax(self):
+        base_kwargs = dict(
+            source_root="source",
+            tools={name: "/explicit/" + name for name in ("zig", "cmake", "ninja", "cc", "cxx")},
+            environment={},
+            fmt_directory="vendor/fmt/lib/cmake/fmt",
+        )
+        default_recipe = build.mlx_serve_recipe(**base_kwargs)
+        self.assertIn("-DMLX_METAL_JIT=ON", default_recipe["commands"][0]["argv"])
+        self.assertNotIn("verify_nax", default_recipe)
+
+        aot_recipe = build.mlx_serve_recipe(**base_kwargs, metal_jit=False)
+        self.assertIn("-DMLX_METAL_JIT=OFF", aot_recipe["commands"][0]["argv"])
+        self.assertNotIn("-DMLX_METAL_JIT=ON", aot_recipe["commands"][0]["argv"])
+        self.assertNotIn("verify_nax", aot_recipe)
+
+        verified_aot = build.mlx_serve_recipe(**base_kwargs, metal_jit=False, verify_nax=True)
+        self.assertIn("-DMLX_METAL_JIT=OFF", verified_aot["commands"][0]["argv"])
+        self.assertIs(verified_aot["verify_nax"], True)
+
+        with self.assertRaisesRegex(ValueError, "verify_nax requires metal_jit=False"):
+            build.mlx_serve_recipe(**base_kwargs, verify_nax=True)
+        with self.assertRaisesRegex(ValueError, "verify_nax requires metal_jit=False"):
+            build.mlx_serve_recipe(**base_kwargs, metal_jit=True, verify_nax=True)
+        for bad in (1, "false"):
+            with self.assertRaises(ValueError):
+                build.mlx_serve_recipe(**base_kwargs, metal_jit=bad)
+            with self.assertRaises(ValueError):
+                build.mlx_serve_recipe(**base_kwargs, metal_jit=False, verify_nax=bad)
+
+    def test_verify_mlx_nax_artifacts_minos_tuple_and_symbols(self):
+        metallib = self.root / "mlx.metallib"
+        libmlx = self.root / "libmlx.dylib"
+        metallib.write_bytes(b"MTLB\x00steel_gemm_bf16_nax\x00qmv_nax_4bit\x00")
+        libmlx.write_bytes(b"\xcf\xfa\xed\xfe")
+
+        def otool_result(minos_text, returncode=0, stderr=""):
+            stdout = (
+                f"{libmlx}:\n"
+                "Load command 8\n"
+                "      cmd LC_BUILD_VERSION\n"
+                "  cmdsize 32\n"
+                " platform 1\n"
+                f"    minos {minos_text}\n"
+                "      sdk 26.2\n"
+            ) if minos_text is not None else f"{libmlx}:\nLoad command 1\n      cmd LC_SEGMENT_64\n"
+            return subprocess.CompletedProcess(
+                args=["/usr/bin/otool", "-l", str(libmlx)],
+                returncode=returncode,
+                stdout=stdout,
+                stderr=stderr,
+            )
+
+        # Integer tuple comparison: 26.10 must be >= (26, 2) (float 26.1 would fail!).
+        with patch.object(build.subprocess, "run", return_value=otool_result("26.10")):
+            info = build.verify_mlx_nax_artifacts(metallib, libmlx)
+        self.assertEqual(info, {"verified": True, "nax_symbol_hits": 2, "libmlx_minos": "26.10"})
+
+        with patch.object(build.subprocess, "run", return_value=otool_result("26.2")):
+            info = build.verify_mlx_nax_artifacts(metallib, libmlx)
+        self.assertEqual(info["libmlx_minos"], "26.2")
+
+        with patch.object(build.subprocess, "run", return_value=otool_result("26.0")):
+            with self.assertRaisesRegex(ValueError, "below required 26.2"):
+                build.verify_mlx_nax_artifacts(metallib, libmlx)
+
+        with patch.object(build.subprocess, "run", return_value=otool_result(None)):
+            with self.assertRaisesRegex(ValueError, "LC_BUILD_VERSION minos not found"):
+                build.verify_mlx_nax_artifacts(metallib, libmlx)
+
+        with patch.object(build.subprocess, "run", return_value=otool_result("26.2", returncode=1, stderr="bad Mach-O")):
+            with self.assertRaisesRegex(ValueError, "otool -l failed"):
+                build.verify_mlx_nax_artifacts(metallib, libmlx)
+
+        metallib.write_bytes(b"MTLB\x00steel_gemm_bf16_plain\x00")
+        with patch.object(build.subprocess, "run", return_value=otool_result("26.2")):
+            with self.assertRaisesRegex(ValueError, "no _nax symbols"):
+                build.verify_mlx_nax_artifacts(metallib, libmlx)
+
+    def test_verify_mlx_nax_artifacts_rejects_non_mtlb_and_passes_otool_arch_env(self):
+        metallib = self.root / "mlx.metallib"
+        libmlx = self.root / "libmlx.dylib"
+        libmlx.write_bytes(b"\xcf\xfa\xed\xfe")
+
+        # Non-MTLB file containing _nax bytes must be rejected before invoking otool.
+        for bad_bytes in (b"NOT_MTLB_steel_gemm_bf16_nax\x00", b"MTL", b""):
+            metallib.write_bytes(bad_bytes)
+            with patch.object(build.subprocess, "run") as run:
+                with self.assertRaisesRegex(ValueError, "MTLB magic"):
+                    build.verify_mlx_nax_artifacts(metallib, libmlx)
+                run.assert_not_called()
+
+        # Valid MTLB file must invoke /usr/bin/otool with -arch <machine> and clean env.
+        metallib.write_bytes(b"MTLB\x00steel_gemm_bf16_nax\x00")
+        ok = subprocess.CompletedProcess(
+            args=["/usr/bin/otool", "-arch", platform.machine(), "-l", str(libmlx)],
+            returncode=0,
+            stdout="      cmd LC_BUILD_VERSION\n    minos 26.2\n",
+            stderr="",
+        )
+        with patch.object(build.subprocess, "run", return_value=ok) as run:
+            info = build.verify_mlx_nax_artifacts(metallib, libmlx)
+        self.assertEqual(info, {"verified": True, "nax_symbol_hits": 1, "libmlx_minos": "26.2"})
+        run.assert_called_once()
+        self.assertEqual(
+            run.call_args.args[0],
+            ["/usr/bin/otool", "-arch", platform.machine(), "-l", str(libmlx)],
+        )
+        self.assertEqual(run.call_args.kwargs.get("env"), {"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+
+    def test_run_recipe_and_verify_build_receipt_with_verify_nax(self):
+        (self.original / "build.py").write_text(
+            BUILDER
+            + 'Path("out/mlx.metallib").write_bytes(b"MTLB\\x00" + text.encode() + b"\\x00")\n'
+            + 'Path("out/libmlx.dylib").write_bytes(b"fake-libmlx")\n'
+        )
+        (self.original / "value.txt").write_text("gemm_nax_v1\n")
+        self.recipe["engine"] = "mlx-serve"
+        self.recipe["artifacts"]["metallib"] = "out/mlx.metallib"
+        self.recipe["artifacts"]["mlx"] = "out/libmlx.dylib"
+        self.recipe["capabilities"]["fixture-value"]["expected"] = {"value": "gemm_nax_v1"}
+        self.recipe["verify_nax"] = True
+
+        ok_otool = subprocess.CompletedProcess(
+            args=["/usr/bin/otool", "-l", "out/libmlx.dylib"],
+            returncode=0,
+            stdout="      cmd LC_BUILD_VERSION\n    minos 26.2\n",
+            stderr="",
+        )
+        low_otool = subprocess.CompletedProcess(
+            args=["/usr/bin/otool", "-l", "out/libmlx.dylib"],
+            returncode=0,
+            stdout="      cmd LC_BUILD_VERSION\n    minos 26.0\n",
+            stderr="",
+        )
+        with patch.object(build.subprocess, "run", return_value=ok_otool):
+            receipt = self.run_recipe()
+            self.assertEqual(
+                receipt["nax_verification"],
+                {"verified": True, "nax_symbol_hits": 1, "libmlx_minos": "26.2"},
+            )
+            verified = build.verify_build_receipt(self.output / "build-receipt.json")
+            self.assertEqual(verified["nax_verification"], receipt["nax_verification"])
+
+        with patch.object(build.subprocess, "run", return_value=low_otool):
+            with self.assertRaisesRegex(ValueError, "below required 26.2"):
+                build.verify_build_receipt(self.output / "build-receipt.json")
+
+        # Missing _nax symbols in a verify_nax=True build must fail and emit no receipt.
+        (self.original / "value.txt").write_text("plain_kernel\n")
+        self.recipe["capabilities"]["fixture-value"]["expected"] = {"value": "plain_kernel"}
+        self.output = self.root / "build-fail-nax"
+        with patch.object(build.subprocess, "run", return_value=ok_otool):
+            with self.assertRaisesRegex(ValueError, "no _nax symbols"):
+                self.run_recipe()
+        self.assertFalse((self.output / "build-receipt.json").exists())
+
+        # Non-boolean verify_nax in recipe is rejected.
+        self.recipe["verify_nax"] = "true"
+        self.output = self.root / "build-bad-schema"
+        with self.assertRaisesRegex(ValueError, "verify_nax must be a boolean"):
+            self.run_recipe()
 
 
 @unittest.skipUnless(platform.system() == "Darwin", "Mach-O loader verification requires Darwin")

@@ -1,7 +1,14 @@
 """Function-proposal lexical and scope regressions; no compiler or GPU needed."""
 import unittest
 
-from metal_xray.function_proposals import apply_function, strip_comments, target_function
+from metal_xray.function_proposals import (
+    apply_function,
+    apply_functions,
+    extract_applied_bodies,
+    strip_comments,
+    target_function,
+    target_functions,
+)
 
 
 _RMS_HEADER = """template <typename T, int N_READS = RMS_N_READS>
@@ -306,3 +313,134 @@ class FunctionProposalTests(unittest.TestCase):
         scope = _scope(function, function)
         self.assertEqual(target_function(function, scope), function)
         self.assertEqual(apply_function(_fenced(function), function, scope), function)
+
+
+def _multi_scope(source, functions, max_source_bytes=65536):
+    spans = []
+    cursor = 0
+    for fn in functions:
+        first = source.index(fn, cursor)
+        spans.append({"start": first + fn.index("{") + 1, "end": first + fn.rindex("}")})
+        cursor = first + len(fn)
+    return {"spans": spans, "max_source_bytes": max_source_bytes}
+
+
+class MultiSpanProposalTests(unittest.TestCase):
+    def setUp(self):
+        self.prefix = '// copyright \u00a9\n#define KEEP(x) \\\n  (x)\nconst char* r = R"t(})t";\n'
+        self.fn1 = "inline float load_a(const device float* x, uint i) {\n    return x[i];\n}"
+        self.gap1 = "\nconstant int mid_a = 1;\n"
+        self.fn2 = "inline float load_b(const device float* y, uint i) {\n    return y[i] * 2.0f;\n}"
+        self.gap2 = "\nconstant int mid_b = 2;\n"
+        self.fn3 = ("kernel void fuse(const device float* x [[buffer(0)]], "
+                    "const device float* y [[buffer(1)]], device float* out [[buffer(2)]], "
+                    "uint i [[thread_position_in_grid]]) {\n    out[i] = load_a(x, i) + load_b(y, i);\n}")
+        self.suffix = "\n// frozen trailer\n"
+        self.source = self.prefix + self.fn1 + self.gap1 + self.fn2 + self.gap2 + self.fn3 + self.suffix
+        self.scope = _multi_scope(self.source, [self.fn1, self.fn2, self.fn3])
+
+    def test_target_functions_returns_all_spans_and_delegates_single(self):
+        self.assertEqual(target_functions(self.source, self.scope), [self.fn1, self.fn2, self.fn3])
+        single = _scope(self.source, self.fn3)
+        self.assertEqual(target_functions(self.source, single), [self.fn3])
+        edited = self.fn3.replace("load_a(x, i) + load_b(y, i)", "load_b(y, i) + load_a(x, i)")
+        self.assertEqual(
+            apply_functions(_fenced(edited), self.source, single),
+            apply_function(_fenced(edited), self.source, single),
+        )
+
+    def test_apply_functions_single_block_and_multi_block_and_partial(self):
+        new1 = self.fn1.replace("x[i]", "x[i] + 0.0f")
+        new2 = self.fn2.replace("y[i] * 2.0f", "y[i] + y[i]")
+        new3 = self.fn3.replace("load_a(x, i) + load_b(y, i)", "fma(1.0f, load_a(x, i), load_b(y, i))")
+        expected_all = self.prefix + new1 + self.gap1 + new2 + self.gap2 + new3 + self.suffix
+
+        # All 3 functions in one ```metal block (even out of source order)
+        one_block = "Explanation.\n```metal\n" + new3 + "\n\n" + new1 + "\n" + new2 + "\n```"
+        self.assertEqual(apply_functions(one_block, self.source, self.scope), expected_all)
+
+        # Multiple separate ```metal blocks with unrelated json block between them
+        multi_block = (
+            _fenced(new1) + "\n```json\n{\"note\": \"ignored\"}\n```\n"
+            + _fenced(new2) + "\n" + _fenced(new3)
+        )
+        self.assertEqual(apply_functions(multi_block, self.source, self.scope), expected_all)
+
+        # Partial update: only fn2 edited, fn1 and fn3 untouched verbatim
+        expected_partial = self.prefix + self.fn1 + self.gap1 + new2 + self.gap2 + self.fn3 + self.suffix
+        self.assertEqual(apply_functions(_fenced(new2), self.source, self.scope), expected_partial)
+
+    def test_rejects_duplicate_headers_overlapping_spans_and_count_bounds(self):
+        dup_src = (
+            "struct A {\n  void load_unsafe() const thread {\n    a = 1;\n  }\n};\n"
+            "struct B {\n  void load_unsafe() const thread {\n    b = 2;\n  }\n};\n"
+        )
+        o1 = dup_src.index("{", dup_src.index("load_unsafe"))
+        c1 = dup_src.index("}", o1)
+        o2 = dup_src.index("{", dup_src.index("load_unsafe", c1))
+        c2 = dup_src.index("}", o2)
+        dup_scope = {"spans": [{"start": o1 + 1, "end": c1}, {"start": o2 + 1, "end": c2}], "max_source_bytes": 65536}
+        with self.assertRaisesRegex(ValueError, "unique"):
+            target_functions(dup_src, dup_scope)
+        with self.assertRaisesRegex(ValueError, "unique"):
+            apply_functions(_fenced("void load_unsafe() const thread { a = 2; }"), dup_src, dup_scope)
+
+        # Overlapping / duplicate spans
+        s0 = self.scope["spans"][0]
+        with self.assertRaisesRegex(ValueError, "disjoint"):
+            target_functions(self.source, {"spans": [s0, s0], "max_source_bytes": 65536})
+
+        # 0 spans or >4 spans
+        with self.assertRaises(ValueError):
+            target_functions(self.source, {"spans": [], "max_source_bytes": 65536})
+        five_fns = [f"inline int f{k}(int x) {{ return x + {k}; }}" for k in range(5)]
+        five_src = "\n".join(five_fns)
+        with self.assertRaises(ValueError):
+            target_functions(five_src, _multi_scope(five_src, five_fns))
+
+    def test_rejects_unknown_headers_duplicates_and_stray_tokens(self):
+        new1 = self.fn1.replace("x[i]", "x[i] + 1.0f")
+        unknown = "inline float other(const device float* x, uint i) { return x[i]; }"
+        for bad in (
+            _fenced(unknown),
+            _fenced(new1 + "\n" + new1),
+            _fenced(new1) + "\n" + _fenced(new1),
+            _fenced(new1 + ";\n" + self.fn2),
+            _fenced(new1 + "\nconstant int z = 1;\n" + self.fn2),
+            _fenced(new1 + "\nint trailing"),
+            "````metal\n" + new1 + "\n````",
+            "```metal\n" + new1,
+            _fenced(new1.replace("x[i]", "/* ``` */ x[i]")),
+            "```metal\n\n```",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                apply_functions(bad, self.source, self.scope)
+
+    def test_extract_applied_bodies_round_trip_and_tamper_rejection(self):
+        new1 = self.fn1.replace("return x[i];", "float v = x[i];\n    if (i > 0) { v += x[i]; }\n    return v;")
+        new2 = self.fn2.replace("return y[i] * 2.0f;", "return y[i];")
+        candidate = apply_functions(_fenced(new1 + "\n" + new2), self.source, self.scope)
+        bodies, updated_scope = extract_applied_bodies(self.source, self.scope, candidate)
+        self.assertEqual(len(bodies), 3)
+        self.assertIn("if (i > 0) { v += x[i]; }", bodies[0])
+        self.assertEqual(bodies[1].strip(), "return y[i];")
+        self.assertEqual(bodies[2], self.source[self.scope["spans"][2]["start"]:self.scope["spans"][2]["end"]])
+        self.assertEqual(target_functions(candidate, updated_scope), [new1, new2, self.fn3])
+
+        # Second round of apply_functions works seamlessly using updated_scope
+        new3 = self.fn3.replace("load_a(x, i) + load_b(y, i)", "load_b(y, i) + load_a(x, i)")
+        round2 = apply_functions(_fenced(new3), candidate, updated_scope)
+        bodies2, updated_scope2 = extract_applied_bodies(candidate, updated_scope, round2)
+        self.assertEqual(target_functions(round2, updated_scope2), [new1, new2, new3])
+        self.assertIn("load_b(y, i) + load_a(x, i)", bodies2[2])
+
+        # Rejects any exterior modification (prefix, middle gap, suffix) and unbalanced braces
+        for tampered in (
+            candidate.replace("mid_a = 1;", "mid_a = 9;"),
+            candidate.replace("frozen trailer", "tampered trailer"),
+            " " + candidate,
+            candidate.replace("return y[i];", "if (i) { return y[i];"),
+            candidate.replace("return y[i];", "return y[i]; }"),
+        ):
+            with self.subTest(tampered=tampered[:80]), self.assertRaises(ValueError):
+                extract_applied_bodies(self.source, self.scope, tampered)

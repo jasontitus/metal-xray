@@ -156,6 +156,82 @@ class EvidenceCommandTests(unittest.TestCase):
                         self.assertFalse(result["ok"])
                         self.assertIn(message, result["error"])
 
+    def test_capture_replay_and_benchmark_forward_math_mode_and_tolerance(self):
+        tolerance_spec = {"buffers": {"0": {"dtype": "bf16", "atol": 1e-2, "rtol": 1e-2, "max_ulp": 2}}}
+        seen = {}
+
+        def fake_replay(bundle, **kwargs):
+            seen["replay"] = (bundle, kwargs)
+            return {"ok": True, "correctness_eligible": True}
+
+        def fake_compare(bundle, **kwargs):
+            seen["compare"] = (bundle, kwargs)
+            return {"ok": True, "correctness_eligible": True}
+
+        with patch("metal_xray.capture.replay_capture", side_effect=fake_replay), \
+                patch("metal_xray.capture_benchmark.controlled_compare_capture", side_effect=fake_compare):
+            code_r, out_r, err_r = self.invoke([
+                "capture-replay", "bundle.json", "--candidate-source", "cand.metal",
+                "--math-mode", "relaxed", "--tolerance", json.dumps(tolerance_spec),
+            ])
+            code_b, out_b, err_b = self.invoke([
+                "capture-benchmark", "bundle.json", "--candidate-source", "cand.metal",
+                "--math-mode", "fast", "--tolerance", json.dumps(tolerance_spec),
+            ])
+        self.assertEqual(code_r, 0, err_r)
+        self.assertEqual(code_b, 0, err_b)
+        self.assertEqual(seen["replay"][1]["math_mode"], "relaxed")
+        self.assertEqual(seen["replay"][1]["tolerance"], tolerance_spec)
+        self.assertEqual(seen["compare"][1]["math_mode"], "fast")
+        self.assertEqual(seen["compare"][1]["tolerance"], tolerance_spec)
+        self.assertTrue(json.loads(out_r)["ok"])
+        self.assertTrue(json.loads(out_b)["ok"])
+
+    def test_optimize_report_export_pr_cli_forwards_target_relpath(self):
+        seen = {}
+
+        def fake_summarize(path):
+            seen["summarize"] = path
+            return {"ok": True, "kind": "engine_summary"}
+
+        def fake_export(path, output_dir, *, target_relpath=None):
+            seen["args"] = (path, output_dir, target_relpath)
+            return {"ok": True, "accepted_optimization": True, "export_dir": output_dir}
+
+        with patch("metal_xray.optimization_report.summarize", side_effect=fake_summarize), \
+                patch("metal_xray.optimization_report.export_pr_dossier", side_effect=fake_export):
+            code, out, err = self.invoke([
+                "optimize-report", "run-dir", "--export-pr", "pr-out",
+                "--target-relpath", "mlx/backend/metal/kernels/sdpa.h",
+            ])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(seen["summarize"], "run-dir")
+        self.assertEqual(seen["args"], ("run-dir", "pr-out", "mlx/backend/metal/kernels/sdpa.h"))
+        self.assertTrue(json.loads(out)["ok"])
+        code_bad, _, err_bad = self.invoke([
+            "optimize-report", "run-dir", "--target-relpath", "mlx/backend/metal/kernels/sdpa.h",
+        ])
+        self.assertEqual(code_bad, 2)
+        self.assertIn("--export-pr", json.loads(err_bad)["error"])
+
+    def test_empty_string_flags_fail_with_exit_code_2(self):
+        with patch("metal_xray.capture.replay_capture", side_effect=AssertionError("should not run")), \
+                patch("metal_xray.capture_benchmark.controlled_compare_capture", side_effect=AssertionError("should not run")), \
+                patch("metal_xray.optimization_report.summarize", side_effect=AssertionError("should not run")), \
+                patch("metal_xray.optimization_report.export_pr_dossier", side_effect=AssertionError("should not run")):
+            for argv in (
+                ["capture-replay", "bundle.json", "--tolerance", ""],
+                ["capture-replay", "bundle.json", "--tolerance", "   "],
+                ["capture-benchmark", "bundle.json", "--tolerance", ""],
+                ["optimize-report", "run-dir", "--export-pr", ""],
+                ["optimize-report", "run-dir", "--target-relpath", ""],
+                ["optimize-report", "run-dir", "--export-pr", "pr-out", "--target-relpath", ""],
+            ):
+                with self.subTest(argv=argv):
+                    code, out, err = self.invoke(argv)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out, "")
+                    self.assertFalse(json.loads(err)["ok"])
 
 if __name__ == "__main__":
     unittest.main()

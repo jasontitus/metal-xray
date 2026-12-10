@@ -17,7 +17,8 @@ from metal_xray.capture_benchmark import _evaluate, controlled_compare_capture
 
 
 class TestCaptureBenchmark(unittest.TestCase):
-    def evidence(self, *, speedup=1.2, candidate=True):
+    def evidence(self, *, speedup=1.2, candidate=True, correctness_mode="byte_exact",
+                 tolerance=None, observed_error=None, effective_compile_options=None):
         phases = {}
         for phase in ("before", "measurement", "after"):
             rows = []
@@ -35,12 +36,21 @@ class TestCaptureBenchmark(unittest.TestCase):
                 "name": "test-device", "registry_id": 123,
                 "thermal_state_before": "nominal", "thermal_state_after": "nominal", "low_power_mode": False}}
         return {"ok": True, "correctness_eligible": True,
+                "correctness_mode": correctness_mode,
+                "tolerance": tolerance,
+                "observed_error": observed_error or {"max_abs_err": 0.0, "max_rel_err": 0.0,
+                                                     "max_ulp_err": 0, "elements_differing": 0},
+                "effective_compile_options": effective_compile_options,
                 "benchmark": {"rounds": 5, "candidate_supplied": candidate, "phases": phases}}
 
-    def evaluate(self, raw, *, candidate=True):
+    def evaluate(self, raw, *, candidate=True, expected_tolerance=None, expected_math_mode=None,
+                 math_mode_override_note=False):
         return _evaluate(raw, rounds=5, coverage={0: 1024, 1: 1024}, candidate_supplied=candidate,
                          provenance={"runner_sha256": "1" * 64, "runner_source_sha256": "2" * 64,
-                                     "compiler": "test compiler", "sdk": "test SDK"})
+                                     "compiler": "test compiler", "sdk": "test SDK"},
+                         expected_tolerance=expected_tolerance,
+                         expected_math_mode=expected_math_mode,
+                         math_mode_override_note=math_mode_override_note)
 
     def test_correct_candidate_uses_paired_interval_and_controls(self):
         report = self.evaluate(self.evidence())
@@ -198,6 +208,85 @@ class TestCaptureBenchmark(unittest.TestCase):
         report = self.run_budget_case({"validation": 1, "prepare": 1, "verify": 2, "build": 2, "native": 3}, prepare=True)
         self.assertTrue(report["eligible"], report)
         self.assertEqual(self.budget_clock[0], 109)
+
+    def test_byte_exact_caller_fails_closed_on_tolerant_or_missing_mode(self):
+        for mutation in ("tolerant", "missing_mode", "stray_tolerance"):
+            with self.subTest(mutation=mutation):
+                if mutation == "tolerant":
+                    tol = {"buffers": {"out": {"dtype": "bf16", "atol": 0.0, "rtol": 0.0, "max_ulp": 1}}}
+                    raw = self.evidence(correctness_mode="typed_tolerance", tolerance=tol)
+                elif mutation == "missing_mode":
+                    raw = self.evidence()
+                    del raw["correctness_mode"]
+                else:
+                    raw = self.evidence(tolerance={"buffers": {"out": {"dtype": "f32", "atol": 1e-4, "rtol": 0.0}}})
+                report = self.evaluate(raw)
+                self.assertFalse(report["eligible"], report)
+                self.assertEqual(report["verdict"], "EVIDENCE_FAILED")
+
+    def test_typed_tolerance_propagates_metadata_and_updates_limitation(self):
+        tol = {"buffers": {"out": {"dtype": "bf16", "atol": 1e-3, "rtol": 0.0, "max_ulp": 1}}}
+        obs = {"max_abs_err": 5e-4, "max_rel_err": 1e-3, "max_ulp_err": 1, "elements_differing": 3}
+        raw = self.evidence(correctness_mode="typed_tolerance", tolerance=tol, observed_error=obs)
+        report = self.evaluate(raw, expected_tolerance=tol)
+        self.assertTrue(report["eligible"], report)
+        self.assertEqual(report["correctness_mode"], "typed_tolerance")
+        self.assertEqual(report["tolerance"], tol)
+        self.assertEqual(report["observed_error"], obs)
+        self.assertIn("Typed numeric tolerance applied to declared output buffers; not byte-exact.", report["limitations"])
+        self.assertNotIn("Exact allocation bytes include padding; no tensor semantics are inferred.", report["limitations"])
+        # Mismatched tolerance bounds must fail closed
+        wider = {"buffers": {"out": {"dtype": "bf16", "atol": 1e-2, "rtol": 0.0, "max_ulp": 1}}}
+        raw_wider = self.evidence(correctness_mode="typed_tolerance", tolerance=wider, observed_error=obs)
+        self.assertFalse(self.evaluate(raw_wider, expected_tolerance=tol)["eligible"])
+
+    def test_math_mode_override_verified_and_fails_closed_on_metallib(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            root = Path(directory)
+            bundle = root / "capture.json"
+            bundle.write_text("{}")
+            replay = root / "replay"
+            replay.write_bytes(b"runner")
+            (root / "receipt.json").write_text(json.dumps({"identity": {
+                "sources": {"capture_replay.mm": "2" * 64}, "compiler_version": "test", "sdk": "test"}}))
+            source_captured = {
+                "libraries": [{"id": "lib", "kind": "source", "math_mode": "fast", "language_version": 262145,
+                               "artifact": {"sha256": "a" * 64}}],
+                "pipelines": [{"id": "pipeline", "library": "lib", "function": "kernel", "constants": []}],
+                "steps": [{"pipeline": "pipeline"}, {"pipeline": "pipeline"}],
+                "buffers": [{"id": "out", "size_bytes": 1024}],
+                "checkpoints": [{"step": step, "buffers": [{"expected": {"size_bytes": 1024}}]} for step in range(2)],
+            }
+            requests = []
+            def execute(command, *, input, timeout, **kwargs):
+                req = json.loads(input)
+                requests.append(req)
+                eff = {"math_mode": req["compile_options"]["math_mode"], "language_version": 262145}
+                return subprocess.CompletedProcess(
+                    command, 0,
+                    json.dumps(self.evidence(candidate=False, effective_compile_options=eff)),
+                    "",
+                )
+            stack.enter_context(patch.dict(os.environ, {"INKLING_GPU_LOCK_HELD": "1"}))
+            stack.enter_context(patch.object(capture_api, "validate_capture", return_value=source_captured))
+            stack.enter_context(patch.object(capture_api, "build_capture_tools", return_value={"replay": replay}))
+            stack.enter_context(patch.object(capture_api, "_owned", side_effect=execute))
+            report = controlled_compare_capture(bundle, math_mode="safe")
+            self.assertTrue(report["eligible"], report)
+            self.assertEqual(requests[-1]["compile_options"], {"math_mode": "safe"})
+            self.assertEqual(report["effective_compile_options"]["math_mode"], "safe")
+            self.assertTrue(any("math_mode overridden to 'safe'" in note for note in report["limitations"]))
+
+            # Fail closed if native echoes wrong math_mode
+            bad_raw = self.evidence(candidate=False, effective_compile_options={"math_mode": "fast", "language_version": 262145})
+            self.assertFalse(self.evaluate(bad_raw, candidate=False, expected_math_mode="safe")["eligible"])
+
+            # Fail closed on metallib captures before native execution
+            metallib_captured = copy.deepcopy(source_captured)
+            metallib_captured["libraries"][0]["kind"] = "metallib"
+            with patch.object(capture_api, "validate_capture", return_value=metallib_captured):
+                with self.assertRaisesRegex(ValueError, "metallib"):
+                    controlled_compare_capture(bundle, math_mode="safe")
 
 
 if __name__ == "__main__":

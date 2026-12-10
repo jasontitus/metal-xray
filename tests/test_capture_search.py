@@ -1,6 +1,6 @@
 """Consumer decisions from deterministic native evidence; no GPU or compiler work."""
 import copy
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import json
 from pathlib import Path
 import sqlite3
@@ -45,7 +45,9 @@ class CaptureSearchTests(unittest.TestCase):
                 "mismatch_count": 0, "bytes_checked": 4, "timing_ok": True, "gpu_us": duration,
                 "step_results": [{"step": 0, "ok": True, "mismatch_count": 0, "bytes_checked": 4}],
                 "command_times": [{"step": 0, "gpu_start_time": start, "gpu_end_time": end}],
-                "thermal_state_before": "nominal", "thermal_state_after": "nominal"}
+                "thermal_state_before": "nominal", "thermal_state_after": "nominal",
+                "observed_error": {"max_abs_err": 0.0, "max_rel_err": 0.0,
+                                   "max_ulp_err": 0, "elements_differing": 0}}
 
     def ordered(self, rounds, speed):
         rows = []
@@ -67,21 +69,38 @@ class CaptureSearchTests(unittest.TestCase):
             ident = candidate["id"]
             rows.append({"id": ident, "ok": True, "correctness": self.sample(),
                          "ordered_samples": self.ordered(rounds, self.speeds[ident])})
-        return {"ok": True, "device": self.device(), "search": {
-            "rounds": rounds, "baseline_correctness": self.sample(), "candidates": rows,
-            "resources": {"capture_loads": 1, "buffer_allocations": 1, "baseline_pipeline_compilations": 1,
-                          "candidate_pipeline_compilations": len(rows), "candidate_cache_hits": 0}}}
+        tol = request.get("tolerance")
+        comp = request.get("compile_options")
+        eff = {"math_mode": comp["math_mode"], "language_version": 262145} if comp else {"math_mode": "safe", "language_version": 262145}
+        return {"ok": True, "device": self.device(),
+                "correctness_mode": "typed_tolerance" if tol is not None else "byte_exact",
+                "tolerance": tol,
+                "observed_error": {"max_abs_err": 0.0, "max_rel_err": 0.0, "max_ulp_err": 0, "elements_differing": 0},
+                "effective_compile_options": eff,
+                "search": {
+                    "rounds": rounds, "baseline_correctness": self.sample(), "candidates": rows,
+                    "resources": {"capture_loads": 1, "buffer_allocations": 1, "baseline_pipeline_compilations": 1,
+                                  "candidate_pipeline_compilations": len(rows), "candidate_cache_hits": 0}}}
 
     def confirmation(self, bundle, **kwargs):
         self.confirmed.append(Path(kwargs["candidate_source"]).parent.name)
         rounds = kwargs["rounds"]
-        raw = {"ok": True, "correctness_eligible": True, "benchmark": {
-            "rounds": rounds, "candidate_supplied": True, "phases": {phase: {
-                "device": self.device(), "ordered_samples": self.ordered(rounds, 1.2 if phase == "measurement" else 1)}
-                for phase in ("before", "measurement", "after")}}}
+        tol = kwargs.get("tolerance")
+        math_mode = kwargs.get("math_mode")
+        eff = {"math_mode": math_mode or "safe", "language_version": 262145}
+        raw = {"ok": True, "correctness_eligible": True,
+               "correctness_mode": "typed_tolerance" if tol is not None else "byte_exact",
+               "tolerance": tol,
+               "observed_error": {"max_abs_err": 0.0, "max_rel_err": 0.0, "max_ulp_err": 0, "elements_differing": 0},
+               "effective_compile_options": eff,
+               "benchmark": {
+                   "rounds": rounds, "candidate_supplied": True, "phases": {phase: {
+                       "device": self.device(), "ordered_samples": self.ordered(rounds, 1.2 if phase == "measurement" else 1)}
+                       for phase in ("before", "measurement", "after")}}}
         provenance = {"runner_sha256": "a" * 64, "runner_source_sha256": "b" * 64,
                       "compiler": "fixture", "sdk": "fixture"}
-        result = _evaluate(raw, rounds=rounds, coverage={0: 4}, candidate_supplied=True, provenance=provenance)
+        result = _evaluate(raw, rounds=rounds, coverage={0: 4}, candidate_supplied=True, provenance=provenance,
+                           expected_tolerance=tol, expected_math_mode=math_mode)
         return {**result, "provenance": provenance}
 
     def run_search(self, *, native=None, confirmation=None, database=None, changes=None):
@@ -118,7 +137,7 @@ class CaptureSearchTests(unittest.TestCase):
             return result
         report = self.run_search(native=native)
         self.assertEqual(report["confirmed_kernel_candidate"], "second")
-        with sqlite3.connect(report["database"]) as connection:
+        with closing(sqlite3.connect(report["database"])) as connection:
             rows = dict(connection.execute("SELECT candidate_id,outcome_json FROM capture_search_outcomes"))
         self.assertIn("Metal compilation failed", rows["first"])
         self.assertTrue(json.loads(rows["second"])["ok"])
@@ -280,7 +299,7 @@ class CaptureSearchTests(unittest.TestCase):
         first = self.run_search(database=database)
         second = self.run_search(database=database)
         self.assertNotEqual(first["run_id"], second["run_id"])
-        with sqlite3.connect(database) as connection:
+        with closing(sqlite3.connect(database)) as connection:
             self.assertEqual(connection.execute("SELECT count(*) FROM capture_search_runs").fetchone()[0], 2)
             self.assertEqual(connection.execute("SELECT count(*) FROM capture_search_outcomes").fetchone()[0], 4)
         for path in (self.root / "result-1").rglob("*"):
@@ -391,7 +410,7 @@ class CaptureSearchTests(unittest.TestCase):
         output = self.root / "result-1"
         self.assertEqual(list((output / "build-first").iterdir()), [])
         self.assertLessEqual(sum(path.stat().st_size for path in output.rglob("*") if path.is_file()), 400000)
-        with sqlite3.connect(report["database"]) as connection:
+        with closing(sqlite3.connect(report["database"])) as connection:
             self.assertEqual(connection.execute("SELECT count(*) FROM capture_search_outcomes").fetchone()[0], 2)
 
     def test_compiler_monitor_stops_owned_generation_without_gpu(self):
@@ -453,7 +472,7 @@ class CaptureSearchTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertIsNone(report["confirmed_kernel_candidate"])
         self.assertEqual(report["resources"]["elapsed_seconds"], 2.0)
-        with sqlite3.connect(report["database"]) as connection:
+        with closing(sqlite3.connect(report["database"])) as connection:
             stored = json.loads(connection.execute("SELECT report_json FROM capture_search_runs").fetchone()[0])
         self.assertFalse(stored["ok"])
         self.assertIsNone(stored["confirmed_kernel_candidate"])
@@ -492,7 +511,7 @@ class CaptureSearchTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertIsNone(report["confirmed_kernel_candidate"])
         self.assertEqual(len(calls), 1)
-        with sqlite3.connect(report["database"]) as connection:
+        with closing(sqlite3.connect(report["database"])) as connection:
             stored = json.loads(connection.execute("SELECT report_json FROM capture_search_runs").fetchone()[0])
         self.assertFalse(stored["ok"])
         self.assertFalse(stored["publication_complete"])
@@ -503,7 +522,7 @@ class CaptureSearchTests(unittest.TestCase):
         report = self.run_search()
         self.assertTrue(report["ok"])
         self.assertEqual(report["confirmed_kernel_candidate"], "first")
-        with sqlite3.connect(report["database"]) as connection:
+        with closing(sqlite3.connect(report["database"])) as connection:
             stored = json.loads(connection.execute("SELECT report_json FROM capture_search_runs").fetchone()[0])
         self.assertEqual(stored["database_authority"], "evidence_only")
         self.assertFalse(stored["ok"])
@@ -572,7 +591,7 @@ class CaptureSearchTests(unittest.TestCase):
         self.assertFalse(any(row["ok"] for row in report["candidates"]))
         self.assertEqual(report["candidates"][1]["cases"][0]["errors"], report["candidates"][0]["cases"][0]["errors"])
         self.assertEqual(report["candidates"][1]["cases"][0]["evidence_candidate_id"], "first")
-        with sqlite3.connect(report["database"]) as connection:
+        with closing(sqlite3.connect(report["database"])) as connection:
             outcomes = [json.loads(row[0]) for row in connection.execute(
                 "SELECT outcome_json FROM capture_search_outcomes ORDER BY candidate_id")]
         self.assertEqual(outcomes[1]["alias_of"], "first")
@@ -796,8 +815,109 @@ class CaptureSearchTests(unittest.TestCase):
             report = self.run_search()
         self.assertFalse(report["ok"])
         self.assertIsNone(report["confirmed_kernel_candidate"])
-        with sqlite3.connect(report["database"]) as connection:
+        with closing(sqlite3.connect(report["database"])) as connection:
             self.assertEqual(connection.execute("SELECT count(*) FROM capture_search_outcomes").fetchone()[0], 2)
+
+    def test_math_mode_and_tolerance_forward_to_screening_and_confirmation(self):
+        tol = {"buffers": {"buffer": {"dtype": "f32", "atol": 1e-4, "rtol": 0.0, "max_ulp": 2}}}
+        screen_reqs, confirm_kwargs = [], []
+        def native(tools, request, deadline):
+            screen_reqs.append(copy.deepcopy(request))
+            return self.native(tools, request, deadline)
+        def confirmation(bundle, **kwargs):
+            confirm_kwargs.append(copy.deepcopy(kwargs))
+            return self.confirmation(bundle, **kwargs)
+        report = self.run_search(native=native, confirmation=confirmation,
+                                 changes={"math_mode": "fast", "tolerance": tol})
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["confirmed_kernel_candidate"], "first")
+        self.assertEqual(report["correctness_mode"], "typed_tolerance")
+        self.assertEqual(report["tolerance"], tol)
+        self.assertEqual(report["math_mode"], "fast")
+        self.assertEqual(screen_reqs[0]["compile_options"], {"math_mode": "fast"})
+        self.assertEqual(screen_reqs[0]["tolerance"], tol)
+        self.assertEqual(confirm_kwargs[0]["math_mode"], "fast")
+        self.assertEqual(confirm_kwargs[0]["tolerance"], tol)
+        self.assertIn("Typed numeric tolerance applied to declared output buffers; not byte-exact.", report["limitations"])
+        self.assertTrue(any("math_mode overridden to 'fast'" in note for note in report["limitations"]))
+        self.assertEqual(report["confirmation"][0]["correctness_mode"], "typed_tolerance")
+        self.assertEqual(report["confirmation"][0]["tolerance"], tol)
+
+    def test_byte_exact_search_fails_closed_if_native_returns_tolerant(self):
+        tol = {"buffers": {"buffer": {"dtype": "f32", "atol": 1e-4, "rtol": 0.0}}}
+        def native_tolerant(tools, request, deadline):
+            res = self.native(tools, request, deadline)
+            res["correctness_mode"] = "typed_tolerance"
+            res["tolerance"] = tol
+            return res
+        report = self.run_search(native=native_tolerant)
+        self.assertFalse(report["ok"])
+        self.assertIsNone(report["confirmed_kernel_candidate"])
+
+        def confirm_tolerant(bundle, **kwargs):
+            res = self.confirmation(bundle, **kwargs)
+            res["raw"]["correctness_mode"] = "typed_tolerance"
+            res["raw"]["tolerance"] = tol
+            return res
+        report2 = self.run_search(confirmation=confirm_tolerant)
+        self.assertIsNone(report2["confirmed_kernel_candidate"])
+        self.assertIn("correctness_mode mismatch", report2["confirmation"][0]["error"])
+
+    def test_invalid_math_mode_and_tolerance_reject_before_gpu(self):
+        for changes in (
+            {"math_mode": "turbo"},
+            {"math_mode": True},
+            {"tolerance": {"buffers": {}}},
+            {"tolerance": {"buffers": {"buf": {"dtype": "f64", "atol": 1e-3}}}},
+            {"tolerance": {"buffers": {"buf": {"dtype": "f32", "atol": True}}}},
+            {"tolerance": {"buffers": {"buf": {"dtype": "f32", "atol": 0.0, "rtol": 0.0}}}},
+            {"tolerance": {"buffers": {"buf": {"dtype": "f32", "max_ulp": 17}}}},
+            {"tolerance": {"buffers": {"buf": {"dtype": "f32", "atol": 1e-3}}, "extra": 1}},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.run_search(changes=changes)
+
+    def test_math_mode_override_fails_closed_on_metallib_case(self):
+        capture_path = Path(self.cases[0]["capture"]["path"])
+        capture = json.loads(capture_path.read_text())
+        capture["libraries"][0]["kind"] = "metallib"
+        del capture["libraries"][0]["language_version"], capture["libraries"][0]["math_mode"]
+        _write_json(capture_path, capture)
+        self.cases[0]["capture"] = _ref(capture_path)
+        report = self.run_search(changes={"math_mode": "safe"})
+        self.assertFalse(report["ok"])
+        self.assertIn("metallib", report["cases"][0]["errors"][0])
+        self.assertEqual(report["resources"]["native_batches"], 0)
+
+    def test_native_confirmation_failure_surfaces_real_error_under_tolerance_and_math_mode(self):
+        tol = {"buffers": {"buffer": {"dtype": "f32", "atol": 1e-4, "rtol": 0.0, "max_ulp": 2}}}
+
+        def failing_confirmation(bundle, **kwargs):
+            return {
+                "ok": False,
+                "eligible": False,
+                "verdict": "EVIDENCE_FAILED",
+                "error": "Metal source compilation failed: undeclared identifier 'bad'",
+                "correctness_mode": "typed_tolerance",
+                "tolerance": tol,
+                "raw": {
+                    "ok": False,
+                    "error": "Metal source compilation failed: undeclared identifier 'bad'",
+                },
+            }
+
+        report = self.run_search(
+            confirmation=failing_confirmation,
+            changes={"math_mode": "fast", "tolerance": tol},
+        )
+        self.assertTrue(report["ok"], report)
+        self.assertIsNone(report["confirmed_kernel_candidate"])
+        self.assertFalse(report["confirmation"][0]["ok"])
+        err = report["confirmation"][0]["error"]
+        self.assertIn("Metal source compilation failed: undeclared identifier 'bad'", err)
+        self.assertNotIn("correctness_mode", err)
+        self.assertNotIn("effective_compile_options", err)
+        self.assertNotIn("observed_error", err)
 
 
 if __name__ == "__main__":

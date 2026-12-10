@@ -34,6 +34,14 @@ def _load_json_arg(raw: str | None, default: Any) -> Any:
     return json.loads(raw)
 
 
+def _load_optional_json_arg(raw: str | None, flag: str) -> Any:
+    if raw is None:
+        return None
+    if not raw.strip():
+        raise ValueError(f"{flag} must not be empty")
+    return _load_json_arg(raw, None)
+
+
 def cmd_analyze(args: argparse.Namespace) -> int:
     code = load_metal_source(args.kernel, zig_symbol=args.zig_symbol)
     chip = resolve_chip_profile(args.chip)
@@ -217,7 +225,9 @@ def cmd_capture(args: argparse.Namespace) -> int:
                   "scope": "capture integrity and replay schema; not execution or performance"}
     elif args.cmd == "capture-replay":
         report = replay_capture(args.bundle, candidate_source=args.candidate_source,
-                                candidate_manifest=args.candidate_manifest, pipeline=args.pipeline, repeats=args.repeats)
+                                candidate_manifest=args.candidate_manifest, pipeline=args.pipeline,
+                                repeats=args.repeats, math_mode=args.math_mode,
+                                tolerance=_load_optional_json_arg(args.tolerance, "--tolerance"))
     else:
         from .engine_adapter import capture_engine
         report = capture_engine(args.manifest, args.output)
@@ -256,7 +266,9 @@ def cmd_engine_workflow(args: argparse.Namespace) -> int:
                                             pipeline=args.pipeline, rounds=args.rounds,
                                             provenance_manifest=args.provenance,
                                             candidate_output=args.candidate_output,
-                                            candidate_manifest=args.candidate_manifest)
+                                            candidate_manifest=args.candidate_manifest,
+                                            math_mode=args.math_mode,
+                                            tolerance=_load_optional_json_arg(args.tolerance, "--tolerance"))
     elif args.cmd == "engine-benchmark":
         from .engine_benchmark import run_served_experiment
         report = run_served_experiment(args.manifest, args.output)
@@ -289,12 +301,20 @@ def cmd_engine_workflow(args: argparse.Namespace) -> int:
 
 
 def cmd_optimize_report(args: argparse.Namespace) -> int:
-    from .optimization_report import summarize
+    from .optimization_report import export_pr_dossier, summarize
+    if args.export_pr is not None and not args.export_pr.strip():
+        raise ValueError("--export-pr must not be empty")
+    if args.target_relpath is not None:
+        if args.export_pr is None:
+            raise ValueError("--target-relpath requires --export-pr")
+        if not args.target_relpath.strip():
+            raise ValueError("--target-relpath must not be empty")
     summary = summarize(args.path)
+    if args.export_pr is not None:
+        summary["pr_dossier"] = export_pr_dossier(
+            args.path, args.export_pr, target_relpath=args.target_relpath)
     print(json.dumps(summary, indent=2, allow_nan=False))
     return 2 if summary.get("ok") is False else 0
-
-
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="metal-xray",
@@ -412,6 +432,8 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--candidate-manifest", help="Verified source-backed metallib candidate receipt")
     replay.add_argument("--pipeline")
     replay.add_argument("--repeats", type=int, default=1)
+    replay.add_argument("--math-mode", choices=["safe", "relaxed", "fast"], default=None)
+    replay.add_argument("--tolerance", default=None, help="Opt-in typed tolerance JSON or file path")
     replay.set_defaults(func=cmd_capture)
 
     pe = sub.add_parser("engine-capture", help="Warm and capture one request in an owned instrumented HTTP engine")
@@ -427,6 +449,8 @@ def build_parser() -> argparse.ArgumentParser:
     benchmark.add_argument("--provenance", help="Sealed offline compilation manifest for metallib candidates")
     benchmark.add_argument("--candidate-output", help="New frozen candidate compilation directory")
     benchmark.add_argument("--rounds", type=int, default=5)
+    benchmark.add_argument("--math-mode", choices=["safe", "relaxed", "fast"], default=None)
+    benchmark.add_argument("--tolerance", default=None, help="Opt-in typed tolerance JSON or file path")
     benchmark.set_defaults(func=cmd_engine_workflow)
     for name, description in (
         ("engine-benchmark", "Uninstrumented served A/A, ABBA, and independent confirmation"),
@@ -460,6 +484,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     report = sub.add_parser("optimize-report", help="Summarize retained optimization/campaign evidence")
     report.add_argument("path", help="Engine output directory or serial campaign directory")
+    report.add_argument("--export-pr", default=None, help="Export PR patch and Markdown summary dossier to this new directory")
+    report.add_argument("--target-relpath", default=None, help="Override target relative path for unified diff headers")
     report.set_defaults(func=cmd_optimize_report)
 
     return p

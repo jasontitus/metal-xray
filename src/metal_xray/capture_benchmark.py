@@ -10,20 +10,39 @@ from . import capture as capture_api
 from .measurement import _inspect
 
 
-def _evaluate(raw, *, rounds, coverage, provenance, candidate_supplied):
+def _evaluate(raw, *, rounds, coverage, provenance, candidate_supplied,
+              expected_tolerance=None, expected_math_mode=None, math_mode_override_note=False):
+    expected_mode = "typed_tolerance" if expected_tolerance is not None else "byte_exact"
+    limitations = [
+        "Isolated replay, not served latency, throughput, or production scheduling.",
+        ("Typed numeric tolerance applied to declared output buffers; not byte-exact."
+         if expected_tolerance is not None
+         else "Exact allocation bytes include padding; no tensor semantics are inferred."),
+        "Per-step checkpoints split replay command buffers and change scheduling.",
+        "A/A and thermal gates do not establish exclusive GPU access.",
+        "Bootstrap intervals do not remove systematic or selection bias.",
+    ]
+    if math_mode_override_note and expected_math_mode is not None:
+        limitations.append(
+            f"Compile math_mode overridden to '{expected_math_mode}' (differs from captured mode); applied symmetrically to baseline and candidate."
+        )
     report = {"ok": False, "eligible": False, "verdict": "EVIDENCE_FAILED",
               "gpu_speedup": None, "uncertainty": None, "controls": {},
               "measurement": None, "raw": raw,
+              "correctness_mode": expected_mode, "tolerance": expected_tolerance,
+              "observed_error": None, "effective_compile_options": None,
               "evidence_kind": "captured_window_gpu_command_buffer_timestamps",
-              "limitations": [
-                  "Isolated replay, not served latency, throughput, or production scheduling.",
-                  "Exact allocation bytes include padding; no tensor semantics are inferred.",
-                  "Per-step checkpoints split replay command buffers and change scheduling.",
-                  "A/A and thermal gates do not establish exclusive GPU access.",
-                  "Bootstrap intervals do not remove systematic or selection bias."]}
+              "limitations": limitations}
     try:
         if raw.get("ok") is not True or raw.get("correctness_eligible") is not True:
             raise ValueError(raw.get("error", "native replay correctness failed"))
+        mode, tol = capture_api.verify_tolerance_contract(raw, expected_tolerance)
+        eff_opts = capture_api.verify_effective_compile_options(raw, expected_math_mode)
+        obs_err = capture_api.validate_observed_error(raw["observed_error"])
+        report["correctness_mode"] = mode
+        report["tolerance"] = tol
+        report["observed_error"] = obs_err
+        report["effective_compile_options"] = eff_opts
         benchmark = raw["benchmark"]
         if benchmark.get("rounds") != rounds or benchmark.get("candidate_supplied") is not candidate_supplied:
             raise ValueError("native benchmark request identity mismatch")
@@ -86,32 +105,44 @@ def _evaluate(raw, *, rounds, coverage, provenance, candidate_supplied):
 
 def controlled_compare_capture(bundle, candidate_source=None, pipeline=None, rounds=5, *,
                                provenance_manifest=None, candidate_output=None,
-                               candidate_manifest=None, timeout=120):
+                               candidate_manifest=None, timeout=120,
+                               math_mode=None, tolerance=None):
     """Fresh controlled comparison; public callers always independently verify proofs."""
     return _controlled_compare_capture(
         bundle, candidate_source, pipeline, rounds, provenance_manifest=provenance_manifest,
-        candidate_output=candidate_output, candidate_manifest=candidate_manifest, timeout=timeout)
+        candidate_output=candidate_output, candidate_manifest=candidate_manifest, timeout=timeout,
+        math_mode=math_mode, tolerance=tolerance)
 
 
 def _controlled_compare_capture(bundle, candidate_source=None, pipeline=None, rounds=5, *,
                                 provenance_manifest=None, candidate_output=None,
-                                candidate_manifest=None, timeout=120, _candidate_verifier=None):
+                                candidate_manifest=None, timeout=120,
+                                math_mode=None, tolerance=None, _candidate_verifier=None):
     """Reset each sample; benchmark baseline A/A, candidate ABBA, baseline A/A.
 
     Source-backed metallib replacements require ``provenance_manifest`` and a
     fresh ``candidate_output`` directory. Source captures retain exact recorded
-    compilation options. Without a candidate this is a control-only experiment.
+    compilation options unless ``math_mode`` is explicitly overridden. Without
+    a candidate this is a control-only experiment.
     """
     capture_api._integer(rounds, "rounds", 5, 100)
     capture_api._integer(timeout, "timeout", 1, 600)
+    capture_api.validate_math_mode(math_mode)
+    capture_api.normalize_tolerance(tolerance)
     deadline = capture_api._deadline(timeout)
     captured = capture_api.validate_capture(bundle, deadline=deadline)
+    math_mode = capture_api.validate_math_mode(math_mode, captured)
+    normalized_tolerance = capture_api.normalize_tolerance(tolerance, captured)
     capture_api._remaining(deadline)
     path = Path(bundle)
     if path.is_dir():
         path /= "capture.json"
     path = path.resolve(strict=True)
     request = {"bundle": str(path), "bundle_sha256": capture_api._sha(path, deadline=deadline), "benchmark": {"rounds": rounds}}
+    if math_mode is not None:
+        request["compile_options"] = {"math_mode": math_mode}
+    if normalized_tolerance is not None:
+        request["tolerance"] = normalized_tolerance
     supplied = candidate_source is not None or candidate_manifest is not None
     if candidate_source is not None and candidate_manifest is not None:
         raise ValueError("candidate source and prepared manifest are mutually exclusive")
@@ -185,7 +216,9 @@ def _controlled_compare_capture(bundle, candidate_source=None, pipeline=None, ro
                 raise KeyboardInterrupt from exc
             raw = {"ok": False, "error": "native replay failed: " + str(exc)}
     report = _evaluate(raw, rounds=rounds, coverage=coverage, provenance=provenance,
-                       candidate_supplied=supplied)
+                       candidate_supplied=supplied, expected_tolerance=normalized_tolerance,
+                       expected_math_mode=math_mode,
+                       math_mode_override_note=capture_api.math_mode_overridden(captured, math_mode))
     report["bundle_sha256"] = request["bundle_sha256"]
     report["provenance"] = provenance
     report["timing_scope"] = raw.get("timing_scope") if isinstance(raw, dict) else None
