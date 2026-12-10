@@ -599,20 +599,29 @@ def attest_runtime_closure(path, *, remove_library_path=False, runtime_dependenc
     return _write_sealed(path, receipt)
 
 
+def _build_jobs(jobs=None):
+    if jobs is None:
+        return max(2, min(64, (os.cpu_count() or 4) - 2))
+    if type(jobs) is not int or not 1 <= jobs <= 64:
+        raise ValueError("build jobs must be an integer in [1, 64]")
+    return jobs
+
+
 def cooler_recipe(*, source_root, tools, environment, version, archs,
                   generated_overlay=None, overlay=None, inputs=None, capabilities=None,
-                  model=None, invocation=None, runtime_dependencies=None):
+                  model=None, invocation=None, runtime_dependencies=None, jobs=None):
     """Reviewed Sushi 1.9.2 capture-sushi recipe; no shader provenance is inferred.
 
     An uninstrumented build uses the normal default install target instead.
     The capture target is introduced by capture_cooler.instrumentation.
     """
     target = ["capture-sushi"] if generated_overlay else []
+    job_flag = f"-j{_build_jobs(jobs)}"
     return {"version": 1, "engine": "cooler", "source_root": str(source_root),
             "tools": tools, "environment": environment,
             "commands": [{"argv": ["{tool:zig}", "build", *target, "-Doptimize=ReleaseFast",
                                     "-Darchs=" + archs, "-Dversion=" + version,
-                                    "-Dgit-describe=v" + version + ("-metal-xray-capture" if generated_overlay else ""), "-j2"]}],
+                                    "-Dgit-describe=v" + version + ("-metal-xray-capture" if generated_overlay else ""), job_flag]}],
             "artifacts": {"executable": "zig-out/bin/sushi", "metallib": "lib/sushi.metallib" if generated_overlay else "zig-out/lib/sushi.metallib"},
             "generated_overlay": generated_overlay, "overlay": overlay or {}, "inputs": inputs or {},
             "runtime_dependencies": runtime_dependencies or {},
@@ -622,7 +631,7 @@ def cooler_recipe(*, source_root, tools, environment, version, archs,
 def mlx_serve_recipe(*, source_root, tools, environment, fmt_directory,
                      generated_overlay=None, overlay=None, inputs=None, capabilities=None,
                      model=None, invocation=None, runtime_dependencies=None,
-                     json_directory="vendor/json", gguf_directory="vendor/gguflib"):
+                     json_directory="vendor/json", gguf_directory="vendor/gguflib", jobs=None):
     """Reviewed MLX/MLX-C CMake builds followed by the isolated Zig server build.
 
     Explicit tools include zig, cmake, ninja, cc and cxx. fmt_directory must be
@@ -633,6 +642,7 @@ def mlx_serve_recipe(*, source_root, tools, environment, fmt_directory,
     _relative(fmt_directory)
     _relative(json_directory)
     _relative(gguf_directory)
+    job_flag = f"-j{_build_jobs(jobs)}"
     common = ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_OSX_DEPLOYMENT_TARGET=26.2",
               "-DBUILD_SHARED_LIBS=ON", "-DCMAKE_INSTALL_PREFIX={source}/lib/mlx",
               "-DCMAKE_MAKE_PROGRAM={tool:ninja}", "-DCMAKE_C_COMPILER={tool:cc}",
@@ -645,13 +655,13 @@ def mlx_serve_recipe(*, source_root, tools, environment, fmt_directory,
          "-DFETCHCONTENT_SOURCE_DIR_JSON={source}/" + json_directory,
          "-DFETCHCONTENT_SOURCE_DIR_GGUFLIB={source}/" + gguf_directory,
          "-DUSE_SYSTEM_FMT=ON", "-Dfmt_DIR={source}/" + fmt_directory],
-        ["{tool:cmake}", "--build", "{output}/build/mlx", "-j2"],
+        ["{tool:cmake}", "--build", "{output}/build/mlx", job_flag],
         ["{tool:cmake}", "--install", "{output}/build/mlx"],
         ["{tool:cmake}", "-S", "{source}/lib/mlxc-src", "-B", "{output}/build/mlxc", *common,
          "-DMLX_C_USE_SYSTEM_MLX=ON", "-DMLX_C_BUILD_EXAMPLES=OFF", "-DCMAKE_PREFIX_PATH={source}/lib/mlx"],
-        ["{tool:cmake}", "--build", "{output}/build/mlxc", "-j2"],
+        ["{tool:cmake}", "--build", "{output}/build/mlxc", job_flag],
         ["{tool:cmake}", "--install", "{output}/build/mlxc"],
-        ["{tool:zig}", "build", "-Doptimize=ReleaseFast", "-Dunits=true", "-Dstrip=true", "-j2"],
+        ["{tool:zig}", "build", "-Doptimize=ReleaseFast", "-Dunits=true", "-Dstrip=true", job_flag],
     ]
     return {"version": 1, "engine": "mlx-serve", "source_root": str(source_root),
             "tools": tools, "environment": environment, "commands": [{"argv": argv} for argv in commands],

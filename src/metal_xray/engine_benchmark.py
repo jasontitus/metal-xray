@@ -206,10 +206,13 @@ def _request_sample(prepared, process, case, output):
         raise ValueError("served endpoint ownership changed")
     before = host_state()
     start = time.monotonic()
-    with ThreadPoolExecutor(max_workers=case["concurrency"]) as pool:
-        futures = [pool.submit(stream_completion, endpoint, request, timeout)
-                   for _ in range(case["concurrency"])]
-        responses = [future.result() for future in futures]
+    if case["concurrency"] == 1:
+        responses = [stream_completion(endpoint, request, timeout)]
+    else:
+        with ThreadPoolExecutor(max_workers=case["concurrency"]) as pool:
+            futures = [pool.submit(stream_completion, endpoint, request, timeout)
+                       for _ in range(case["concurrency"])]
+            responses = [future.result() for future in futures]
     elapsed = time.monotonic() - start
     after = host_state()
     rss = _rss(process)

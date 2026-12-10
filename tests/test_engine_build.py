@@ -345,3 +345,14 @@ class RuntimeClosureTests(unittest.TestCase):
         self.assertNotIn("nested/.DS_Store", receipt["frozen_sources"])
         self.assertFalse((self.output / "source" / ".DS_Store").exists())
         self.assertFalse((self.output / "source" / "nested" / ".DS_Store").exists())
+
+    def test_recipe_jobs_defaults_and_validation(self):
+        self.assertGreaterEqual(build._build_jobs(), 2)
+        self.assertEqual(build._build_jobs(6), 6)
+        for bad in (0, -1, 65, True, "4"):
+            with self.assertRaises(ValueError):
+                build._build_jobs(bad)
+        r = build.mlx_serve_recipe(
+            source_root="/tmp/src", tools={}, environment={}, fmt_directory="vendor/fmt", jobs=8)
+        j_flags = [arg for cmd in r["commands"] for arg in cmd["argv"] if arg.startswith("-j")]
+        self.assertEqual(j_flags, ["-j8", "-j8", "-j8"])
