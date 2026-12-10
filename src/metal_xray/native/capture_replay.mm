@@ -75,7 +75,7 @@ static NSData *load_file(NSString *path, uint64_t size = UINT64_MAX) {
     require(stat(path.fileSystemRepresentation, &info) == 0 && S_ISREG(info.st_mode) && info.st_size >= 0, "capture path is not a regular file");
     require((uint64_t)info.st_size <= MAX_RESIDENT_BYTES, "replay file byte budget exceeds 2 GiB");
     require(size == UINT64_MAX || (uint64_t)info.st_size == size, "artifact size mismatch");
-    NSData *data = [NSData dataWithContentsOfFile:path options:0 error:nil];
+    NSData *data = [[NSData alloc] initWithContentsOfFile:path options:0 error:nil];
     require(data && data.length == (NSUInteger)info.st_size, "cannot read complete capture artifact"); return data;
 }
 static NSData *artifact(const std::string &root, id value) {
@@ -167,9 +167,9 @@ struct Candidate {
 struct CandidateArtifact { NSData *bytes; size_t pending; };
 struct Buffer {
     NSData *initial;
+    id<MTLBuffer> expected_object;
     NSData *expected;
     id<MTLBuffer> object;
-    id<MTLBuffer> expected_object;
     bool initial_equals_expected = false;
     bool matches_initial = false;
 };
@@ -703,21 +703,26 @@ static NSDictionary *replay(NSDictionary *request) {
     require(verify_flags != nil, "cannot allocate internal byte verifier flags");
     std::map<const void *, id<MTLBuffer>> expected_mtls;
     for (auto &entry : buffers) {
-        if (entry.second.expected.length >= 65536) {
-            id<MTLBuffer> mtl = [device newBufferWithBytes:entry.second.expected.bytes
-                                                    length:entry.second.expected.length
-                                                   options:MTLResourceStorageModeShared];
-            require(mtl != nil, "cannot create shared expected buffer");
-            NSData *wrapped = [NSData dataWithBytesNoCopy:mtl.contents length:mtl.length freeWhenDone:NO];
-            entry.second.expected_object = mtl;
-            if (!checkpoints.empty()) {
-                auto it = checkpoints.back().find(entry.first);
-                if (it != checkpoints.back().end() && it->second == entry.second.expected) {
-                    it->second = wrapped;
+        @autoreleasepool {
+            if (entry.second.expected.length >= 65536 &&
+                entry.second.expected.length <= MAX_RESIDENT_BYTES - resident_bytes) {
+                id<MTLBuffer> mtl = [device newBufferWithBytes:entry.second.expected.bytes
+                                                        length:entry.second.expected.length
+                                                       options:MTLResourceStorageModeShared];
+                require(mtl != nil, "cannot create shared expected buffer");
+                NSData *wrapped = [[NSData alloc] initWithBytesNoCopy:mtl.contents
+                                                               length:mtl.length
+                                                          deallocator:^(void *, NSUInteger) { (void)mtl; }];
+                entry.second.expected_object = mtl;
+                if (!checkpoints.empty()) {
+                    auto it = checkpoints.back().find(entry.first);
+                    if (it != checkpoints.back().end() && it->second == entry.second.expected) {
+                        it->second = wrapped;
+                    }
                 }
+                entry.second.expected = wrapped;
+                expected_mtls[wrapped.bytes] = mtl;
             }
-            entry.second.expected = wrapped;
-            expected_mtls[wrapped.bytes] = mtl;
         }
     }
     uint64_t mismatch_count = 0, steps_replayed = 0, total_checked = 0;
@@ -733,43 +738,7 @@ static NSDictionary *replay(NSDictionary *request) {
     auto mark_dirty = [&]() {
         for (auto &entry : buffers) entry.second.matches_initial = false;
     };
-    auto warmup_gpu = [&](unsigned runs) {
-        // Ramp AGX DVFS out of idle P-state with deterministic back-to-back
-        // baseline dispatches without CPU idle gaps; does not touch
-        // steps_replayed, bytes_checked, or correctness accounting.
-        reset_buffers();
-        for (unsigned w = 0; w < runs; ++w) {
-            for (auto &entry : buffers) {
-                if (!entry.second.initial_equals_expected) {
-                    memcpy(entry.second.object.contents, entry.second.initial.bytes, entry.second.initial.length);
-                }
-            }
-            id<MTLCommandBuffer> command = [queue commandBuffer]; require(command != nil, "cannot create replay command buffer");
-            id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder]; require(encoder != nil, "cannot create replay encoder");
-            std::set<NSUInteger> prev_bindings, prev_memory;
-            for (NSUInteger i = 0; i < steps.size(); ++i) {
-                const Step &step = steps[i];
-                [encoder setComputePipelineState:pipelines.at(step.pipeline).object[0]];
-                for (NSUInteger index : prev_bindings) [encoder setBuffer:nil offset:0 atIndex:index];
-                for (NSUInteger index : prev_memory) [encoder setThreadgroupMemoryLength:0 atIndex:index];
-                prev_bindings.clear(); prev_memory.clear();
-                for (const Binding &binding : step.bindings) {
-                    if (binding.bytes) [encoder setBytes:binding.bytes.bytes length:binding.bytes.length atIndex:binding.index];
-                    else [encoder setBuffer:buffers.at(binding.buffer).object offset:binding.offset atIndex:binding.index];
-                    prev_bindings.insert(binding.index);
-                }
-                for (const auto &entry : step.memory) { [encoder setThreadgroupMemoryLength:entry.second atIndex:entry.first]; prev_memory.insert(entry.first); }
-                if (step.threads) [encoder dispatchThreads:step.grid threadsPerThreadgroup:step.group];
-                else [encoder dispatchThreadgroups:step.grid threadsPerThreadgroup:step.group];
-                [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            }
-            [encoder endEncoding]; [command commit]; [command waitUntilCompleted];
-            if (command.status != MTLCommandBufferStatusCompleted)
-                throw Failure("replay command buffer failed: " + str(command.error.localizedDescription));
-        }
-        mark_dirty();
-        // Verify unchanged large read-only buffers on GPU so sample 0 skips redundant memcpy
-        // while keeping the GPU busy right up to sample 0.
+    auto verify_readonly_buffers = [&]() {
         std::vector<std::string> ro_gpu;
         for (auto &entry : buffers) {
             if (!entry.second.initial_equals_expected) continue;
@@ -810,6 +779,61 @@ static NSDictionary *replay(NSDictionary *request) {
                 if (flags[idx] == 0 && tail_ok) buffer.matches_initial = true;
             }
         }
+    };
+    auto warmup_gpu = [&](unsigned runs, bool baseline_verified) {
+        // Ramp AGX DVFS out of idle P-state with deterministic back-to-back
+        // baseline dispatches without CPU idle gaps; does not touch
+        // steps_replayed, bytes_checked, or correctness accounting.
+        reset_buffers();
+        mark_dirty();
+        std::set<std::string> ro_verified;
+        if (baseline_verified) {
+            for (const auto &entry : buffers) {
+                if (entry.second.initial_equals_expected) ro_verified.insert(entry.first);
+            }
+        }
+        for (unsigned w = 0; w < runs; ++w) {
+            if (w > 0) {
+                for (auto &entry : buffers) {
+                    if (ro_verified.count(entry.first) == 0) {
+                        memcpy(entry.second.object.contents, entry.second.initial.bytes, entry.second.initial.length);
+                    }
+                }
+                mark_dirty();
+            }
+            id<MTLCommandBuffer> command = [queue commandBuffer]; require(command != nil, "cannot create replay command buffer");
+            id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder]; require(encoder != nil, "cannot create replay encoder");
+            std::set<NSUInteger> prev_bindings, prev_memory;
+            for (NSUInteger i = 0; i < steps.size(); ++i) {
+                const Step &step = steps[i];
+                [encoder setComputePipelineState:pipelines.at(step.pipeline).object[0]];
+                for (NSUInteger index : prev_bindings) [encoder setBuffer:nil offset:0 atIndex:index];
+                for (NSUInteger index : prev_memory) [encoder setThreadgroupMemoryLength:0 atIndex:index];
+                prev_bindings.clear(); prev_memory.clear();
+                for (const Binding &binding : step.bindings) {
+                    if (binding.bytes) [encoder setBytes:binding.bytes.bytes length:binding.bytes.length atIndex:binding.index];
+                    else [encoder setBuffer:buffers.at(binding.buffer).object offset:binding.offset atIndex:binding.index];
+                    prev_bindings.insert(binding.index);
+                }
+                for (const auto &entry : step.memory) { [encoder setThreadgroupMemoryLength:entry.second atIndex:entry.first]; prev_memory.insert(entry.first); }
+                if (step.threads) [encoder dispatchThreads:step.grid threadsPerThreadgroup:step.group];
+                else [encoder dispatchThreadgroups:step.grid threadsPerThreadgroup:step.group];
+                [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+            [encoder endEncoding]; [command commit]; [command waitUntilCompleted];
+            if (command.status != MTLCommandBufferStatusCompleted)
+                throw Failure("replay command buffer failed: " + str(command.error.localizedDescription));
+            if (w == 0 && !baseline_verified) {
+                verify_readonly_buffers();
+                for (const auto &entry : buffers) {
+                    if (entry.second.matches_initial) ro_verified.insert(entry.first);
+                }
+            }
+        }
+        mark_dirty();
+        // Verify unchanged read-only buffers right before sample 0 so sample 0
+        // skips redundant memcpy while keeping the GPU busy.
+        verify_readonly_buffers();
     };
     auto execute = [&](unsigned variant, uint64_t repeat) -> NSDictionary * {
         reset_buffers();
@@ -968,8 +992,10 @@ static NSDictionary *replay(NSDictionary *request) {
             if (![baseline_correctness[@"ok"] boolValue] || ![baseline_correctness[@"timing_ok"] boolValue])
                 session_error = @"baseline correctness or timing failed";
         } catch (const std::exception &error) { session_error = text(error.what()); }
-        if (!session_error) {
-            try { warmup_gpu(8); }
+        bool has_runnable = std::any_of(candidates.begin(), candidates.end(),
+                                        [](const Candidate &c) { return c.result[@"error"] == nil; });
+        if (!session_error && has_runnable) {
+            try { warmup_gpu(8, true); }
             catch (const std::exception &error) { session_error = text(error.what()); }
         }
         for (Candidate &candidate : candidates) {
@@ -1014,7 +1040,7 @@ static NSDictionary *replay(NSDictionary *request) {
             }
         }
     } else if (rounds) {
-        warmup_gpu(8);
+        warmup_gpu(8, false);
         for (NSString *phase in @[@"before", @"measurement", @"after"]) {
             NSMutableArray *ordered = [NSMutableArray array];
             NSString *thermal_before = thermal_state();

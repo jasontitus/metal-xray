@@ -955,6 +955,91 @@ class TestCaptureNative(unittest.TestCase):
                 self.assertEqual(bad["mismatch_count"], 1)
                 self.assertEqual(bad["mismatches"][0]["offset"], bad_offset)
 
+    def test_gpu_verifier_grid_stride_readonly_skip_and_multibuffer_recovery(self) -> None:
+        output, capture = self.capture(checkpoints=True)
+        alloc0 = capture["buffers"][0]
+        # Pad writable buffer_0 to 65541 bytes (>= 65536, % 16 == 5)
+        init0 = (output / alloc0["initial"]["path"]).read_bytes() + b"\x00" * (65541 - alloc0["size_bytes"])
+        exp0 = (output / alloc0["expected"]["path"]).read_bytes() + b"\x00" * (65541 - alloc0["size_bytes"])
+        (output / alloc0["initial"]["path"]).write_bytes(init0)
+        (output / alloc0["expected"]["path"]).write_bytes(exp0)
+        alloc0["size_bytes"] = len(init0)
+        alloc0["initial"].update(size_bytes=len(init0), sha256=hashlib.sha256(init0).hexdigest())
+        alloc0["expected"].update(size_bytes=len(exp0), sha256=hashlib.sha256(exp0).hexdigest())
+        # Add read-only buffer_ro of size 1048581 (1 MiB + 5) to exercise GCD equal_bytes,
+        # grid-stride mxray_check_bytes (>65536 uint4 chunks), verify_flags idx>0, ro_gpu warmup,
+        # matches_initial skip, and restoration after a candidate corrupts a read-only buffer.
+        ro_size = 1048581
+        ro_bytes = bytes((i * 31) & 0xFF for i in range(ro_size))
+        ro_sha = hashlib.sha256(ro_bytes).hexdigest()
+        (output / "buffer_ro.initial.bin").write_bytes(ro_bytes)
+        (output / "buffer_ro.expected.bin").write_bytes(ro_bytes)
+        capture["buffers"].append({
+            "id": "buffer_ro", "size_bytes": ro_size,
+            "initial": {"path": "buffer_ro.initial.bin", "size_bytes": ro_size, "sha256": ro_sha},
+            "expected": {"path": "buffer_ro.expected.bin", "size_bytes": ro_size, "sha256": ro_sha},
+        })
+        # Bind buffer_ro at step 0's existing unused buffer(1) slot (producer only writes buffer(0))
+        for binding in capture["steps"][0]["bindings"]:
+            if binding["index"] == 1:
+                binding["buffer"] = "buffer_ro"
+                binding["offset"] = 0
+        for idx, cp in enumerate(capture["checkpoints"]):
+            for entry in cp["buffers"]:
+                if entry["buffer"] == alloc0["id"]:
+                    if idx == len(capture["checkpoints"]) - 1:
+                        entry["expected"] = dict(alloc0["expected"])
+                    else:
+                        mid_p = output / entry["expected"]["path"]
+                        mid_bytes = mid_p.read_bytes() + b"\x00" * (65541 - entry["expected"]["size_bytes"])
+                        mid_p.write_bytes(mid_bytes)
+                        entry["expected"].update(size_bytes=len(mid_bytes), sha256=hashlib.sha256(mid_bytes).hexdigest())
+            cp["buffers"].append({
+                "buffer": "buffer_ro",
+                "expected": {"path": "buffer_ro.expected.bin", "size_bytes": ro_size, "sha256": ro_sha},
+            })
+        (output / "capture.json").write_text(json.dumps(capture))
+        # Build one candidate that corrupts buffer_ro at offset 1048500 (>1 MiB, grid-stride iter 2)
+        # and a clean candidate after it to prove read-only restoration works across candidates.
+        lib_src = (output / capture["libraries"][0]["artifact"]["path"]).read_text()
+        self.assertIn("a[i] += scratch[lid];", lib_src)
+        bad_src = lib_src.replace(
+            "a[i] += scratch[lid];",
+            "if (i == 0) { ((device uchar *)b)[1048500] ^= 0x3C; } a[i] += scratch[lid];",
+            1,
+        )
+        bad_path = self.case / "corrupt_ro.metal"
+        bad_path.write_text(bad_src)
+        good_path = self.case / "clean.metal"
+        good_path.write_text(lib_src)
+        p0 = capture["steps"][0]["pipeline"]
+        rows = [
+            {"id": "corrupt_ro", "candidate": {"pipeline": p0, "source": str(bad_path),
+                                                "sha256": hashlib.sha256(bad_path.read_bytes()).hexdigest()}},
+            {"id": "clean_after", "candidate": {"pipeline": p0, "source": str(good_path),
+                                                 "sha256": hashlib.sha256(good_path.read_bytes()).hexdigest()}},
+        ]
+        search_res = self.replay(output, search={"rounds": 1, "candidates": rows})
+        self.assertTrue(search_res["ok"], search_res)
+        bad_row, good_row = search_res["search"]["candidates"]
+        self.assertFalse(bad_row["ok"])
+        self.assertEqual(bad_row["correctness"]["mismatch_count"], 1)
+        self.assertTrue(good_row["ok"], good_row)
+        # Also verify tail mismatch at offset 1048580 (>1 MiB + tail) in buffer_ro
+        mutated_ro = bytearray(ro_bytes)
+        mutated_ro[1048580] ^= 0x77
+        (output / "buffer_ro.expected.bin").write_bytes(mutated_ro)
+        mut_sha = hashlib.sha256(mutated_ro).hexdigest()
+        capture["buffers"][-1]["expected"]["sha256"] = mut_sha
+        for cp in capture["checkpoints"]:
+            for entry in cp["buffers"]:
+                if entry["buffer"] == "buffer_ro":
+                    entry["expected"]["sha256"] = mut_sha
+        (output / "capture.json").write_text(json.dumps(capture))
+        tail_res = self.replay(output)
+        self.assertFalse(tail_res["ok"])
+        self.assertEqual(tail_res["mismatches"][0]["offset"], 1048580)
+
 
 if __name__ == "__main__":
     unittest.main()
