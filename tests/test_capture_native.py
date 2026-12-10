@@ -926,6 +926,35 @@ class TestCaptureNative(unittest.TestCase):
         self.assertNotEqual(process.returncode, 0)
         self.assertIn("configured capture library failed", process.stderr)
 
+    def test_gpu_verifier_detects_single_byte_and_tail_mismatch_in_large_buffer(self) -> None:
+        output, capture = self.capture()
+        alloc = capture["buffers"][0]
+        init_p = output / alloc["initial"]["path"]
+        exp_p = output / alloc["expected"]["path"]
+        pad = b"\x00" * (65541 - alloc["size_bytes"])  # >= 65536 and % 16 == 5
+        init_bytes = init_p.read_bytes() + pad
+        exp_bytes = exp_p.read_bytes() + pad
+        init_p.write_bytes(init_bytes)
+        exp_p.write_bytes(exp_bytes)
+        alloc["size_bytes"] = len(init_bytes)
+        alloc["initial"].update(size_bytes=len(init_bytes), sha256=hashlib.sha256(init_bytes).hexdigest())
+        alloc["expected"].update(size_bytes=len(exp_bytes), sha256=hashlib.sha256(exp_bytes).hexdigest())
+        (output / "capture.json").write_text(json.dumps(capture))
+        clean = self.replay(output, repeats=2)
+        self.assertTrue(clean["ok"], clean)
+        self.assertEqual(clean["bytes_checked"], 2 * 65541)
+        for bad_offset in (12345, 65540):
+            with self.subTest(bad_offset=bad_offset):
+                mutated = bytearray(exp_bytes)
+                mutated[bad_offset] ^= 0x5A
+                exp_p.write_bytes(mutated)
+                alloc["expected"]["sha256"] = hashlib.sha256(mutated).hexdigest()
+                (output / "capture.json").write_text(json.dumps(capture))
+                bad = self.replay(output)
+                self.assertFalse(bad["ok"], bad)
+                self.assertEqual(bad["mismatch_count"], 1)
+                self.assertEqual(bad["mismatches"][0]["offset"], bad_offset)
+
 
 if __name__ == "__main__":
     unittest.main()

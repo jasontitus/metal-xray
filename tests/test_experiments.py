@@ -221,6 +221,7 @@ class MeasurementTests(unittest.TestCase):
                   '// continued comment \\\n#include "comment.h"\n'
                   '/* #include "block-comment.h" */\n')
         source += "#include <metal_simdgroup>\n#include <metal_math>\n"
+        source += "#include <metal_logging>\n#include <metal_tensor>\n#include <metal_cooperative_tensor>\n"
         source += "constant uint count = 1'024;\n"
         measurement.validate_source(source)
         with self.assertRaisesRegex(ValueError, "source include dependency"):

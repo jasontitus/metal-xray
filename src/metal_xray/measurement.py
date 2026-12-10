@@ -30,8 +30,11 @@ _STANDARD_METAL_HEADERS = frozenset({
     "metal_relational", "metal_types", "metal_numeric", "metal_packed_numeric",
     "metal_packed_vector", "metal_type_traits", "metal_utility", "metal_uniform",
     "metal_quadgroup", "metal_matrix", "metal_geometric", "metal_limits",
+    "metal_logging", "metal_tensor", "metal_cooperative_tensor", "metal_array",
+    "metal_assert", "metal_config", "metal_extended_vector", "metal_functional",
+    "metal_initializer_list", "metal_new", "metal_texture", "metal_tuple",
+    "metal_visible_function_table", "metal_command_buffer",
 })
-
 
 def validate_source(text: str) -> None:
     """Require self-contained MSL except identified Apple standard Metal headers."""

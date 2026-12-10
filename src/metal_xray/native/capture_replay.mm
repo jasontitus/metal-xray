@@ -2,8 +2,10 @@
 #import <Metal/Metal.h>
 #import <CommonCrypto/CommonDigest.h>
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
+#include <dispatch/dispatch.h>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -163,8 +165,31 @@ struct Candidate {
     NSMutableDictionary *result = nil;
 };
 struct CandidateArtifact { NSData *bytes; size_t pending; };
-struct Buffer { NSData *initial; NSData *expected; id<MTLBuffer> object; };
+struct Buffer {
+    NSData *initial;
+    NSData *expected;
+    id<MTLBuffer> object;
+    id<MTLBuffer> expected_object;
+    bool initial_equals_expected = false;
+    bool matches_initial = false;
+};
 struct Binding { NSUInteger index; std::string buffer; NSUInteger offset; NSData *bytes; };
+
+static bool equal_bytes(const uint8_t *a, const uint8_t *b, size_t length) {
+    if (length < (1u << 20)) return memcmp(a, b, length) == 0;
+    const size_t chunks = 8;
+    const size_t step = (length + chunks - 1) / chunks;
+    std::atomic<bool> mismatch{false};
+    std::atomic<bool> *mismatch_ptr = &mismatch;
+    dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t chunk) {
+        if (mismatch_ptr->load(std::memory_order_relaxed)) return;
+        size_t offset = chunk * step;
+        if (offset >= length) return;
+        size_t count = std::min(step, length - offset);
+        if (memcmp(a + offset, b + offset, count) != 0) mismatch_ptr->store(true, std::memory_order_relaxed);
+    });
+    return !mismatch.load(std::memory_order_relaxed);
+}
 struct Step {
     std::string pipeline;
     bool threads;
@@ -331,6 +356,10 @@ static NSDictionary *replay(NSDictionary *request) {
         uint64_t size = number(description[@"size_bytes"], SIZE_MAX); require(size > 0, "invalid allocation size");
         Buffer b; b.initial = artifact(root, description[@"initial"]); b.expected = artifact(root, description[@"expected"]);
         require(b.initial.length == size && b.expected.length == size, "buffer allocation size mismatch");
+        NSString *init_sha = string(object(description[@"initial"])[@"sha256"]).lowercaseString;
+        NSString *exp_sha = string(object(description[@"expected"])[@"sha256"]).lowercaseString;
+        b.initial_equals_expected = [init_sha isEqual:exp_sha] &&
+            equal_bytes(static_cast<const uint8_t *>(b.initial.bytes), static_cast<const uint8_t *>(b.expected.bytes), size);
         require(buffers.emplace(identifier, b).second, "duplicate buffer id");
     }
     for (id value in array(bundle[@"steps"])) {
@@ -645,10 +674,146 @@ static NSDictionary *replay(NSDictionary *request) {
     };
     if (!search && !candidates.empty()) select_candidate(candidates.front());
     id<MTLCommandQueue> queue = [device newCommandQueue]; require(queue != nil, "cannot create replay command queue");
+    static NSString *const kVerifySource =
+        @"#include <metal_stdlib>\n"
+         "using namespace metal;\n"
+         "kernel void mxray_check_bytes(\n"
+         "    device const uint4 *actual [[buffer(0)]],\n"
+         "    device const uint4 *expected [[buffer(1)]],\n"
+         "    device atomic_uint *mismatch [[buffer(2)]],\n"
+         "    constant uint &count16 [[buffer(3)]],\n"
+         "    uint gid [[thread_position_in_grid]],\n"
+         "    uint stride [[threads_per_grid]]) {\n"
+         "  for (uint i = gid; i < count16; i += stride) {\n"
+         "    if (any(actual[i] != expected[i])) {\n"
+         "      atomic_store_explicit(mismatch, 1u, memory_order_relaxed);\n"
+         "      return;\n"
+         "    }\n"
+         "  }\n"
+         "}\n";
+    NSError *verify_err = nil;
+    id<MTLLibrary> verify_lib = [device newLibraryWithSource:kVerifySource options:[MTLCompileOptions new] error:&verify_err];
+    require(verify_lib != nil, "cannot compile internal byte verifier");
+    id<MTLFunction> verify_fn = [verify_lib newFunctionWithName:@"mxray_check_bytes"];
+    require(verify_fn != nil, "missing internal byte verifier function");
+    id<MTLComputePipelineState> verify_pso = [device newComputePipelineStateWithFunction:verify_fn error:&verify_err];
+    require(verify_pso != nil, "cannot build internal byte verifier pipeline");
+    id<MTLBuffer> verify_flags = [device newBufferWithLength:std::max<size_t>(buffers.size(), 1) * sizeof(uint32_t)
+                                                     options:MTLResourceStorageModeShared];
+    require(verify_flags != nil, "cannot allocate internal byte verifier flags");
+    std::map<const void *, id<MTLBuffer>> expected_mtls;
+    for (auto &entry : buffers) {
+        if (entry.second.expected.length >= 65536) {
+            id<MTLBuffer> mtl = [device newBufferWithBytes:entry.second.expected.bytes
+                                                    length:entry.second.expected.length
+                                                   options:MTLResourceStorageModeShared];
+            require(mtl != nil, "cannot create shared expected buffer");
+            NSData *wrapped = [NSData dataWithBytesNoCopy:mtl.contents length:mtl.length freeWhenDone:NO];
+            entry.second.expected_object = mtl;
+            if (!checkpoints.empty()) {
+                auto it = checkpoints.back().find(entry.first);
+                if (it != checkpoints.back().end() && it->second == entry.second.expected) {
+                    it->second = wrapped;
+                }
+            }
+            entry.second.expected = wrapped;
+            expected_mtls[wrapped.bytes] = mtl;
+        }
+    }
     uint64_t mismatch_count = 0, steps_replayed = 0, total_checked = 0;
     NSMutableArray *mismatches = [NSMutableArray array], *executions = [NSMutableArray array];
+    auto reset_buffers = [&]() {
+        for (auto &entry : buffers) {
+            if (!entry.second.matches_initial) {
+                memcpy(entry.second.object.contents, entry.second.initial.bytes, entry.second.initial.length);
+                entry.second.matches_initial = true;
+            }
+        }
+    };
+    auto mark_dirty = [&]() {
+        for (auto &entry : buffers) entry.second.matches_initial = false;
+    };
+    auto warmup_gpu = [&](unsigned runs) {
+        // Ramp AGX DVFS out of idle P-state with deterministic back-to-back
+        // baseline dispatches without CPU idle gaps; does not touch
+        // steps_replayed, bytes_checked, or correctness accounting.
+        reset_buffers();
+        for (unsigned w = 0; w < runs; ++w) {
+            for (auto &entry : buffers) {
+                if (!entry.second.initial_equals_expected) {
+                    memcpy(entry.second.object.contents, entry.second.initial.bytes, entry.second.initial.length);
+                }
+            }
+            id<MTLCommandBuffer> command = [queue commandBuffer]; require(command != nil, "cannot create replay command buffer");
+            id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder]; require(encoder != nil, "cannot create replay encoder");
+            std::set<NSUInteger> prev_bindings, prev_memory;
+            for (NSUInteger i = 0; i < steps.size(); ++i) {
+                const Step &step = steps[i];
+                [encoder setComputePipelineState:pipelines.at(step.pipeline).object[0]];
+                for (NSUInteger index : prev_bindings) [encoder setBuffer:nil offset:0 atIndex:index];
+                for (NSUInteger index : prev_memory) [encoder setThreadgroupMemoryLength:0 atIndex:index];
+                prev_bindings.clear(); prev_memory.clear();
+                for (const Binding &binding : step.bindings) {
+                    if (binding.bytes) [encoder setBytes:binding.bytes.bytes length:binding.bytes.length atIndex:binding.index];
+                    else [encoder setBuffer:buffers.at(binding.buffer).object offset:binding.offset atIndex:binding.index];
+                    prev_bindings.insert(binding.index);
+                }
+                for (const auto &entry : step.memory) { [encoder setThreadgroupMemoryLength:entry.second atIndex:entry.first]; prev_memory.insert(entry.first); }
+                if (step.threads) [encoder dispatchThreads:step.grid threadsPerThreadgroup:step.group];
+                else [encoder dispatchThreadgroups:step.grid threadsPerThreadgroup:step.group];
+                [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+            [encoder endEncoding]; [command commit]; [command waitUntilCompleted];
+            if (command.status != MTLCommandBufferStatusCompleted)
+                throw Failure("replay command buffer failed: " + str(command.error.localizedDescription));
+        }
+        mark_dirty();
+        // Verify unchanged large read-only buffers on GPU so sample 0 skips redundant memcpy
+        // while keeping the GPU busy right up to sample 0.
+        std::vector<std::string> ro_gpu;
+        for (auto &entry : buffers) {
+            if (!entry.second.initial_equals_expected) continue;
+            if (entry.second.expected_object != nil && entry.second.initial.length >= 65536) {
+                ro_gpu.push_back(entry.first);
+            } else if (equal_bytes(static_cast<const uint8_t *>(entry.second.object.contents),
+                                   static_cast<const uint8_t *>(entry.second.initial.bytes), entry.second.initial.length)) {
+                entry.second.matches_initial = true;
+            }
+        }
+        if (!ro_gpu.empty()) {
+            uint32_t *flags = static_cast<uint32_t *>(verify_flags.contents);
+            memset(flags, 0, ro_gpu.size() * sizeof(uint32_t));
+            id<MTLCommandBuffer> vcmd = [queue commandBuffer]; require(vcmd != nil, "cannot create verify command buffer");
+            id<MTLComputeCommandEncoder> venc = [vcmd computeCommandEncoder]; require(venc != nil, "cannot create verify encoder");
+            [venc setComputePipelineState:verify_pso];
+            for (size_t idx = 0; idx < ro_gpu.size(); ++idx) {
+                Buffer &buffer = buffers.at(ro_gpu[idx]);
+                uint32_t count16 = static_cast<uint32_t>(buffer.initial.length / 16);
+                [venc setBuffer:buffer.object offset:0 atIndex:0];
+                [venc setBuffer:buffer.expected_object offset:0 atIndex:1];
+                [venc setBuffer:verify_flags offset:idx * sizeof(uint32_t) atIndex:2];
+                [venc setBytes:&count16 length:sizeof(count16) atIndex:3];
+                uint32_t threads = std::min<uint32_t>(count16, 65536u);
+                [venc dispatchThreads:MTLSizeMake(threads, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(threads, 256u), 1, 1)];
+            }
+            [venc endEncoding]; [vcmd commit]; [vcmd waitUntilCompleted];
+            if (vcmd.status != MTLCommandBufferStatusCompleted)
+                throw Failure("replay verify command buffer failed: " + str(vcmd.error.localizedDescription));
+            for (size_t idx = 0; idx < ro_gpu.size(); ++idx) {
+                Buffer &buffer = buffers.at(ro_gpu[idx]);
+                NSUInteger len = buffer.initial.length;
+                NSUInteger tail_off = (len / 16) * 16;
+                bool tail_ok = (tail_off == len) || (memcmp(static_cast<const uint8_t *>(buffer.object.contents) + tail_off,
+                                                            static_cast<const uint8_t *>(buffer.initial.bytes) + tail_off,
+                                                            len - tail_off) == 0);
+                if (flags[idx] == 0 && tail_ok) buffer.matches_initial = true;
+            }
+        }
+    };
     auto execute = [&](unsigned variant, uint64_t repeat) -> NSDictionary * {
-        for (auto &entry : buffers) memcpy(entry.second.object.contents, entry.second.initial.bytes, entry.second.initial.length);
+        reset_buffers();
+        mark_dirty();
         uint64_t sample_mismatches = 0, checked = 0;
         uint64_t executed_steps = 0;
         double gpu_us = 0;
@@ -659,20 +824,82 @@ static NSDictionary *replay(NSDictionary *request) {
         NSMutableArray *command_times = [NSMutableArray array];
         auto compare = [&](const Checkpoint &oracle, NSUInteger step) {
             uint64_t errors = 0, extent = 0;
+            const bool final_step = (step + 1 == steps.size());
+            // Batch GPU byte-exact comparison for all large oracle buffers in one
+            // untimed command buffer to keep AGX clocks steady and avoid CPU idle gaps.
+            std::vector<std::pair<std::string, NSData *>> gpu_checked;
+            std::vector<std::pair<std::string, NSData *>> cpu_checked;
             for (const auto &entry : oracle) {
-                const uint8_t *actual = static_cast<const uint8_t *>(buffers.at(entry.first).object.contents);
-                const uint8_t *expected = static_cast<const uint8_t *>(entry.second.bytes);
-                extent += entry.second.length;
-                if (memcmp(actual, expected, entry.second.length) == 0) continue;
-                for (NSUInteger i = 0; i < entry.second.length; ++i) if (actual[i] != expected[i]) {
+                auto it = expected_mtls.find(entry.second.bytes);
+                if (it != expected_mtls.end() && entry.second.length >= 65536) {
+                    gpu_checked.push_back(entry);
+                } else {
+                    cpu_checked.push_back(entry);
+                }
+            }
+            uint32_t *flags = static_cast<uint32_t *>(verify_flags.contents);
+            if (!gpu_checked.empty()) {
+                memset(flags, 0, gpu_checked.size() * sizeof(uint32_t));
+                id<MTLCommandBuffer> vcmd = [queue commandBuffer]; require(vcmd != nil, "cannot create verify command buffer");
+                id<MTLComputeCommandEncoder> venc = [vcmd computeCommandEncoder]; require(venc != nil, "cannot create verify encoder");
+                [venc setComputePipelineState:verify_pso];
+                for (size_t idx = 0; idx < gpu_checked.size(); ++idx) {
+                    const auto &entry = gpu_checked[idx];
+                    Buffer &buffer = buffers.at(entry.first);
+                    id<MTLBuffer> exp_buf = expected_mtls.at(entry.second.bytes);
+                    uint32_t count16 = static_cast<uint32_t>(entry.second.length / 16);
+                    [venc setBuffer:buffer.object offset:0 atIndex:0];
+                    [venc setBuffer:exp_buf offset:0 atIndex:1];
+                    [venc setBuffer:verify_flags offset:idx * sizeof(uint32_t) atIndex:2];
+                    [venc setBytes:&count16 length:sizeof(count16) atIndex:3];
+                    uint32_t threads = std::min<uint32_t>(count16, 65536u);
+                    [venc dispatchThreads:MTLSizeMake(threads, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(threads, 256u), 1, 1)];
+                }
+                [venc endEncoding]; [vcmd commit]; [vcmd waitUntilCompleted];
+                if (vcmd.status != MTLCommandBufferStatusCompleted)
+                    throw Failure("replay verify command buffer failed: " + str(vcmd.error.localizedDescription));
+            }
+            auto record_mismatches = [&](const std::string &name, const uint8_t *actual, const uint8_t *expected, NSUInteger length) {
+                for (NSUInteger i = 0; i < length; ++i) if (actual[i] != expected[i]) {
                     ++errors;
                     if (mismatches.count < 16) {
-                        NSMutableDictionary *row = [@{@"repeat":@(repeat), @"buffer":text(entry.first), @"offset":@(i),
+                        NSMutableDictionary *row = [@{@"repeat":@(repeat), @"buffer":text(name), @"offset":@(i),
                             @"expected":@(expected[i]), @"actual":@(actual[i])} mutableCopy];
                         if (!checkpoints.empty()) row[@"step"] = @(step);
                         [mismatches addObject:row];
                     }
                 }
+            };
+            for (size_t idx = 0; idx < gpu_checked.size(); ++idx) {
+                const auto &entry = gpu_checked[idx];
+                Buffer &buffer = buffers.at(entry.first);
+                const uint8_t *actual = static_cast<const uint8_t *>(buffer.object.contents);
+                const uint8_t *expected = static_cast<const uint8_t *>(entry.second.bytes);
+                NSUInteger len = entry.second.length;
+                extent += len;
+                NSUInteger tail_off = (len / 16) * 16;
+                bool tail_ok = (tail_off == len) || (memcmp(actual + tail_off, expected + tail_off, len - tail_off) == 0);
+                if (flags[idx] == 0 && tail_ok) {
+                    if (final_step && buffer.initial_equals_expected && entry.second == buffer.expected) {
+                        buffer.matches_initial = true;
+                    }
+                    continue;
+                }
+                record_mismatches(entry.first, actual, expected, len);
+            }
+            for (const auto &entry : cpu_checked) {
+                Buffer &buffer = buffers.at(entry.first);
+                const uint8_t *actual = static_cast<const uint8_t *>(buffer.object.contents);
+                const uint8_t *expected = static_cast<const uint8_t *>(entry.second.bytes);
+                extent += entry.second.length;
+                if (equal_bytes(actual, expected, entry.second.length)) {
+                    if (final_step && buffer.initial_equals_expected && entry.second == buffer.expected) {
+                        buffer.matches_initial = true;
+                    }
+                    continue;
+                }
+                record_mismatches(entry.first, actual, expected, entry.second.length);
             }
             sample_mismatches += errors; checked += extent;
             [step_results addObject:@{@"step":@(step), @"ok":@(errors == 0), @"bytes_checked":@(extent), @"mismatch_count":@(errors)}];
@@ -741,6 +968,10 @@ static NSDictionary *replay(NSDictionary *request) {
             if (![baseline_correctness[@"ok"] boolValue] || ![baseline_correctness[@"timing_ok"] boolValue])
                 session_error = @"baseline correctness or timing failed";
         } catch (const std::exception &error) { session_error = text(error.what()); }
+        if (!session_error) {
+            try { warmup_gpu(8); }
+            catch (const std::exception &error) { session_error = text(error.what()); }
+        }
         for (Candidate &candidate : candidates) {
             NSMutableDictionary *row = candidate.result;
             if (row[@"error"]) continue;
@@ -783,6 +1014,7 @@ static NSDictionary *replay(NSDictionary *request) {
             }
         }
     } else if (rounds) {
+        warmup_gpu(8);
         for (NSString *phase in @[@"before", @"measurement", @"after"]) {
             NSMutableArray *ordered = [NSMutableArray array];
             NSString *thermal_before = thermal_state();

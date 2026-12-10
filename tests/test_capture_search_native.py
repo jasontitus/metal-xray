@@ -169,13 +169,14 @@ class TestCaptureSearchNative(unittest.TestCase):
         output, capture = self.capture(checkpoints=True)
         rows = [self.candidate(output, capture, identifier) for identifier in ("prior", "current", "later")]
         request = {"bundle": str(output / "capture.json"), "search": {"rounds": 1, "candidates": rows}}
-        # Two commands per execution: baseline (2), first candidate's correctness
-        # and ABBA (10), then second candidate correctness (2). Submission 15 is
-        # the first checkpoint of the next baseline measurement, not a candidate.
+        # Two commands per execution: baseline (2), one-time GPU warmup (8),
+        # first candidate's correctness and ABBA (10), then second candidate
+        # correctness (2). Submission 23 is the first checkpoint of the next
+        # baseline measurement, not a candidate.
         for kind in ("mismatch", "timing"):
             with self.subTest(kind=kind):
                 environment = {**os.environ, "DYLD_INSERT_LIBRARIES": str(self.fault_library),
-                               "METAL_XRAY_TEST_FAULT_SUBMISSION": "15",
+                               "METAL_XRAY_TEST_FAULT_SUBMISSION": "23",
                                "METAL_XRAY_TEST_FAULT_KIND": kind}
                 process = subprocess.run([str(self.tools["replay"])], input=json.dumps(request),
                                          env=environment, capture_output=True, text=True, check=True, timeout=30)
