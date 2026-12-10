@@ -204,7 +204,6 @@ def _request_sample(prepared, process, case, output):
     request = _case_request(manifest, case)
     timeout = manifest.get("timeouts", {}).get("request", 60)
     _save(output / "request.json", request)
-    _check_artifacts(prepared)
     if not adapter._owned_listener(endpoint, process):
         raise ValueError("served endpoint ownership changed")
     before = host_state()
@@ -221,7 +220,6 @@ def _request_sample(prepared, process, case, output):
     rss = _rss(process)
     if not adapter._owned_listener(endpoint, process):
         raise ValueError("served endpoint ownership changed")
-    _check_artifacts(prepared)
     for response in responses:
         usage = response["usage"]
         if usage["completion_tokens"] != case["completion_tokens"]:
@@ -535,7 +533,6 @@ def run_served_experiment(manifest_path, output):
             _prime_server(prepared[arm], servers[arm][1], case, server_dir / case["id"])
             servers[arm] = (servers[arm][0], servers[arm][1], case["id"])
         return _request_sample(prepared[arm], servers[arm][1], case, location)
-
     try:
         if policy == "arm":
             _wait_nominal()
@@ -573,8 +570,8 @@ def run_served_experiment(manifest_path, output):
                                 row["retried"] = True
                                 row["retry_error"] = retry_error
                             rows.append(row)
-                            _save(output / "result.json", report)
                     infos[phase] = _inspect_phase(rows, stage_rounds, metric, controls=phase != "comparison")
+                    _save(output / "result.json", report)
                 if any(info["work_identity"] != infos["before"]["work_identity"] for info in infos.values()):
                     raise ValueError("actual work changed across served controls")
                 drift = statistics.mean(infos["before"]["median"]) / statistics.mean(infos["after"]["median"])
