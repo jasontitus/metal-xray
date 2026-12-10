@@ -185,15 +185,18 @@ def _start_server(prepared, output):
 
 
 def _prime_server(prepared, process, case, output):
-    """Warm kernels (and a declared warm cache) with one untimed request."""
+    """Warm prefill+decode kernels and allocators with two untimed requests."""
     manifest, _, _, _, endpoint, _ = prepared
     output.mkdir(mode=0o700, parents=True, exist_ok=True)
     request = _case_request(manifest, case)
     timeout = manifest.get("timeouts", {}).get("request", 60)
-    prime = adapter._http(endpoint, "POST", "/chat/completions", dict(request, max_tokens=1), timeout)
-    adapter._completion(prime, manifest["model"])
+    prime_tokens = min(request.get("max_tokens", 2), 2) if isinstance(request.get("max_tokens", 2), int) else 1
+    prime_req = dict(request, max_tokens=max(1, prime_tokens))
+    prime = None
+    for _ in range(2):
+        prime = adapter._http(endpoint, "POST", "/chat/completions", prime_req, timeout)
+        adapter._completion(prime, manifest["model"])
     _save(output / "prime.json", prime)
-
 
 def _request_sample(prepared, process, case, output):
     manifest, command, cwd, _, endpoint, _ = prepared
