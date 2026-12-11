@@ -183,16 +183,26 @@ def synthesize_two_tiny_shapes(dims: list[str], sample_workload: dict[str, Any] 
 
 
 def _execute_probe_any_worker(payload: dict[str, Any], preferred_hosts: tuple[str, ...]) -> tuple[dict[str, Any], str]:
+    from . import autotuner as _at
     unavailable = []
     for host in preferred_hosts:
         if host == "local":
             try:
-                free, status = local_gpu_lock_is_free()
+                if (
+                    local_gpu_lock_is_free is _at._DEFAULT_LOCAL_GPU_LOCK_IS_FREE
+                    and _at._run_owned is _at._DEFAULT_RUN_OWNED
+                ):
+                    hyg = _at.local_worker_hygiene()
+                    if not hyg["lock_free"] or hyg["quiet_marker"] or hyg["active_workloads"] or hyg["gpu_busy"]:
+                        unavailable.append({"host": host, **hyg})
+                        continue
+                else:
+                    free, status = local_gpu_lock_is_free()
+                    if not free:
+                        unavailable.append({"host": host, "lock_status": status})
+                        continue
             except KeyboardInterrupt:
                 return {"ok": False, "error_kind": "interrupt", "error": "Worker selection interrupted"}, host
-            if not free:
-                unavailable.append({"host": host, "lock_status": status})
-                continue
             return run_probe_local(payload, require_free_lock=True), host
         status = check_remote_worker_status(host)
         if status.get("error_kind") == "interrupt":

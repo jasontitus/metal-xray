@@ -50,13 +50,18 @@ def _resolve_default_lock_sh() -> Path:
     env_p = os.environ.get("METAL_XRAY_LOCK_SH")
     if env_p:
         return Path(env_p)
-    cand = Path.home() / "experiments" / "sushi" / "scripts" / "gpu-lock.sh"
+    home_exp = Path.home() / "experiments"
+    primary = home_exp / "sushi" / "scripts" / "gpu-lock.sh"
     try:
-        if cand.is_file():
-            return cand
+        if primary.is_file():
+            return primary
+        for pattern in ("sushi-*/scripts/gpu-lock.sh", "*/scripts/gpu-lock.sh"):
+            for cand in sorted(home_exp.glob(pattern)):
+                if cand.is_file():
+                    return cand
     except OSError:
         pass
-    return cand
+    return primary
 
 
 DEFAULT_LOCK_SH = _resolve_default_lock_sh()
@@ -68,11 +73,20 @@ class _ProbeFailure(RuntimeError):
         self.result = {"ok": False, "error_kind": kind, "error": message, **details}
 
 
+def _sanitized_lock_int_env(name: str, default: str) -> str:
+    raw = os.environ.get(name)
+    if raw is not None:
+        stripped = raw.strip()
+        if stripped.isdigit():
+            return stripped
+    return default
+
+
 def _gpu_lock_env() -> dict[str, str]:
     """Micro-probes allocate MBs, not 100+ GB LLMs; skip gpu-lock.sh's 2s vm_stat RAM-settle sleep unless requested."""
     env = dict(os.environ)
-    env.setdefault("GPU_LOCK_SETTLE_MAX_S", "0")
-    env.setdefault("GPU_LOCK_POLL_S", "1")
+    env["GPU_LOCK_SETTLE_MAX_S"] = _sanitized_lock_int_env("GPU_LOCK_SETTLE_MAX_S", "0")
+    env["GPU_LOCK_POLL_S"] = _sanitized_lock_int_env("GPU_LOCK_POLL_S", "1")
     return env
 
 
@@ -298,20 +312,23 @@ CPU_BUSY_PER_CORE = 0.5
 
 _GPU_IOREG_SH = (
     'if [ -x /usr/sbin/ioreg ]; then '
-    'gmax=0; ginuse=0; '
+    'gmax=0; ginuse=0; gfound=0; '
     'for _gs in 1 2; do '
-    'gline=$(/usr/sbin/ioreg -r -d 1 -w 0 -c IOAccelerator 2>/dev/null | /usr/bin/grep \'"PerformanceStatistics"\' | /usr/bin/head -n 1 || true); '
-    'if [ -n "$gline" ]; then '
+    'glines=$(/usr/sbin/ioreg -r -d 1 -w 0 -c IOAccelerator 2>/dev/null | /usr/bin/grep \'"PerformanceStatistics"\' || true); '
+    'if [ -n "$glines" ]; then '
+    'while IFS= read -r gline; do '
+    '[ -z "$gline" ] && continue; '
     'for _gk in "Device Utilization %" "Renderer Utilization %" "Tiler Utilization %"; do '
     '_gv=$(printf "%s\\n" "$gline" | /usr/bin/sed -n "s/.*\\"$_gk\\"=\\([0-9][0-9]*\\).*/\\1/p"); '
-    'if [ -n "$_gv" ] && [ "$_gv" -gt "$gmax" ] 2>/dev/null; then gmax=$_gv; fi; '
+    'if [ -n "$_gv" ]; then gfound=1; if [ "$_gv" -gt "$gmax" ] 2>/dev/null; then gmax=$_gv; fi; fi; '
     'done; '
     '_gi=$(printf "%s\\n" "$gline" | /usr/bin/sed -n \'s/.*"In use system memory"=\\([0-9][0-9]*\\).*/\\1/p\'); '
-    'if [ -n "$_gi" ] && [ "$_gi" -gt "$ginuse" ] 2>/dev/null; then ginuse=$_gi; fi; '
+    'if [ -n "$_gi" ]; then gfound=1; if [ "$_gi" -gt "$ginuse" ] 2>/dev/null; then ginuse=$_gi; fi; fi; '
+    'done <<< "$glines"; '
     'fi; '
     '[ "$_gs" = 1 ] && /bin/sleep 0.1; '
     'done; '
-    'printf "GPU_UTIL=%s\\nGPU_IN_USE=%s\\n" "$gmax" "$ginuse"; '
+    'if [ "$gfound" = 1 ]; then printf "GPU_UTIL=%s\\nGPU_IN_USE=%s\\n" "$gmax" "$ginuse"; fi; '
     'fi; '
 )
 
@@ -324,13 +341,16 @@ _WORKLOAD_INSPECT_SH = (
     + _GPU_IOREG_SH +
     'ncpu=$(/usr/sbin/sysctl -n hw.ncpu 2>/dev/null || true); '
     '[ -n "$ncpu" ] && printf "NCPU=%s\\n" "$ncpu"; '
-    'lavg=$(/usr/sbin/sysctl -n vm.loadavg 2>/dev/null | /usr/bin/awk \'{print $2}\' || true); '
+    'lavg=$(/usr/sbin/sysctl -n vm.loadavg 2>/dev/null | LC_ALL=C /usr/bin/awk \'{print $2}\' || true); '
     '[ -n "$lavg" ] && printf "LOAD1=%s\\n" "$lavg"; '
-    'busy=$(ps -axo pid=,pcpu=,command= 2>/dev/null | /usr/bin/awk \''
-    '/awk|ps -axo|metal_runner|gpu-lock\\.sh/ { next } '
-    '/(train_.*mlx|varloop|eval_kbench|kbench\\.py|llmprobe|sushi-ubench|llama-bench|mlx_lm\\.(benchmark|generate|lora)|zig[[:space:]]+build)/ { print; next } '
+    'self_pid=$$; '
+    'busy=$(LC_ALL=C ps -axo pid=,pcpu=,command= 2>/dev/null | LC_ALL=C /usr/bin/awk -v sp="$self_pid" \''
+    '$1 == sp { next } '
+    '$3 ~ /(^|\\/)g?awk$/ || ($3 ~ /(^|\\/)ps$/ && $4 == "-axo") { next } '
+    '/(^|\\/| )gpu-lock\\.sh[[:space:]]+(run|acquire|release|status|break|rule)([[:space:]]|$)/ { next } '
+    '/(train_.*mlx|varloop|eval_kbench|kbench\\.py|llmprobe|sushi-ubench|metal_runner|llama-(bench|cli|batched-bench|perplexity)|mlx_lm\\.(benchmark|generate|lora|evaluate|chat)|zig[[:space:]]+build)/ { print; next } '
     '/(^|\\/| )sushi(-[A-Za-z0-9_.-]+)?[[:space:]]+(bench|eval|kld)([[:space:]]|$)/ { print; next } '
-    '/(mlx-serve|llama-server|ollama[[:space:]]+runner)/ && ($2 + 0 >= 2.0) { print; next } '
+    '/(mlx-serve|mlx_lm\\.server|llama-server|ollama[[:space:]]+(runner|serve))/ && ($2 + 0 >= 2.0) { print; next } '
     '/(^|\\/| )sushi(-[A-Za-z0-9_.-]+)?[[:space:]]+(--)?serve([[:space:]]|$)/ && ($2 + 0 >= 2.0) { print }\' | head -n 5); '
     'if [ -n "$busy" ]; then '
     'busy_enc=${busy//\\\\/\\\\\\\\}; busy_enc=${busy_enc//$\'\\n\'/\\\\n}; '
@@ -339,14 +359,18 @@ _WORKLOAD_INSPECT_SH = (
 )
 
 
-_LOCAL_SKIP_WORKLOAD_RE = re.compile(r"awk|ps -axo|metal_runner|gpu-lock\.sh")
+_LOCAL_SKIP_WORKLOAD_RE = re.compile(
+    r"^\s*\d+\s+[0-9.,]+\s+(?:(?:/[^\s]*/)?(?:g?awk|ps)\s+-axo|"
+    r"(?:/bin/bash\s+)?(?:/[^\s]*/)?gpu-lock\.sh\s+(?:run|acquire|release|status|break|rule)(?:\s|$))"
+)
 _LOCAL_GPU_JOB_RE = re.compile(
-    r"(train_.*mlx|varloop|eval_kbench|kbench\.py|llmprobe|sushi-ubench|llama-bench|"
-    r"mlx_lm\.(?:benchmark|generate|lora)|zig\s+build|"
+    r"(train_.*mlx|varloop|eval_kbench|kbench\.py|llmprobe|sushi-ubench|metal_runner|"
+    r"llama-(?:bench|cli|batched-bench|perplexity)|"
+    r"mlx_lm\.(?:benchmark|generate|lora|evaluate|chat)|zig\s+build|"
     r"(?:^|/|\s)sushi(?:-[A-Za-z0-9_.-]+)?\s+(?:bench|eval|kld)(?:\s|$))"
 )
 _LOCAL_SERVE_JOB_RE = re.compile(
-    r"(mlx-serve|llama-server|ollama\s+runner|"
+    r"(mlx-serve|mlx_lm\.server|llama-server|ollama\s+(?:runner|serve)|"
     r"(?:^|/|\s)sushi(?:-[A-Za-z0-9_.-]+)?\s+(?:--)?serve(?:\s|$))"
 )
 _IOREG_UTIL_RE = re.compile(r'"(?:Device|Renderer|Tiler) Utilization %"\s*=\s*(\d+)')
@@ -390,11 +414,14 @@ def _sample_local_gpu_stats() -> tuple[int | None, int | None]:
     return best_util, best_mem
 
 
-def local_worker_hygiene(lock_sh: Path = DEFAULT_LOCK_SH) -> dict[str, Any]:
+def local_worker_hygiene(lock_sh: Path | None = None) -> dict[str, Any]:
     """Inspect local GPU lock, QUIET marker, hardware AGX GPU utilization, and unlocked GPU/build workloads."""
-    free, lock_status = local_gpu_lock_is_free(lock_sh)
+    eff_lock_sh = _resolve_default_lock_sh() if lock_sh is None else lock_sh
+    free, lock_status = local_gpu_lock_is_free(eff_lock_sh)
     quiet_marker: str | None = None
     workloads: list[str] = []
+    total_pcpu = 0.0
+    self_pid = os.getpid()
     try:
         quiet_file = Path.home() / ".sushi" / "runs" / "QUIET"
         if quiet_file.is_file():
@@ -403,23 +430,30 @@ def local_worker_hygiene(lock_sh: Path = DEFAULT_LOCK_SH) -> dict[str, Any]:
     except OSError:
         pass
     try:
-        p = _run_owned(["/bin/ps", "-axo", "pid=,pcpu=,command="], timeout=4)
+        ps_env = {**os.environ, "LC_ALL": "C"} if _run_owned is _DEFAULT_RUN_OWNED else None
+        p = _run_owned(["/bin/ps", "-axo", "pid=,pcpu=,command="], timeout=4, env=ps_env)
         for line in p.stdout.splitlines():
             stripped = line.strip()
             if not stripped or _LOCAL_SKIP_WORKLOAD_RE.search(stripped):
                 continue
-            if _LOCAL_GPU_JOB_RE.search(stripped):
+            parts = stripped.split(None, 2)
+            if len(parts) >= 2:
+                try:
+                    if int(parts[0]) == self_pid:
+                        continue
+                except ValueError:
+                    pass
+                try:
+                    pcpu_val = float(parts[1].replace(",", "."))
+                    total_pcpu += pcpu_val
+                except ValueError:
+                    pcpu_val = 0.0
+            else:
+                pcpu_val = 0.0
+            if _LOCAL_GPU_JOB_RE.search(stripped) and len(workloads) < 5:
                 workloads.append(stripped)
-            elif _LOCAL_SERVE_JOB_RE.search(stripped):
-                parts = stripped.split(None, 2)
-                if len(parts) >= 2:
-                    try:
-                        if float(parts[1]) >= 2.0:
-                            workloads.append(stripped)
-                    except ValueError:
-                        pass
-            if len(workloads) >= 5:
-                break
+            elif _LOCAL_SERVE_JOB_RE.search(stripped) and pcpu_val >= 2.0 and len(workloads) < 5:
+                workloads.append(stripped)
     except (OSError, _ProbeFailure):
         pass
     gpu_util, gpu_in_use = _sample_local_gpu_stats()
@@ -430,9 +464,13 @@ def local_worker_hygiene(lock_sh: Path = DEFAULT_LOCK_SH) -> dict[str, Any]:
         load_1m = round(os.getloadavg()[0], 2)
     except OSError:
         pass
+    # Pair 60s exponential `load_1m` with live aggregate `ps` %CPU (when available) so a just-finished
+    # compilation does not trigger false contention for 45s while the machine is actually idle.
+    live_cpu_active = (total_pcpu == 0.0) or (total_pcpu >= 150.0)
     cpu_busy = (
         load_1m is not None
         and load_1m >= max(CPU_BUSY_LOAD_MIN, CPU_BUSY_PER_CORE * (ncpu or 8))
+        and live_cpu_active
     )
     return {
         "lock_free": free,
@@ -449,15 +487,16 @@ def local_worker_hygiene(lock_sh: Path = DEFAULT_LOCK_SH) -> dict[str, Any]:
     }
 
 
-def local_gpu_lock_is_free(lock_sh: Path = DEFAULT_LOCK_SH) -> tuple[bool, str]:
+def local_gpu_lock_is_free(lock_sh: Path | None = None) -> tuple[bool, str]:
     """Do not treat a broken lock script or an active /tmp/sushi-gpu.lock.d directory as an available GPU."""
+    eff_lock_sh = _resolve_default_lock_sh() if lock_sh is None else lock_sh
     try:
-        if not lock_sh.is_file():
-            raw_lock_dir = Path("/tmp/sushi-gpu.lock.d")
-            if lock_sh == DEFAULT_LOCK_SH and raw_lock_dir.is_dir():
-                return False, "held (/tmp/sushi-gpu.lock.d)"
+        if not eff_lock_sh.is_file():
+            raw_lock_dir = Path(os.environ.get("GPU_LOCK_DIR", "/tmp/sushi-gpu.lock.d"))
+            if (lock_sh is None or lock_sh == DEFAULT_LOCK_SH) and raw_lock_dir.is_dir():
+                return False, f"held ({raw_lock_dir})"
             return True, "no_lock_script"
-        p = _run_owned(["/bin/bash", str(lock_sh), "status"], timeout=5)
+        p = _run_owned(["/bin/bash", str(eff_lock_sh), "status"], timeout=5)
         full = p.stdout.strip()
         lines = full.splitlines()
         return bool(lines and lines[0].strip().lower() == "free"), full if lines else "empty_lock_status"
@@ -554,27 +593,47 @@ def _local_lock_supports_run(lock_sh: Path = DEFAULT_LOCK_SH) -> bool:
         return False
 
 
+_DEFAULT_LOCAL_GPU_LOCK_IS_FREE = local_gpu_lock_is_free
+
+
 def run_probe_local(
     payload: dict[str, Any],
     *,
     require_free_lock: bool = True,
     max_lock_min: int = 5,
     timeout_s: float = 60,
-    lock_sh: Path = DEFAULT_LOCK_SH,
+    lock_sh: Path | None = None,
 ) -> dict[str, Any]:
     """Execute a probe with structured failures, FIFO lock `run`, and owned-process cancellation."""
+    eff_lock_sh = _resolve_default_lock_sh() if lock_sh is None else lock_sh
     try:
         runner = build_local_runner_binary()
         if payload.get("mode") in ("reflect", "device_info"):
             return _local_result(runner, payload, 20)
         if require_free_lock and not os.environ.get("INKLING_GPU_LOCK_HELD"):
-            is_free, status = local_gpu_lock_is_free(lock_sh)
-            if not is_free:
-                return {"ok": False, "error_kind": "lock", "skipped_busy_lock": True, "lock_status": status}
+            if (
+                local_gpu_lock_is_free is _DEFAULT_LOCAL_GPU_LOCK_IS_FREE
+                and _run_owned is _DEFAULT_RUN_OWNED
+            ):
+                hyg = local_worker_hygiene(eff_lock_sh)
+                if not hyg["lock_free"] or hyg["quiet_marker"] or hyg["active_workloads"] or hyg["gpu_busy"]:
+                    return {
+                        "ok": False,
+                        "error_kind": "lock",
+                        "skipped_busy_lock": True,
+                        "lock_status": hyg["lock_status"],
+                        "gpu_utilization_pct": hyg["gpu_utilization_pct"],
+                        "active_workloads": hyg["active_workloads"],
+                        "quiet_marker": hyg["quiet_marker"],
+                    }
+            else:
+                is_free, status = local_gpu_lock_is_free(eff_lock_sh)
+                if not is_free:
+                    return {"ok": False, "error_kind": "lock", "skipped_busy_lock": True, "lock_status": status}
         eff_timeout = max(1.0, float(timeout_s))
-        if _local_lock_supports_run(lock_sh):
+        if _local_lock_supports_run(eff_lock_sh):
             owner = f"metal-xray-probe-{uuid.uuid4().hex}"
-            prefix = ["/bin/bash", str(lock_sh), "run", owner, "--max-min", str(int(max_lock_min)), "--"]
+            prefix = ["/bin/bash", str(eff_lock_sh), "run", owner, "--max-min", str(int(max_lock_min)), "--"]
             lock_env = _gpu_lock_env() if _run_owned is _DEFAULT_RUN_OWNED else None
             result = _local_result(runner, payload, eff_timeout, command_prefix=prefix, env=lock_env)
             if not result.get("ok"):
@@ -583,7 +642,7 @@ def run_probe_local(
                 raise failure
             return result
         acq_timeout = 30.0 if require_free_lock else max(30.0, eff_timeout)
-        with acquire_local_gpu_lock_if_needed("probe", max_min=max_lock_min, lock_sh=lock_sh, acquire_timeout_s=acq_timeout):
+        with acquire_local_gpu_lock_if_needed("probe", max_min=max_lock_min, lock_sh=eff_lock_sh, acquire_timeout_s=acq_timeout):
             result = _local_result(runner, payload, eff_timeout)
             if not result.get("ok"):
                 failure = _ProbeFailure(result.get("error_kind", "runner"), str(result.get("error", "Runner failed")))
@@ -750,6 +809,8 @@ def run_probe_on_remote_mac(
             + (f" --max-min {int(lock_max_min)}" if lock_max_min else "")
             + ' -- "$binary" <&3'
         )
+        settle_def = _sanitized_lock_int_env("GPU_LOCK_SETTLE_MAX_S", "0")
+        poll_def = _sanitized_lock_int_env("GPU_LOCK_POLL_S", "1")
         script = f"""
 set -eu
 umask 077
@@ -758,7 +819,7 @@ child=''
 watchdog=''
 owned=0
 owner={shlex.quote(owner)}
-export GPU_LOCK_SETTLE_MAX_S="${{GPU_LOCK_SETTLE_MAX_S:-0}}" GPU_LOCK_POLL_S="${{GPU_LOCK_POLL_S:-1}}"
+export GPU_LOCK_SETTLE_MAX_S="${{GPU_LOCK_SETTLE_MAX_S:-{settle_def}}}" GPU_LOCK_POLL_S="${{GPU_LOCK_POLL_S:-{poll_def}}}"
 LOCK_SH="$HOME/experiments/sushi/scripts/gpu-lock.sh"
 if [ ! -f "$LOCK_SH" ]; then
     for _cand in "$HOME"/experiments/sushi-*/scripts/gpu-lock.sh "$HOME"/experiments/*/scripts/gpu-lock.sh; do
@@ -770,14 +831,18 @@ trap cleanup EXIT
 trap 'exit 124' HUP INT TERM
 /usr/bin/perl -MPOSIX -e 'setsid() >= 0 or die $!; exec @ARGV' /bin/bash -c 'sleep {watchdog}; kill -TERM "$1"' watchdog $$ &
 watchdog=$!
-mkdir -p {shlex.quote(remote_dir)}
-stage=$(mktemp -d {shlex.quote(remote_dir + '/.stage.XXXXXXXX')})
+WORK_DIR={shlex.quote(remote_dir)}
+if [ -L "$WORK_DIR" ] || {{ [ -e "$WORK_DIR" ] && [ ! -O "$WORK_DIR" ]; }}; then
+    WORK_DIR="${{WORK_DIR}}_$(id -u)"
+fi
+mkdir -p "$WORK_DIR"
+stage=$(mktemp -d "$WORK_DIR/.stage.XXXXXXXX")
 printf %s {shlex.quote(source)} | /usr/bin/base64 -D > "$stage/metal_runner.mm"
 compiler=$(/usr/bin/xcrun --find clang++)
 sdk=$(/usr/bin/xcrun --show-sdk-path)
 compiler_stat=$(/usr/bin/stat -f '%d:%i:%z:%m:%c' "$compiler" 2>/dev/null || true)
 compiler_hash=''
-compiler_cache_file={shlex.quote(remote_dir + '/.compiler_sha256')}
+compiler_cache_file="$WORK_DIR/.compiler_sha256"
 if [ -n "$compiler_stat" ] && [ -f "$compiler_cache_file" ]; then
     cached_line=$(cat "$compiler_cache_file" 2>/dev/null || true)
     if [ "${{cached_line%% *}}" = "$compiler_stat" ]; then
@@ -798,7 +863,7 @@ sdk_ver=$(/usr/bin/xcrun --show-sdk-version)
 {{ cat "$stage/metal_runner.mm"; printf '\\0%s\\0' "$compiler" "$compiler_hash" "$sdk" "$sdk_build" {shlex.quote(' '.join(_COMPILE_FLAGS))}; printf '%s\\n' "$compiler_ver"; printf '%s\\n' "$sdk_ver"; }} > "$stage/provenance"
 fingerprint=$(/usr/bin/shasum -a 256 "$stage/provenance")
 fingerprint=${{fingerprint%% *}}
-cache={shlex.quote(remote_dir)}/metal_runner-$fingerprint
+cache="$WORK_DIR/metal_runner-$fingerprint"
 if [ ! -e "$cache" ]; then
     mkdir "$stage/publication"
     /usr/bin/perl -MPOSIX -e 'setsid() >= 0 or die $!; exec @ARGV' "$compiler" {shlex.join(_COMPILE_FLAGS)} -isysroot "$sdk" "$stage/metal_runner.mm" -o "$stage/publication/metal_runner" &
