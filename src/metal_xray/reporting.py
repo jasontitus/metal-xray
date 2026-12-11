@@ -1,0 +1,257 @@
+"""Human-readable Markdown and terminal-table formatters for Metal X-Ray reports."""
+from __future__ import annotations
+
+from typing import Any
+
+
+def short_kernel_name(name: str, max_len: int = 44) -> str:
+    """Trim redundant `sushi_k_` prefix and `__dtype` suffix for readable tables."""
+    clean = name
+    if clean.startswith("sushi_k_"):
+        clean = clean[len("sushi_k_"):]
+    if "__" in clean:
+        clean = clean.split("__", 1)[0]
+    if len(clean) > max_len:
+        return clean[: max_len - 1] + "…"
+    return clean
+
+
+def tg_occupancy_tier(tg_bytes: int | None) -> str:
+    """Format threadgroup SRAM bytes with Apple Silicon 32 KiB occupancy cliff tier."""
+    if not tg_bytes:
+        return "0 B"
+    if tg_bytes <= 8192:
+        return f"{tg_bytes:,} B (4 TG/c)"
+    if tg_bytes <= 8320:
+        return f"{tg_bytes:,} B (+{tg_bytes - 8192}B over 8KiB!)"
+    if tg_bytes <= 10922:
+        return f"{tg_bytes:,} B (3 TG/c)"
+    if tg_bytes <= 16384:
+        return f"{tg_bytes:,} B (2 TG/c)"
+    return f"{tg_bytes:,} B (1 TG/c)"
+
+
+def _render_table(headers: list[str], rows: list[list[str]], *, markdown: bool) -> str:
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            if i < len(widths):
+                widths[i] = max(widths[i], len(cell))
+    if markdown:
+        lines = [
+            "| " + " | ".join(headers) + " |",
+            "| " + " | ".join("---" for _ in headers) + " |",
+        ]
+        for row in rows:
+            lines.append("| " + " | ".join(row) + " |")
+        return "\n".join(lines)
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    lines = [fmt.format(*headers), "  ".join("-" * w for w in widths)]
+    for row in rows:
+        lines.append(fmt.format(*row))
+    return "\n".join(lines)
+
+
+def _hotspot_findings(air: dict[str, Any]) -> list[str]:
+    findings: list[str] = []
+    tg = int(air.get("static_tg_bytes") or 0)
+    reclaim = int(air.get("disjoint_tg_reclaimable_bytes") or 0)
+    if 8192 < tg <= 8320:
+        findings.append(f"TG SRAM +{tg - 8192} B over 8 KiB cliff")
+    elif tg > 16384:
+        findings.append(f"TG SRAM {tg:,} B (>16 KiB = 1 TG/core)")
+    if reclaim > 0:
+        findings.append(f"reclaim {reclaim:,} B disjoint TG")
+    bc = air.get("bank_conflict_details") or []
+    if bc:
+        names = ", ".join(str(b.get("array", b.get("raw_name", "?"))) for b in bc[:2])
+        findings.append(f"bank conflict: {names}")
+    elif air.get("bank_conflict_arrays"):
+        findings.append(f"bank conflict: {', '.join(air['bank_conflict_arrays'][:2])}")
+    max_vec = int(air.get("max_vec_load_bytes") or 0)
+    scalar_loads = int(air.get("loop_scalar_coalesced_loads") or 0) + int(air.get("loop_strided_or_gather_loads") or 0)
+    if 0 < max_vec <= 2 and scalar_loads > 0:
+        bufs = sorted({
+            str(d["buffer"]) for d in (air.get("loop_load_details") or [])
+            if d.get("load_bytes", 0) <= 2 and d.get("buffer") and d.get("buffer") != "<unknown>"
+        })
+        buf_note = f" ({','.join(bufs[:3])})" if bufs else ""
+        findings.append(f"scalar {max_vec}B loads{buf_note}")
+    alloca = int(air.get("private_alloca_bytes") or 0)
+    if alloca >= 128:
+        findings.append(f"alloca {alloca} B")
+    bar_loop = int(air.get("barriers_in_loop") or 0)
+    if bar_loop >= 2:
+        findings.append(f"{bar_loop} loop barriers")
+    return findings
+
+
+def format_analyze_report(payload: dict[str, Any], fmt: str = "markdown") -> str:
+    """Render `metal-xray analyze` JSON output as Markdown or aligned terminal table."""
+    markdown = fmt == "markdown"
+    ap = payload.get("summary") or payload.get("air_profile") or {}
+    fn = ap.get("function_name", "unknown")
+    lines: list[str] = []
+    if markdown:
+        lines.append(f"### AIR Analysis: `{fn}`")
+        lines.append("")
+    else:
+        lines.append(f"AIR Analysis: {fn}")
+    if payload.get("compile_error"):
+        lines.append(f"Compile error: {payload['compile_error']}")
+        return "\n".join(lines)
+
+    metric_rows = [
+        ["Backend / Std", f"{payload.get('backend', '?')} / {ap.get('metal_std', '?')}"],
+        ["Ranking Eligible", str(bool(ap.get("eligible_for_ranking", False)))],
+        ["Static TG SRAM", tg_occupancy_tier(ap.get("static_tg_bytes"))],
+        ["Disjoint TG Reclaimable", f"{int(ap.get('disjoint_tg_reclaimable_bytes') or 0):,} B"],
+        ["Est Live Regs (32b)", str(ap.get("est_live_regs_32b", 0))],
+        ["Private Alloca", f"{int(ap.get('private_alloca_bytes') or 0):,} B"],
+        ["Max Vec Load", f"{int(ap.get('max_vec_load_bytes') or 0)} B"],
+        ["Barriers (total / loop)", f"{ap.get('barriers_total', 0)} / {ap.get('barriers_in_loop', 0)}"],
+        ["MMA / Metal4 Tensor Ops", f"{ap.get('mma_ops', 0)} / {ap.get('metal4_tensor_ops', 0)}"],
+    ]
+    if ap.get("pso_max_threads_per_tg") is not None:
+        metric_rows.append(["PSO Max Threads/TG", str(ap["pso_max_threads_per_tg"])])
+    if ap.get("pso_static_tg_bytes") is not None:
+        metric_rows.append(["PSO Static TG SRAM", tg_occupancy_tier(ap["pso_static_tg_bytes"])])
+
+    lines.append(_render_table(["Metric", "Value"], metric_rows, markdown=markdown))
+
+    bc_details = ap.get("bank_conflict_details") or []
+    if bc_details:
+        lines.append("")
+        lines.append("#### Bank-Conflict Candidates" if markdown else "Bank-Conflict Candidates:")
+        for item in bc_details:
+            lines.append(f"- `{item['array']}` ({item['bytes']:,} B): {item['suggestion']}" if markdown
+                         else f"  - {item['array']} ({item['bytes']:,} B): {item['suggestion']}")
+
+    load_details = ap.get("loop_load_details") or []
+    if load_details:
+        lines.append("")
+        lines.append("#### Loop Global Loads" if markdown else "Loop Global Loads:")
+        lrows = [
+            [str(d["buffer"]), str(d["kind"]), f"{d['load_bytes']} B", str(d["type"]), str(d["count"])]
+            for d in load_details
+        ]
+        lines.append(_render_table(["Buffer", "Kind", "Width", "IR Type", "Loads"], lrows, markdown=markdown))
+
+    prep = payload.get("preprocessing") or {}
+    fc = (prep.get("function_constants") or {}).get("applied") or {}
+    if fc:
+        fc_str = ", ".join(f"{name}={info['value']} (fc{info['index']})" for name, info in fc.items())
+        lines.append("")
+        lines.append(f"Specialized FCs: {fc_str}")
+    return "\n".join(lines)
+
+
+def format_trace_analysis_report(report: dict[str, Any], fmt: str = "markdown") -> str:
+    """Render `metal-xray analyze-trace` report as Markdown or terminal table."""
+    markdown = fmt == "markdown"
+    lines: list[str] = []
+    title = (
+        f"Trace Hotspot Forensics (`{report.get('chip', '?')}`, "
+        f"{float(report.get('total_seconds', 0.0)) * 1000:.1f} ms sampled, "
+        f"{report.get('analyzed_count', 0)}/{len(report.get('hotspots', []))} analyzed)"
+    )
+    lines.append(f"### {title}" if markdown else title)
+    lines.append("")
+
+    headers = ["#", "Share", "Avg µs", "Kernel", "TG SRAM", "Regs", "Alloca", "MaxVec", "Bar(L)", "Findings"]
+    rows: list[list[str]] = []
+    for h in report.get("hotspots", []):
+        kname = short_kernel_name(str(h.get("name", "?")), max_len=38)
+        if markdown:
+            kname = f"`{kname}`"
+        share_s = f"{float(h.get('share', 0.0)) * 100:.2f}%"
+        avg_s = f"{float(h.get('avg_us', 0.0)):.1f}"
+        if h.get("status") != "ok":
+            rows.append([str(h["rank"]), share_s, avg_s, kname, "—", "—", "—", "—", "—", str(h.get("status"))])
+            continue
+        air = h.get("air") or {}
+        findings = "; ".join(_hotspot_findings(air)) or "clean"
+        rows.append([
+            str(h["rank"]),
+            share_s,
+            avg_s,
+            kname,
+            tg_occupancy_tier(air.get("static_tg_bytes")),
+            str(air.get("est_live_regs_32b", 0)),
+            f"{int(air.get('private_alloca_bytes') or 0)} B",
+            f"{int(air.get('max_vec_load_bytes') or 0)} B",
+            f"{air.get('barriers_total', 0)}({air.get('barriers_in_loop', 0)})",
+            findings,
+        ])
+    lines.append(_render_table(headers, rows, markdown=markdown))
+    return "\n".join(lines)
+
+
+def format_shader_profile_report(report: dict[str, Any], fmt: str = "markdown") -> str:
+    """Render `metal-xray shader-profile` report as Markdown or terminal table."""
+    markdown = fmt == "markdown"
+    lines: list[str] = []
+    if not report.get("ok"):
+        return f"shader-profile failed: {report.get('reason', 'unknown error')}"
+
+    tot_ms = float(report.get("total_seconds", 0.0)) * 1000.0
+    header = f"Shader Profile ({tot_ms:.2f} ms across {report.get('matched_rows', 0):,} dispatches)"
+    lines.append(f"### {header}" if markdown else header)
+    lines.append("")
+
+    rows: list[list[str]] = []
+    cum = 0.0
+    for idx, k in enumerate(report.get("kernels", [])[:20], 1):
+        sh = float(k.get("share", 0.0)) * 100.0
+        cum += sh
+        kname = short_kernel_name(str(k.get("name", "?")), max_len=46)
+        if markdown:
+            kname = f"`{kname}`"
+        rows.append([
+            str(idx),
+            f"{sh:.2f}%",
+            f"{cum:.1f}%",
+            f"{float(k.get('seconds', 0.0)) * 1000.0:.2f} ms",
+            str(k.get("samples", 0)),
+            f"{float(k.get('avg_us', 0.0)):.1f} µs",
+            kname,
+        ])
+    lines.append(_render_table(["#", "Share", "Cum", "Total", "Calls", "Avg", "Kernel"], rows, markdown=markdown))
+
+    buckets = report.get("buckets") or []
+    if buckets:
+        lines.append("")
+        lines.append("#### Wall-Time Phase Buckets" if markdown else "Wall-Time Phase Buckets:")
+        brows = []
+        for b in buckets:
+            top_s = ", ".join(
+                f"{short_kernel_name(t['name'], 24)}:{t['share'] * 100:.0f}%"
+                for t in b.get("top_kernels", [])[:2]
+            )
+            brows.append([f"{b['start_s']:.0f}..{b['end_s']:.0f}s", f"{b['total_ms']:.1f} ms", str(b["samples"]), top_s])
+        lines.append(_render_table(["Window", "GPU Time", "Calls", "Top Kernels"], brows, markdown=markdown))
+        if report.get("suggested_steady_state_start_s") is not None:
+            lines.append(f"\nSuggested steady-state decode window: `--start-after {report['suggested_steady_state_start_s']}`")
+
+    eng = report.get("engine_telemetry") or {}
+    if eng:
+        parts = []
+        if eng.get("gpu_busy_pct") is not None:
+            parts.append(f"GPU busy {eng['gpu_busy_pct']}% ({eng.get('gpu_busy_ms', '?')} ms busy / {eng.get('gpu_idle_ms', '?')} ms idle)")
+        if eng.get("mtp_trace"):
+            mt = eng["mtp_trace"]
+            parts.append(f"MTP round total={mt.get('total_ms')}ms (build={mt.get('build_ms')}ms, wait={mt.get('wait_ms')}ms, ple_sync={mt.get('ple_sync_ms')}ms)")
+        if eng.get("decode_tok_s") is not None:
+            parts.append(f"decode={eng['decode_tok_s']} tok/s")
+        if parts:
+            lines.append("")
+            lines.append("Engine telemetry: " + " | ".join(parts))
+
+    tel = report.get("telemetry") or {}
+    if tel.get("available"):
+        lines.append(
+            f"Thermal/Clock: median {tel.get('gpu_mhz_median')} MHz (min {tel.get('gpu_mhz_min')} MHz), "
+            f"GPU {tel.get('gpu_temp_start_c')}→{tel.get('gpu_temp_peak_c')}°C, "
+            f"CPU peak {tel.get('cpu_temp_peak_c')}°C"
+        )
+    return "\n".join(lines)

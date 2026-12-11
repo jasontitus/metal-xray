@@ -692,6 +692,74 @@ def _process_pid(node, resolve):
     return int(digits) if digits.isascii() and digits.isdigit() and int(digits) > 0 else None
 
 
+_LOAD_STARTUP_HINTS = ("ops_red_", "affine_quantize", "quantize_fc", "copy_contiguous")
+
+
+def suggest_steady_state_start(buckets):
+    """Advisory trace timestamp (seconds) after startup/load buckets end, or None if unclear."""
+    if not buckets or len(buckets) < 2:
+        return None
+    last_load_idx = -1
+    for i, b in enumerate(buckets):
+        top = b.get("top_kernels") or []
+        if not top:
+            continue
+        top_name = str(top[0].get("name", "")).lower()
+        if any(tok in top_name for tok in _LOAD_STARTUP_HINTS):
+            last_load_idx = i
+    if last_load_idx >= 0 and last_load_idx + 1 < len(buckets):
+        return float(buckets[last_load_idx + 1]["start_s"])
+    return None
+
+
+def parse_sushi_engine_log(text):
+    """Extract GPU busy %, MTP trace timings, spec-stats, and bench tok/s from a Sushi log."""
+    out = {}
+    busy_matches = re.findall(
+        r"\[engine\]\s+GPU busy\s+(\d+)\s+ms,\s+idle between passes\s+(\d+)\s+ms\s+\((\d+)%\s+busy\)",
+        text,
+    )
+    if busy_matches:
+        b_ms, i_ms, pct = busy_matches[-1]
+        out["gpu_busy_ms"] = int(b_ms)
+        out["gpu_idle_ms"] = int(i_ms)
+        out["gpu_busy_pct"] = int(pct)
+    mtp_matches = re.findall(
+        r"\[mtp-trace\][^\n]*?total=([0-9.]+)[^\n]*?build=([0-9.]+)\s+ple=([0-9.]+)\s+ple_sync=([0-9.]+)\s+dispatch=([0-9.]+)\s+wait=([0-9.]+)",
+        text,
+    )
+    if mtp_matches:
+        tot, bld, ple, ple_sync, disp, wt = mtp_matches[-1]
+        out["mtp_trace"] = {
+            "total_ms": float(tot),
+            "build_ms": float(bld),
+            "ple_ms": float(ple),
+            "ple_sync_ms": float(ple_sync),
+            "dispatch_ms": float(disp),
+            "wait_ms": float(wt),
+        }
+    spec_matches = re.findall(
+        r"\[spec-stats\]\s+mode=(\S+)[^\n]*?avg_per_round=([0-9.]+)\s+per_draft_pct=([0-9.]+)%",
+        text,
+    )
+    if spec_matches:
+        mode, avg_r, pct = spec_matches[-1]
+        out["spec_stats"] = {
+            "mode": mode,
+            "avg_per_round": float(avg_r),
+            "per_draft_pct": float(pct),
+        }
+    bench_matches = re.findall(
+        r"\[bench\][^\n]*?prefill\s+([0-9.]+)\s+tok/s[^\n]*?decode\s+([0-9.]+)\s+tok/s",
+        text,
+    )
+    if bench_matches:
+        pref, dec = bench_matches[-1]
+        out["prefill_tok_s"] = float(pref)
+        out["decode_tok_s"] = float(dec)
+    return out
+
+
 def _parse_nonneg_seconds(value, label, *, allow_zero=True):
     if value is None:
         return None
@@ -811,6 +879,9 @@ def parse_shader_intervals(text, pid=None, *, start_after=None, end_before=None,
                 ],
             })
         result["buckets"] = buckets
+        suggested = suggest_steady_state_start(buckets)
+        if suggested is not None:
+            result["suggested_steady_state_start_s"] = suggested
     return result
 
 
@@ -1090,6 +1161,15 @@ def shader_profile(
         report["thermal_gate"] = gate_info
     if telemetry is not None:
         report["telemetry"] = telemetry
+    if bench_output is not None:
+        bench_log = Path(bench_output) / "server.log"
+        if bench_log.is_file():
+            try:
+                eng_tel = parse_sushi_engine_log(bench_log.read_text(encoding="utf-8", errors="replace"))
+                if eng_tel:
+                    report["engine_telemetry"] = eng_tel
+            except OSError:
+                pass
     if not intervals["kernels"] or not intervals["matched_rows"]:
         if intervals.get("window_excluded_rows", 0) > 0:
             reason = "no shader samples fell inside the requested time window"
