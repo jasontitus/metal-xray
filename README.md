@@ -343,11 +343,14 @@ cold-cache cases whose launch disables the engine prefix cache. Both arms prime
 prefill and decode paths with two untimed requests (at most two completion
 tokens each) before timed samples; under `server_policy: "arm"` both resident
 servers are primed for a case before its first A/A control sample.
-Single-concurrency requests avoid thread-pool wrapper overhead. Warm-cache cases prime
-their exact request. Cold-cache cases prime a request with the same roles and
-token limit whose first message content is prefixed with an untimed-prime
-marker, so only the chat-template prefix before that content is shared with
-the measured request (the distinct warmup also shares it). A cold case therefore
+Single-concurrency requests avoid thread-pool wrapper overhead. Warm-cache cases, and
+cold-cache cases whose launch disables the engine prefix cache
+(`--prefix-cache-entries 0 --prefix-cache-disk 0`), prime their exact request, so
+prefill warms the measured sequence length. Other cold-cache cases prime a request
+with the same roles and token limit whose first message content is prefixed with an
+untimed-prime marker (a few tokens longer than the measured prompt), so only the
+chat-template prefix before that content is shared with the measured request (the
+distinct warmup also shares it). A cold case therefore
 requires the engine to report exactly `0` cached prompt tokens for the measured
 request after that warmup and priming: disable the engine prefix cache, or use
 one whose reuse granularity exceeds the shared template prefix. Any other

@@ -987,11 +987,14 @@ class ServedSubprocessFailureTests(unittest.TestCase):
 class PrimeCachePolicyTests(unittest.TestCase):
     """A prefix-caching fake engine: an exact repeated prompt reports cached tokens."""
 
-    def run_sample(self, case):
+    def run_sample(self, case, argv=None):
         cache, primes = set(), []
 
+        caching = not bench._cache_disabled(argv or [])
+
         def key(request):
-            return json.dumps(request["messages"], sort_keys=True)
+            # A cache-disabled engine never reuses a prefix.
+            return json.dumps(request["messages"], sort_keys=True) if caching else object()
 
         def http(endpoint, method, suffix, body, timeout):
             primes.append(copy.deepcopy(body))
@@ -1013,7 +1016,8 @@ class PrimeCachePolicyTests(unittest.TestCase):
         def process():
             yield object()
 
-        manifest = {"model": "m", "launch": {"env": {}}, "timeouts": {"request": 5}}
+        manifest = {"model": "m", "launch": {"env": {}, "argv": argv or ["/bin/engine"]},
+                    "timeouts": {"request": 5}}
         prepared = (manifest, ["/bin/true"], Path("/"), "digest", _endpoint("http://127.0.0.1:1/v1"), [])
         with tempfile.TemporaryDirectory() as raw, \
                 patch.object(bench, "_start_server", lambda item, out: (process(), item[4])), \
@@ -1047,6 +1051,18 @@ class PrimeCachePolicyTests(unittest.TestCase):
         _, primes = self.run_sample(self.case("cold", 0, content))
         self.assertNotEqual(primes[0]["messages"][0]["content"], content)
         self.assertEqual(primes[0]["messages"][0]["content"][1:], content)
+
+    def test_cold_case_on_cache_disabled_engine_primes_the_measured_shape(self):
+        # No prefix cache to defeat: prime the exact prompt so prefill warms the measured length.
+        case = self.case("cold", 0)
+        argv = ["/bin/engine", "--prefix-cache-entries", "0", "--prefix-cache-disk=0"]
+        _, primes = self.run_sample(case, argv=argv)
+        self.assertEqual([p["messages"] for p in primes], [case["request"]["messages"]] * 2)
+
+    def test_cold_case_without_text_content_primes_exact_request(self):
+        for content in (None, []):
+            request = {"messages": [{"role": "user", "content": content}], "max_tokens": 4}
+            self.assertIs(bench._cold_prime_request(request), request)
 
     def test_warm_case_primes_its_exact_request(self):
         case = self.case("warm", 10)

@@ -216,7 +216,8 @@ def _cold_prime_request(request):
                      and part.get("type") == "text" and isinstance(part.get("text"), str)), "")
         content = [{"type": "text", "text": marker(text).rstrip()}, *content]
     else:
-        raise ValueError("cold-case priming requires text content in the first message")
+        # No text to perturb: prime the exact request, as before this policy existed.
+        return request
     messages[0] = dict(first, content=content)
     return dict(request, messages=messages)
 
@@ -224,12 +225,15 @@ def _cold_prime_request(request):
 def _prime_server(prepared, process, case, output):
     """Warm prefill+decode kernels and allocators with two untimed requests.
 
-    Warm cases prime their exact request; cold cases prime a distinct prompt.
+    Warm cases, and any case on an engine whose prefix cache is disabled, prime their
+    exact request, so prefill warms the measured sequence length. Only a cold case on a
+    prefix-caching engine primes a distinct (slightly longer) prompt, since its own
+    prompt would be served from cache.
     """
     manifest, _, _, _, endpoint, _ = prepared
     output.mkdir(mode=0o700, parents=True, exist_ok=True)
     request = _case_request(manifest, case)
-    if case.get("cache_policy") != "warm":
+    if case.get("cache_policy") != "warm" and not _cache_disabled(manifest["launch"].get("argv") or []):
         request = _cold_prime_request(request)
     timeout = manifest.get("timeouts", {}).get("request", 60)
     prime_tokens = min(request.get("max_tokens", 2), 2) if isinstance(request.get("max_tokens", 2), int) else 1
