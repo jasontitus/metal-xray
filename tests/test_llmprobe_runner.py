@@ -70,6 +70,42 @@ class LlmprobeRunnerTests(unittest.TestCase):
         self.assertEqual(m["engaged_spec_mode"], "mtp")
         self.assertEqual(len(m["context_scaling"]), 2)
 
+    def test_extract_metrics_parses_real_llmprobe_v2_target_tokens_schema(self) -> None:
+        v2_report = {
+            "version": 2,
+            "bench": {
+                "decodeTokPerSec": {"median": 90.0, "min": 89.7, "max": 92.9},
+                "prefillTokPerSec": {"median": 865.2, "min": 858.5, "max": 866.1},
+                "ttftMs": {"median": 287.0, "min": 246.0, "max": 306.0},
+                "speculative": {"predictableTokPerSec": 152.4, "novelTokPerSec": 75.1, "tokensPerStep": 5.82},
+                "batching": {"streams": 4, "decodeSumTokPerSec": 540.2},
+                "contextScaling": [
+                    {
+                        "targetTokens": 4096,
+                        "inputTokens": 4161,
+                        "decodeTokPerSec": 83.1,
+                        "prefillTokPerSec": 903.0,
+                        "ttftMs": 4618.0,
+                        "speculative": {"predictableTokPerSec": 131.5, "tokensPerStep": 2.87},
+                    },
+                    {
+                        "targetTokens": 16384,
+                        "inputTokens": 16504,
+                        "decodeTokPerSec": 92.3,
+                        "prefillTokPerSec": 855.0,
+                        "ttftMs": 19264.0,
+                        "speculative": {"predictableTokPerSec": 135.8, "tokensPerStep": 3.25},
+                    },
+                ],
+            },
+        }
+        m = extract_llmprobe_metrics(v2_report)
+        self.assertEqual([r["label"] for r in m["context_scaling"]], ["4k", "16k"])
+        self.assertEqual([r["tokens"] for r in m["context_scaling"]], [4096, 16384])
+        self.assertEqual(m["predictable_tok_per_sec"], 152.4)
+        self.assertEqual(m["batching_decode_sum_tok_per_sec"], 540.2)
+        self.assertEqual(m["context_scaling"][0]["predictable_tok_per_sec"], 131.5)
+
     def test_summarize_abba_passes_computes_paired_medians_and_ttft_speedup(self) -> None:
         def _mk_pass(arm: str, dec: float, pref: float, ttft: float, r4_dec: float) -> dict:
             rep = {

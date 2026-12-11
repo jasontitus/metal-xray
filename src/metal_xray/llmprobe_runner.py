@@ -379,19 +379,33 @@ def extract_llmprobe_metrics(report: dict[str, Any], server_log_text: str = "") 
         if not isinstance(pt, dict):
             continue
         pt_spec = pt.get("speculative") if isinstance(pt.get("speculative"), dict) else {}
-        tok_int = _parse_int_tokens(pt.get("tokens"))
-        label = pt.get("label") or pt.get("sizeLabel") or (str(tok_int) if tok_int is not None else "unknown")
+        tok_int = _parse_int_tokens(
+            pt.get("tokens") if pt.get("tokens") is not None
+            else (pt.get("targetTokens") if pt.get("targetTokens") is not None else pt.get("inputTokens"))
+        )
+        default_lbl = (
+            f"{tok_int // 1024}k"
+            if (tok_int is not None and tok_int >= 1024 and tok_int % 1024 == 0)
+            else (str(tok_int) if tok_int is not None else "unknown")
+        )
+        label = pt.get("label") or pt.get("sizeLabel") or pt.get("rung") or default_lbl
         rungs.append({
             "label": str(label),
             "tokens": tok_int,
+            "input_tokens": _parse_int_tokens(pt.get("inputTokens")),
             "decode_tok_per_sec": _scalar_or_stat_median(pt.get("decodeTokPerSec")),
+            "predictable_tok_per_sec": _finite_pos_float(pt_spec.get("predictableTokPerSec")),
             "prefill_tok_per_sec": _scalar_or_stat_median(pt.get("prefillTokPerSec")),
             "ttft_ms": _scalar_or_stat_median(pt.get("ttftMs")),
             "tokens_per_step": _finite_pos_float(pt_spec.get("tokensPerStep")),
         })
 
+    batching = bench.get("batching") if isinstance(bench.get("batching"), dict) else {}
     return {
         "decode_tok_per_sec": decode,
+        "predictable_tok_per_sec": _finite_pos_float(spec.get("predictableTokPerSec")),
+        "novel_tok_per_sec": _finite_pos_float(spec.get("novelTokPerSec")),
+        "batching_decode_sum_tok_per_sec": _finite_pos_float(batching.get("decodeSumTokPerSec")),
         "prefill_tok_per_sec": prefill,
         "prefill_unseen_tok_per_sec": prefill_unseen,
         "ttft_ms": ttft,
@@ -612,6 +626,10 @@ def summarize_abba_passes(passes: list[dict[str, Any]], *, expected_per_arm: int
 
     b_tps = [m["tokens_per_step"] for m in by_arm["baseline"] if m.get("tokens_per_step") is not None]
     c_tps = [m["tokens_per_step"] for m in by_arm["candidate"] if m.get("tokens_per_step") is not None]
+    b_pred = [m["predictable_tok_per_sec"] for m in by_arm["baseline"] if m.get("predictable_tok_per_sec") is not None]
+    c_pred = [m["predictable_tok_per_sec"] for m in by_arm["candidate"] if m.get("predictable_tok_per_sec") is not None]
+    b_bsum = [m["batching_decode_sum_tok_per_sec"] for m in by_arm["baseline"] if m.get("batching_decode_sum_tok_per_sec") is not None]
+    c_bsum = [m["batching_decode_sum_tok_per_sec"] for m in by_arm["candidate"] if m.get("batching_decode_sum_tok_per_sec") is not None]
 
     rung_order: list[str] = []
     rung_vals: dict[str, dict[str, dict[str, list[float]]]] = {}
@@ -623,10 +641,11 @@ def summarize_abba_passes(passes: list[dict[str, Any]], *, expected_per_arm: int
                     rung_order.append(lbl)
                     rung_vals[lbl] = {
                         "decode_tok_per_sec": {"baseline": [], "candidate": []},
+                        "predictable_tok_per_sec": {"baseline": [], "candidate": []},
                         "prefill_tok_per_sec": {"baseline": [], "candidate": []},
                         "ttft_ms": {"baseline": [], "candidate": []},
                     }
-                for mk in ("decode_tok_per_sec", "prefill_tok_per_sec", "ttft_ms"):
+                for mk in ("decode_tok_per_sec", "predictable_tok_per_sec", "prefill_tok_per_sec", "ttft_ms"):
                     if r.get(mk) is not None:
                         rung_vals[lbl][mk][arm].append(float(r[mk]))
 
@@ -636,6 +655,10 @@ def summarize_abba_passes(passes: list[dict[str, Any]], *, expected_per_arm: int
             "decode_tok_per_sec": _summarize_metric_pair(
                 rung_vals[lbl]["decode_tok_per_sec"]["baseline"],
                 rung_vals[lbl]["decode_tok_per_sec"]["candidate"],
+            ),
+            "predictable_tok_per_sec": _summarize_metric_pair(
+                rung_vals[lbl]["predictable_tok_per_sec"]["baseline"],
+                rung_vals[lbl]["predictable_tok_per_sec"]["candidate"],
             ),
             "prefill_tok_per_sec": _summarize_metric_pair(
                 rung_vals[lbl]["prefill_tok_per_sec"]["baseline"],
@@ -650,6 +673,8 @@ def summarize_abba_passes(passes: list[dict[str, Any]], *, expected_per_arm: int
 
     return {
         "decode_tok_per_sec": _summarize_metric_pair(b_dec, c_dec),
+        "predictable_tok_per_sec": _summarize_metric_pair(b_pred, c_pred),
+        "batching_decode_sum_tok_per_sec": _summarize_metric_pair(b_bsum, c_bsum),
         "prefill_tok_per_sec": _summarize_metric_pair(*_collect("prefill_tok_per_sec")),
         "prefill_unseen_tok_per_sec": _summarize_metric_pair(*_collect("prefill_unseen_tok_per_sec")),
         "ttft_ms": _summarize_metric_pair(*_collect("ttft_ms"), lower_is_better=True),
