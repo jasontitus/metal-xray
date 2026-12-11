@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import shutil
 import subprocess
@@ -499,6 +500,37 @@ class AcquisitionSafetyTests(unittest.TestCase):
             autotuner.run_probe_on_remote_mac("host", {"mode": "sweep"}, require_free_lock=False)
         self.assertIn('GPU_LOCK_SETTLE_MAX_S="${GPU_LOCK_SETTLE_MAX_S:-0}"', captured["script"])
         self.assertIn(".compiler_sha256", captured["script"])
+
+    def test_remote_work_dir_fallback_must_be_an_owned_private_directory(self):
+        captured = {}
+
+        def fake_remote(command, **kwargs):
+            captured["script"] = command[-1]
+            raise autotuner._ProbeFailure("interrupt", "stop after staging")
+
+        with tempfile.TemporaryDirectory() as directory:
+            planted = Path(directory) / "elsewhere"
+            planted.mkdir()
+            work = Path(directory) / "worker"
+            # Both the configured name and its predictable per-uid fallback are planted links.
+            work.symlink_to(planted)
+            Path(f"{work}_{os.getuid()}").symlink_to(planted)
+            with patch.object(autotuner, "_run_owned", side_effect=fake_remote):
+                autotuner.run_probe_on_remote_mac("host", {"mode": "sweep"}, require_free_lock=False,
+                                                  remote_dir=str(work))
+            script = captured["script"]
+            start = script.index("WORK_DIR=")
+            fragment = "set -eu\numask 077\n" + script[start:script.index("stage=$(mktemp", start)] + "echo staged\n"
+            refused = subprocess.run(["/bin/bash", "-c", fragment], capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("unsafe work directory", refused.stderr)
+            self.assertEqual(list(planted.iterdir()), [])
+
+            fresh = Path(directory) / "fresh"
+            fragment = fragment.replace(shlex.quote(str(work)), shlex.quote(str(fresh)))
+            accepted = subprocess.run(["/bin/bash", "-c", fragment], capture_output=True, text=True, timeout=10)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertEqual(fresh.stat().st_mode & 0o777, 0o700)
 
     def test_warm_air_runner_and_capture_caches_spawn_zero_subprocesses_and_detect_tampering(self):
         from metal_xray import air_analyzer, capture

@@ -13,6 +13,7 @@ Hardened post-adversarial review:
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import copy
 from dataclasses import asdict, dataclass, field
@@ -254,21 +255,30 @@ class _CompileBackend(str):
 
 
 _DEFAULT_SUBPROCESS_RUN = subprocess.run
+_AIR_CACHE_LOCK = threading.RLock()
+_PREP_CACHE_MAX = 512
 # Value: whether `TOOLCHAINS=Metal` must be added. Never a frozen `os.environ` snapshot:
 # the override env is rebuilt from the live environment on every use.
 _XCRUN_ENV_CACHE: dict[tuple[str | None, ...], bool] = {}
 _TOOLCHAIN_IDENTITY_CACHE: dict[tuple[Any, ...], tuple[tuple[Any, ...] | None, dict[str, Any]]] = {}
 _XCODE_SELECT_LINK = "/var/db/xcode_select_link"
-_PREP_EVIDENCE_CACHE: dict[str, dict[str, Any]] = {}
+_PREP_EVIDENCE_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _AUTO_XCRUN_ENV = object()
 
 
 def _env_toolchain_key() -> tuple[str | None, ...]:
+    xcode_link_sig: tuple[int, int, int, int, int] | None = None
+    try:
+        st = Path("/var/db/xcode_select_link").lstat()
+        xcode_link_sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    except OSError:
+        xcode_link_sig = None
     return (
         os.environ.get("DEVELOPER_DIR"),
         os.environ.get("SDKROOT"),
         os.environ.get("TOOLCHAINS"),
         os.environ.get("PATH"),
+        str(xcode_link_sig) if xcode_link_sig is not None else None,
     )
 
 
@@ -304,17 +314,20 @@ def _override_env(needs_toolchains: bool) -> dict[str, str] | None:
 
 def clear_toolchain_caches() -> None:
     """Clear in-process xcrun/toolchain/preprocess memoization caches."""
-    _XCRUN_ENV_CACHE.clear()
-    _TOOLCHAIN_IDENTITY_CACHE.clear()
-    _PREP_EVIDENCE_CACHE.clear()
+    with _AIR_CACHE_LOCK:
+        _XCRUN_ENV_CACHE.clear()
+        _TOOLCHAIN_IDENTITY_CACHE.clear()
+        _PREP_EVIDENCE_CACHE.clear()
 
 
 def local_xcrun_env() -> dict[str, str] | None:
     """Return an env dict for local `xcrun metal`, falling back to `TOOLCHAINS=Metal` on macOS 26+/27 cryptex installs."""
     can_cache = subprocess.run is _DEFAULT_SUBPROCESS_RUN
     env_key = _env_toolchain_key()
-    if can_cache and env_key in _XCRUN_ENV_CACHE:
-        return _override_env(_XCRUN_ENV_CACHE[env_key])
+    if can_cache:
+        with _AIR_CACHE_LOCK:
+            if env_key in _XCRUN_ENV_CACHE:
+                return _override_env(_XCRUN_ENV_CACHE[env_key])
     resolved: dict[str, str] | None = None
     found = False
     try:
@@ -335,7 +348,8 @@ def local_xcrun_env() -> dict[str, str] | None:
     except (OSError, subprocess.SubprocessError):
         pass
     if can_cache and found:
-        _XCRUN_ENV_CACHE[env_key] = resolved is not None
+        with _AIR_CACHE_LOCK:
+            _XCRUN_ENV_CACHE[env_key] = resolved is not None
     return resolved
 
 
@@ -355,8 +369,12 @@ def _toolchain_identity_ex(
     can_cache = subprocess.run is _DEFAULT_SUBPROCESS_RUN
     eff_toolchains = (xcrun_env or {}).get("TOOLCHAINS") or os.environ.get("TOOLCHAINS")
     cache_key = (_env_toolchain_key(), eff_toolchains)
-    if can_cache and not refresh and cache_key in _TOOLCHAIN_IDENTITY_CACHE:
-        expected_sig, cached_ident = _TOOLCHAIN_IDENTITY_CACHE[cache_key]
+    memo = None
+    if can_cache and not refresh:
+        with _AIR_CACHE_LOCK:
+            memo = _TOOLCHAIN_IDENTITY_CACHE.get(cache_key)
+    if memo is not None:
+        expected_sig, cached_ident = memo
         if expected_sig is not None and _toolchain_pin(cached_ident) == expected_sig:
             return dict(cached_ident), True
     identity: dict[str, Any] = {}
@@ -386,7 +404,8 @@ def _toolchain_identity_ex(
         except OSError:
             comp_sig = None
     if can_cache and comp_sig is not None and identity.get("compiler_sha256"):
-        _TOOLCHAIN_IDENTITY_CACHE[cache_key] = (comp_sig, dict(identity))
+        with _AIR_CACHE_LOCK:
+            _TOOLCHAIN_IDENTITY_CACHE[cache_key] = (comp_sig, dict(identity))
     return identity, False
 
 
@@ -535,13 +554,6 @@ def _try_load_cached_air(cache_dir: Path, key: str, provenance: dict[str, Any]) 
     return None
 
 
-def _copy_outcome(
-    outcome: tuple[str | None, _CompileBackend, str | None],
-) -> tuple[str | None, _CompileBackend, str | None]:
-    ir, backend, err = outcome
-    return ir, _CompileBackend(str(backend), copy.deepcopy(getattr(backend, "provenance", {}))), err
-
-
 def compile_msl_batch_to_air(
     items: list[tuple[str, str | None]],
     *,
@@ -581,17 +593,24 @@ def compile_msl_batch_to_air(
             provenance = _compile_provenance(code, requested, toolchain, "local", fast_math=fast_math)
             if provenance["cache_eligible"] and can_fast_prep:
                 prep_key = _pre_preprocess_key(provenance)
-                cached_ev = _PREP_EVIDENCE_CACHE.get(prep_key)
+                with _AIR_CACHE_LOCK:
+                    cached_ev = _PREP_EVIDENCE_CACHE.get(prep_key)
+                    if cached_ev is not None:
+                        _PREP_EVIDENCE_CACHE.move_to_end(prep_key)
+                        cached_ev = dict(cached_ev)
                 if cached_ev is None:
                     try:
                         loaded_ev = json.loads((cache_dir / f"{prep_key}.prep").read_text(encoding="utf-8"))
                         if isinstance(loaded_ev, dict) and loaded_ev.get("status") != "unavailable":
                             cached_ev = loaded_ev
-                            _PREP_EVIDENCE_CACHE[prep_key] = dict(cached_ev)
+                            with _AIR_CACHE_LOCK:
+                                _PREP_EVIDENCE_CACHE[prep_key] = dict(cached_ev)
+                                while len(_PREP_EVIDENCE_CACHE) > _PREP_CACHE_MAX:
+                                    _PREP_EVIDENCE_CACHE.popitem(last=False)
                     except (OSError, ValueError, TypeError):
                         cached_ev = None
                 if cached_ev is not None:
-                    candidate_prov = {**provenance, "specialization_evidence": dict(cached_ev)}
+                    candidate_prov = {**copy.deepcopy(provenance), "specialization_evidence": dict(cached_ev)}
                     fast_key = _cache_key(candidate_prov)
                     cached_ir = _try_load_cached_air(cache_dir, fast_key, candidate_prov)
                     if cached_ir is not None:
@@ -676,9 +695,16 @@ def compile_msl_batch_to_air(
             else:
                 compiled_misses = [_compile_miss(c, r) for c, r in miss_order]
             for pair, outcome in zip(miss_order, compiled_misses):
-                for n, idx in enumerate(miss_groups[pair]):
-                    # Duplicates get independent backend/provenance objects (no cross-item aliasing).
-                    results[idx] = outcome if n == 0 else _copy_outcome(outcome)
+                ir_text, base_backend, err_msg = outcome
+                for dup_pos, idx in enumerate(miss_groups[pair]):
+                    prov_copy = copy.deepcopy(getattr(base_backend, "provenance", {}))
+                    if dup_pos > 0 and ir_text is not None and prov_copy.get("cache_eligible"):
+                        prov_copy["cache_hit"] = True
+                        raw_ir = ir_text.split("\n", 1)[1] if ir_text.startswith(_PROVENANCE_PREFIX) else ir_text
+                        slot_ir = _with_provenance(raw_ir, prov_copy)
+                    else:
+                        slot_ir = ir_text
+                    results[idx] = (slot_ir, _CompileBackend(str(base_backend), prov_copy), err_msg)
         else:
             for entry in miss_order:
                 c, r, idx = entry  # type: ignore[misc]
@@ -808,8 +834,9 @@ def _cached_or_default_xcrun_env(xcrun_env: Any) -> dict[str, str] | None:
         return xcrun_env
     if subprocess.run is _DEFAULT_SUBPROCESS_RUN:
         env_key = _env_toolchain_key()
-        if env_key in _XCRUN_ENV_CACHE:
-            return _override_env(_XCRUN_ENV_CACHE[env_key])
+        with _AIR_CACHE_LOCK:
+            if env_key in _XCRUN_ENV_CACHE:
+                return _override_env(_XCRUN_ENV_CACHE[env_key])
     return None
 
 
@@ -911,21 +938,34 @@ def _atomic_write_text(target: Path, content: str) -> None:
     import tempfile
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    fd_owned = True
     try:
         # mkstemp creates 0600; restore the umask-governed mode a plain write would have used.
         os.fchmod(fd, 0o666 & ~_process_umask())
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+        fd_owned = False
+        with fh:
             fh.write(content)
         os.replace(tmp_path, target)
-    except OSError:
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_path)
         except OSError:
             pass
+        raise
 
 
 def _save_prep_sidecar(cache_dir: Path, prep_key: str, specialization_evidence: dict[str, Any]) -> None:
-    _PREP_EVIDENCE_CACHE[prep_key] = dict(specialization_evidence)
+    with _AIR_CACHE_LOCK:
+        _PREP_EVIDENCE_CACHE[prep_key] = dict(specialization_evidence)
+        _PREP_EVIDENCE_CACHE.move_to_end(prep_key)
+        while len(_PREP_EVIDENCE_CACHE) > _PREP_CACHE_MAX:
+            _PREP_EVIDENCE_CACHE.popitem(last=False)
     try:
         _atomic_write_text(
             cache_dir / f"{prep_key}.prep",

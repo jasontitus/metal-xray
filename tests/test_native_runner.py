@@ -639,16 +639,16 @@ class TestNativeRunnerSourceContracts(unittest.TestCase):
         self.assertIn("arg.index != 0 || dyn_tg < required_tg", self.source)
 
     def test_null_dtype_is_absent_and_tolerances_are_type_checked(self) -> None:
-        self.assertIn("raw_check_dtype == [NSNull null]", self.source)
-        self.assertIn("raw_dt == [NSNull null]", self.source)
+        self.assertIn('nonnull_json(req[@"check_dtype"]) ?: @"f32"', self.source)
+        self.assertIn('nonnull_json(cdict[@"dtype"]) ?: check_dtype', self.source)
         self.assertNotIn('[req[@"atol"] ?: @1e-2 doubleValue]', self.source)
         self.assertNotIn('[cdict[@"atol"] doubleValue]', self.source)
-        for call in ('tolerance_value(req[@"atol"], 1e-2, @"atol")',
-                     'tolerance_value(req[@"rtol"], 1e-2, @"rtol")',
-                     'tolerance_value(cdict[@"atol"], atol, @"checks atol")',
-                     'tolerance_value(cdict[@"rtol"], rtol, @"checks rtol")'):
+        for call in ('json_double(req[@"atol"], 1e-2, atol)',
+                     'json_double(req[@"rtol"], 1e-2, rtol)',
+                     'json_double(cdict[@"atol"], atol, catol)',
+                     'json_double(cdict[@"rtol"], rtol, crtol)'):
             self.assertIn(call, self.source)
-        self.assertIn("CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()", self.source)
+        self.assertIn("CFGetTypeID((__bridge CFTypeRef)v) == CFBooleanGetTypeID()", self.source)
 
 
 class TestDifferentialResponseValidation(unittest.TestCase):

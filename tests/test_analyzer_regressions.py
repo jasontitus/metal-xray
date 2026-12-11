@@ -189,8 +189,13 @@ class ToolchainMemoRegressionTests(_FakeToolchainCase):
             [("kernel void k() {}", "metal3.1"), ("kernel void k() {}", "metal3.1")], allow_remote=False,
         )
         (ir_a, be_a, _), (ir_b, be_b, _) = outcomes
-        self.assertEqual(ir_a, ir_b)
-        self.assertEqual(be_a.provenance, be_b.provenance)
+        # The duplicate is served from the first item's compile: identical apart from
+        # `cache_hit`, and its embedded IR provenance says the same as its backend.
+        self.assertFalse(be_a.provenance["cache_hit"])
+        self.assertTrue(be_b.provenance["cache_hit"])
+        self.assertEqual({**be_a.provenance, "cache_hit": True}, be_b.provenance)
+        self.assertEqual(ir_a.split("\n", 1)[1], ir_b.split("\n", 1)[1])
+        self.assertIn('"cache_hit": true', ir_b.split("\n", 1)[0])
         self.assertIsNot(be_a, be_b)
         self.assertIsNot(be_a.provenance, be_b.provenance)
         be_a.provenance["toolchain"]["compiler_path"] = "mutated"

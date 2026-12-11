@@ -21,7 +21,35 @@
 static constexpr NSUInteger GUARD_BYTES = 256; // Also a safe Metal buffer offset alignment.
 static constexpr uint8_t GUARD_VALUE = 0xD3;
 
+static id nonnull_json(id value) {
+    return (value == nil || value == (id)[NSNull null]) ? nil : value;
+}
+
+static bool json_bool(id value, bool default_val, bool& out) {
+    id v = nonnull_json(value);
+    if (!v) {
+        out = default_val;
+        return true;
+    }
+    if (![v isKindOfClass:[NSNumber class]]) return false;
+    out = [v boolValue];
+    return true;
+}
+
+static bool json_double(id value, double default_val, double& out) {
+    id v = nonnull_json(value);
+    if (!v) {
+        out = default_val;
+        return true;
+    }
+    if (![v isKindOfClass:[NSNumber class]] ||
+        CFGetTypeID((__bridge CFTypeRef)v) == CFBooleanGetTypeID()) return false;
+    out = [v doubleValue];
+    return true;
+}
+
 static bool unsigned_number(id value, uint64_t& out) {
+    value = nonnull_json(value);
     if (![value isKindOfClass:[NSNumber class]] ||
         CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) return false;
     const char* text = [[value stringValue] UTF8String];
@@ -233,14 +261,17 @@ int main(int argc, const char* argv[]) {
         }
 
         MTLCompileOptions* comp_opts = [[MTLCompileOptions alloc] init];
+        bool fast_math_val = true;
+        if (!json_bool(req[@"fast_math"], true, fast_math_val))
+            fail(@"fast_math must be a boolean");
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        comp_opts.fastMathEnabled = [req[@"fast_math"] ?: @YES boolValue];
+        comp_opts.fastMathEnabled = fast_math_val;
 #pragma clang diagnostic pop
-        if (req[@"metal_std"]) {
-            if (![req[@"metal_std"] isKindOfClass:[NSString class]])
+        if (nonnull_json(req[@"metal_std"])) {
+            if (![nonnull_json(req[@"metal_std"]) isKindOfClass:[NSString class]])
                 fail(@"metal_std must be a string");
-            NSString* std_name = [(NSString*)req[@"metal_std"] lowercaseString];
+            NSString* std_name = [(NSString*)nonnull_json(req[@"metal_std"]) lowercaseString];
             if ([std_name isEqual:@"metal2.4"]) comp_opts.languageVersion = (MTLLanguageVersion)((2 << 16) + 4);
             else if ([std_name isEqual:@"metal3.0"]) comp_opts.languageVersion = (MTLLanguageVersion)((3 << 16) + 0);
             else if ([std_name isEqual:@"metal3.1"]) comp_opts.languageVersion = (MTLLanguageVersion)((3 << 16) + 1);
@@ -249,7 +280,9 @@ int main(int argc, const char* argv[]) {
             else fail(@"unsupported metal_std");
         }
 
-        NSString* src = req[@"source"] ?: @"";
+        id raw_src = nonnull_json(req[@"source"]) ?: @"";
+        if (![raw_src isKindOfClass:[NSString class]]) fail(@"source must be a string");
+        NSString* src = (NSString*)raw_src;
         id<MTLLibrary> default_lib = nil;
         if (src.length > 0) {
             NSError* lib_err = nil;
@@ -264,18 +297,18 @@ int main(int argc, const char* argv[]) {
         }
 
         NSMutableDictionary<NSString*, id<MTLLibrary>>* lib_cache = [NSMutableDictionary dictionary];
-        NSArray* candidates = req[@"candidates"] ?: @[];
-        std::vector<CandidatePlan> plans(candidates.count);
-        NSArray* buf_specs = req[@"buffers"] ?: @[];
+        NSArray* candidates = nonnull_json(req[@"candidates"]) ?: @[];
         if (![candidates isKindOfClass:[NSArray class]] || candidates.count == 0)
             fail(@"candidates must be a nonempty array");
+        std::vector<CandidatePlan> plans(candidates.count);
+        NSArray* buf_specs = nonnull_json(req[@"buffers"]) ?: @[];
         if (![buf_specs isKindOfClass:[NSArray class]]) fail(@"buffers must be an array");
         std::map<NSUInteger, size_t> buffer_slots;
         for (NSUInteger bi = 0; bi < buf_specs.count; ++bi) {
             NSDictionary* spec = buf_specs[bi];
             uint64_t slot;
             if (![spec isKindOfClass:[NSDictionary class]] ||
-                !unsigned_number(spec[@"binding_index"] ?: @(bi), slot) || slot >= 31)
+                !unsigned_number(nonnull_json(spec[@"binding_index"]) ?: @(bi), slot) || slot >= 31)
                 fail(@"buffer binding_index must be an integer in [0, 30]");
             if (!buffer_slots.emplace((NSUInteger)slot, bi).second) fail(@"duplicate buffer binding_index");
         }
@@ -284,10 +317,19 @@ int main(int argc, const char* argv[]) {
             NSDictionary* cand = candidates[ci];
             if (![cand isKindOfClass:[NSDictionary class]]) fail(@"candidate must be an object");
             CandidatePlan& plan = plans[ci];
-            plan.label = cand[@"label"] ?: [NSString stringWithFormat:@"cand_%lu", (unsigned long)ci];
+            id raw_label = nonnull_json(cand[@"label"]);
+            plan.label = [raw_label isKindOfClass:[NSString class]]
+                ? (NSString*)raw_label
+                : [NSString stringWithFormat:@"cand_%lu", (unsigned long)ci];
 
             id<MTLLibrary> cand_default_lib = default_lib;
-            NSString* cand_src = cand[@"source"];
+            id raw_cand_src = nonnull_json(cand[@"source"]);
+            NSString* cand_src = [raw_cand_src isKindOfClass:[NSString class]] ? (NSString*)raw_cand_src : nil;
+            if (raw_cand_src && !cand_src) {
+                plan.valid = false;
+                plan.error_msg = @"candidate source must be a string";
+                continue;
+            }
             if (cand_src && cand_src.length > 0) {
                 cand_default_lib = lib_cache[cand_src];
                 if (!cand_default_lib) {
@@ -302,7 +344,7 @@ int main(int argc, const char* argv[]) {
                 }
             }
 
-            NSArray* steps = cand[@"steps"] ?: @[cand];
+            NSArray* steps = nonnull_json(cand[@"steps"]) ?: @[cand];
             if (![steps isKindOfClass:[NSArray class]] || steps.count == 0) {
                 plan.error_msg = @"candidate steps must be a nonempty array";
                 continue;
@@ -314,7 +356,11 @@ int main(int argc, const char* argv[]) {
                     plan.error_msg = @"step must be an object"; ok = false; break;
                 }
                 id<MTLLibrary> lib = cand_default_lib;
-                NSString* step_src = st[@"source"];
+                id raw_step_src = nonnull_json(st[@"source"]);
+                NSString* step_src = [raw_step_src isKindOfClass:[NSString class]] ? (NSString*)raw_step_src : nil;
+                if (raw_step_src && !step_src) {
+                    plan.error_msg = @"step source must be a string"; ok = false; break;
+                }
                 if (step_src && step_src.length > 0) {
                     lib = lib_cache[step_src];
                     if (!lib) {
@@ -333,7 +379,11 @@ int main(int argc, const char* argv[]) {
                     ok = false;
                     break;
                 }
-                NSString* fn_name = st[@"function_name"] ?: req[@"function_name"] ?: @"kernel_main";
+                id raw_fn = nonnull_json(st[@"function_name"]) ?: nonnull_json(req[@"function_name"]) ?: @"kernel_main";
+                if (![raw_fn isKindOfClass:[NSString class]]) {
+                    plan.error_msg = @"function_name must be a string"; ok = false; break;
+                }
+                NSString* fn_name = (NSString*)raw_fn;
                 id<MTLFunction> base_fn = [lib newFunctionWithName:fn_name];
                 if (!base_fn) {
                     // Report the missing entry point before any constant validation can mask it.
@@ -342,7 +392,7 @@ int main(int argc, const char* argv[]) {
                     break;
                 }
                 MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
-                NSArray* consts = st[@"constants"] ?: @[];
+                NSArray* consts = nonnull_json(st[@"constants"]) ?: @[];
                 std::set<NSUInteger> supplied_constants;
                 if (![consts isKindOfClass:[NSArray class]]) {
                     plan.error_msg = @"constants must be an array";
@@ -603,24 +653,21 @@ int main(int argc, const char* argv[]) {
 
         uint64_t hard_cap_bytes = (uint64_t)((double)rec_ws * 0.65);
         uint64_t default_cap_bytes = (uint64_t)((double)rec_ws * 0.50);
-        uint64_t max_alloc_bytes = req[@"max_alloc_mb"]
-            ? std::min(hard_cap_bytes, (uint64_t)[req[@"max_alloc_mb"] unsignedLongLongValue] * 1024ULL * 1024ULL)
-            : default_cap_bytes;
+        uint64_t max_alloc_mb = 0;
+        uint64_t max_alloc_bytes = default_cap_bytes;
+        if (nonnull_json(req[@"max_alloc_mb"])) {
+            if (!unsigned_number(req[@"max_alloc_mb"], max_alloc_mb))
+                fail(@"max_alloc_mb must be a nonnegative integer");
+            max_alloc_bytes = std::min(hard_cap_bytes, max_alloc_mb * 1024ULL * 1024ULL);
+        }
 
-        // Absent tolerances take the default; JSON null, strings and booleans are rejected
-        // rather than silently coerced by -doubleValue (or crashing on NSNull).
-        auto tolerance_value = [&](id value, double fallback, NSString* name) -> double {
-            if (value == nil) return fallback;
-            if (![value isKindOfClass:[NSNumber class]] ||
-                CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID())
-                fail([NSString stringWithFormat:@"%@ must be a number", name]);
-            return [(NSNumber*)value doubleValue];
-        };
-        double atol = tolerance_value(req[@"atol"], 1e-2, @"atol");
-        double rtol = tolerance_value(req[@"rtol"], 1e-2, @"rtol");
-        if (!std::isfinite(atol) || !std::isfinite(rtol) || atol < 0 || rtol < 0)
+        double atol = 1e-2, rtol = 1e-2;
+        if (!json_double(req[@"atol"], 1e-2, atol) || !json_double(req[@"rtol"], 1e-2, rtol) ||
+            !std::isfinite(atol) || !std::isfinite(rtol) || atol < 0 || rtol < 0)
             fail(@"tolerances must be finite and nonnegative");
-        bool bit_exact = [req[@"bit_exact"] boolValue];
+        bool bit_exact = false;
+        if (!json_bool(req[@"bit_exact"], false, bit_exact))
+            fail(@"bit_exact must be a boolean");
 
         struct CheckTarget {
             NSUInteger binding_slot = 0;
@@ -633,15 +680,14 @@ int main(int argc, const char* argv[]) {
         };
         std::vector<CheckTarget> check_targets;
         std::map<size_t, size_t> checked_ordinals;
-        // JSON null means absent, exactly like an omitted key.
-        id raw_check_dtype = req[@"check_dtype"];
-        NSString* check_dtype = (raw_check_dtype == nil || raw_check_dtype == [NSNull null])
-            ? @"f32" : (NSString*)raw_check_dtype;
+        id raw_check_dt = nonnull_json(req[@"check_dtype"]) ?: @"f32";
+        if (![raw_check_dt isKindOfClass:[NSString class]]) fail(@"unsupported check_dtype");
+        NSString* check_dtype = (NSString*)raw_check_dt;
         uint64_t ref_idx = 0;
-        if (req[@"checks"] != nil) {
-            if (req[@"check_buffer_index"] != nil)
+        if (nonnull_json(req[@"checks"]) != nil) {
+            if (nonnull_json(req[@"check_buffer_index"]) != nil)
                 fail(@"cannot specify both checks and check_buffer_index");
-            NSArray* raw_checks = req[@"checks"];
+            NSArray* raw_checks = nonnull_json(req[@"checks"]);
             if (![raw_checks isKindOfClass:[NSArray class]] || raw_checks.count == 0)
                 fail(@"checks must be a nonempty array");
             std::set<uint64_t> seen_slots;
@@ -653,24 +699,24 @@ int main(int argc, const char* argv[]) {
                 if (!unsigned_number(cdict[@"buffer_index"], slot) || !buffer_slots.count(slot) ||
                     !seen_slots.insert(slot).second)
                     fail(@"checks buffer_index must name a unique allocated binding");
-                id raw_dt = cdict[@"dtype"];
-                NSString* dt_name = (raw_dt == nil || raw_dt == [NSNull null]) ? check_dtype : (NSString*)raw_dt;
-                if (![dt_name isKindOfClass:[NSString class]]) fail(@"unsupported check dtype");
+                id dt_obj = nonnull_json(cdict[@"dtype"]) ?: check_dtype;
+                if (![dt_obj isKindOfClass:[NSString class]]) fail(@"unsupported check dtype");
+                NSString* dt_name = (NSString*)dt_obj;
                 OutputType dt = output_type(dt_name);
                 if (!dt.bytes) fail(@"unsupported check dtype");
                 if (!unsigned_number(cdict[@"elements"], elems))
                     fail(@"correctness requires explicit nonnegative elements");
-                double catol = tolerance_value(cdict[@"atol"], atol, @"checks atol");
-                double crtol = tolerance_value(cdict[@"rtol"], rtol, @"checks rtol");
-                if (!std::isfinite(catol) || !std::isfinite(crtol) || catol < 0 || crtol < 0)
+                double catol = atol, crtol = rtol;
+                if (!json_double(cdict[@"atol"], atol, catol) || !json_double(cdict[@"rtol"], rtol, crtol) ||
+                    !std::isfinite(catol) || !std::isfinite(crtol) || catol < 0 || crtol < 0)
                     fail(@"tolerances must be finite and nonnegative");
                 size_t ord = buffer_slots.at(slot);
                 checked_ordinals[ord] = check_targets.size();
                 check_targets.push_back({(NSUInteger)slot, ord, elems, dt_name, dt, catol, crtol});
             }
-            if (!unsigned_number(req[@"reference_index"] ?: @0, ref_idx) || ref_idx >= plans.size())
+            if (!unsigned_number(nonnull_json(req[@"reference_index"]) ?: @0, ref_idx) || ref_idx >= plans.size())
                 fail(@"reference_index is out of range");
-        } else if (req[@"check_buffer_index"] != nil) {
+        } else if (nonnull_json(req[@"check_buffer_index"]) != nil) {
             uint64_t slot = 0, check_elements = 0;
             if (!unsigned_number(req[@"check_buffer_index"], slot) || !buffer_slots.count(slot))
                 fail(@"check_buffer_index does not name an allocated binding");
@@ -678,7 +724,7 @@ int main(int argc, const char* argv[]) {
             if (!dtype.bytes) fail(@"unsupported check_dtype");
             if (!unsigned_number(req[@"check_elements"], check_elements))
                 fail(@"correctness requires explicit nonnegative check_elements");
-            if (!unsigned_number(req[@"reference_index"] ?: @0, ref_idx) || ref_idx >= plans.size())
+            if (!unsigned_number(nonnull_json(req[@"reference_index"]) ?: @0, ref_idx) || ref_idx >= plans.size())
                 fail(@"reference_index is out of range");
             size_t ord = buffer_slots.at(slot);
             checked_ordinals[ord] = 0;
@@ -697,16 +743,19 @@ int main(int argc, const char* argv[]) {
         uint64_t total_alloc_bytes = 0;
         std::vector<BufferState> buffers(buf_specs.count);
         uint64_t warmup, rounds, repeats, abba_rounds = 0;
-        if (!unsigned_number(req[@"warmup"] ?: @4, warmup) ||
-            !unsigned_number(req[@"iters"] ?: @12, rounds) || rounds == 0 ||
-            !unsigned_number(req[@"repeats_per_cb"] ?: @1, repeats) || repeats == 0 ||
+        id raw_iters = nonnull_json(req[@"iters"]) ?: nonnull_json(req[@"repeats"]) ?: @12;
+        if (!unsigned_number(nonnull_json(req[@"warmup"]) ?: @4, warmup) ||
+            !unsigned_number(raw_iters, rounds) || rounds == 0 ||
+            !unsigned_number(nonnull_json(req[@"repeats_per_cb"]) ?: @1, repeats) || repeats == 0 ||
             warmup > INT_MAX || rounds > INT_MAX || repeats > INT_MAX)
             fail(@"invalid warmup, iters, or repeats_per_cb");
-        if (req[@"abba_rounds"] && (!unsigned_number(req[@"abba_rounds"], abba_rounds) ||
+        if (nonnull_json(req[@"abba_rounds"]) && (!unsigned_number(req[@"abba_rounds"], abba_rounds) ||
             abba_rounds == 0 || abba_rounds > INT_MAX || plans.size() != 2))
             fail(@"abba_rounds requires a positive integer and exactly two candidates");
-        bool reset_repetitions = [req[@"reset_between_repetitions"] boolValue];
-        bool idempotent = [req[@"idempotent"] boolValue];
+        bool reset_repetitions = false, idempotent = false;
+        if (!json_bool(req[@"reset_between_repetitions"], false, reset_repetitions) ||
+            !json_bool(req[@"idempotent"], false, idempotent))
+            fail(@"reset_between_repetitions and idempotent must be booleans");
         if (repeats > 1 && !idempotent && !reset_repetitions)
             fail(@"repetitions require idempotent:true or reset_between_repetitions:true");
 
@@ -839,6 +888,7 @@ int main(int argc, const char* argv[]) {
         };
         auto execute = [&](CandidatePlan& pl, NSUInteger count,
                            id<MTLCounterSampleBuffer> counter_buffer, bool stage_sampling) -> Execution {
+            @autoreleasepool {
             @try {
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
                 if (!cb) return {false, 0, @"command buffer allocation failed"};
@@ -894,11 +944,13 @@ int main(int argc, const char* argv[]) {
             } @catch (NSException* ex) {
                 return {false, 0, ex.reason ?: @"Metal command encoding exception"};
             }
+            }
         };
         auto record_failure = [&](CandidatePlan& pl, NSString* error) {
             pl.timing_failed = true;
             pl.timing_error = error;
             pl.error_msg = error;
+            pl.samples_us.clear();
         };
         auto record_mismatch = [&](CandidatePlan& pl, const CheckTarget& ct, size_t index,
                                    const uint8_t* cur, const uint8_t* ref, NSString* kind, double difference) {
@@ -973,6 +1025,9 @@ int main(int argc, const char* argv[]) {
                 CandidatePlan& pl = plans[ci];
                 if (!pl.valid) continue;
                 std::vector<std::vector<uint8_t>> first(check_targets.size());
+                std::vector<std::vector<uint8_t>> nan_seen(check_targets.size());
+                for (size_t ti = 0; ti < check_targets.size(); ++ti)
+                    nan_seen[ti].assign((size_t)check_targets[ti].elements, 0);
                 bool passes_ok = true;
                 // First execute the declared initializer used by timing, then
                 // independently require both poison passes to reproduce it.
@@ -1022,7 +1077,10 @@ int main(int argc, const char* argv[]) {
                                 }
                                 if (ct.type.floating && (!std::isfinite(float_value(a, ct.dtype_name)) ||
                                     !std::isfinite(float_value(b, ct.dtype_name)))) {
-                                    ++pl.nan_count;
+                                    if (!nan_seen[ti][i]) {
+                                        nan_seen[ti][i] = 1;
+                                        ++pl.nan_count;
+                                    }
                                     passes_ok = false;
                                 }
                             }
@@ -1064,7 +1122,10 @@ int main(int argc, const char* argv[]) {
                         if (!ex.ok) {
                             pl.parity_ok = false;
                             record_failure(pl, ex.error);
-                            if (ci == ref_idx) reference_ok = false;
+                            if (ci == ref_idx) {
+                                reference_ok = false;
+                                for (auto& other : plans) other.parity_ok = false;
+                            }
                             break;
                         }
                     }
@@ -1094,10 +1155,12 @@ int main(int argc, const char* argv[]) {
                         size_t damaged = corrupt_guard_bytes();
                         if (damaged) {
                             pl.oob_write_count += damaged;
+                            pl.parity_ok = false;
                             ex = {false, 0, @"guard corruption during timing"};
                             break;
                         }
                         if (checking && !compare_live_outputs(pl, references, @"timed_value_mismatch")) {
+                            pl.parity_ok = false;
                             ex = {false, 0, @"output mismatch during timing"};
                             break;
                         }
@@ -1108,16 +1171,25 @@ int main(int argc, const char* argv[]) {
                     size_t damaged = corrupt_guard_bytes();
                     if (damaged) {
                         pl.oob_write_count += damaged;
+                        pl.parity_ok = false;
                         ex = {false, 0, @"guard corruption during timing"};
                     }
-                    if (ex.ok && checking && !compare_live_outputs(pl, references, @"timed_value_mismatch"))
+                    if (ex.ok && checking && !compare_live_outputs(pl, references, @"timed_value_mismatch")) {
+                        pl.parity_ok = false;
                         ex = {false, 0, @"output mismatch during timing"};
+                    }
                 }
                 if (ex.ok && (!std::isfinite(ex.gpu_us) || ex.gpu_us <= 0))
                     ex = {false, 0, @"invalid GPU timestamp"};
                 if (!ex.ok) {
                     record_failure(pl, ex.error);
-                    if (checking && ci == ref_idx) reference_ok = false;
+                    if (checking && ci == ref_idx) {
+                        reference_ok = false;
+                        for (auto& other : plans) {
+                            other.parity_ok = false;
+                            other.samples_us.clear();
+                        }
+                    }
                 }
             }
             [ordered_samples addObject:@{

@@ -390,7 +390,11 @@ def _compute_occupancy(air: AIRKernelProfile, threads_per_tg: int, chip: ChipPro
         inferred_regs = int(round(1024.0 * 32.0 / max(64, hw_max_threads)))
         live_regs = max(live_regs, inferred_regs)
 
-    max_tgs_by_smem = max(1, int((chip.max_tg_mem_kb * 1024) // smem_bytes)) if smem_bytes > 0 else 16
+    max_tgs_by_smem = (
+        max(1, int((chip.max_tg_mem_kb * 1024) // smem_bytes))
+        if smem_bytes > 0
+        else chip.max_simdgroups_per_core
+    )
     max_tgs_by_sg = max(1, chip.max_simdgroups_per_core // sgs_per_tg)
     max_tgs_by_hw = max(1, hw_max_threads // max(1, threads_per_tg)) if hw_max_threads is not None else max_tgs_by_sg
     hard_tg_cap = min(max_tgs_by_smem, max_tgs_by_sg, max_tgs_by_hw)
@@ -406,8 +410,6 @@ def _compute_occupancy(air: AIRKernelProfile, threads_per_tg: int, chip: ChipPro
         max_tgs = min(float(hard_tg_cap), max(1.0, math.floor(chip.sram_pool_per_core_kb / max(2.0, kb_per_tg))))
         resident_sgs = min(float(chip.max_simdgroups_per_core), max_tgs * sgs_per_tg)
         occ = resident_sgs / float(chip.max_simdgroups_per_core)
-        if smem_kb > 16.0:
-            occ *= 0.88
 
     spill_penalty = 1.0 if live_regs <= 112 else max(0.25, 112.0 / float(live_regs))
     return max(0.05, min(1.0, occ * lane_eff * spill_penalty))
@@ -450,7 +452,8 @@ def evaluate_kernel_cost(
 
     if not air.eligible_for_ranking:
         flags.add("UNAVAILABLE_COMPILER_OR_SPECIALIZATION_EVIDENCE")
-    if max(air.static_tg_bytes, air.pso_static_tg_bytes or 0) > chip_prof.max_tg_mem_kb * 1024:
+    eff_static_tg_bytes = air.pso_static_tg_bytes if air.pso_static_tg_bytes is not None else air.static_tg_bytes
+    if eff_static_tg_bytes > chip_prof.max_tg_mem_kb * 1024:
         flags.add("EXCEEDS_THREADGROUP_MEMORY")
     if air.metal4_tensor_ops and not chip_prof.has_metal4_tensor:
         flags.add("UNSUPPORTED_METAL4_TENSOR")
@@ -493,11 +496,35 @@ def evaluate_kernel_cost(
         occ = _compute_occupancy(air, threads_per_tg, chip_prof)
         eff_smem_bytes = air.pso_static_tg_bytes if air.pso_static_tg_bytes is not None else air.static_tg_bytes
         if 0 < eff_smem_bytes <= chip_prof.max_tg_mem_kb * 1024 and threads_per_tg > 0:
+            core_max_threads = chip_prof.max_simdgroups_per_core * 32
+            live_regs = max(12, air.est_live_regs_32b)
+            sgs_per_tg = max(1, math.ceil(threads_per_tg / 32))
             sram_tgs = max(1, int((chip_prof.max_tg_mem_kb * 1024) // eff_smem_bytes))
-            sram_active_threads = sram_tgs * threads_per_tg
-            reg_tgs = max(1, (air.pso_max_threads_per_tg or chip_prof.max_threads_per_tg) // max(1, threads_per_tg))
-            if sram_tgs < reg_tgs and sram_active_threads <= 256:
-                alias_hint = f",tg_arrays={len(air.tg_arrays)}_check_branch_aliasing" if len(air.tg_arrays) >= 2 else ""
+            if not chip_prof.has_dynamic_caching:
+                est_reg_threads = core_max_threads if live_regs <= 56 else int(core_max_threads * (56.0 / float(live_regs)))
+            else:
+                reg_kb_per_sg = max(1.5, (live_regs * 32 * 4) / 1024.0)
+                no_smem_kb_per_tg = sgs_per_tg * reg_kb_per_sg
+                est_reg_threads = max(
+                    threads_per_tg,
+                    int(math.floor(chip_prof.sram_pool_per_core_kb / max(2.0, no_smem_kb_per_tg))) * threads_per_tg,
+                )
+            eff_reg_ceiling = min(
+                core_max_threads,
+                air.pso_max_threads_per_tg if air.pso_max_threads_per_tg is not None else est_reg_threads,
+            )
+            reg_tgs = max(1, eff_reg_ceiling // max(1, threads_per_tg))
+            sram_active_threads = min(core_max_threads, sram_tgs * threads_per_tg)
+            reg_active_threads = min(core_max_threads, reg_tgs * threads_per_tg)
+            if sram_tgs < reg_tgs and (
+                sram_active_threads <= 256
+                or (sram_tgs == 1 and sram_active_threads * 2 <= reg_active_threads)
+            ):
+                alias_hint = (
+                    f",tg_arrays={len(air.tg_arrays)}_check_branch_aliasing"
+                    if len(air.tg_arrays) >= 2
+                    else ""
+                )
                 flags.add(
                     f"TG_SRAM_OCCUPANCY_CLIFF({eff_smem_bytes}B_caps_core_to_{sram_tgs}x{threads_per_tg}={sram_active_threads}t{alias_hint})"
                 )

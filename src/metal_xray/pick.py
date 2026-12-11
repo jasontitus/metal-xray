@@ -33,6 +33,7 @@ import json
 import os
 import statistics
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -47,12 +48,17 @@ DEFAULT_METAL_STD = "metal3.2"
 
 _DEFAULT_RUN_PROBE_LOCAL = run_probe_local
 _DEFAULT_RUN_PROBE_REMOTE = run_probe_on_remote_mac
+_PICK_CACHE_LOCK = threading.RLock()
 _DEVICE_IDENTITY_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_THREAD_LOCKS: dict[Path, threading.Lock] = {}
+_HELD_LOCKS_TLS = threading.local()
 
 
 def clear_device_identity_cache() -> None:
     """Clear in-process device_identity memoization cache."""
-    _DEVICE_IDENTITY_CACHE.clear()
+    with _PICK_CACHE_LOCK:
+        _DEVICE_IDENTITY_CACHE.clear()
 
 
 def _copy_identity(ident: dict[str, Any]) -> dict[str, Any]:
@@ -103,6 +109,7 @@ def _variants(spec: dict) -> list[dict]:
 
 def device_identity(host: str | None = None) -> dict:
     """What makes a pick valid only here: the device, its family, and the toolchain."""
+    host = _normalize_host(host)
     cache_key_tuple: tuple[Any, ...] | None = None
     if (
         host is None
@@ -118,18 +125,12 @@ def device_identity(host: str | None = None) -> dict:
                 receipt.get("compiler_sha256"),
                 receipt.get("sdk_build"),
             )
-            if cache_key_tuple in _DEVICE_IDENTITY_CACHE:
-                return _copy_identity(_DEVICE_IDENTITY_CACHE[cache_key_tuple])
+            with _PICK_CACHE_LOCK:
+                cached_ident = _DEVICE_IDENTITY_CACHE.get(cache_key_tuple)
+                if cached_ident is not None:
+                    return _copy_identity(cached_ident)
         except Exception:
             cache_key_tuple = None
-    elif (
-        host is not None
-        and run_probe_on_remote_mac is _DEFAULT_RUN_PROBE_REMOTE
-        and _autotuner._run_owned is _autotuner._DEFAULT_RUN_OWNED
-    ):
-        cache_key_tuple = ("remote", host)
-        if cache_key_tuple in _DEVICE_IDENTITY_CACHE:
-            return _copy_identity(_DEVICE_IDENTITY_CACHE[cache_key_tuple])
 
     payload = {"mode": "device_info"}
     result = run_probe_local(payload) if host is None else run_probe_on_remote_mac(
@@ -148,7 +149,8 @@ def device_identity(host: str | None = None) -> dict:
         "sdk_build": provenance.get("sdk_build"),
     }
     if cache_key_tuple is not None:
-        _DEVICE_IDENTITY_CACHE[cache_key_tuple] = _copy_identity(ident)
+        with _PICK_CACHE_LOCK:
+            _DEVICE_IDENTITY_CACHE[cache_key_tuple] = _copy_identity(ident)
     return ident
 
 
@@ -173,6 +175,8 @@ def _check_contract(spec: dict) -> Any:
             idx = item.get("buffer_index")
             elems = item.get("elements")
             dtype = item.get("dtype", spec.get("check_dtype", "f32"))
+            if dtype is None:
+                dtype = "f32"
             if type(idx) is not int or idx < 0 or idx in seen:
                 raise ValueError("each check requires a unique nonnegative integer `buffer_index`")
             if type(elems) is not int or elems < 1:
@@ -188,8 +192,16 @@ def _check_contract(spec: dict) -> Any:
                 "rtol": _tolerance(item.get("rtol", spec.get("rtol", 0.0)), "rtol"),
             })
         return normalized
-    return [spec.get("check_buffer_index"), spec.get("check_elements"), spec.get("check_dtype"),
-            spec.get("atol", 0.0), spec.get("rtol", 0.0)]
+    idx = spec.get("check_buffer_index")
+    elems = spec.get("check_elements")
+    dtype = spec.get("check_dtype")
+    if idx is not None and (type(idx) is not int or idx < 0):
+        raise ValueError("spec `check_buffer_index` must be a nonnegative integer")
+    if elems is not None and (type(elems) is not int or elems <= 0):
+        raise ValueError("spec `check_elements` must be a positive integer")
+    if dtype is not None and (not isinstance(dtype, str) or not dtype):
+        raise ValueError("spec `check_dtype` must be a nonempty string")
+    return [idx, elems, dtype, spec.get("atol", 0.0), spec.get("rtol", 0.0)]
 
 
 def cache_key(spec: dict, source: str, identity: dict, variants: list[dict]) -> str:
@@ -210,6 +222,11 @@ def cache_key(spec: dict, source: str, identity: dict, variants: list[dict]) -> 
     standard = _metal_std(spec)
     if standard != DEFAULT_METAL_STD:
         document["metal_std"] = standard
+    reset = spec.get("reset", "before_sample")
+    if reset != "before_sample":
+        document["reset"] = reset
+    if "idempotent" in spec:
+        document["idempotent"] = spec.get("idempotent")
     return _digest(document)
 
 
@@ -223,22 +240,48 @@ def _metal_std(spec: dict) -> str:
 
 @contextmanager
 def _cache_lock(path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock_file = path.parent / f".{path.name}.lock"
-    with lock_file.open("a+", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    resolved = path.expanduser().resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    held: set[Path] = getattr(_HELD_LOCKS_TLS, "paths", None)
+    if held is None:
+        held = set()
+        _HELD_LOCKS_TLS.paths = held
+    if resolved in held:
+        raise RuntimeError(f"Re-entrant pick cache lock on {resolved}")
+    with _PATH_LOCKS_GUARD:
+        tlock = _PATH_THREAD_LOCKS.setdefault(resolved, threading.Lock())
+    lock_file = resolved.parent / f".{resolved.name}.lock"
+    with tlock:
+        held.add(resolved)
         try:
-            yield
+            with lock_file.open("a+", encoding="utf-8") as handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            held.discard(resolved)
 
 
-def _load_cache(path: Path) -> dict:
+def _load_cache(path: Path, *, strict: bool = False) -> dict:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {"version": 1, "picks": {}}
+    except OSError:
+        if strict:
+            raise
+        return {"version": 1, "picks": {}}
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        if strict:
+            raise ValueError(f"Corrupt pick cache at {path}: {exc}") from exc
         return {"version": 1, "picks": {}}
     if not isinstance(data, dict) or not isinstance(data.get("picks"), dict):
+        if strict:
+            raise ValueError(f"Invalid pick cache schema at {path}")
         return {"version": 1, "picks": {}}
     return data
 
@@ -296,8 +339,8 @@ def _payload(spec: dict, source: str, variants: list[dict], rounds: int, repeats
             raise ValueError("spec needs `checks` or an integer `check_buffer_index` and positive `check_elements`")
         payload["check_buffer_index"] = index
         payload["check_elements"] = elements
-        if spec.get("check_dtype") is not None:
-            payload["check_dtype"] = spec["check_dtype"]
+        _check_contract(spec)
+        payload["check_dtype"] = spec.get("check_dtype") or "f32"
     payload["repeats_per_cb"] = max(1, int(repeats))
     if len(candidates) == 2:
         # Two variants: paired ABBA rounds give the tighter statistic.
@@ -352,7 +395,8 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
     identity = device_identity(host)
     key = cache_key(document, source, identity, variants)
     path = Path(cache_path or os.environ.get(CACHE_ENV, DEFAULT_CACHE)).expanduser()
-    cache = _load_cache(path)
+    # A corrupt cache is never overwritten (see below), so refuse before spending a probe on it.
+    cache = _load_cache(path, strict=True)
     if not force and key in cache["picks"]:
         entry = dict(cache["picks"][key])
         entry.update(ok=True, cached=True, cache_key=key, identity=identity)
@@ -436,19 +480,31 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
     ]
     if mismatched:
         raise ValueError("variants are not bit-identical to %r: %s" % (reference.get("label"), ", ".join(map(str, mismatched))))
-    # A candidate can keep parity_ok and partial samples after a later timing failure (guard
+    # A candidate can keep parity_ok and partial samples after a later failure (guard
     # corruption, GPU error, bad timestamp); only a clean, fully correct run may be cached.
-    unhealthy = [row.get("label") for row in rows
-                 if row.get("ok") is not True or row.get("timing_ok") is not True]
-    if unhealthy or result.get("ok") is not True or result.get("correctness_eligible") is not True:
-        detail = ", ".join(
-            "%s: %s" % (row.get("label"), row.get("timing_error") or row.get("error") or "failed")
-            for row in rows if row.get("label") in unhealthy
-        ) or str(result.get("error") or result.get("error_kind") or "correctness not established")
+    problems = []
+    for row in rows:
+        reasons = []
+        if row.get("ok") is not True or row.get("timing_ok") is not True:
+            reasons.append(str(row.get("timing_error") or row.get("error") or "failed"))
+        if (row.get("oob_write_count") or 0) != 0:
+            reasons.append("corrupted memory (%s guard bytes overwritten)" % row.get("oob_write_count"))
+        if (row.get("input_mutated_bytes") or 0) != 0:
+            reasons.append("corrupted memory (%s input bytes mutated)" % row.get("input_mutated_bytes"))
+        if reasons:
+            problems.append("%s: %s" % (row.get("label"), "; ".join(reasons)))
+    if problems or result.get("ok") is not True or result.get("correctness_eligible") is not True:
+        detail = ", ".join(problems) or str(
+            result.get("error") or result.get("error_kind") or "correctness not established")
         raise ValueError("probe did not complete cleanly: " + detail)
     empty = [row.get("label") for row in rows if not row.get("samples_us")]
     if empty:
         raise ValueError("no samples for: " + ", ".join(map(str, empty)))
+    if len(variants) == 2 and isinstance(result.get("ordered_samples"), list):
+        expected_n = 2 * max(1, int(rounds))
+        short = [row.get("label") for row in rows if len(row["samples_us"]) < expected_n]
+        if short:
+            raise ValueError("incomplete ABBA samples for: " + ", ".join(map(str, short)))
 
     medians = {row["label"]: statistics.median(row["samples_us"]) for row in rows}
     ordered_labels = sorted(medians, key=lambda label: medians[label])
@@ -478,15 +534,21 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
             "low_power_mode": dev.get("low_power_mode"),
         }
     if hygiene is not None:
+        lock_free_before = hygiene.get("lock_free", hygiene.get("lock_free_before"))
         probe_meta["hygiene"] = {
+            "lock_free_before": lock_free_before,
             "quiet_marker": hygiene.get("quiet_marker"),
             "active_workloads": hygiene.get("active_workloads") or [],
-            "contended_unlocked_workloads": bool(hygiene.get("quiet_marker") or hygiene.get("active_workloads")),
             "gpu_utilization_pct": hygiene.get("gpu_utilization_pct"),
             "gpu_busy": bool(hygiene.get("gpu_busy")),
             "load_1m": hygiene.get("load_1m"),
             "cpu_busy": bool(hygiene.get("cpu_busy")),
             "allow_contended": bool(allow_contended),
+            "contended_unlocked_workloads": bool(
+                hygiene.get("quiet_marker")
+                or hygiene.get("active_workloads")
+                or (lock_free_before is not False and (hygiene.get("gpu_busy") or hygiene.get("cpu_busy")))
+            ),
         }
     entry = {
         "ok": True, "cached": False, "cache_key": key, "id": document.get("id"),
@@ -498,7 +560,7 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
         "probe": probe_meta,
     }
     with _cache_lock(path):
-        fresh_cache = _load_cache(path)
+        fresh_cache = _load_cache(path, strict=True)
         fresh_cache["picks"][key] = entry
         _store_cache(path, fresh_cache)
     return entry

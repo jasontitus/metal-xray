@@ -458,12 +458,15 @@ class PickTests(unittest.TestCase):
         del document["check_dtype"]
         pick_mod.pick(document, cache_path=self.cache,
                       probe=lambda payload: captured.update(payload) or rows())
-        self.assertNotIn("check_dtype", captured, "a null check_dtype is not the runner's f32 default")
+        self.assertEqual(captured["check_dtype"], "f32", "an omitted check_dtype is the runner's f32 default")
 
     def test_invalid_contract_never_serves_a_cached_pick(self):
         # An entry recorded before zero-element contracts were refused must not be served.
         broken = spec(check_elements=0)
-        key = pick_mod.cache_key(broken, broken["source"], self.identity.return_value, broken["variants"])
+        legacy_contract = lambda s: [s.get("check_buffer_index"), s.get("check_elements"),  # noqa: E731
+                                     s.get("check_dtype"), s.get("atol", 0.0), s.get("rtol", 0.0)]
+        with patch.object(pick_mod, "_check_contract", side_effect=legacy_contract):
+            key = pick_mod.cache_key(broken, broken["source"], self.identity.return_value, broken["variants"])
         self.cache.write_text(json.dumps({"version": 1, "picks": {key: {"winner": "no-unroll"}}}))
         with self.assertRaises(ValueError):
             pick_mod.pick(broken, cache_path=self.cache, probe=lambda payload: rows())
@@ -471,6 +474,66 @@ class PickTests(unittest.TestCase):
         checks = spec(checks=[{"buffer_index": 0, "elements": 0}])
         del checks["check_buffer_index"]
         self.assertIsNone(pick_mod.read_pick(checks, cache_path=self.cache), "read_pick must not raise")
+
+    def test_adversarial_mid_sweep_oob_and_null_check_dtype_and_metal_std_key(self):
+        # C1: variant that passed parity_ok=True initially and produced partial samples_us
+        # before corrupting guard bytes (ok=False / oob_write_count > 0) MUST be refused!
+        corrupted = {
+            "ok": False,
+            "error": "guard corruption during timing",
+            "results": [
+                {"label": "unrolled", "ok": True, "timing_ok": True, "samples_us": [100.0, 100.0],
+                 "parity_ok": True, "max_abs_diff": 0.0, "oob_write_count": 0},
+                {"label": "no-unroll", "ok": False, "timing_ok": False, "samples_us": [40.0],
+                 "parity_ok": True, "max_abs_diff": 0.0, "oob_write_count": 4},
+            ],
+        }
+        with self.assertRaisesRegex(ValueError, "did not complete cleanly.*corrupted memory"):
+            pick_mod.pick(spec(), cache_path=self.cache, probe=lambda _: corrupted)
+        self.assertFalse(self.cache.exists())
+
+        row_oob_only = {
+            "ok": True,
+            "results": [
+                {"label": "unrolled", "ok": True, "timing_ok": True, "samples_us": [100.0, 100.0],
+                 "parity_ok": True, "max_abs_diff": 0.0, "oob_write_count": 0},
+                {"label": "no-unroll", "ok": True, "timing_ok": True, "samples_us": [40.0, 40.0],
+                 "parity_ok": True, "max_abs_diff": 0.0, "oob_write_count": 1},
+            ],
+        }
+        with self.assertRaisesRegex(ValueError, "corrupted memory"):
+            pick_mod.pick(spec(), cache_path=self.cache, probe=lambda _: row_oob_only)
+        self.assertFalse(self.cache.exists())
+
+        # C2: omitted check_dtype defaults payload check_dtype to "f32" instead of JSON null
+        no_dt = spec()
+        del no_dt["check_dtype"]
+        captured = {}
+        pick_mod.pick(no_dt, cache_path=self.cache, probe=lambda p: (captured.update(p) or rows()))
+        self.assertEqual(captured["check_dtype"], "f32")
+
+        # H4: non-default metal_std changes cache_key while default metal3.2 matches legacy key
+        s_def = spec()
+        s_32 = spec(metal_std="metal3.2")
+        s_40 = spec(metal_std="metal4.0")
+        ident = {"name": "Apple M5 Max", "families": ["apple10"]}
+        k_def = pick_mod.cache_key(s_def, s_def["source"], ident, s_def["variants"])
+        k_32 = pick_mod.cache_key(s_32, s_32["source"], ident, s_32["variants"])
+        k_40 = pick_mod.cache_key(s_40, s_40["source"], ident, s_40["variants"])
+        self.assertEqual(k_def, k_32)
+        self.assertNotEqual(k_def, k_40)
+
+        # M1: --host local normalizes to local probe rather than SSH, and corrupt cache refuses blind overwrite
+        ran_local = []
+        pick_mod.pick(spec(id="demo.localnorm"), cache_path=self.cache, host="local",
+                      probe=lambda p: (ran_local.append(True) or rows()))
+        self.assertEqual(len(ran_local), 1)
+
+        corrupt_cache = Path(self.directory.name) / "corrupt.json"
+        corrupt_cache.write_text("{not valid json", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Corrupt pick cache"):
+            pick_mod.pick(spec(id="demo.noclobber"), cache_path=corrupt_cache, probe=lambda _: rows())
+        self.assertEqual(corrupt_cache.read_text(encoding="utf-8"), "{not valid json")
 
 
 if __name__ == "__main__":
