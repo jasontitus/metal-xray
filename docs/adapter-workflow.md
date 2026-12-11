@@ -342,11 +342,12 @@ The fix only helps when the unrolled body caps the threadgroup below 1024. That 
 | :--- | :--- | ---: | ---: | ---: | ---: |
 | Apple M1 | `apple7` | 384 | 640 | **3.19×** | **3.24×** |
 | Apple M2 Max | `apple8` | 384 | 640 | **2.67×** | **3.19×** |
+| Apple M4 Pro | `apple9` | 1024 | 1024 | **0.85×** | 1.00× |
 | Apple M5 Max | `apple10` | 1024 | 1024 | **0.75×** | **0.71×** |
 
-All bit-exact. On `apple10` the unrolled body already reaches the 1024-thread cap, so disabling unroll buys no occupancy and costs instruction-level parallelism: a ~30% regression. `apple9` (M3/M4) shares `apple10`'s Dynamic Caching pool, so it cannot be assumed safe either.
+All bit-exact. **The cliff is `apple7`/`apple8`-only.** From `apple9` on, the unrolled body already permits 1024 threads a threadgroup, so disabling unroll buys no occupancy and only costs instruction-level parallelism: a clear 15% regression at `ROWS=7` on M4 Pro, and 25–30% on M5 Max. Treat `apple10`/`apple11` as "no cliff" until measured otherwise.
 
-**Read that table as cap-first, not time-first.** The `max_threads_per_tg` column comes from compiling the kernel and building a pipeline state, which never dispatches to the GPU, so it is exact on a busy machine. The timing columns are only trustworthy on an idle one: the M5 Max and M1 rows above were measured while those hosts may have been running unrelated work, and their paired intervals are wide (M5 `ROWS=8` spanned `0.38–1.55`). The conclusion does not depend on the times: a kernel that already permits 1024 threads a threadgroup has no occupancy left to win, so the pragma can only remove ILP. Re-time on an idle host before quoting a number.
+**Read that table as cap-first, not time-first.** The `max_threads_per_tg` column comes from compiling the kernel and building a pipeline state, which never dispatches to the GPU, so it is exact on a busy machine. The timing columns are only trustworthy on an idle one: the M4 Pro row was measured on a confirmed-idle host (interval `0.77–0.94` at `ROWS=7`), while the M5 Max and M1 rows were measured while those hosts may have been running unrelated work, and their paired intervals are wide (M5 `ROWS=8` spanned `0.38–1.55`). The conclusion does not depend on the times: a kernel that already permits 1024 threads a threadgroup has no occupancy left to win, so the pragma can only remove ILP. Re-time on an idle host before quoting a number.
 
 **Upstream shape:** probe and pick, mirroring the engine's own `grantedNsgt` ladder — build both variants, dispatch each once at warmup, keep the faster, cache the choice. A static family check is not enough: the cliff depends on the compiled register count for each `ROWS`, and a wrong guess costs 30%.
 
@@ -354,12 +355,13 @@ All bit-exact. On `apple10` the unrolled body already reaches the 1024-thread ca
 
 The plan was to collapse `KVs16[256*24]` + `KVs32[256*40]` (32,768 B if both are allocated) into one buffer. Measured PSO reflection on the real source with production constants (`BK=16`, `DK=DV=256`, `BITS=4`, `NSG=8`, `NSGT=8`):
 
-| Variant | `static_tg_bytes` | `max_threads_per_tg` |
-| :--- | ---: | ---: |
-| as written, `BK=16` | **12,288** | 384 |
-| as written, `BK=32` | 20,480 | 384 |
-| single max-sized buffer | 20,480 | 384 |
-| exact `max(DK*(BK+8), BK*(DV+8))` | 12,288 | 384 |
+| Variant | `static_tg_bytes` | `max_threads_per_tg` (M2 Max) | `max_threads_per_tg` (M4 Pro) |
+| :--- | ---: | ---: | ---: |
+| as written, `BK=16` | **12,288** | 384 | **1024** |
+| as written, `BK=32` | 20,480 | 384 | — |
+| single max-sized buffer | 20,480 | 384 | — |
+| exact `max(DK*(BK+8), BK*(DV+8))` | 12,288 | 384 | — |
+| Q staged in threadgroup memory | 20,480 | 512 | 1024 |
 
 Metal already eliminates the array the `BK` ternary does not select, so **the premise was false** and there was nothing to reclaim. The real limiter is registers: `max_threads_per_tg = 384`, which is why the engine's ladder steps `asked 16 → runs 8` (`[engine] split-K attention (BK 16) runs 8 simdgroups a group on this GPU (asked 16)`).
 
@@ -367,7 +369,7 @@ Staging the query fragment in threadgroup memory instead of registers does raise
 
 - It needs `gqa ≤ 16`; the engine's own `nsgt` probe builds a synthetic shape with `hq = nsg*8 = 64`, i.e. `gqa = 64`, so the ladder still refuses `nsgt=16` and the occupancy never materialises.
 - Measured end to end (`sushi bench` 4k, 6 interleaved pairs): **0.967×** (median 84.15 vs 87.05 tok/s) with the granted `nsgt` unchanged at 8.
-- On `apple9`/`apple10` registers, L1 and threadgroup memory share one dynamic SRAM pool, so adding 8 KiB of staging is a further loss by construction.
+- On `apple9` the kernel already permits 1024 threads as written, so there is nothing to raise, and registers/L1/threadgroup share one dynamic SRAM pool there — the extra 8 KiB of staging is a loss by construction.
 
 ### 6.7 Method notes (what made this pass work, and what does not)
 
