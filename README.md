@@ -100,6 +100,12 @@ metal-xray plan-fusion subgraph.json --chip m4_pro_14c,m5_max_40c
 
 # 6. Bit-exact paired ABBA probe-and-pick on an uncontended local or remote Apple Silicon worker
 metal-xray pick spec.json [--host m1-mini.local] [--cache ~/.metal-xray/pick.json] [--force]
+
+# 7. Engine-agnostic external end-to-end ABBA benchmark via `npx llmprobe --bench-only`
+metal-xray llmprobe \
+  --baseline-cmd '/path/to/base-engine --serve --model /path/to/model --port {port} --warmup-full' \
+  --candidate-cmd '/path/to/cand-engine --serve --model /path/to/model --port {port} --warmup-full' \
+  --rungs 4k,16k --rounds 1 --settle-seconds 10 --output results/llmprobe-abba
 ```
 
 ### Metal embedded in Zig

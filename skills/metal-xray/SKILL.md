@@ -58,9 +58,16 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, and autonomous Inkling adapter 
    - A pragma like `#pragma clang loop unroll(disable)` can win **`3.0–4.7×`** on M1/M2 (`384 -> 640` threads/TG) while **regressing `0.88×` on M4 Pro and `0.38×` on M5 Max** (`1024 -> 1024`, pure ILP loss). When generations disagree, compile both PSOs and gate on PSO `maxTotalThreadsPerThreadgroup` + `metal-xray pick` / `read_pick`!
    - Conversely, shrinking `staticThreadgroupMemoryLength` (e.g., `24 KiB -> 8 KiB` via disjoint-branch aliasing, or `12 KiB -> 8 KiB` via XOR bank-conflict swizzling instead of `+8` row padding) helps **both** `Apple7/8` (more TGs/core) **and** `Apple9/10` (frees Dynamic Caching SRAM for registers and L1).
 
-6. **Confirm end-to-end in the uninstrumented engine before claiming a win.**
+6. **Confirm end-to-end from the outside with `npx llmprobe --bench-only`.**
    - Isolated kernel speedups and capture-replay timings are **never** end-to-end throughput claims.
-   - Rebuild the clean uninstrumented engine and run symmetric interleaved ABBA (`./scripts/metal-xray engine-benchmark served.json --output runs/served` or the engine's native benchmark such as `sushi bench` / `tests/bench.sh` under `gpu-lock.sh run`).
+   - Rebuild the clean uninstrumented engine and probe it externally via **`npx -y llmprobe@latest ... --bench-only`** (`./scripts/metal-xray llmprobe`), which applies the exact same warmup-discarding decode, prefill, TTFT, speculative `tokensPerStep`, and context-ladder protocol to **any** OpenAI-compatible engine (`sushi`, `mlx-serve`, `omlx`, `llama-server`) under symmetric ABBA boots:
+     ```bash
+     ./scripts/metal-xray llmprobe \
+       --baseline-cmd '/path/to/base-engine --serve --model /path/to/model --port {port} --warmup-full' \
+       --candidate-cmd '/path/to/cand-engine --serve --model /path/to/model --port {port} --warmup-full' \
+       --rungs 4k,16k --rounds 1 --settle-seconds 10 --output runs/llmprobe-abba
+     ```
+   - Verify `[spec-stats] mode=` engagement (`baseline_spec_modes` vs `candidate_spec_modes` in `summary.json`) so a speculative-decoding mode drop is never misread, and never diff numbers across different benchmark methodologies (`llmprobe --bench-only` vs internal `sushi bench`).
 
 ## Autonomous LLM-driven kernel optimization (140 MB Inkling Metal-Loop Adapter)
 

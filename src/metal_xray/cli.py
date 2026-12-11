@@ -328,6 +328,47 @@ def cmd_engine_workflow(args: argparse.Namespace) -> int:
     return 0 if report["ok"] is True else 2
 
 
+def cmd_llmprobe(args: argparse.Namespace) -> int:
+    from .llmprobe_runner import probe_live_endpoint, run_llmprobe_abba
+    if args.url:
+        if args.baseline_cmd or args.candidate_cmd:
+            raise ValueError("--url cannot be combined with --baseline-cmd or --candidate-cmd")
+        report = probe_live_endpoint(
+            args.url,
+            args.output,
+            model=args.model,
+            rungs=args.rungs,
+            runs=args.runs,
+            full=args.full,
+            label=args.label,
+            llmprobe_cmd=args.llmprobe_cmd,
+            timeout_s=args.timeout,
+        )
+    else:
+        if not (args.baseline_cmd and args.candidate_cmd):
+            raise ValueError("Provide either --url (live server) or both --baseline-cmd and --candidate-cmd (owned ABBA)")
+        report = run_llmprobe_abba(
+            args.baseline_cmd,
+            args.candidate_cmd,
+            args.output,
+            host=args.host,
+            port=args.port,
+            model=args.model,
+            rungs=args.rungs,
+            runs=args.runs,
+            full=args.full,
+            rounds=args.rounds,
+            settle_seconds=args.settle_seconds,
+            ready_timeout_s=args.ready_timeout,
+            probe_timeout_s=args.timeout,
+            llmprobe_cmd=args.llmprobe_cmd,
+            allow_contended=args.allow_contended,
+            lock_max_min=args.lock_max_min,
+        )
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0 if report.get("ok") else 2
+
+
 def cmd_export_adapter(args: argparse.Namespace) -> int:
     from .inkling_export import export_pack, verify_export
     if args.verify is not None:
@@ -551,6 +592,27 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--export-pr", default=None, help="Export PR patch and Markdown summary dossier to this new directory")
     report.add_argument("--target-relpath", default=None, help="Override target relative path for unified diff headers")
     report.set_defaults(func=cmd_optimize_report)
+
+    lp = sub.add_parser("llmprobe", help="Engine-agnostic external HTTP benchmark via `npx llmprobe --bench-only` (single URL or symmetric ABBA)")
+    lp.add_argument("--url", default=None, help="Existing server endpoint (e.g. 127.0.0.1:11234); never stopped by metal-xray")
+    lp.add_argument("--baseline-cmd", default=None, help="Baseline server command template (use {port} placeholder)")
+    lp.add_argument("--candidate-cmd", default=None, help="Candidate server command template (use {port} placeholder)")
+    lp.add_argument("--host", default="127.0.0.1", help="Loopback bind host for owned ABBA boots (default: 127.0.0.1)")
+    lp.add_argument("--port", type=int, default=18250, help="Loopback TCP port for owned ABBA boots (default: 18250)")
+    lp.add_argument("-m", "--model", default=None, help="Model ID passed to llmprobe -m (auto-discovered from /v1/models if omitted)")
+    lp.add_argument("--rungs", default=None, help="Comma-separated context ladder rungs for llmprobe --rungs (e.g. 4k,16k)")
+    lp.add_argument("--runs", type=int, default=None, help="Measured runs per scenario after warmup (llmprobe --runs)")
+    lp.add_argument("--full", action="store_true", help="Pass --full to llmprobe (median of 3 per rung up to 64k)")
+    lp.add_argument("--rounds", type=int, default=1, help="Symmetric ABBA rounds (1 round = 4 server passes: A, B, B, A)")
+    lp.add_argument("--settle-seconds", type=float, default=5.0, help="Cooldown seconds between server shutdowns (default: 5.0)")
+    lp.add_argument("--ready-timeout", type=float, default=240.0, help="Seconds to wait for /health or /v1/models readiness")
+    lp.add_argument("--timeout", type=float, default=1800.0, help="Per-pass llmprobe timeout in seconds")
+    lp.add_argument("--label", default=None, help="Optional label passed to llmprobe --label")
+    lp.add_argument("--llmprobe-cmd", default=None, help="Override launcher (default: `npx -y llmprobe@latest`)")
+    lp.add_argument("--lock-max-min", type=int, default=15, help="GPU lock reservation minutes per pass")
+    lp.add_argument("--allow-contended", action="store_true", help="Allow running even when QUIET or competing GPU processes exist")
+    lp.add_argument("--output", required=True, help="New output directory for saved llmprobe JSONs, server logs, and summary.json")
+    lp.set_defaults(func=cmd_llmprobe)
 
     ea = sub.add_parser("export-adapter", help="Fuse a 140 MB Inkling Metal-Loop adapter onto a local quantized MLX base using shard symlinks")
     ea.add_argument("--base", default=None, help="Local ddalcu/Inkling-2-Mini-MLX-8bit base directory")

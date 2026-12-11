@@ -83,13 +83,23 @@ Run across local and remote Apple Silicon generations in parallel (automatically
   --candidate-source candidate.metal --pipeline pipeline_0 --rounds 5
 ```
 
-### 1.4 End-to-end Sushi confirmation
-Always confirm decode & prefill throughput + GPU energy (`gpu_mj_per_token`) with symmetric interleaved ABBA passes of `sushi bench` under `scripts/gpu-lock.sh`:
+### 1.4 End-to-end engine-agnostic confirmation (`npx llmprobe --bench-only`)
+Probe any OpenAI-compatible engine (`sushi`, `mlx-serve`, `omlx`, `llama-server`) externally using `npx -y llmprobe@latest ... --bench-only` wrapped in symmetric **ABBA** boots (`A, B, B, A`) with isolated `HOME`, `gpu-lock.sh` coordination, and `[spec-stats] mode=` engagement verification:
+
 ```bash
-/path/to/sushi/scripts/gpu-lock.sh run "bench-abba" --max-min 10 -- \
-  /path/to/sushi/zig-out/bin/sushi bench \
-  --model /path/to/model --rungs 4k,16k --tokens 128 --code-only --out /tmp/bench-arm
+./scripts/metal-xray llmprobe \
+  --baseline-cmd '/path/to/base/zig-out/bin/sushi --serve --model /path/to/model --port {port}' \
+  --candidate-cmd '/path/to/cand/zig-out/bin/sushi --serve --model /path/to/model --port {port}' \
+  --rungs 4k,16k --runs 3 --rounds 1 --settle-seconds 10 \
+  --output runs/sushi-llmprobe-abba
 ```
+
+Or probe an already-running server without stopping it:
+```bash
+./scripts/metal-xray llmprobe --url 127.0.0.1:12345 --rungs 4k,16k --output runs/live-probe
+```
+
+*(Only compare same-methodology cells: `llmprobe --bench-only` cold-prefill rungs vs `llmprobe --bench-only`, and internal `sushi bench` restore-window runs vs `sushi bench`.)*
 
 ---
 
@@ -112,11 +122,15 @@ Always confirm decode & prefill throughput + GPU energy (`gpu_mj_per_token`) wit
    ./scripts/metal-xray capture-benchmark runs/cap-01/capture \
      --candidate-source candidate_library.metal --pipeline pipeline_0 --rounds 5
    ```
-4. **Confirm with uninstrumented HTTP served A/A + ABBA:**
+4. **Confirm externally with engine-agnostic `npx llmprobe --bench-only` ABBA (or `engine-benchmark`):**
    ```bash
-   ./scripts/metal-xray engine-benchmark served-experiment.json --output runs/served-01
+   ./scripts/metal-xray llmprobe \
+     --baseline-cmd '/path/to/base/zig-out/bin/mlx-serve --serve --model /path/to/model --port {port} --mtp --warmup-full' \
+     --candidate-cmd '/path/to/cand/zig-out/bin/mlx-serve --serve --model /path/to/model --port {port} --mtp --warmup-full' \
+     --rungs 4k,16k --rounds 1 --settle-seconds 10 \
+     --output runs/mlx-serve-llmprobe-abba
    ```
-   (Set `"sample_cooldown_seconds": 1.5` on laptops to prevent sustained-power PPT throttling during long prefill benchmarks.)
+   (For sealed build-receipt gating inside `optimize-engine`, `./scripts/metal-xray engine-benchmark served-experiment.json --output runs/served-01` is also supported; set `"sample_cooldown_seconds": 1.5` on laptops.)
 
 ---
 
