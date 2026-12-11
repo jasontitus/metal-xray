@@ -35,7 +35,8 @@ Everything that compiles or dispatches needs macOS on Apple Silicon with the Com
    `./scripts/metal-xray dossier --phase turn2 --kernel <file> --function <entry> --chips <profile>` prints a
    forensic brief to reason from.
 3. **Make one change.** Put the original and the candidate side by side as two kernel functions in one
-   source (or one function specialized by function `constants`). Pick a lever from
+   source (or one function specialized by function `constants`), in a scratch file outside the user's
+   project. Edit the project's own sources only when the user asks for the patch. Pick a lever from
    [references/PLAYBOOK.md](references/PLAYBOOK.md); one falsifiable hypothesis per candidate.
 4. **Prove and time it.** Write a pick spec (format below) and run:
    ```bash
