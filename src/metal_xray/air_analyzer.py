@@ -14,12 +14,14 @@ Hardened post-adversarial review:
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 import copy
 from dataclasses import asdict, dataclass, field
 import hashlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -463,6 +465,179 @@ def _preprocessed_specialization_evidence(preprocessed: str | None, error: str |
     return evidence
 
 
+_MACRO_DEFINE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:=[^\x00\r\n]*)?$")
+_FC_DECL_RE = re.compile(
+    r"(?P<prefix>\b(?:static\s+)?constant\s+)"
+    r"(?P<type>(?:(?:unsigned|signed|short|long)\s+)*[A-Za-z_][A-Za-z0-9_:<>]*)\s+"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*"
+    r"\[\[\s*function_constant\s*\(\s*(?P<index>\d+)\s*\)\s*\]\]\s*;"
+)
+
+
+def normalize_include_dirs(include_dirs: Sequence[str] | None) -> tuple[str, ...]:
+    """Validate and resolve `-I` include directories."""
+    if not include_dirs:
+        return ()
+    resolved: list[str] = []
+    for raw in include_dirs:
+        if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+            raise ValueError(f"invalid include directory: {raw!r}")
+        p = Path(raw).expanduser()
+        try:
+            real = p.resolve(strict=True)
+        except OSError as exc:
+            raise ValueError(f"include directory does not exist: {raw}") from exc
+        if not real.is_dir():
+            raise ValueError(f"include path is not a directory: {raw}")
+        resolved.append(str(real))
+    return tuple(resolved)
+
+
+def normalize_defines(defines: Sequence[str] | None) -> tuple[str, ...]:
+    """Validate `-D` preprocessor macro definitions (`NAME` or `NAME=VALUE`)."""
+    if not defines:
+        return ()
+    out: list[str] = []
+    for raw in defines:
+        if not isinstance(raw, str) or not _MACRO_DEFINE_RE.match(raw):
+            raise ValueError(f"invalid preprocessor define: {raw!r}")
+        out.append(raw)
+    return tuple(out)
+
+
+def _coerce_fc_value(raw: Any, label: str) -> bool | int | float:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        if not math.isfinite(raw):
+            raise ValueError(f"function constant {label} must be finite")
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        low = s.lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+        try:
+            return int(s, 0)
+        except ValueError:
+            pass
+        try:
+            f = float(s)
+        except ValueError as exc:
+            raise ValueError(f"invalid function constant value for {label}: {raw!r}") from exc
+        if not math.isfinite(f):
+            raise ValueError(f"function constant {label} must be finite")
+        return f
+    raise ValueError(f"unsupported function constant value type for {label}: {type(raw).__name__}")
+
+
+def parse_function_constants(
+    raw_items: Sequence[str] | None = None,
+    raw_json: dict[str, Any] | None = None,
+) -> dict[int, bool | int | float]:
+    """Parse `--fc INDEX=VALUE` flags and/or `--fc-json` mapping into `{index: value}`."""
+    parsed: dict[int, bool | int | float] = {}
+    if raw_json is not None:
+        if not isinstance(raw_json, dict):
+            raise ValueError("--fc-json must be a JSON object mapping index -> value")
+        for k, v in raw_json.items():
+            if not isinstance(k, str) or not k.strip().isascii() or not k.strip().isdigit():
+                raise ValueError(f"invalid function constant index in --fc-json: {k!r}")
+            idx = int(k.strip())
+            parsed[idx] = _coerce_fc_value(v, str(idx))
+    for item in (raw_items or ()):
+        if not isinstance(item, str) or "=" not in item:
+            raise ValueError(f"invalid --fc specification (expected INDEX=VALUE): {item!r}")
+        lhs, rhs = item.split("=", 1)
+        lhs = lhs.strip()
+        if not lhs.isascii() or not lhs.isdigit():
+            raise ValueError(f"invalid function constant index: {lhs!r}")
+        idx = int(lhs)
+        val = _coerce_fc_value(rhs, lhs)
+        if idx in parsed and parsed[idx] != val:
+            raise ValueError(f"conflicting function constant values for index {idx}")
+        parsed[idx] = val
+    return parsed
+
+
+def _format_msl_fc_literal(msl_type: str, value: bool | int | float) -> str:
+    base_type = msl_type.split()[-1]
+    if base_type == "bool" or isinstance(value, bool):
+        return "true" if bool(value) else "false"
+    if isinstance(value, float):
+        return f"{value!r}f"
+    return str(value)
+
+
+def specialize_function_constants(
+    source: str,
+    fc_values: dict[int, bool | int | float],
+) -> tuple[str, dict[str, Any]]:
+    """Materialize `[[function_constant(N)]]` declarations into `constexpr` constants for AIR/PSO analysis."""
+    if not fc_values:
+        return source, {"requested": {}, "applied": {}, "unmatched_indices": []}
+    applied: dict[str, dict[str, Any]] = {}
+    matched_indices: set[int] = set()
+
+    def _replace(match: re.Match[str]) -> str:
+        idx = int(match.group("index"))
+        if idx not in fc_values:
+            return match.group(0)
+        val = fc_values[idx]
+        typ = match.group("type")
+        name = match.group("name")
+        lit = _format_msl_fc_literal(typ, val)
+        matched_indices.add(idx)
+        applied[name] = {"index": idx, "value": val}
+        return f"{match.group('prefix')}constexpr {typ} {name} = {lit};"
+
+    out = _FC_DECL_RE.sub(_replace, source)
+    for name in applied:
+        out = re.sub(rf"\bis_function_constant_defined\s*\(\s*{re.escape(name)}\s*\)", "true", out)
+    meta = {
+        "requested": {str(k): v for k, v in sorted(fc_values.items())},
+        "applied": applied,
+        "unmatched_indices": sorted(idx for idx in fc_values if idx not in matched_indices),
+    }
+    return out, meta
+
+
+def prepare_msl_for_analysis(
+    code: str,
+    *,
+    metal_std: str | None = None,
+    include_dirs: Sequence[str] = (),
+    defines: Sequence[str] = (),
+    function_constants: dict[int, bool | int | float] | None = None,
+    fast_math: bool = True,
+) -> tuple[str | None, dict[str, Any], str | None]:
+    """Expand `-I`/`-D` preprocessor inputs and materialize `--fc` function constants before AIR/PSO analysis."""
+    inc = normalize_include_dirs(include_dirs)
+    defs = normalize_defines(defines)
+    fc = dict(function_constants or {})
+    if not inc and not defs and not fc:
+        return code, {}, None
+    std = _detect_metal_std(code, metal_std)
+    preprocessed, err = _run_single_local_preprocess(
+        code, std, fast_math=fast_math, include_dirs=inc, defines=defs,
+    )
+    if preprocessed is None:
+        return None, {"include_dirs": list(inc), "defines": list(defs)}, err or "Preprocessing failed"
+    info: dict[str, Any] = {
+        "include_dirs": list(inc),
+        "defines": list(defs),
+        "preprocessed_std": std,
+    }
+    if fc:
+        preprocessed, fc_meta = specialize_function_constants(preprocessed, fc)
+        info["function_constants"] = fc_meta
+    return preprocessed, info, None
+
+
 def _compile_provenance(
     code: str,
     requested_std: str | None,
@@ -470,19 +645,29 @@ def _compile_provenance(
     host: str,
     *,
     fast_math: bool = True,
+    include_dirs: Sequence[str] = (),
+    defines: Sequence[str] = (),
 ) -> dict[str, Any]:
     std = _detect_metal_std(code, requested_std)
+    inc = tuple(include_dirs)
+    defs = tuple(defines)
     # The string API has no source-root/include-path contract. Even macro includes
     # and conditional includes must disable reuse rather than hash just the MSL.
-    untracked = any(token in code for token in ("#", "%:", "??=")) or bool(re.search(r"\b(?:import|__has_include)\b", code))
+    untracked = (
+        bool(inc) or bool(defs)
+        or any(token in code for token in ("#", "%:", "??="))
+        or bool(re.search(r"\b(?:import|__has_include)\b", code))
+    )
     complete_toolchain = all(toolchain.get(k) for k in (
         "compiler_path", "compiler_version", "compiler_sha256", "sdk_path", "sdk_version", "sdk_build",
     ))
-    extra_flags = [] if fast_math else ["-fno-fast-math"]
+    extra_flags = ([] if fast_math else ["-fno-fast-math"]) + [f"-I{d}" for d in inc] + [f"-D{d}" for d in defs]
     return {
         "requested_metal_std": requested_std,
         "effective_metal_std": std,
         "fast_math": bool(fast_math),
+        "include_dirs": list(inc),
+        "defines": list(defs),
         "source_sha256": hashlib.sha256(code.encode("utf-8")).hexdigest(),
         "specialization_evidence": _preprocessed_specialization_evidence(None, "Preprocessing has not succeeded"),
         "options": [f"-std={std}", *extra_flags, *_COMPILE_OPTIONS],
@@ -587,6 +772,8 @@ def compile_msl_batch_to_air(
     remote_hosts: tuple[str, ...] = DEFAULT_REMOTE_COMPILER_HOSTS,
     allow_remote: bool = True,
     fast_math: bool = True,
+    include_dirs: Sequence[str] = (),
+    defines: Sequence[str] = (),
     _identity_retry: bool = True,
 ) -> list[tuple[str | None, str, str | None]]:
     """Compile exact standards; the backend string also exposes `.provenance`.
@@ -597,6 +784,8 @@ def compile_msl_batch_to_air(
     """
     if not items:
         return []
+    inc = normalize_include_dirs(include_dirs)
+    defs = normalize_defines(defines)
     if _toolchain_identity is _DEFAULT_TOOLCHAIN_IDENTITY:
         toolchain, identity_from_memo = _toolchain_identity_ex()
     else:
@@ -617,7 +806,10 @@ def compile_msl_batch_to_air(
         miss_order: list[tuple[str, str | None]] = []
 
         for idx, (code, requested) in enumerate(items):
-            provenance = _compile_provenance(code, requested, toolchain, "local", fast_math=fast_math)
+            provenance = _compile_provenance(
+                code, requested, toolchain, "local",
+                fast_math=fast_math, include_dirs=inc, defines=defs,
+            )
             if provenance["cache_eligible"] and can_fast_prep:
                 prep_key = _pre_preprocess_key(provenance)
                 with _AIR_CACHE_LOCK:
@@ -663,23 +855,30 @@ def compile_msl_batch_to_air(
             if refreshed != toolchain and _identity_retry:
                 # The memo was stale, so the cache hits above were keyed by the wrong compiler.
                 # Redo the whole lookup under the live identity (now memoized).
-                return compile_msl_batch_to_air(items, remote_hosts=remote_hosts, allow_remote=allow_remote,
-                                                fast_math=fast_math, _identity_retry=False)
+                return compile_msl_batch_to_air(
+                    items, remote_hosts=remote_hosts, allow_remote=allow_remote,
+                    fast_math=fast_math, include_dirs=inc, defines=defs, _identity_retry=False,
+                )
             toolchain = refreshed
 
         def _compile_miss(code: str, requested: str | None) -> tuple[str | None, _CompileBackend, str | None]:
-            provenance = _compile_provenance(code, requested, toolchain, "local", fast_math=fast_math)
+            provenance = _compile_provenance(
+                code, requested, toolchain, "local",
+                fast_math=fast_math, include_dirs=inc, defines=defs,
+            )
             prep_key = _pre_preprocess_key(provenance) if (provenance["cache_eligible"] and can_fast_prep) else None
             ir: str | None = None
             err: str | None = None
-            if fast_math:
-                preprocessed, preprocess_error = _run_single_local_preprocess(
-                    code, provenance["effective_metal_std"]
-                )
-            else:
-                preprocessed, preprocess_error = _run_single_local_preprocess(
-                    code, provenance["effective_metal_std"], fast_math=False
-                )
+            extra_kw: dict[str, Any] = {}
+            if not fast_math:
+                extra_kw["fast_math"] = False
+            if inc:
+                extra_kw["include_dirs"] = inc
+            if defs:
+                extra_kw["defines"] = defs
+            preprocessed, preprocess_error = _run_single_local_preprocess(
+                code, provenance["effective_metal_std"], **extra_kw
+            )
             provenance["specialization_evidence"] = _preprocessed_specialization_evidence(preprocessed, preprocess_error)
             provenance["cache_eligible"] = (
                 provenance["cache_eligible"] and provenance["specialization_evidence"]["status"] != "unavailable"
@@ -693,14 +892,9 @@ def compile_msl_batch_to_air(
                         pk = prep_key or _pre_preprocess_key(provenance)
                         _save_prep_sidecar(cache_dir, pk, provenance["specialization_evidence"])
             if ir is None:
-                if fast_math:
-                    ir, err = _run_single_local_xcrun(
-                        code, provenance["effective_metal_std"]
-                    )
-                else:
-                    ir, err = _run_single_local_xcrun(
-                        code, provenance["effective_metal_std"], fast_math=False
-                    )
+                ir, err = _run_single_local_xcrun(
+                    code, provenance["effective_metal_std"], **extra_kw
+                )
                 provenance["compile_succeeded"] = ir is not None
                 provenance["error"] = err
                 if ir and provenance["cache_eligible"]:
@@ -858,9 +1052,15 @@ def compile_msl_to_air(
     metal_std: str | None = None,
     allow_remote: bool = True,
     fast_math: bool = True,
+    include_dirs: Sequence[str] = (),
+    defines: Sequence[str] = (),
 ) -> tuple[str | None, str, str | None]:
     return compile_msl_batch_to_air(
-        [(code, metal_std)], allow_remote=allow_remote, fast_math=fast_math
+        [(code, metal_std)],
+        allow_remote=allow_remote,
+        fast_math=fast_math,
+        include_dirs=include_dirs,
+        defines=defines,
     )[0]
 
 def _cached_or_default_xcrun_env(xcrun_env: Any) -> dict[str, str] | None:
@@ -875,10 +1075,20 @@ def _cached_or_default_xcrun_env(xcrun_env: Any) -> dict[str, str] | None:
 
 
 def _run_single_local_preprocess(
-    code: str, std: str, *, fast_math: bool = True, xcrun_env: Any = _AUTO_XCRUN_ENV
+    code: str,
+    std: str,
+    *,
+    fast_math: bool = True,
+    include_dirs: Sequence[str] = (),
+    defines: Sequence[str] = (),
+    xcrun_env: Any = _AUTO_XCRUN_ENV,
 ) -> tuple[str | None, str | None]:
     resolved_env = _cached_or_default_xcrun_env(xcrun_env)
-    extra_flags = [] if fast_math else ["-fno-fast-math"]
+    extra_flags = (
+        ([] if fast_math else ["-fno-fast-math"])
+        + [f"-I{d}" for d in include_dirs]
+        + [f"-D{d}" for d in defines]
+    )
     cmd = ["xcrun", "metal", f"-std={std}", *extra_flags, *_PREPROCESS_OPTIONS]
     try:
         process = subprocess.run(
@@ -910,10 +1120,20 @@ _DEFAULT_LOCAL_PREPROCESS = _run_single_local_preprocess
 
 
 def _run_single_local_xcrun(
-    code: str, std: str, *, fast_math: bool = True, xcrun_env: Any = _AUTO_XCRUN_ENV
+    code: str,
+    std: str,
+    *,
+    fast_math: bool = True,
+    include_dirs: Sequence[str] = (),
+    defines: Sequence[str] = (),
+    xcrun_env: Any = _AUTO_XCRUN_ENV,
 ) -> tuple[str | None, str | None]:
     resolved_env = _cached_or_default_xcrun_env(xcrun_env)
-    extra_flags = [] if fast_math else ["-fno-fast-math"]
+    extra_flags = (
+        ([] if fast_math else ["-fno-fast-math"])
+        + [f"-I{d}" for d in include_dirs]
+        + [f"-D{d}" for d in defines]
+    )
     cmd = ["xcrun", "metal", f"-std={std}", *extra_flags, *_COMPILE_OPTIONS]
     try:
         p = subprocess.run(

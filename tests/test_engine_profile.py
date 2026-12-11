@@ -713,5 +713,150 @@ class ShaderProfileTests(unittest.TestCase):
                     code = main(["shader-profile", "m", "--output", directory, "--prompt", "p", "--max-tokens", "4"])
         self.assertEqual(code, 2)
 
+    def test_parse_shader_intervals_window_buckets_and_avg_us(self):
+        xml = """<trace-query-result><node><schema name="metal-shader-profiler-intervals">
+<col><mnemonic>start</mnemonic></col><col><mnemonic>duration</mnemonic></col>
+<col><mnemonic>name</mnemonic></col><col><mnemonic>process</mnemonic></col></schema>
+<row><start>500000000</start><duration>400000</duration><name fmt="load_kernel (1)"/><process id="p1" fmt="sushi (42)"><pid id="pid42">42</pid></process></row>
+<row><start>2500000000</start><duration>200000</duration><name fmt="decode_a (2)"/><process ref="p1"/></row>
+<row><start>3000000000</start><duration>600000</duration><name fmt="decode_a (2)"/><process ref="p1"/></row>
+<row><start>4500000000</start><duration>100000</duration><name fmt="tail_kernel (3)"/><process ref="p1"/></row>
+</node></trace-query-result>"""
+        info = profile.parse_shader_intervals(xml, 42, start_after=2.0, end_before=4.0, bucket_seconds=1.0)
+        self.assertEqual(info["matched_rows"], 2)
+        self.assertEqual(info["window_excluded_rows"], 2)
+        self.assertEqual([k["name"] for k in info["kernels"]], ["decode_a"])
+        self.assertAlmostEqual(info["kernels"][0]["avg_us"], 400.0)
+        self.assertEqual(len(info["buckets"]), 2)
+        self.assertEqual(info["buckets"][0]["start_s"], 2.0)
+        self.assertEqual(info["buckets"][0]["end_s"], 3.0)
+        self.assertEqual(info["buckets"][0]["top_kernels"][0]["name"], "decode_a")
+
+        for kwargs in (
+            {"start_after": -1.0},
+            {"start_after": True},
+            {"end_before": 0.0},
+            {"start_after": 3.0, "end_before": 2.0},
+            {"bucket_seconds": 0.0},
+            {"bucket_seconds": float("nan")},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                profile.parse_shader_intervals(xml, 42, **kwargs)
+
+    def test_prompt_argv_supports_sushi_serve_and_bench_manifests(self):
+        argv = profile._prompt_argv([
+            "/bin/sushi", "serve", "--model", "/packs/qwen4", "--host", "127.0.0.1",
+            "--port", "18080", "--api-key", "secret", "--kv-quant", "q8", "--no-mtp",
+            "--api-key-strict", "--log-file=off",
+        ], prompt=None, max_tokens=256, engine_name="sushi", bench_output=Path("/tmp/out/sushi-bench"))
+        self.assertEqual(argv[:4], ["/bin/sushi", "bench", "--model", "/packs/qwen4"])
+        self.assertIn("--kv-quant", argv)
+        self.assertIn("q8", argv)
+        self.assertIn("--no-mtp", argv)
+        self.assertNotIn("--host", argv)
+        self.assertNotIn("--port", argv)
+        self.assertNotIn("--api-key", argv)
+        self.assertNotIn("secret", argv)
+        self.assertNotIn("--api-key-strict", argv)
+        self.assertEqual(argv[-7:], ["--rungs", "4k", "--tokens", "256", "--code-only", "--out", "/tmp/out/sushi-bench"])
+
+        bench_argv = profile._prompt_argv(
+            ["/bin/sushi", "bench", "--model=/packs/qwen4", "--rungs", "8k", "--tokens", "64", "--out", "/old"],
+            max_tokens=512, engine_name="sushi",
+        )
+        self.assertEqual(bench_argv, ["/bin/sushi", "bench", "--model=/packs/qwen4", "--rungs", "4k", "--tokens", "512", "--code-only"])
+
+        with self.assertRaisesRegex(ValueError, "--model"):
+            profile._prompt_argv(["/bin/sushi", "serve", "--port", "8080"], engine_name="sushi")
+
+    def test_shader_profile_forwards_launch_env_and_reports_metal4_empty_hint(self):
+        target = {"pid": 42, "exit_status": "0", "termination_reason": "exit(0)", "name": "sushi", "end_reason": None}
+        sushi_manifest = {
+            "launch": {"env": {"DYLD_LIBRARY_PATH": "/opt/mlx/lib", "SUSHI_MTP_TRACE": "1"}},
+            "engine": "sushi",
+            "backend": "sushi-cooler",
+        }
+        empty_xml = """<trace-query-result><node><schema name="metal-shader-profiler-intervals">
+<col><mnemonic>start</mnemonic></col><col><mnemonic>duration</mnemonic></col>
+<col><mnemonic>name</mnemonic></col><col><mnemonic>process</mnemonic></col></schema>
+</node></trace-query-result>"""
+        seen_records = []
+
+        def fake_popen(cmd, **kwargs):
+            seen_records.append(list(cmd))
+            return SimpleNamespace(wait=lambda timeout=None: 0, returncode=0, pid=123)
+
+        with tempfile.TemporaryDirectory() as directory:
+            out1 = Path(directory) / "out_m4"
+            with ExitStack() as stack:
+                stack.enter_context(patch.dict(os.environ, {}, clear=True))
+                stack.enter_context(patch.object(profile.sys, "platform", "darwin"))
+                stack.enter_context(patch.object(profile.shutil, "which", return_value="/usr/bin/xcrun"))
+                stack.enter_context(patch.object(
+                    profile.engine, "_manifest",
+                    return_value=(sushi_manifest, ["/bin/sushi", "serve", "--model", "/pack"], Path("/tmp"), "sha", None, []),
+                ))
+                stack.enter_context(patch.object(profile.subprocess, "Popen", side_effect=fake_popen))
+                stack.enter_context(patch.object(profile, "_launched_process", return_value=target))
+                stack.enter_context(patch.object(profile.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=empty_xml, stderr="")))
+                stack.enter_context(patch.object(profile, "_sha", return_value="sha"))
+                report = profile.shader_profile("m", out1, seconds=15, max_tokens=256)
+
+            self.assertFalse(report["ok"])
+            self.assertIn("Metal 4", report["reason"])
+            self.assertIn("--metal3-counters", report["reason"])
+            launch_idx = seen_records[0].index("--launch")
+            self.assertIn("--env", seen_records[0][:launch_idx])
+            self.assertIn("DYLD_LIBRARY_PATH=/opt/mlx/lib", seen_records[0][:launch_idx])
+            self.assertIn("SUSHI_MTP_TRACE=1", seen_records[0][:launch_idx])
+
+            out2 = Path(directory) / "out_m3"
+            with ExitStack() as stack:
+                stack.enter_context(patch.dict(os.environ, {}, clear=True))
+                stack.enter_context(patch.object(profile.sys, "platform", "darwin"))
+                stack.enter_context(patch.object(profile.shutil, "which", return_value="/usr/bin/xcrun"))
+                stack.enter_context(patch.object(
+                    profile.engine, "_manifest",
+                    return_value=(sushi_manifest, ["/bin/sushi", "serve", "--model", "/pack"], Path("/tmp"), "sha", None, []),
+                ))
+                stack.enter_context(patch.object(profile.subprocess, "Popen", side_effect=fake_popen))
+                stack.enter_context(patch.object(profile, "_launched_process", return_value=target))
+                stack.enter_context(patch.object(profile.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=self.XML, stderr="")))
+                stack.enter_context(patch.object(profile, "_sha", return_value="sha"))
+                report2 = profile.shader_profile("m", out2, seconds=15, max_tokens=256, metal3_counters=True, bucket_seconds=1.0)
+
+            self.assertTrue(report2["ok"])
+            launch_idx2 = seen_records[1].index("--launch")
+            self.assertIn("SUSHI_METAL4=0", seen_records[1][:launch_idx2])
+            self.assertIn("buckets", report2)
+            self.assertTrue(any("SUSHI_METAL4=0" in item for item in report2["limitations"]))
+
+    def test_cli_shader_profile_forwards_window_bucket_and_metal3_flags(self):
+        seen = {}
+
+        def fake_shader_profile(*args, **kwargs):
+            seen["args"] = args
+            seen["kwargs"] = kwargs
+            return {"ok": True, "kernels": []}
+
+        with patch.object(profile, "shader_profile", side_effect=fake_shader_profile):
+            with tempfile.TemporaryDirectory() as directory:
+                with redirect_stdout(io.StringIO()):
+                    code = main([
+                        "shader-profile", "m", "--output", directory,
+                        "--seconds", "20", "--max-tokens", "256",
+                        "--start-after", "4.0", "--end-before", "12.0",
+                        "--bucket-seconds", "2.0", "--metal3-counters",
+                    ])
+        self.assertEqual(code, 0)
+        self.assertEqual(seen["args"], ("m", directory, None, 20))
+        self.assertEqual(seen["kwargs"], {
+            "max_tokens": 256,
+            "start_after": 4.0,
+            "end_before": 12.0,
+            "bucket_seconds": 2.0,
+            "metal3_counters": True,
+        })
+
 if __name__ == "__main__":
     unittest.main()
