@@ -18,6 +18,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 import copy
 from dataclasses import asdict, dataclass, field
+import fnmatch
 import hashlib
 import inspect
 import json
@@ -66,6 +67,7 @@ class AIRKernelProfile:
     private_alloca_bytes: int = 0
     tg_arrays: list[dict[str, Any]] = field(default_factory=list)
     bank_conflict_arrays: list[str] = field(default_factory=list)
+    bank_conflict_details: list[dict[str, Any]] = field(default_factory=list)
     disjoint_tg_peak_bytes: int = 0
     disjoint_tg_reclaimable_bytes: int = 0
     disjoint_tg_alias_groups: list[list[str]] = field(default_factory=list)
@@ -91,6 +93,7 @@ class AIRKernelProfile:
     loop_gather_bytes_per_iter: int = 0
     loop_uniform_bytes_per_iter: int = 0
     loop_store_bytes_per_iter: int = 0
+    loop_load_details: list[dict[str, Any]] = field(default_factory=list)
     multi_pass_buffers: list[str] = field(default_factory=list)
 
     # Shared memory (addrspace 3) & synchronization
@@ -2333,15 +2336,36 @@ def parse_air_llvm_ir(
             non_func_lines.append(lines[idx])
         idx += 1
 
+    kernel_names = [name for name in kernel_arg_mds if name in func_blocks]
+    display_avail = sorted(kernel_names) or sorted(
+        n for n in func_blocks if not n.startswith(("_Z", "_GLOBAL__"))
+    ) or sorted(func_blocks)
+
     requested_fn = _unquote_ir_sym(function_name) if function_name is not None else None
-    if requested_fn is not None and requested_fn not in func_blocks:
-        raise ValueError(f"Requested function {function_name!r} is absent from AIR; available: {sorted(func_blocks)}")
-    chosen_fn = requested_fn
+    chosen_fn: str | None = None
+    if requested_fn is not None:
+        if requested_fn in func_blocks:
+            chosen_fn = requested_fn
+        else:
+            search_pool = kernel_names or [n for n in func_blocks if not n.startswith(("_Z", "_GLOBAL__"))] or list(func_blocks)
+            if any(ch in requested_fn for ch in "*?["):
+                matches = sorted(n for n in search_pool if fnmatch.fnmatchcase(n, requested_fn))
+            else:
+                matches = sorted(n for n in search_pool if n.startswith(requested_fn + "__"))
+            if len(matches) == 1:
+                chosen_fn = matches[0]
+            elif len(matches) > 1:
+                raise ValueError(
+                    f"Requested function {function_name!r} matched multiple AIR kernels: {matches}"
+                )
+            else:
+                raise ValueError(
+                    f"Requested function {function_name!r} is absent from AIR; available kernels: {display_avail}"
+                )
     if chosen_fn is None:
-        kernels = [name for name in kernel_arg_mds if name in func_blocks]
-        choices = kernels or list(func_blocks)
+        choices = kernel_names or list(func_blocks)
         if len(choices) != 1:
-            raise ValueError(f"Select an exact AIR function; available: {choices}")
+            raise ValueError(f"Select an exact AIR function; available: {display_avail}")
         chosen_fn = choices[0]
 
     prof = AIRKernelProfile(
@@ -2375,6 +2399,8 @@ def parse_air_llvm_ir(
     prof.field_evidence.update({
         "est_live_regs_32b": "modeled_from_air_liveness_not_hardware_registers",
         "bank_conflict_arrays": "static_layout_hypothesis_not_measured_conflicts",
+        "bank_conflict_details": "static_layout_hypothesis_not_measured_conflicts",
+        "loop_load_details": "modeled_from_static_air_affine_accesses",
         "pso_max_threads_per_tg": "reflection_if_supplied_not_occupancy",
         "pso_static_tg_bytes": "reflection_if_supplied_not_runtime_usage",
         "uses_bf16": "selected_function_air_type_hint",
@@ -2478,6 +2504,21 @@ def parse_air_llvm_ir(
             eb, _ = _ir_type_bytes(elem_ty)
             if nbytes >= 512 and inner >= 32 and (inner & (inner - 1)) == 0 and eb in (2, 4):
                 prof.bank_conflict_arrays.append(f"{clean_name}{dims}")
+                pad_elems = max(1, 16 // eb)
+                prof.bank_conflict_details.append({
+                    "array": disp_name,
+                    "raw_name": clean_name,
+                    "dims": dims,
+                    "elem_type": elem_ty,
+                    "elem_bytes": eb,
+                    "inner_dim": inner,
+                    "bytes": nbytes,
+                    "bank_stride_bytes": inner * eb,
+                    "suggestion": (
+                        f"Inner dim {inner} ({inner * eb} B) is a power-of-two multiple of 32 banks; "
+                        f"pad inner dim by +{pad_elems} elements or XOR-swizzle indices."
+                    ),
+                })
 
     sig_str, body_lines = func_blocks[chosen_fn]
     type_names = frozenset(tm.group(1) for tm in map(_TYPE_DEF_RE.match, lines) if tm)
@@ -2574,6 +2615,7 @@ def parse_air_llvm_ir(
     )
 
     buf_loops_touched: dict[str, set[int]] = {b.name: set() for b in prof.buffers if b.addrspace == 1}
+    loop_load_counts: dict[tuple[str, str, int, str], int] = {}
     helper_cache: dict[str, _AnalyzedIRFunction] = {}
     analyzed_helpers: set[str] = set()
     expansions_remaining = [_MAX_HELPER_CALL_EXPANSIONS]
@@ -2642,18 +2684,25 @@ def parse_air_llvm_ir(
                                 prof.outer_global_loads += 1
                             else:
                                 st = fn_stride.get(ptr_reg, 1)
+                                buf_label = bname or "<unknown>"
                                 if st == 0:
                                     prof.loop_uniform_loads += 1
                                     prof.loop_uniform_bytes_per_iter += nbytes
+                                    load_kind = "uniform"
                                 elif st >= 2 or (nbytes == 1 and lanes == 1):
                                     prof.loop_strided_or_gather_loads += 1
                                     prof.loop_gather_bytes_per_iter += nbytes
+                                    load_kind = "strided_or_gather"
                                 else:
                                     prof.loop_coalesced_bytes_per_iter += nbytes
                                     if lanes >= 2 or nbytes >= 8:
                                         prof.loop_vec_coalesced_loads += 1
+                                        load_kind = "vec_coalesced"
                                     else:
                                         prof.loop_scalar_coalesced_loads += 1
+                                        load_kind = "scalar_coalesced"
+                                lk = (buf_label, load_kind, nbytes, loaded_ty)
+                                loop_load_counts[lk] = loop_load_counts.get(lk, 0) + 1
                         elif addr_sp == 3 and in_loop:
                             prof.loop_tg_loads += 1
                     continue
@@ -2780,6 +2829,13 @@ def parse_air_llvm_ir(
 
     prof.called_helpers_analyzed = sorted(analyzed_helpers)
     prof.multi_pass_buffers = sorted(b for b, lset in buf_loops_touched.items() if len(lset) >= 2)
+    prof.loop_load_details = [
+        {"buffer": buf, "kind": kind, "load_bytes": nbytes, "type": lty, "count": cnt}
+        for (buf, kind, nbytes, lty), cnt in sorted(
+            loop_load_counts.items(),
+            key=lambda kv: (kv[0][1] == "vec_coalesced", kv[0][2], -kv[1], kv[0][0]),
+        )
+    ]
     return prof
 
 

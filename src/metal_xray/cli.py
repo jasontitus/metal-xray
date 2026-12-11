@@ -105,6 +105,17 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             air.pso_static_tg_bytes = int(rows[0]["pso_static_tg_bytes"])
 
     est = evaluate_kernel_cost(air, dispatch, workloads, chip, family=args.family)
+    if getattr(args, "summary", False):
+        from .trace_analyzer import compact_air_summary
+        out: dict[str, Any] = {
+            "backend": backend,
+            "compile_error": err if not ir_txt else None,
+            "summary": compact_air_summary(air),
+        }
+        if prep_info:
+            out["preprocessing"] = prep_info
+        print(json.dumps(out, indent=2))
+        return 0 if air.available else 2
     out = {
         "backend": backend,
         "compile_error": err if not ir_txt else None,
@@ -115,6 +126,30 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         out["preprocessing"] = prep_info
     print(json.dumps(out, indent=2))
     return 0 if air.available and est.eligible_for_ranking else 2
+
+
+def cmd_analyze_trace(args: argparse.Namespace) -> int:
+    from .trace_analyzer import analyze_trace_hotspots
+    fc_json = _load_optional_json_arg(getattr(args, "fc_json", None), "--fc-json")
+    fc_values = parse_function_constants(getattr(args, "fc_items", None), fc_json)
+    report = analyze_trace_hotspots(
+        args.trace,
+        args.source_dirs,
+        top=args.top,
+        min_share=args.min_share,
+        chip_id=args.chip,
+        include_dirs=args.include_dirs,
+        defines=args.defines,
+        function_constants=fc_values or None,
+        reflect_pso=args.reflect_pso,
+        allow_remote=not args.offline,
+        pid=args.pid,
+        start_after=args.start_after,
+        end_before=args.end_before,
+        summary_only=args.summary,
+    )
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0 if report.get("analyzed_count", 0) > 0 else 2
 
 
 def cmd_dossier(args: argparse.Namespace) -> int:
@@ -360,6 +395,8 @@ def cmd_engine_workflow(args: argparse.Namespace) -> int:
             sp_kwargs["bucket_seconds"] = args.bucket_seconds
         if args.metal3_counters:
             sp_kwargs["metal3_counters"] = True
+        if args.thermal_gate is not None:
+            sp_kwargs["thermal_gate_c"] = args.thermal_gate
         report = shader_profile(args.manifest, args.output, args.prompt, args.seconds, **sp_kwargs)
     elif args.cmd == "capture-corpus":
         from .capture_corpus import run_corpus
@@ -386,6 +423,9 @@ def cmd_llmprobe(args: argparse.Namespace) -> int:
     if args.url:
         if args.baseline_cmd or args.candidate_cmd:
             raise ValueError("--url cannot be combined with --baseline-cmd or --candidate-cmd")
+        ep_kwargs: dict[str, Any] = {}
+        if args.thermal_gate is not None:
+            ep_kwargs["thermal_gate_c"] = args.thermal_gate
         report = probe_live_endpoint(
             args.url,
             args.output,
@@ -396,10 +436,15 @@ def cmd_llmprobe(args: argparse.Namespace) -> int:
             label=args.label,
             llmprobe_cmd=args.llmprobe_cmd,
             timeout_s=args.timeout,
+            **ep_kwargs,
         )
     else:
         if not (args.baseline_cmd and args.candidate_cmd):
             raise ValueError("Provide either --url (live server) or both --baseline-cmd and --candidate-cmd (owned ABBA)")
+        abba_kwargs: dict[str, Any] = {}
+        if args.thermal_gate is not None:
+            abba_kwargs["thermal_gate_c"] = args.thermal_gate
+            abba_kwargs["max_clock_drift_mhz"] = args.max_clock_drift_mhz
         report = run_llmprobe_abba(
             args.baseline_cmd,
             args.candidate_cmd,
@@ -417,6 +462,7 @@ def cmd_llmprobe(args: argparse.Namespace) -> int:
             llmprobe_cmd=args.llmprobe_cmd,
             allow_contended=args.allow_contended,
             lock_max_min=args.lock_max_min,
+            **abba_kwargs,
         )
     print(json.dumps(report, indent=2, allow_nan=False))
     return 0 if report.get("ok") else 2
@@ -479,8 +525,27 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("-D", "--define", action="append", default=[], dest="defines", help="Preprocessor macro definition NAME or NAME=VALUE (repeatable)")
     pa.add_argument("--fc", action="append", default=[], dest="fc_items", help="Materialize Metal function_constant INDEX=VALUE before AIR/PSO analysis (repeatable, e.g. --fc 0=64 --fc 1=8)")
     pa.add_argument("--fc-json", default=None, help="JSON object or file of function_constant index -> value pairs")
+    pa.add_argument("--summary", action="store_true", help="Emit compact high-signal AIR summary JSON and exit 0 on clean compile")
     pa.add_argument("--offline", action="store_true", help="Disable remote SSH `xcrun metal` compiler fallback")
     pa.set_defaults(func=cmd_analyze)
+
+    pat = sub.add_parser("analyze-trace", help="Resolve top-N hottest kernels from shader-profile.json or shader-intervals.xml to .metal sources and run AIR forensics")
+    pat.add_argument("trace", help="Path to shader-profile.json or shader-intervals.xml")
+    pat.add_argument("--source-dir", action="append", required=True, dest="source_dirs", help="Directory containing .metal shader sources (repeatable)")
+    pat.add_argument("--top", type=int, default=8, help="Maximum number of hottest kernels to analyze (default: 8)")
+    pat.add_argument("--min-share", type=float, default=0.0, help="Minimum GPU share [0..1] to include")
+    pat.add_argument("--chip", default="m5_max_40c", help=f"Chip profile ({', '.join(APPLE_SILICON_PROFILES)})")
+    pat.add_argument("-I", "--include-dir", action="append", default=[], dest="include_dirs", help="Include directory passed to `xcrun metal` (repeatable)")
+    pat.add_argument("-D", "--define", action="append", default=[], dest="defines", help="Preprocessor macro definition NAME or NAME=VALUE (repeatable)")
+    pat.add_argument("--fc", action="append", default=[], dest="fc_items", help="Materialize function_constant INDEX=VALUE (repeatable)")
+    pat.add_argument("--fc-json", default=None, help="JSON object or file of function_constant index -> value pairs")
+    pat.add_argument("--pid", type=int, default=None, help="Process PID filter when input is shader-intervals.xml")
+    pat.add_argument("--start-after", type=float, default=None, help="Trace window start in seconds (for shader-intervals.xml)")
+    pat.add_argument("--end-before", type=float, default=None, help="Trace window end in seconds (for shader-intervals.xml)")
+    pat.add_argument("--reflect-pso", action="store_true", help="Query local Metal PSO thread/threadgroup limits")
+    pat.add_argument("--summary", action="store_true", help="Emit compact high-signal AIR summaries per hotspot")
+    pat.add_argument("--offline", action="store_true", help="Disable remote SSH `xcrun metal` compiler fallback")
+    pat.set_defaults(func=cmd_analyze_trace)
 
     pd = sub.add_parser("dossier", help="Render Two-Phase (`turn1`, `turn2`) or `full` LLM synthesis dossier")
     pd.add_argument("--kernel", default="", help="Path to .metal or .zig source (required for turn2 and full)")
@@ -630,6 +695,7 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--end-before", type=float, default=None, help="Exclude shader samples at or after this trace timestamp in seconds")
             command.add_argument("--bucket-seconds", type=float, default=None, help="Emit wall-time phase buckets of this width in seconds")
             command.add_argument("--metal3-counters", action="store_true", help="Force SUSHI_METAL4=0 so xctrace emits Metal GPU shader-profiler intervals")
+            command.add_argument("--thermal-gate", type=float, default=None, help="Wait for GPU & CPU < TEMP_C via macmon before tracing and record clock/thermal telemetry")
         command.add_argument("--output", required=True, help="New private evidence directory")
         command.set_defaults(func=cmd_engine_workflow)
 
@@ -672,6 +738,8 @@ def build_parser() -> argparse.ArgumentParser:
     lp.add_argument("--llmprobe-cmd", default=None, help="Override launcher (default: `npx -y llmprobe@latest`)")
     lp.add_argument("--lock-max-min", type=int, default=15, help="GPU lock reservation minutes per pass")
     lp.add_argument("--allow-contended", action="store_true", help="Allow running even when QUIET or competing GPU processes exist")
+    lp.add_argument("--thermal-gate", type=float, default=None, help="Wait for GPU & CPU < TEMP_C via macmon before each pass and record clock/thermal telemetry")
+    lp.add_argument("--max-clock-drift-mhz", type=float, default=25.0, help="Flag ABBA clock_valid=false if baseline vs candidate median GPU MHz differs by more than this (default: 25)")
     lp.add_argument("--output", required=True, help="New output directory for saved llmprobe JSONs, server logs, and summary.json")
     lp.set_defaults(func=cmd_llmprobe)
 
