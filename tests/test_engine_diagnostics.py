@@ -280,5 +280,22 @@ METAL_FUNC void sibling_after_guarded_loader(device const T* src) {
             self.assertNotIn("inner_branch_a", sig)
             self.assertNotIn("inner_branch_b", sig)
 
+    def test_air_evidence_forwards_local_xcrun_env_for_cryptex_toolchains(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "kernel.metal"
+            source.write_text("kernel void k() {}\n", encoding="utf-8")
+            completed = SimpleNamespace(returncode=0, stdout="define void @k()", stderr="")
+            cryptex_env = {"PATH": "/usr/bin", "TOOLCHAINS": "Metal"}
+            with patch.object(engine_diagnostics, "local_xcrun_env", return_value=cryptex_env) as env_fn, \
+                    patch.object(engine_diagnostics.subprocess, "run", return_value=completed) as run, \
+                    patch.object(engine_diagnostics, "parse_air_llvm_ir", return_value=air()):
+                res = engine_diagnostics.air_evidence(
+                    source, include_dirs=[directory], function="k", metal_std="metal3.1"
+                )
+            self.assertTrue(res["ok"])
+            env_fn.assert_called_once_with()
+            self.assertEqual(run.call_args.kwargs.get("env"), cryptex_env)
+
+
 if __name__ == "__main__":
     unittest.main()

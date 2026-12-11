@@ -25,6 +25,8 @@ correctness for speed. `read_pick` is the engine-side half: it returns the cache
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -34,11 +36,28 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .autotuner import run_probe_local, run_probe_on_remote_mac
+from . import autotuner as _autotuner
+from .autotuner import check_remote_worker_status, local_worker_hygiene, run_probe_local, run_probe_on_remote_mac
 
 CACHE_ENV = "METAL_XRAY_PICK_CACHE"
 DEFAULT_CACHE = "~/.metal-xray/pick.json"
 FAMILIES = ("apple7", "apple8", "apple9", "apple10")
+
+_DEFAULT_RUN_PROBE_LOCAL = run_probe_local
+_DEFAULT_RUN_PROBE_REMOTE = run_probe_on_remote_mac
+_DEVICE_IDENTITY_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+
+def clear_device_identity_cache() -> None:
+    """Clear in-process device_identity memoization cache."""
+    _DEVICE_IDENTITY_CACHE.clear()
+
+
+def _copy_identity(ident: dict[str, Any]) -> dict[str, Any]:
+    out = dict(ident)
+    if isinstance(out.get("families"), list):
+        out["families"] = list(out["families"])
+    return out
 
 
 def _digest(value: Any) -> str:
@@ -82,6 +101,34 @@ def _variants(spec: dict) -> list[dict]:
 
 def device_identity(host: str | None = None) -> dict:
     """What makes a pick valid only here: the device, its family, and the toolchain."""
+    cache_key_tuple: tuple[Any, ...] | None = None
+    if (
+        host is None
+        and run_probe_local is _DEFAULT_RUN_PROBE_LOCAL
+        and _autotuner._run_owned is _autotuner._DEFAULT_RUN_OWNED
+    ):
+        try:
+            runner = _autotuner.build_local_runner_binary()
+            receipt = _autotuner._verified_runner_receipt(runner)
+            cache_key_tuple = (
+                "local",
+                receipt.get("fingerprint"),
+                receipt.get("compiler_sha256"),
+                receipt.get("sdk_build"),
+            )
+            if cache_key_tuple in _DEVICE_IDENTITY_CACHE:
+                return _copy_identity(_DEVICE_IDENTITY_CACHE[cache_key_tuple])
+        except Exception:
+            cache_key_tuple = None
+    elif (
+        host is not None
+        and run_probe_on_remote_mac is _DEFAULT_RUN_PROBE_REMOTE
+        and _autotuner._run_owned is _autotuner._DEFAULT_RUN_OWNED
+    ):
+        cache_key_tuple = ("remote", host)
+        if cache_key_tuple in _DEVICE_IDENTITY_CACHE:
+            return _copy_identity(_DEVICE_IDENTITY_CACHE[cache_key_tuple])
+
     payload = {"mode": "device_info"}
     result = run_probe_local(payload) if host is None else run_probe_on_remote_mac(
         host, payload, require_free_lock=False
@@ -90,7 +137,7 @@ def device_identity(host: str | None = None) -> dict:
         raise ValueError("device identity unavailable: " + str(result.get("error") or result.get("error_kind")))
     device = result.get("device") or {}
     provenance = result.get("provenance") or {}
-    return {
+    ident = {
         "name": device.get("name"),
         "registry_id": device.get("registry_id"),
         "families": [f for f in FAMILIES if device.get(f)],
@@ -98,6 +145,43 @@ def device_identity(host: str | None = None) -> dict:
         "compiler_sha256": provenance.get("compiler_sha256"),
         "sdk_build": provenance.get("sdk_build"),
     }
+    if cache_key_tuple is not None:
+        _DEVICE_IDENTITY_CACHE[cache_key_tuple] = _copy_identity(ident)
+    return ident
+
+
+def _check_contract(spec: dict) -> Any:
+    if "checks" in spec:
+        checks = spec.get("checks")
+        if not isinstance(checks, list) or not checks:
+            raise ValueError("spec `checks` must be a nonempty list")
+        if "check_buffer_index" in spec:
+            raise ValueError("spec cannot set both `checks` and `check_buffer_index`")
+        normalized = []
+        seen: set[int] = set()
+        for item in checks:
+            if not isinstance(item, dict):
+                raise ValueError("each entry in `checks` must be an object")
+            idx = item.get("buffer_index")
+            elems = item.get("elements")
+            dtype = item.get("dtype", spec.get("check_dtype", "f32"))
+            if type(idx) is not int or idx < 0 or idx in seen:
+                raise ValueError("each check requires a unique nonnegative integer `buffer_index`")
+            if type(elems) is not int or elems < 0:
+                raise ValueError("each check requires a nonnegative integer `elements`")
+            if not isinstance(dtype, str) or not dtype:
+                raise ValueError("each check requires a nonempty `dtype`")
+            seen.add(idx)
+            normalized.append({
+                "buffer_index": idx,
+                "elements": elems,
+                "dtype": dtype,
+                "atol": float(item.get("atol", spec.get("atol", 0.0))),
+                "rtol": float(item.get("rtol", spec.get("rtol", 0.0))),
+            })
+        return normalized
+    return [spec.get("check_buffer_index"), spec.get("check_elements"), spec.get("check_dtype"),
+            spec.get("atol", 0.0), spec.get("rtol", 0.0)]
 
 
 def cache_key(spec: dict, source: str, identity: dict, variants: list[dict]) -> str:
@@ -109,10 +193,21 @@ def cache_key(spec: dict, source: str, identity: dict, variants: list[dict]) -> 
                      for v in variants],
         "grid": spec.get("grid"), "threads": spec.get("threads"),
         "buffers": spec.get("buffers"),
-        "check": [spec.get("check_buffer_index"), spec.get("check_elements"), spec.get("check_dtype"),
-                  spec.get("atol", 0.0), spec.get("rtol", 0.0)],
+        "check": _check_contract(spec),
         "identity": identity,
     })
+
+
+@contextmanager
+def _cache_lock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = path.parent / f".{path.name}.lock"
+    with lock_file.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _load_cache(path: Path) -> dict:
@@ -141,6 +236,15 @@ def _store_cache(path: Path, data: dict) -> None:
 
 
 def _payload(spec: dict, source: str, variants: list[dict], rounds: int, repeats: int, warmup: int) -> dict:
+    reset = spec.get("reset", "before_sample")
+    if reset not in ("before_sample", "before_dispatch"):
+        raise ValueError("spec `reset` must be 'before_sample' or 'before_dispatch'")
+    reset_between = reset == "before_dispatch"
+    idempotent = spec.get("idempotent", not reset_between)
+    if type(idempotent) is not bool:
+        raise ValueError("spec `idempotent` must be a boolean")
+    if int(repeats) > 1 and not idempotent and not reset_between:
+        raise ValueError("non-idempotent repeated dispatches require reset='before_dispatch'")
     candidates = []
     for variant in variants:
         candidate = {
@@ -152,16 +256,21 @@ def _payload(spec: dict, source: str, variants: list[dict], rounds: int, repeats
         if variant.get("constants"):
             candidate["constants"] = variant["constants"]
         candidates.append(candidate)
-    payload = {
+    payload: dict[str, Any] = {
         "mode": "sweep", "source": source, "buffers": spec.get("buffers"),
         "candidates": candidates,
-        "check_buffer_index": spec.get("check_buffer_index"),
-        "check_elements": spec.get("check_elements"),
-        "check_dtype": spec.get("check_dtype"),
         "atol": spec.get("atol", 0.0), "rtol": spec.get("rtol", 0.0),
-        "idempotent": True, "warmup": max(0, int(warmup)),
-        "reset": spec.get("reset", "before_sample"),
+        "bit_exact": True,
+        "idempotent": idempotent,
+        "reset_between_repetitions": reset_between,
+        "warmup": max(0, int(warmup)),
     }
+    if "checks" in spec:
+        payload["checks"] = _check_contract(spec)
+    else:
+        payload["check_buffer_index"] = spec.get("check_buffer_index")
+        payload["check_elements"] = spec.get("check_elements")
+        payload["check_dtype"] = spec.get("check_dtype")
     if len(candidates) == 2:
         # Two variants: paired ABBA rounds give the tighter statistic.
         payload["abba_rounds"] = max(1, int(rounds))
@@ -171,9 +280,37 @@ def _payload(spec: dict, source: str, variants: list[dict], rounds: int, repeats
     return payload
 
 
+def _paired_abba_summary(ordered_samples: Any, rounds: int, winner_idx: int) -> dict[str, Any] | None:
+    if not isinstance(ordered_samples, list):
+        return None
+    meas = [row for row in ordered_samples if isinstance(row, dict) and row.get("phase") == "measurement"]
+    if len(meas) != 4 * rounds:
+        return None
+    other_idx = 1 - winner_idx
+    ratios: list[float] = []
+    for r in range(rounds):
+        bucket: dict[int, list[float]] = {0: [], 1: []}
+        for p in range(4):
+            row = meas[4 * r + p]
+            ci = row.get("candidate_index")
+            us = row.get("gpu_us")
+            if ci not in (0, 1) or not isinstance(us, (int, float)) or us <= 0:
+                return None
+            bucket[ci].append(float(us))
+        if len(bucket[0]) != 2 or len(bucket[1]) != 2:
+            return None
+        ratios.append(round(statistics.mean(bucket[other_idx]) / statistics.mean(bucket[winner_idx]), 6))
+    return {
+        "winner_vs_other_round_ratios": ratios,
+        "min_round_ratio": min(ratios),
+        "max_round_ratio": max(ratios),
+    }
+
+
 def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | None = None,
          rounds: int = 5, repeats: int = 20, warmup: int = 6,
          lock_max_min: int = 2, timeout_s: int = 900,
+         require_free_lock: bool = False, allow_contended: bool = False,
          probe=run_probe_local, remote_probe=run_probe_on_remote_mac) -> dict:
     """Time every variant on this device, refuse non-bit-identical ones, and cache the winner."""
     document, base = load_spec(spec)
@@ -190,11 +327,64 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
 
     payload = _payload(document, source, variants, rounds, repeats, warmup)
     payload["metal_std"] = document.get("metal_std", "metal3.2")
-    # A busy box queues under its own GPU lock (FIFO, released on exit) instead of skipping:
-    # that is how a training or eval run and a timing probe share one machine.
-    result = probe(payload) if host is None else remote_probe(
-        host, payload, require_free_lock=False, lock_max_min=lock_max_min, timeout_s=timeout_s
-    )
+    hygiene: dict[str, Any] | None = None
+    if host is None and (probe is run_probe_local or probe is _DEFAULT_RUN_PROBE_LOCAL):
+        hygiene = local_worker_hygiene()
+    elif host is not None and (remote_probe is run_probe_on_remote_mac or remote_probe is _DEFAULT_RUN_PROBE_REMOTE):
+        st = check_remote_worker_status(host)
+        if st.get("reachable"):
+            hygiene = {
+                "lock_free_before": st.get("lock_free"),
+                "lock_status": st.get("lock_status"),
+                "quiet_marker": st.get("quiet_marker"),
+                "active_workloads": st.get("active_workloads") or [],
+                "gpu_utilization_pct": st.get("gpu_utilization_pct"),
+                "gpu_in_use_gib": st.get("gpu_in_use_gib"),
+                "gpu_busy": bool(st.get("gpu_busy")),
+                "load_1m": st.get("load_1m"),
+                "ncpu": st.get("ncpu"),
+                "cpu_busy": bool(st.get("cpu_busy")),
+                "contended": bool(
+                    st.get("quiet_marker") or st.get("active_workloads") or st.get("gpu_busy") or st.get("cpu_busy")
+                ),
+            }
+    if hygiene is not None and not allow_contended:
+        if hygiene.get("quiet_marker"):
+            raise ValueError(
+                f"GPU on {host or 'local'} has QUIET marker ({hygiene['quiet_marker']}); "
+                "refusing to collide (pass --allow-contended to override)"
+            )
+        unlocked_jobs = hygiene.get("active_workloads") or []
+        gpu_busy = bool(hygiene.get("gpu_busy"))
+        cpu_busy = bool(hygiene.get("cpu_busy"))
+        # If the lock is NOT held (`lock_free` / `lock_free_before` is True) yet GPU workloads, hardware
+        # AGX activity, or heavy host CPU load are running, `gpu-lock.sh run` would enter immediately and collide.
+        lock_is_free = hygiene.get("lock_free", hygiene.get("lock_free_before", True))
+        if (unlocked_jobs or gpu_busy or cpu_busy) and lock_is_free:
+            details: list[str] = []
+            if hygiene.get("gpu_utilization_pct") is not None and (gpu_busy or unlocked_jobs):
+                mem_part = f", {hygiene['gpu_in_use_gib']} GiB wired" if hygiene.get("gpu_in_use_gib") is not None else ""
+                details.append(f"device utilization {hygiene['gpu_utilization_pct']}%{mem_part}")
+            if cpu_busy and hygiene.get("load_1m") is not None:
+                details.append(f"load_1m={hygiene['load_1m']} on {hygiene.get('ncpu') or '?'} cores")
+            if unlocked_jobs:
+                details.append(unlocked_jobs[0])
+            reason = "; ".join(details) if details else "active GPU/CPU workload"
+            raise ValueError(
+                f"GPU on {host or 'local'} is busy with unlocked workload ({reason}); "
+                "refusing to collide (wait for idle or pass --allow-contended)"
+            )
+    # A busy lock-aware box queues under its own GPU lock (FIFO, released on exit) unless require_free_lock=True.
+    if host is None:
+        result = (
+            run_probe_local(payload, require_free_lock=require_free_lock, max_lock_min=lock_max_min, timeout_s=timeout_s)
+            if (probe is run_probe_local or probe is _DEFAULT_RUN_PROBE_LOCAL) else probe(payload)
+        )
+    else:
+        eff_remote = run_probe_on_remote_mac if remote_probe is _DEFAULT_RUN_PROBE_REMOTE else remote_probe
+        result = eff_remote(
+            host, payload, require_free_lock=require_free_lock, lock_max_min=lock_max_min, timeout_s=timeout_s
+        )
     rows = result.get("results") or []
     if len(rows) != len(variants):
         raise ValueError("probe failed: " + str(result.get("error") or result.get("error_kind") or "no results"))
@@ -211,23 +401,51 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
         raise ValueError("no samples for: " + ", ".join(map(str, empty)))
 
     medians = {row["label"]: statistics.median(row["samples_us"]) for row in rows}
-    winner = min(medians, key=lambda label: medians[label])
+    ordered_labels = sorted(medians, key=lambda label: medians[label])
+    winner = ordered_labels[0]
+    runner_up = ordered_labels[1]
     evidence = [
         {"label": row["label"], "median_us": medians[row["label"]],
+         "min_us": min(row["samples_us"]), "max_us": max(row["samples_us"]),
          "max_threads_per_tg": row.get("pso_max_threads_per_tg"),
          "static_tg_bytes": row.get("pso_static_tg_bytes")}
         for row in rows
     ]
+    probe_meta: dict[str, Any] = {
+        "rounds": rounds, "repeats": repeats, "warmup": warmup, "host": host or "local",
+    }
+    if len(variants) == 2:
+        winner_idx = 0 if rows[0]["label"] == winner else 1
+        abba = _paired_abba_summary(result.get("ordered_samples"), max(1, int(rounds)), winner_idx)
+        if abba is not None:
+            probe_meta["abba"] = abba
+    dev = result.get("device")
+    if isinstance(dev, dict):
+        probe_meta["device_state"] = {
+            "os_version": dev.get("os_version"),
+            "thermal_before": dev.get("thermal_state_before"),
+            "thermal_after": dev.get("thermal_state_after"),
+            "low_power_mode": dev.get("low_power_mode"),
+        }
+    if hygiene is not None:
+        probe_meta["hygiene"] = {
+            "quiet_marker": hygiene.get("quiet_marker"),
+            "active_workloads": hygiene.get("active_workloads") or [],
+            "contended_unlocked_workloads": bool(hygiene.get("quiet_marker") or hygiene.get("active_workloads")),
+        }
     entry = {
         "ok": True, "cached": False, "cache_key": key, "id": document.get("id"),
-        "winner": winner, "identity": identity, "variants": evidence,
+        "winner": winner, "runner_up": runner_up, "identity": identity, "variants": evidence,
         "baseline_label": reference.get("label"),
         "speedup_vs_baseline": round(medians[reference["label"]] / medians[winner], 6),
+        "speedup_vs_runner_up": round(medians[runner_up] / medians[winner], 6),
         "recorded_at": int(time.time()),
-        "probe": {"rounds": rounds, "repeats": repeats, "warmup": warmup, "host": host or "local"},
+        "probe": probe_meta,
     }
-    cache["picks"][key] = entry
-    _store_cache(path, cache)
+    with _cache_lock(path):
+        fresh_cache = _load_cache(path)
+        fresh_cache["picks"][key] = entry
+        _store_cache(path, fresh_cache)
     return entry
 
 

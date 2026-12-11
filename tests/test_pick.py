@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 from metal_xray import pick as pick_mod
 
+_REAL_DEVICE_IDENTITY = pick_mod.device_identity
+
 
 def spec(source="kernel void k() {}", **overrides):
     document = {
@@ -144,6 +146,149 @@ class PickTests(unittest.TestCase):
         data = json.loads(self.cache.read_text())
         self.assertEqual(len(data["picks"]), 2)
         self.assertFalse(any(p.name.startswith(".pick-") for p in self.cache.parent.iterdir()))
+
+    def test_concurrent_picks_do_not_clobber_cache(self):
+        other = spec(id="demo.concurrent")
+
+        def slow_probe(payload):
+            # Simulate a second `metal-xray pick` completing while this GPU probe is running.
+            pick_mod.pick(other, cache_path=self.cache, probe=lambda inner: rows(us=(80.0, 20.0)))
+            return rows(us=(40.0, 100.0))
+
+        first = pick_mod.pick(spec(), cache_path=self.cache, probe=slow_probe)
+        self.assertEqual(first["winner"], "unrolled")
+        self.assertAlmostEqual(first["speedup_vs_baseline"], 1.0)
+        self.assertAlmostEqual(first["speedup_vs_runner_up"], 2.5)
+        data = json.loads(self.cache.read_text())
+        self.assertEqual(len(data["picks"]), 2, "concurrent pick must merge rather than clobber")
+        self.assertEqual({entry["id"] for entry in data["picks"].values()}, {"demo.kernel", "demo.concurrent"})
+
+    def test_local_default_probe_queues_under_gpu_lock_and_refuses_unlocked_collision(self):
+        seen = {}
+
+        def fake_local(payload, **kwargs):
+            seen["kwargs"] = kwargs
+            return rows()
+
+        # 1. Unlocked GPU job (lock_free=True, active_workloads nonempty) -> refused by default!
+        with patch.object(pick_mod, "run_probe_local", side_effect=fake_local) as patched, \
+             patch.object(pick_mod, "local_worker_hygiene", return_value={
+                 "lock_free": True, "quiet_marker": None, "active_workloads": ["123 80.0 train_mlx.py"],
+             }):
+            with self.assertRaisesRegex(ValueError, "unlocked workload"):
+                pick_mod.pick(spec(), cache_path=self.cache, probe=patched)
+        self.assertEqual(seen, {}, "must not collide with unlocked GPU workload")
+
+        # 2. Lock-aware job holding gpu-lock.sh (lock_free=False) -> queues under FIFO lock!
+        with patch.object(pick_mod, "run_probe_local", side_effect=fake_local) as patched, \
+             patch.object(pick_mod, "local_worker_hygiene", return_value={
+                 "lock_free": False, "quiet_marker": None, "active_workloads": ["55980 0.0 eval_kbench.py"],
+             }):
+            entry = pick_mod.pick(spec(), cache_path=self.cache, lock_max_min=3, timeout_s=420, probe=patched)
+        self.assertEqual(seen["kwargs"], {"require_free_lock": False, "max_lock_min": 3, "timeout_s": 420})
+        self.assertTrue(entry["probe"]["hygiene"]["contended_unlocked_workloads"])
+
+        # 3. Hardware AGX GPU busy (`gpu_busy=True`, e.g. 99% Device Utilization) with unlocked lock -> refuses to collide!
+        seen.clear()
+        with patch.object(pick_mod, "run_probe_on_remote_mac", side_effect=lambda *a, **kw: seen.update(ran=True)), \
+             patch.object(pick_mod, "check_remote_worker_status", return_value={
+                 "reachable": True, "lock_free": True, "lock_status": "free",
+                 "quiet_marker": None, "active_workloads": [],
+                 "gpu_utilization_pct": 99, "gpu_in_use_gib": 37.9, "gpu_busy": True, "contended": True,
+             }):
+            with self.assertRaisesRegex(ValueError, "device utilization 99%"):
+                pick_mod.pick(spec(), cache_path=self.cache, host="m5-macbook", force=True)
+        self.assertEqual(seen, {}, "must not collide with unlocked 99% GPU utilization")
+
+    def test_multi_output_checks_reset_contract_and_legacy_key_stability(self):
+        legacy = spec()
+        legacy_key = pick_mod.cache_key(legacy, legacy["source"], {"name": "Apple M2 Max"}, legacy["variants"])
+        multi = spec(
+            buffers=[
+                {"binding_index": 0, "size_bytes": 16, "init": "zeros", "writable": True},
+                {"binding_index": 1, "size_bytes": 16, "init": "zeros", "writable": True},
+            ],
+            checks=[
+                {"buffer_index": 0, "elements": 4, "dtype": "bf16"},
+                {"buffer_index": 1, "elements": 4, "dtype": "f32"},
+            ],
+            reset="before_dispatch",
+        )
+        del multi["check_buffer_index"], multi["check_elements"], multi["check_dtype"]
+        multi_key = pick_mod.cache_key(multi, multi["source"], {"name": "Apple M2 Max"}, multi["variants"])
+        self.assertNotEqual(legacy_key, multi_key)
+
+        captured = {}
+
+        def probe(payload):
+            captured.update(payload)
+            out = rows(us=(100.0, 50.0))
+            out["ordered_samples"] = [
+                {"phase": "measurement", "round": 0, "position": 0, "candidate_index": 0, "gpu_us": 100.0},
+                {"phase": "measurement", "round": 0, "position": 1, "candidate_index": 1, "gpu_us": 50.0},
+                {"phase": "measurement", "round": 0, "position": 2, "candidate_index": 1, "gpu_us": 50.0},
+                {"phase": "measurement", "round": 0, "position": 3, "candidate_index": 0, "gpu_us": 100.0},
+            ]
+            return out
+
+        entry = pick_mod.pick(multi, cache_path=self.cache, rounds=1, probe=probe)
+        self.assertTrue(captured["bit_exact"])
+        self.assertTrue(captured["reset_between_repetitions"])
+        self.assertFalse(captured["idempotent"])
+        self.assertEqual(len(captured["checks"]), 2)
+        self.assertEqual(entry["probe"]["abba"]["winner_vs_other_round_ratios"], [2.0])
+        with self.assertRaises(ValueError):
+            pick_mod.pick(spec(reset="invalid"), cache_path=self.cache, probe=probe)
+        with self.assertRaises(ValueError):
+            pick_mod.pick(spec(checks=[{"buffer_index": 0, "elements": 4, "dtype": "bf16"}]),
+                          cache_path=self.cache, probe=probe)
+
+    def test_device_identity_memoizes_across_reads_and_invalidates_on_toolchain_change(self):
+        pick_mod.clear_device_identity_cache()
+        receipt_state = [{
+            "fingerprint": "fp-1",
+            "compiler_sha256": "sha-1",
+            "sdk_build": "25A1",
+        }]
+        probe_calls = []
+
+        def fake_probe(payload, **kwargs):
+            probe_calls.append(payload)
+            return {
+                "ok": True,
+                "device": {
+                    "name": "Apple M2 Max",
+                    "registry_id": 42,
+                    "apple8": True,
+                    "max_threadgroup_memory_bytes": 32768,
+                },
+                "provenance": {
+                    "compiler_sha256": receipt_state[0]["compiler_sha256"],
+                    "sdk_build": receipt_state[0]["sdk_build"],
+                },
+            }
+
+        with patch.object(pick_mod, "device_identity", side_effect=_REAL_DEVICE_IDENTITY), \
+             patch.object(pick_mod._autotuner, "build_local_runner_binary", return_value=Path("/tmp/fake_runner")), \
+             patch.object(pick_mod._autotuner, "_verified_runner_receipt", side_effect=lambda _: dict(receipt_state[0])), \
+             patch.object(pick_mod, "run_probe_local", side_effect=fake_probe) as patched_probe, \
+             patch.object(pick_mod, "_DEFAULT_RUN_PROBE_LOCAL", patched_probe):
+            first = pick_mod.device_identity(None)
+            first["families"].append("mutated")
+            for _ in range(6):
+                again = pick_mod.device_identity(None)
+                self.assertEqual(again["families"], ["apple8"])
+            self.assertEqual(len(probe_calls), 1, "repeated device_identity must reuse verified memo")
+
+            receipt_state[0] = {
+                "fingerprint": "fp-2",
+                "compiler_sha256": "sha-2",
+                "sdk_build": "25A2",
+            }
+            updated = pick_mod.device_identity(None)
+            self.assertEqual(updated["compiler_sha256"], "sha-2")
+            self.assertEqual(len(probe_calls), 2, "toolchain receipt change must invalidate device_identity memo")
+        pick_mod.clear_device_identity_cache()
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ Hardened post-adversarial review:
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 import hashlib
 import inspect
@@ -250,7 +251,83 @@ class _CompileBackend(str):
         return obj
 
 
-def _toolchain_identity() -> dict[str, Any]:
+_DEFAULT_SUBPROCESS_RUN = subprocess.run
+_XCRUN_ENV_CACHE: dict[tuple[str | None, ...], dict[str, str] | None] = {}
+_TOOLCHAIN_IDENTITY_CACHE: dict[tuple[Any, ...], tuple[tuple[int, int, int, int, int] | None, dict[str, Any]]] = {}
+_PREP_EVIDENCE_CACHE: dict[str, dict[str, Any]] = {}
+_AUTO_XCRUN_ENV = object()
+
+
+def _env_toolchain_key() -> tuple[str | None, ...]:
+    return (
+        os.environ.get("DEVELOPER_DIR"),
+        os.environ.get("SDKROOT"),
+        os.environ.get("TOOLCHAINS"),
+        os.environ.get("PATH"),
+    )
+
+
+def _file_stat_sig(path: str | Path | None) -> tuple[int, int, int, int, int] | None:
+    if not path:
+        return None
+    try:
+        st = Path(path).stat()
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    except OSError:
+        return None
+
+
+def clear_toolchain_caches() -> None:
+    """Clear in-process xcrun/toolchain/preprocess memoization caches."""
+    _XCRUN_ENV_CACHE.clear()
+    _TOOLCHAIN_IDENTITY_CACHE.clear()
+    _PREP_EVIDENCE_CACHE.clear()
+
+
+def local_xcrun_env() -> dict[str, str] | None:
+    """Return an env dict for local `xcrun metal`, falling back to `TOOLCHAINS=Metal` on macOS 26+/27 cryptex installs."""
+    can_cache = subprocess.run is _DEFAULT_SUBPROCESS_RUN
+    env_key = _env_toolchain_key()
+    if can_cache and env_key in _XCRUN_ENV_CACHE:
+        cached = _XCRUN_ENV_CACHE[env_key]
+        return dict(cached) if cached is not None else None
+    resolved: dict[str, str] | None = None
+    found = False
+    try:
+        probe = subprocess.run(["xcrun", "metal", "-v"], capture_output=True, text=True, timeout=5)
+        if probe.returncode == 0:
+            resolved = None
+            found = True
+        else:
+            err = (probe.stderr or "") + (probe.stdout or "")
+            if "missing Metal Toolchain" in err and not os.environ.get("TOOLCHAINS"):
+                alt_env = {**os.environ, "TOOLCHAINS": "Metal"}
+                retry = subprocess.run(["xcrun", "metal", "-v"], env=alt_env, capture_output=True, text=True, timeout=5)
+                if retry.returncode == 0:
+                    resolved = alt_env
+                    found = True
+            else:
+                found = True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if can_cache and found:
+        _XCRUN_ENV_CACHE[env_key] = dict(resolved) if resolved is not None else None
+    return resolved
+
+
+_local_xcrun_env = local_xcrun_env
+
+
+def _toolchain_identity(xcrun_env: Any = _AUTO_XCRUN_ENV) -> dict[str, Any]:
+    if xcrun_env is _AUTO_XCRUN_ENV:
+        xcrun_env = local_xcrun_env()
+    can_cache = subprocess.run is _DEFAULT_SUBPROCESS_RUN
+    eff_toolchains = (xcrun_env or {}).get("TOOLCHAINS") or os.environ.get("TOOLCHAINS")
+    cache_key = (_env_toolchain_key(), eff_toolchains)
+    if can_cache and cache_key in _TOOLCHAIN_IDENTITY_CACHE:
+        expected_sig, cached_ident = _TOOLCHAIN_IDENTITY_CACHE[cache_key]
+        if expected_sig is not None and _file_stat_sig(cached_ident.get("compiler_path")) == expected_sig:
+            return dict(cached_ident)
     identity: dict[str, Any] = {}
     for name, args in (
         ("compiler_path", ["--find", "metal"]),
@@ -260,11 +337,14 @@ def _toolchain_identity() -> dict[str, Any]:
         ("sdk_build", ["--show-sdk-build-version"]),
     ):
         try:
-            result = subprocess.run(["xcrun", *args], capture_output=True, text=True, timeout=5)
+            result = subprocess.run(["xcrun", *args], env=xcrun_env, capture_output=True, text=True, timeout=5)
             identity[name] = (result.stdout.strip() or result.stderr.strip()) if result.returncode == 0 else None
         except (OSError, subprocess.SubprocessError):
             identity[name] = None
+    if xcrun_env and xcrun_env.get("TOOLCHAINS"):
+        identity["toolchains_override"] = xcrun_env["TOOLCHAINS"]
     identity["compiler_sha256"] = None
+    comp_sig = _file_stat_sig(identity.get("compiler_path"))
     if identity["compiler_path"]:
         try:
             digest = hashlib.sha256()
@@ -273,7 +353,9 @@ def _toolchain_identity() -> dict[str, Any]:
                     digest.update(chunk)
             identity["compiler_sha256"] = digest.hexdigest()
         except OSError:
-            pass
+            comp_sig = None
+    if can_cache and comp_sig is not None and identity.get("compiler_sha256"):
+        _TOOLCHAIN_IDENTITY_CACHE[cache_key] = (comp_sig, dict(identity))
     return identity
 
 
@@ -332,9 +414,12 @@ def _compile_provenance(
             "directives": re.findall(r"(?m)^\s*#.*$", code),
             "reason": "Preprocessor/include dependencies are not tracked by the string API." if untracked else None,
         },
-        "environment": {k: os.environ.get(k) for k in (
-            "DEVELOPER_DIR", "SDKROOT", "CPATH", "CPLUS_INCLUDE_PATH", "MACOSX_DEPLOYMENT_TARGET",
-        )} if host == "local" else None,
+        "environment": {
+            **{k: os.environ.get(k) for k in (
+                "DEVELOPER_DIR", "SDKROOT", "CPATH", "CPLUS_INCLUDE_PATH", "MACOSX_DEPLOYMENT_TARGET",
+            )},
+            "TOOLCHAINS": toolchain.get("toolchains_override") or os.environ.get("TOOLCHAINS"),
+        } if host == "local" else None,
         "cache_eligible": not untracked and complete_toolchain and host == "local",
         "cache_hit": False,
         "compile_succeeded": False,
@@ -347,6 +432,11 @@ def _compilation_identity(provenance: dict[str, Any]) -> dict[str, Any]:
     }}
 
 
+def _pre_preprocess_key(provenance: dict[str, Any]) -> str:
+    ident = {k: v for k, v in _compilation_identity(provenance).items() if k != "specialization_evidence"}
+    return hashlib.sha256(json.dumps(ident, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def _cache_key(provenance: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(_compilation_identity(provenance), sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -355,35 +445,60 @@ def _with_provenance(ir: str, provenance: dict[str, Any]) -> str:
     return _PROVENANCE_PREFIX + json.dumps(provenance, sort_keys=True) + "\n" + ir
 
 
+def _probe_remote_host_lock(host: str) -> tuple[str, str | None]:
+    try:
+        p = subprocess.run(
+            [
+                "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", host,
+                "if [ -x \"$HOME/experiments/sushi/scripts/gpu-lock.sh\" ]; then "
+                "\"$HOME/experiments/sushi/scripts/gpu-lock.sh\" status 2>/dev/null | head -n 1; "
+                "else echo free; fi",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if p.returncode == 0:
+            st = p.stdout.strip().lower()
+            return host, ("free" if (st == "free" or not st) else "busy")
+    except Exception:
+        pass
+    return host, None
+
+
 def _select_polite_remote_host(candidates: tuple[str, ...]) -> list[str]:
     """Order remote `xcrun metal` CPU hosts so unlocked/non-timing nodes come first (`P1.3`)."""
     env_override = os.environ.get("METAL_XRAY_COMPILER_HOST")
     if env_override:
         return [env_override]
-    free_hosts: list[str] = []
-    busy_hosts: list[str] = []
-    for h in candidates:
-        try:
-            p = subprocess.run(
-                [
-                    "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", h,
-                    "if [ -x \"$HOME/experiments/sushi/scripts/gpu-lock.sh\" ]; then "
-                    "\"$HOME/experiments/sushi/scripts/gpu-lock.sh\" status 2>/dev/null | head -n 1; "
-                    "else echo free; fi",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if p.returncode == 0:
-                st = p.stdout.strip().lower()
-                if st == "free" or not st:
-                    free_hosts.append(h)
-                else:
-                    busy_hosts.append(h)
-        except Exception:
-            continue
+    if not candidates:
+        return []
+    if len(candidates) > 1 and subprocess.run is _DEFAULT_SUBPROCESS_RUN:
+        with ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+            outcomes = list(pool.map(_probe_remote_host_lock, candidates))
+    else:
+        outcomes = [_probe_remote_host_lock(h) for h in candidates]
+    free_hosts = [h for h, state in outcomes if state == "free"]
+    busy_hosts = [h for h, state in outcomes if state == "busy"]
     return free_hosts + busy_hosts
+
+
+def _try_load_cached_air(cache_dir: Path, key: str, provenance: dict[str, Any]) -> str | None:
+    try:
+        cached = json.loads((cache_dir / f"{key}.json").read_text(encoding="utf-8"))
+        cached_ir = cached["ir"]
+        cached_provenance = cached.get("provenance")
+        if (
+            isinstance(cached_provenance, dict)
+            and cached_provenance.get("compile_succeeded") is True
+            and _compilation_identity(cached_provenance) == _compilation_identity(provenance)
+            and isinstance(cached_ir, str) and cached_ir.strip()
+            and cached.get("ir_sha256") == hashlib.sha256(cached_ir.encode("utf-8")).hexdigest()
+        ):
+            return cached_ir
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
 
 
 def compile_msl_batch_to_air(
@@ -405,44 +520,69 @@ def compile_msl_batch_to_air(
     if toolchain.get("compiler_path") and toolchain.get("compiler_version"):
         results: list[tuple[str | None, str, str | None]] = []
         cache_dir = _get_air_cache_dir()
+        can_fast_prep = (
+            subprocess.run is _DEFAULT_SUBPROCESS_RUN
+            and _run_single_local_preprocess is _DEFAULT_LOCAL_PREPROCESS
+        )
         for code, requested in items:
             provenance = _compile_provenance(code, requested, toolchain, "local", fast_math=fast_math)
-            if fast_math:
-                preprocessed, preprocess_error = _run_single_local_preprocess(code, provenance["effective_metal_std"])
-            else:
-                preprocessed, preprocess_error = _run_single_local_preprocess(
-                    code, provenance["effective_metal_std"], fast_math=False
-                )
-            provenance["specialization_evidence"] = _preprocessed_specialization_evidence(preprocessed, preprocess_error)
-            provenance["cache_eligible"] = provenance["cache_eligible"] and provenance["specialization_evidence"]["status"] != "unavailable"
-            key = _cache_key(provenance)
-            ir = None
-            err = None
-            if provenance["cache_eligible"]:
-                try:
-                    cached = json.loads((cache_dir / f"{key}.json").read_text(encoding="utf-8"))
-                    cached_ir = cached["ir"]
-                    cached_provenance = cached.get("provenance")
-                    if (
-                        isinstance(cached_provenance, dict)
-                        and cached_provenance.get("compile_succeeded") is True
-                        and _compilation_identity(cached_provenance) == _compilation_identity(provenance)
-                        and isinstance(cached_ir, str) and cached_ir.strip()
-                        and cached.get("ir_sha256") == hashlib.sha256(cached_ir.encode("utf-8")).hexdigest()
-                    ):
-                        ir = cached_ir
+            prep_key: str | None = None
+            ir: str | None = None
+            err: str | None = None
+            if provenance["cache_eligible"] and can_fast_prep:
+                prep_key = _pre_preprocess_key(provenance)
+                cached_ev = _PREP_EVIDENCE_CACHE.get(prep_key)
+                if cached_ev is None:
+                    try:
+                        loaded_ev = json.loads((cache_dir / f"{prep_key}.prep").read_text(encoding="utf-8"))
+                        if isinstance(loaded_ev, dict) and loaded_ev.get("status") != "unavailable":
+                            cached_ev = loaded_ev
+                            _PREP_EVIDENCE_CACHE[prep_key] = dict(cached_ev)
+                    except (OSError, ValueError, TypeError):
+                        cached_ev = None
+                if cached_ev is not None:
+                    candidate_prov = {**provenance, "specialization_evidence": dict(cached_ev)}
+                    fast_key = _cache_key(candidate_prov)
+                    cached_ir = _try_load_cached_air(cache_dir, fast_key, candidate_prov)
+                    if cached_ir is not None:
+                        provenance = candidate_prov
                         provenance["cache_hit"] = True
-                except (OSError, ValueError, KeyError, TypeError):
-                    pass
+                        ir = cached_ir
             if ir is None:
                 if fast_math:
-                    ir, err = _run_single_local_xcrun(code, provenance["effective_metal_std"])
+                    preprocessed, preprocess_error = _run_single_local_preprocess(
+                        code, provenance["effective_metal_std"]
+                    )
                 else:
-                    ir, err = _run_single_local_xcrun(code, provenance["effective_metal_std"], fast_math=False)
-                provenance["compile_succeeded"] = ir is not None
-                provenance["error"] = err
-                if ir and provenance["cache_eligible"]:
-                    _save_cache(cache_dir, key, ir, provenance)
+                    preprocessed, preprocess_error = _run_single_local_preprocess(
+                        code, provenance["effective_metal_std"], fast_math=False
+                    )
+                provenance["specialization_evidence"] = _preprocessed_specialization_evidence(preprocessed, preprocess_error)
+                provenance["cache_eligible"] = provenance["cache_eligible"] and provenance["specialization_evidence"]["status"] != "unavailable"
+                key = _cache_key(provenance)
+                if provenance["cache_eligible"]:
+                    ir = _try_load_cached_air(cache_dir, key, provenance)
+                    if ir is not None:
+                        provenance["cache_hit"] = True
+                        if can_fast_prep:
+                            pk = prep_key or _pre_preprocess_key(provenance)
+                            _save_prep_sidecar(cache_dir, pk, provenance["specialization_evidence"])
+                if ir is None:
+                    if fast_math:
+                        ir, err = _run_single_local_xcrun(
+                            code, provenance["effective_metal_std"]
+                        )
+                    else:
+                        ir, err = _run_single_local_xcrun(
+                            code, provenance["effective_metal_std"], fast_math=False
+                        )
+                    provenance["compile_succeeded"] = ir is not None
+                    provenance["error"] = err
+                    if ir and provenance["cache_eligible"]:
+                        _save_cache(cache_dir, key, ir, provenance)
+                        if can_fast_prep:
+                            pk = prep_key or _pre_preprocess_key(provenance)
+                            _save_prep_sidecar(cache_dir, pk, provenance["specialization_evidence"])
             provenance["compile_succeeded"] = ir is not None
             provenance["error"] = err
             backend = _CompileBackend("local_xcrun_air" if ir else "compile_failed", provenance)
@@ -529,13 +669,41 @@ def compile_msl_to_air(
         [(code, metal_std)], allow_remote=allow_remote, fast_math=fast_math
     )[0]
 
-def _run_single_local_preprocess(code: str, std: str, *, fast_math: bool = True) -> tuple[str | None, str | None]:
+def _cached_or_default_xcrun_env(xcrun_env: Any) -> dict[str, str] | None:
+    if xcrun_env is not _AUTO_XCRUN_ENV:
+        return xcrun_env
+    if subprocess.run is _DEFAULT_SUBPROCESS_RUN:
+        env_key = _env_toolchain_key()
+        if env_key in _XCRUN_ENV_CACHE:
+            cached = _XCRUN_ENV_CACHE[env_key]
+            return dict(cached) if cached is not None else None
+    return None
+
+
+def _run_single_local_preprocess(
+    code: str, std: str, *, fast_math: bool = True, xcrun_env: Any = _AUTO_XCRUN_ENV
+) -> tuple[str | None, str | None]:
+    resolved_env = _cached_or_default_xcrun_env(xcrun_env)
     extra_flags = [] if fast_math else ["-fno-fast-math"]
+    cmd = ["xcrun", "metal", f"-std={std}", *extra_flags, *_PREPROCESS_OPTIONS]
     try:
         process = subprocess.run(
-            ["xcrun", "metal", f"-std={std}", *extra_flags, *_PREPROCESS_OPTIONS],
-            input=code, capture_output=True, text=True, timeout=15,
+            cmd, env=resolved_env, input=code, capture_output=True, text=True, timeout=15,
         )
+        if (
+            process.returncode != 0
+            and xcrun_env is _AUTO_XCRUN_ENV
+            and "missing Metal Toolchain" in ((process.stderr or "") + (process.stdout or ""))
+            and not (resolved_env or os.environ).get("TOOLCHAINS")
+        ):
+            alt_env = {**os.environ, "TOOLCHAINS": "Metal"}
+            retry = subprocess.run(
+                cmd, env=alt_env, input=code, capture_output=True, text=True, timeout=15,
+            )
+            if retry.returncode == 0:
+                if subprocess.run is _DEFAULT_SUBPROCESS_RUN:
+                    _XCRUN_ENV_CACHE[_env_toolchain_key()] = dict(alt_env)
+                process = retry
     except (OSError, subprocess.SubprocessError) as exc:
         return None, str(exc)
     if process.returncode == 0:
@@ -543,18 +711,49 @@ def _run_single_local_preprocess(code: str, std: str, *, fast_math: bool = True)
     return None, process.stderr[-2000:] or "Preprocessing failed"
 
 
-def _run_single_local_xcrun(code: str, std: str, *, fast_math: bool = True) -> tuple[str | None, str | None]:
+_DEFAULT_LOCAL_PREPROCESS = _run_single_local_preprocess
+
+
+def _run_single_local_xcrun(
+    code: str, std: str, *, fast_math: bool = True, xcrun_env: Any = _AUTO_XCRUN_ENV
+) -> tuple[str | None, str | None]:
+    resolved_env = _cached_or_default_xcrun_env(xcrun_env)
     extra_flags = [] if fast_math else ["-fno-fast-math"]
+    cmd = ["xcrun", "metal", f"-std={std}", *extra_flags, *_COMPILE_OPTIONS]
     try:
         p = subprocess.run(
-            ["xcrun", "metal", f"-std={std}", *extra_flags, *_COMPILE_OPTIONS],
-            input=code, capture_output=True, text=True, timeout=15,
+            cmd, env=resolved_env, input=code, capture_output=True, text=True, timeout=15,
         )
+        if (
+            p.returncode != 0
+            and xcrun_env is _AUTO_XCRUN_ENV
+            and "missing Metal Toolchain" in ((p.stderr or "") + (p.stdout or ""))
+            and not (resolved_env or os.environ).get("TOOLCHAINS")
+        ):
+            alt_env = {**os.environ, "TOOLCHAINS": "Metal"}
+            retry = subprocess.run(
+                cmd, env=alt_env, input=code, capture_output=True, text=True, timeout=15,
+            )
+            if retry.returncode == 0:
+                if subprocess.run is _DEFAULT_SUBPROCESS_RUN:
+                    _XCRUN_ENV_CACHE[_env_toolchain_key()] = dict(alt_env)
+                p = retry
     except (OSError, subprocess.SubprocessError) as exc:
         return None, str(exc)
     if p.returncode == 0 and p.stdout.strip():
         return p.stdout, None
     return None, p.stderr[-2000:] or "Compiler produced no AIR"
+
+
+def _save_prep_sidecar(cache_dir: Path, prep_key: str, specialization_evidence: dict[str, Any]) -> None:
+    _PREP_EVIDENCE_CACHE[prep_key] = dict(specialization_evidence)
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (cache_dir / f"{prep_key}.prep").write_text(
+            json.dumps(specialization_evidence, sort_keys=True), encoding="utf-8"
+        )
+    except OSError:
+        pass
 
 
 def _save_cache(cache_dir: Path, key: str, ir: str, provenance: dict[str, Any]) -> None:

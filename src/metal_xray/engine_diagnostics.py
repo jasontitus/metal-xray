@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from .air_analyzer import parse_air_llvm_ir
+from .air_analyzer import local_xcrun_env, parse_air_llvm_ir
 
 
 _MAX_ERROR = 300
@@ -278,7 +278,9 @@ def air_evidence(source_path: Any, *, include_dirs: list, function: str, metal_s
                    *(f"-I{root}" for root in effective_roots), *define_flags,
                    "-S", "-emit-llvm", "-o", "-", str(compile_target)]
         try:
-            process = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+            process = subprocess.run(
+                command, env=local_xcrun_env(), capture_output=True, text=True, timeout=timeout
+            )
         except (OSError, subprocess.SubprocessError) as exc:
             return {"ok": False, "error": str(exc)[:_MAX_ERROR]}
     if process.returncode != 0 or not process.stdout.strip():

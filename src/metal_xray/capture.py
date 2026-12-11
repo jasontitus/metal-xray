@@ -40,6 +40,16 @@ def _owned(command, **kwargs):
         raise ValueError(str(exc)) from exc
 
 
+_DEFAULT_CAPTURE_OWNED = _owned
+_DEFAULT_CAPTURE_RUN_OWNED = _run_owned
+_CAPTURE_TOOLCHAIN_CACHE: dict[tuple[str | None, ...], tuple[tuple[int, int, int, int, int], str, str, str]] = {}
+
+
+def clear_capture_caches() -> None:
+    """Clear in-process capture toolchain memoization cache."""
+    _CAPTURE_TOOLCHAIN_CACHE.clear()
+
+
 def _integer(value, name, low=0, high=2**63 - 1):
     if type(value) is not int or not low <= value <= high:
         raise ValueError(f"{name} must be an integer in [{low}, {high}]")
@@ -456,6 +466,35 @@ def _remaining(deadline, limit=None):
     return remaining if limit is None else min(remaining, limit)
 
 
+def _resolve_capture_toolchain(deadline) -> tuple[str, str, str]:
+    can_cache = _owned is _DEFAULT_CAPTURE_OWNED and _run_owned is _DEFAULT_CAPTURE_RUN_OWNED
+    env_key = (
+        os.environ.get("DEVELOPER_DIR"),
+        os.environ.get("SDKROOT"),
+        os.environ.get("TOOLCHAINS"),
+        os.environ.get("PATH"),
+    )
+    if can_cache and env_key in _CAPTURE_TOOLCHAIN_CACHE:
+        expected_sig, cached_comp, cached_sdk, cached_ver = _CAPTURE_TOOLCHAIN_CACHE[env_key]
+        try:
+            st = Path(cached_comp).stat()
+            if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) == expected_sig:
+                return cached_comp, cached_sdk, cached_ver
+        except OSError:
+            pass
+    compiler = _owned(["xcrun", "--find", "clang++"], timeout=_remaining(deadline, 5)).stdout.strip()
+    sdk = _owned(["xcrun", "--sdk", "macosx", "--show-sdk-path"], timeout=_remaining(deadline, 5)).stdout.strip()
+    version = _owned([compiler, "--version"], timeout=_remaining(deadline, 5)).stdout
+    if can_cache:
+        try:
+            st = Path(compiler).stat()
+            sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            _CAPTURE_TOOLCHAIN_CACHE[env_key] = (sig, compiler, sdk, version)
+        except OSError:
+            pass
+    return compiler, sdk, version
+
+
 def build_capture_tools(cache_dir=None, *, timeout=255) -> dict:
     """Build immutable source/compiler/SDK-keyed tools, verifying cached binaries."""
     deadline = _deadline(timeout)
@@ -463,9 +502,7 @@ def build_capture_tools(cache_dir=None, *, timeout=255) -> dict:
         raise ValueError("Metal capture requires macOS")
     sources = {name: (NATIVE / name).read_bytes() for name in
                ("capture_runtime.mm", "capture_replay.mm", "capture_hook.h")}
-    compiler = _owned(["xcrun", "--find", "clang++"], timeout=_remaining(deadline, 5)).stdout.strip()
-    sdk = _owned(["xcrun", "--sdk", "macosx", "--show-sdk-path"], timeout=_remaining(deadline, 5)).stdout.strip()
-    version = _owned([compiler, "--version"], timeout=_remaining(deadline, 5)).stdout
+    compiler, sdk, version = _resolve_capture_toolchain(deadline)
     flags = ["-std=c++17", "-O2", "-fobjc-arc", "-isysroot", sdk,
              "-framework", "Foundation", "-framework", "Metal"]
     identity = {"sources": {name: hashlib.sha256(data).hexdigest() for name, data in sources.items()},

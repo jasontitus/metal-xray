@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from metal_xray import capture_provenance as provenance
+from metal_xray.air_analyzer import local_xcrun_env
 
 
 class MetalProvenanceTests(unittest.TestCase):
@@ -23,6 +24,7 @@ class MetalProvenanceTests(unittest.TestCase):
             raise unittest.SkipTest("offline Apple Metal toolchain unavailable")
         def xcrun(*arguments):
             result = subprocess.run(["xcrun", "--sdk", "macosx", *arguments],
+                                    env=local_xcrun_env(),
                                     capture_output=True, text=True, timeout=10)
             if result.returncode:
                 raise unittest.SkipTest("offline Apple Metal toolchain unavailable")

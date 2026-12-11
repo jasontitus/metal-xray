@@ -9,7 +9,7 @@ from typing import Any
 
 from . import __version__
 from .air_analyzer import analyze_msl_source_fallback, compile_msl_to_air, parse_air_llvm_ir
-from .autotuner import check_remote_worker_status, local_gpu_lock_is_free, reflect_pso_local, run_probe_local, run_probe_on_remote_mac
+from .autotuner import check_remote_worker_status, local_gpu_lock_is_free, local_worker_hygiene, reflect_pso_local, run_probe_local, run_probe_on_remote_mac
 from .chip_profiles import APPLE_SILICON_PROFILES, resolve_chip_profile
 from .cost_model import (
     evaluate_kernel_cost,
@@ -150,7 +150,7 @@ def cmd_plan_fusion(args: argparse.Namespace) -> int:
 def cmd_worker_status(args: argparse.Namespace) -> int:
     hosts = [h.strip() for h in args.hosts.split(",") if h.strip()]
     report: dict[str, Any] = {}
-    free_local, st_local = local_gpu_lock_is_free()
+    local_hygiene = local_worker_hygiene()
     local_dev: dict[str, Any] = {}
     try:
         dres = run_probe_local({"mode": "device_info"}, require_free_lock=False)
@@ -158,7 +158,7 @@ def cmd_worker_status(args: argparse.Namespace) -> int:
             local_dev = dres.get("device") or {}
     except Exception as exc:
         local_dev = {"error": str(exc)}
-    report["local"] = {"lock_free": free_local, "lock_status": st_local, "device": local_dev}
+    report["local"] = {**local_hygiene, "device": local_dev}
 
     for h in hosts:
         if h == "local":
@@ -258,7 +258,9 @@ def cmd_engine_workflow(args: argparse.Namespace) -> int:
     if args.cmd == "pick":
         from .pick import pick
         report = pick(args.manifest, cache_path=args.cache, force=args.force, host=args.host,
-                      rounds=args.rounds, repeats=args.repeats, warmup=args.warmup)
+                      rounds=args.rounds, repeats=args.repeats, warmup=args.warmup,
+                      lock_max_min=args.lock_max_min, timeout_s=args.timeout,
+                      require_free_lock=args.require_free_lock, allow_contended=args.allow_contended)
         print(json.dumps(report, indent=2, allow_nan=False))
         return 0 if report.get("ok") else 2
     if args.cmd == "optimize-engine":
@@ -378,8 +380,8 @@ def build_parser() -> argparse.ArgumentParser:
     pf.add_argument("--json", action="store_true", help="Emit machine-readable JSON instead of markdown dossier")
     pf.set_defaults(func=cmd_plan_fusion)
 
-    pw = sub.add_parser("worker-status", help="Inspect local and remote Apple Silicon workers, locks, and counter sets")
-    pw.add_argument("--hosts", default="m1-mini.local,m4-mini.local,mac-studio.local", help="Comma-separated SSH hosts")
+    pw = sub.add_parser("worker-status", help="Inspect local and remote Apple Silicon workers, locks, QUIET markers, and workloads")
+    pw.add_argument("--hosts", default="m1-mini.local,m4-mini.local,m5-macbook,mac-studio.local", help="Comma-separated SSH hosts")
     pw.add_argument("--deep-device-info", action="store_true", help="Query `MTLDevice` families and `MTLCounterSet` names on reachable workers")
     pw.set_defaults(func=cmd_worker_status)
 
@@ -496,6 +498,10 @@ def build_parser() -> argparse.ArgumentParser:
     pk.add_argument("--rounds", type=int, default=5, help="Paired ABBA rounds (two variants)")
     pk.add_argument("--repeats", type=int, default=20, help="Dispatches per sample")
     pk.add_argument("--warmup", type=int, default=6)
+    pk.add_argument("--lock-max-min", type=int, default=2, help="Declared GPU lock duration limit in minutes")
+    pk.add_argument("--timeout", type=int, default=900, help="Total queue + probe timeout in seconds")
+    pk.add_argument("--require-free-lock", action="store_true", help="Fail immediately if gpu-lock.sh is held instead of queueing")
+    pk.add_argument("--allow-contended", action="store_true", help="Allow probing even when QUIET or unlocked GPU workloads are active")
     pk.set_defaults(func=cmd_engine_workflow)
 
     report = sub.add_parser("optimize-report", help="Summarize retained optimization/campaign evidence")

@@ -1,12 +1,17 @@
 # Handoff: probe-and-pick, and sharing a box with training/eval jobs
 
-State as of 2026-12-10. Two things are in flight:
+State as of 2026-12-10 (completed across all four machines and wired into Sushi):
 
-1. **Probe-and-pick is implemented** in `metal-xray` (`src/metal_xray/pick.py`, `metal-xray pick`) and has
-   run end to end on three of the four machines. It has **not** yet been wired into an engine, and it has
-   **not** yet run on the M4 Pro (that box was holding its GPU lock for an eval).
-2. **GPU-lock interop is implemented** for remote probes (`gpu-lock.sh run`, FIFO, bounded `--max-min`),
-   and the two defects that made it unusable are fixed.
+1. **Probe-and-pick is implemented and hardened** in `metal-xray` (`src/metal_xray/pick.py`, `metal-xray pick`) and has
+   run end to end on **all four machines** (`M1`, `M2 Max`, `M4 Pro`, `M5 Max`), with `flock`-guarded cache merges,
+   multi-output buffer bit-exactness `checks`, `metal_std` enforcement, and `QUIET`/unlocked-workload collision checks.
+2. **Wired into Sushi Cooler** (`perf/qwen4-hc-d8-pick`): both `"sushi_hc_read_d8"` and `"sushi_hc_read_d8_nu"` compile
+   into `sushi.metallib`, `settleHcFused8D` settles `ROWS=2..8` before pipeline seal (`read_pick` from `~/.metal-xray/pick.json`
+   → shipped `qwen4_hc_picks.json` → live bit-exactness + paired ABBA probe-and-record), and `unroll(disable)` is never
+   applied unconditionally.
+3. **GPU-lock interop is implemented** for both local and remote probes (`gpu-lock.sh run`, FIFO, bounded `--max-min`),
+   and all discovered defects (watchdog timeout, zsh `status` preflight, truncated multi-line lock status, unlocked
+   workload collision, and macOS 27 `TOOLCHAINS=Metal` cryptex discovery) are fixed with regression tests.
 
 The reason all of this exists: `sushi_hc_read_d8`'s `#pragma clang loop unroll(disable)` is a **3.2x win on
 `apple7`/`apple8`** and a **2.7x loss on `apple10`**, because the register cliff it fixes only exists on the
@@ -83,17 +88,16 @@ probe and a training run share one machine without either starving.
 
 ## 2. Verified results
 
-Run through the tool (`metal-xray pick`, `d8-rows8.json`), plus the earlier ABBA sweeps:
+Run through the tool (`metal-xray pick`, `d8-rows7.json` and `d8-rows8.json`, plus `d8-rows2..6.json` on M2 Max):
 
-| Machine | Family | lock at run time | baseline cap | winner | speedup |
-| :--- | :--- | :--- | ---: | :--- | ---: |
-| M2 Max (local) | `apple8` | ours | 384 → 640 | `unroll-disable` | **4.68x** (ABBA: 3.19x) |
-| M1 (`m1-mini.local`) | `apple7` | free | 384 → 640 | `unroll-disable` | **3.32x** |
-| M5 Max (`m5-macbook`) | `apple10` | free | 1024 → 1024 | `unroll-full` | **2.67x over the pragma** (pragma = 0.37x) |
-| **M4 Pro (`m4-mini.local`)** | `apple9` | **held by `inkling-kbench-score-…`** | 1024 → 1024 | *pending* | ad-hoc: 0.85x at `ROWS=7`, 1.00x at `ROWS=8` |
+| Machine | Family | lock at run time | baseline → pragma cap | `ROWS=7` winner (speedup) | `ROWS=8` winner (speedup) |
+| :--- | :--- | :--- | ---: | :--- | :--- |
+| M1 (`m1-mini.local`) | `apple7` | ours (idle) | 384 → 640 | `unroll-disable` (**3.19x**) | `unroll-disable` (**3.32x**) |
+| M2 Max (local) | `apple8` | ours (idle) | 384 → 640 | `unroll-disable` (**2.53x**) | `unroll-disable` (**4.68x**) |
+| M4 Pro (`m4-mini.local`) | `apple9` | ours (idle, post-eval) | 1024 → 1024 | `unroll-full` (**1.14x**; pragma = 0.875x) | `unroll-full` (**1.07x**; pragma = 0.935x) |
+| M5 Max (`m5-macbook`) | `apple10` | ours | 1024 → 1024 | `unroll-full` (**1.16x**; pragma = 0.86x) | `unroll-full` (**2.67x**; pragma = 0.375x) |
 
-All variants bit-exact at every shape. The M4 Pro row is the only one not produced by the tool; its
-reflection (cap 1024 as written) already says there is no occupancy left to buy.
+All variants bit-exact (`bit_exact: true`, both output buffers checked) at every shape. On M2 Max (`apple8`), the full `ROWS=2..8` `metal-xray pick` curve shows `unroll-full` wins at `ROWS=2` (`640 → 640`, **1.11x**) and `ROWS=3` (`512 → 640`, **1.13x**), and `unroll-disable` wins from `ROWS=4..8` (`1.04x`, `1.07x`, `1.77x`, `2.53x`, `4.68x`).
 
 Also rejected, with evidence, in `docs/adapter-workflow.md` §6.6: the `sushi_attn_qsa256_qsplit` "dead 32 KB
 threadgroup memory" idea. The array the `BK` ternary does not select is already eliminated by the compiler
@@ -143,6 +147,23 @@ Rules that matter for `metal-xray` work:
   parameter in zsh, so `status=$(…)` aborted every remote probe on a current Mac. Fixed by running the probe
   under `/bin/bash -c` with a non-reserved name. Regression test:
   `test_remote_status_probe_runs_under_bash_and_avoids_zsh_reserved_names`.
+- **`gpu-lock.sh`'s 2-second `vm_stat` RAM-settle sleep is for 100+ GB model loads, not MB-scale micro-probes.**
+  `gpu-lock.sh` defaults to `GPU_LOCK_SETTLE_MAX_S=60` / `GPU_LOCK_SETTLE_POLL_S=2`, sleeping 2,000 ms on every
+  lock acquisition even on an idle box. `autotuner` now passes `GPU_LOCK_SETTLE_MAX_S=0` and
+  `GPU_LOCK_POLL_S=1` by default (respecting explicit caller overrides) on both local and remote probes,
+  cutting a full live GPU ABBA `pick` iteration from **2,428.6 ms (14 spawns) to 162.7 ms (3 spawns, 14.9x faster)**.
+- **Warm cache paths must spawn zero `xcrun` subprocesses while keeping byte-level binary tamper checks.**
+  Stat-pinned toolchain memoization + sidecar preprocess keys cut warm `compile_msl_to_air` from **76.3 ms
+  (8 spawns) to 0.13 ms (0 spawns)**, warm `build_local_runner_binary` from **79.8 ms (5 spawns) to 0.28 ms
+  (0 spawns)**, and 7-shape `read_pick` / warm `pick` sweeps from **878.5 ms (42 spawns) to 4.4 ms (0 spawns)**
+  while still SHA-256 verifying cached runner/capture binaries on every invocation.
+- **macOS 26+/27 cryptex `MetalToolchain` requires `TOOLCHAINS=Metal` across every compiler entrypoint.**
+  Shared `local_xcrun_env()` + retry-on-`"missing Metal Toolchain"` now covers `air_analyzer`,
+  `engine_diagnostics.air_evidence`, and `autotuner.specialize_msl_function_constants`.
+- **Thorough hardware `IOAccelerator` GPU + CPU-load + multi-repo lock contention detection (`autotuner.py`, `pick.py`, `diff_tester.py`).**
+  `lock_free: true` alone misses unlocked workloads (such as renamed server binaries like `sushi-193 serve` at 98% GPU utilization or background CPU-heavy jobs). Both `local_worker_hygiene()` and `check_remote_worker_status()` now sample `/usr/sbin/ioreg -r -d 1 -w 0 -c IOAccelerator` (`gpu_utilization_pct` across Device/Renderer/Tiler, `gpu_in_use_gib`, flagging `gpu_busy = True` at `>= 15%`), `load_1m` (`cpu_busy = True` at `>= max(6.0, 0.5 * ncpu)`), expanded workload regexes (`sushi* serve/bench/eval/kld`, `llmprobe`, `sushi-ubench`, `llama-*`, `ollama`, `mlx_lm`), and fallback `gpu-lock.sh` / `/tmp/sushi-gpu.lock.d` discovery across sibling checkouts, refusing to collide on contended boxes.
+- **Threadgroup-SRAM occupancy cliff detection (`cost_model.py`).**
+  Metal does not alias `threadgroup` arrays declared in mutually-exclusive `if / else` branches (summing their static SRAM even when `pso_max_threads_per_tg == 1024`). `evaluate_kernel_cost` now enforces discrete `max_tg_mem_kb` (32 KiB) and `pso_max_threads_per_tg` threadgroup caps across both fixed-partition (`Apple7/8`) and Dynamic Caching (`Apple9/10`) profiles and flags `TG_SRAM_OCCUPANCY_CLIFF(..._check_branch_aliasing)` whenever static threadgroup SRAM caps a core to `<= 256` active threads below its register ceiling.
 
 ---
 

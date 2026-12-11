@@ -172,7 +172,14 @@ int main() {
         self.assertEqual(records[-1]["object"], 106)
 
 
-@unittest.skipUnless((_SOURCE / "mlx/scheduler.cpp").is_file(),
+def _is_accessible_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+@unittest.skipUnless(_is_accessible_file(_SOURCE / "mlx/scheduler.cpp"),
                      "reviewed MLX source checkout unavailable")
 class TestMLXRequestWorkers(_HostCompiler):
     def test_unicode_include_and_queued_request_phase_ownership(self) -> None:

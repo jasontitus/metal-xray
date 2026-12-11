@@ -197,7 +197,7 @@ def _execute_probe_any_worker(payload: dict[str, Any], preferred_hosts: tuple[st
         status = check_remote_worker_status(host)
         if status.get("error_kind") == "interrupt":
             return {"ok": False, **status}, host
-        if not status.get("reachable") or not status.get("lock_free"):
+        if not status.get("reachable") or not status.get("lock_free") or status.get("contended"):
             unavailable.append(status)
             continue
         # Once a worker is selected, its failure is evidence, not "no worker".

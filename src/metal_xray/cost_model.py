@@ -389,17 +389,20 @@ def _compute_occupancy(air: AIRKernelProfile, threads_per_tg: int, chip: ChipPro
         inferred_regs = int(round(1024.0 * 32.0 / max(64, hw_max_threads)))
         live_regs = max(live_regs, inferred_regs)
 
+    max_tgs_by_smem = max(1, int((chip.max_tg_mem_kb * 1024) // smem_bytes)) if smem_bytes > 0 else 16
+    max_tgs_by_sg = max(1, chip.max_simdgroups_per_core // sgs_per_tg)
+    max_tgs_by_hw = max(1, hw_max_threads // max(1, threads_per_tg)) if hw_max_threads is not None else max_tgs_by_sg
+    hard_tg_cap = min(max_tgs_by_smem, max_tgs_by_sg, max_tgs_by_hw)
+
     if not chip.has_dynamic_caching:
-        max_tgs_by_smem = int(chip.max_tg_mem_kb // max(0.5, smem_kb)) if smem_kb > 0 else 8
-        max_tgs_by_sg = max(1, chip.max_simdgroups_per_core // sgs_per_tg)
-        resident_sgs = min(chip.max_simdgroups_per_core, min(max_tgs_by_smem, max_tgs_by_sg) * sgs_per_tg)
+        resident_sgs = min(chip.max_simdgroups_per_core, hard_tg_cap * sgs_per_tg)
         occ = resident_sgs / float(chip.max_simdgroups_per_core)
         if live_regs > 56:
             occ *= max(0.30, 56.0 / float(live_regs))
     else:
         reg_kb_per_sg = max(1.5, (live_regs * 32 * 4) / 1024.0)
         kb_per_tg = smem_kb + sgs_per_tg * reg_kb_per_sg
-        max_tgs = max(1.0, chip.sram_pool_per_core_kb / max(2.0, kb_per_tg))
+        max_tgs = min(float(hard_tg_cap), max(1.0, math.floor(chip.sram_pool_per_core_kb / max(2.0, kb_per_tg))))
         resident_sgs = min(float(chip.max_simdgroups_per_core), max_tgs * sgs_per_tg)
         occ = resident_sgs / float(chip.max_simdgroups_per_core)
         if smem_kb > 16.0:
@@ -487,6 +490,16 @@ def evaluate_kernel_cost(
         t_dims += [1] * (3 - len(t_dims))
         threads_per_tg = math.prod(t_dims)
         occ = _compute_occupancy(air, threads_per_tg, chip_prof)
+        eff_smem_bytes = air.pso_static_tg_bytes if air.pso_static_tg_bytes is not None else air.static_tg_bytes
+        if 0 < eff_smem_bytes <= chip_prof.max_tg_mem_kb * 1024 and threads_per_tg > 0:
+            sram_tgs = max(1, int((chip_prof.max_tg_mem_kb * 1024) // eff_smem_bytes))
+            sram_active_threads = sram_tgs * threads_per_tg
+            reg_tgs = max(1, (air.pso_max_threads_per_tg or chip_prof.max_threads_per_tg) // max(1, threads_per_tg))
+            if sram_tgs < reg_tgs and sram_active_threads <= 256:
+                alias_hint = f",tg_arrays={len(air.tg_arrays)}_check_branch_aliasing" if len(air.tg_arrays) >= 2 else ""
+                flags.add(
+                    f"TG_SRAM_OCCUPANCY_CLIFF({eff_smem_bytes}B_caps_core_to_{sram_tgs}x{threads_per_tg}={sram_active_threads}t{alias_hint})"
+                )
         if threads_per_tg % 32 != 0:
             flags.add(f"PARTIAL_SIMD_GROUP(threads={threads_per_tg})")
         if threads_per_tg > chip_prof.max_threads_per_tg or (
@@ -725,6 +738,8 @@ def render_compact_turn2_digest(
         lines.append("Measured Slowest Shapes: " + " | ".join(parts))
 
     pso_note = f", pso_max_threads={air.pso_max_threads_per_tg}" if air.pso_max_threads_per_tg is not None else ""
+    if air.pso_static_tg_bytes is not None:
+        pso_note += f", pso_static_tg={air.pso_static_tg_bytes}B"
     lines.append(
         f"AIR & AGX Regime: {est.primary_bottleneck} | loops={air.num_loops}, vec_loads={air.loop_vec_coalesced_loads}, "
         f"scalar_loads={air.loop_scalar_coalesced_loads}, strided_gather={air.loop_strided_or_gather_loads}, "

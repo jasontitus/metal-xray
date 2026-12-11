@@ -370,6 +370,185 @@ class AcquisitionSafetyTests(unittest.TestCase):
         self.assertNotIn("status=$(", remote)
         self.assertIn("lock_state=$(", remote)
 
+    def test_remote_status_preserves_multiline_lock_quiet_and_unlocked_workloads(self):
+        class Done:
+            stdout = (
+                "CHIP=Apple M5 Max\n"
+                "MEM=137438953472\n"
+                "LOCK=free\\nqueue: ticket-649 pid=999\n"
+                "QUIET=bench in progress\n"
+                "WORKLOADS=33094 77.3 python train_qwen4_loop_mlx.py --max-updates 40\n"
+            )
+
+        with patch.object(autotuner, "_run_owned", return_value=Done()):
+            status = autotuner.check_remote_worker_status("host")
+        self.assertTrue(status["lock_free"])
+        self.assertEqual(status["lock_status"], "free\nqueue: ticket-649 pid=999")
+        self.assertEqual(status["quiet_marker"], "bench in progress")
+        self.assertEqual(len(status["active_workloads"]), 1)
+        self.assertTrue(status["contended"], "unlocked training or QUIET marker must flag host as contended")
+
+    def test_hardware_gpu_utilization_and_serve_variants_flag_contention(self):
+        class BusyGpuOnly:
+            stdout = (
+                "CHIP=Apple M3 Ultra\n"
+                "MEM=274877906944\n"
+                "LOCK=no_lock_script\n"
+                "NCPU=32\n"
+                "LOAD1=18.50\n"
+                "GPU_UTIL=98\n"
+                "GPU_IN_USE=43349721088\n"
+            )
+
+        with patch.object(autotuner, "_run_owned", return_value=BusyGpuOnly()):
+            status = autotuner.check_remote_worker_status("macstudio.local")
+        self.assertTrue(status["lock_free"])
+        self.assertEqual(status["gpu_utilization_pct"], 98)
+        self.assertEqual(status["gpu_in_use_gib"], 40.37)
+        self.assertTrue(status["gpu_busy"])
+        self.assertTrue(status["contended"], "98% hardware AGX utilization must mark host contended even without lock")
+
+        # run_probe_on_remote_mac with require_free_lock=True must refuse a contended host even if lock_free=True
+        with patch.object(autotuner, "check_remote_worker_status", return_value=status), \
+             patch.object(autotuner, "_run_owned") as run_ssh:
+            skipped = autotuner.run_probe_on_remote_mac("macstudio.local", {"mode": "sweep"}, require_free_lock=True)
+        self.assertFalse(skipped["ok"])
+        self.assertTrue(skipped["skipped_busy_lock"])
+        self.assertEqual(skipped["gpu_utilization_pct"], 98)
+        run_ssh.assert_not_called()
+
+        # Verify renamed `sushi-193 serve` at >=2.0% CPU matches local_worker_hygiene workload filter
+        ps_out = subprocess.CompletedProcess(
+            [], 0,
+            "67039   7.5 /Users/u/runs/bin/sushi-193 serve --model /m/Qwen4 --port 64776\n"
+            "  4510   0.0 /Users/u/sushi --serve --port 12345\n",
+            "",
+        )
+        with tempfile.TemporaryDirectory() as d:
+            fake_lock = Path(d) / "gpu-lock.sh"
+            fake_lock.write_text("echo free\n", encoding="utf-8")
+            with patch.object(autotuner, "_run_owned", side_effect=[
+                subprocess.CompletedProcess([], 0, "free\n", ""),
+                ps_out,
+            ]):
+                hyg = autotuner.local_worker_hygiene(lock_sh=fake_lock)
+        self.assertEqual(len(hyg["active_workloads"]), 1)
+        self.assertIn("sushi-193 serve", hyg["active_workloads"][0])
+        self.assertTrue(hyg["contended"])
+
+    def test_air_analyzer_falls_back_to_toolchains_metal_on_cryptex_macos(self):
+        from metal_xray import air_analyzer
+
+        calls = []
+
+        class Res:
+            def __init__(self, rc, out="", err=""):
+                self.returncode = rc
+                self.stdout = out
+                self.stderr = err
+
+        def fake_run(argv, **kwargs):
+            env = kwargs.get("env")
+            calls.append((argv, None if env is None else env.get("TOOLCHAINS")))
+            if env and env.get("TOOLCHAINS") == "Metal":
+                return Res(0, err="Apple metal version 32023.922")
+            return Res(1, err="error: cannot execute tool 'metal' due to missing Metal Toolchain")
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TOOLCHAINS", None)
+            with patch.object(air_analyzer.subprocess, "run", side_effect=fake_run):
+                xcrun_env = air_analyzer._local_xcrun_env()
+                self.assertIsNotNone(xcrun_env)
+                self.assertEqual(xcrun_env.get("TOOLCHAINS"), "Metal")
+                ident = air_analyzer._toolchain_identity(xcrun_env)
+                self.assertEqual(ident.get("toolchains_override"), "Metal")
+                self.assertIn("32023.922", ident.get("compiler_version") or "")
+        self.assertGreaterEqual(len(calls), 2)
+
+    def test_gpu_lock_env_skips_model_ram_settle_sleep_unless_explicitly_requested(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GPU_LOCK_SETTLE_MAX_S", None)
+            os.environ.pop("GPU_LOCK_POLL_S", None)
+            default_env = autotuner._gpu_lock_env()
+            self.assertEqual(default_env["GPU_LOCK_SETTLE_MAX_S"], "0")
+            self.assertEqual(default_env["GPU_LOCK_POLL_S"], "1")
+        with patch.dict(os.environ, {"GPU_LOCK_SETTLE_MAX_S": "12", "GPU_LOCK_POLL_S": "3"}, clear=False):
+            custom_env = autotuner._gpu_lock_env()
+            self.assertEqual(custom_env["GPU_LOCK_SETTLE_MAX_S"], "12")
+            self.assertEqual(custom_env["GPU_LOCK_POLL_S"], "3")
+
+        captured = {}
+
+        def fake_remote(command, **kwargs):
+            captured["script"] = command[-1]
+            raise autotuner._ProbeFailure("interrupt", "stop after staging")
+
+        with patch.object(autotuner, "_run_owned", side_effect=fake_remote):
+            autotuner.run_probe_on_remote_mac("host", {"mode": "sweep"}, require_free_lock=False)
+        self.assertIn('GPU_LOCK_SETTLE_MAX_S="${GPU_LOCK_SETTLE_MAX_S:-0}"', captured["script"])
+        self.assertIn(".compiler_sha256", captured["script"])
+
+    def test_warm_air_runner_and_capture_caches_spawn_zero_subprocesses_and_detect_tampering(self):
+        from metal_xray import air_analyzer, capture
+
+        pure_msl = (
+            "kernel void k_zero_spawn(device const float* a [[buffer(0)]], "
+            "device float* b [[buffer(1)]], uint tid [[thread_position_in_grid]]) { b[tid] = a[tid] * 2.0f; }"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"METAL_XRAY_CACHE_DIR": tmp}, clear=False):
+                os.environ.pop("TOOLCHAINS", None)
+                air_analyzer.clear_toolchain_caches()
+                autotuner.clear_runner_caches()
+                capture.clear_capture_caches()
+
+                ir1, backend1, err1 = air_analyzer.compile_msl_to_air(pure_msl, allow_remote=False)
+                if ir1 is None:
+                    self.skipTest(f"local xcrun metal unavailable: {err1}")
+                runner1 = autotuner.build_local_runner_binary()
+                tools1 = capture.build_capture_tools()
+                self.assertTrue(runner1.is_file())
+                self.assertTrue(tools1["replay"].is_file())
+
+                spawns = []
+                real_popen = subprocess.Popen
+
+                class CountingPopen(real_popen):
+                    def __init__(self, args, *pargs, **kwargs):
+                        spawns.append(args)
+                        super().__init__(args, *pargs, **kwargs)
+
+                with patch.object(subprocess, "Popen", CountingPopen):
+                    ir2, backend2, err2 = air_analyzer.compile_msl_to_air(pure_msl, allow_remote=False)
+                    runner2 = autotuner.build_local_runner_binary()
+                    tools2 = capture.build_capture_tools()
+
+                self.assertIsNone(err2)
+                self.assertTrue(backend2.provenance["cache_hit"])
+                self.assertEqual(ir1.splitlines()[1:], ir2.splitlines()[1:])
+                self.assertEqual(runner1, runner2)
+                self.assertEqual(tools1, tools2)
+                self.assertEqual(spawns, [], f"warm cache paths must spawn 0 subprocesses, got: {spawns}")
+
+                # Live executable tamper detection must still fire even when toolchain caches are warm!
+                runner2.write_bytes(b"tampered binary")
+                with self.assertRaises(autotuner._ProbeFailure) as caught:
+                    autotuner.build_local_runner_binary()
+                self.assertEqual(caught.exception.result["error_kind"], "cache_integrity")
+                tools2["replay"].write_bytes(b"tampered replay")
+                with self.assertRaisesRegex(ValueError, "integrity"):
+                    capture.build_capture_tools()
+
+
+    def test_already_held_lock_env_skips_lock_file_stat(self):
+        class ForbiddenPath:
+            def is_file(self):
+                raise PermissionError("sandbox blocked lock stat")
+
+        with patch.dict(os.environ, {"INKLING_GPU_LOCK_HELD": "1"}, clear=False):
+            with autotuner.acquire_local_gpu_lock_if_needed(lock_sh=ForbiddenPath()):
+                pass
+
     def test_ssh_options_are_never_interpreted_as_hosts(self):
         for target in ("", "-oProxyCommand=anything", " worker", "host\nother"):
             with self.subTest(target=target), patch.object(autotuner, "_run_owned") as run:
@@ -625,6 +804,58 @@ test "exact chip specialization identity" {
             diff_tester.emit_multi_silicon_dispatch_table("copy_values", {"unknown": {"label": "bad", "threads": [32], "grid": [1]}})
         with self.assertRaises(ValueError):
             diff_tester.emit_multi_silicon_dispatch_table("copy_values", {"m1_mini_8c": {"label": "bad", "threads": [32]}})
+
+    def test_tg_sram_occupancy_cliff_flagged_across_fixed_and_dynamic_caching_chips(self):
+        from metal_xray import air_analyzer, cost_model
+
+        bloated = air_analyzer.AIRKernelProfile(
+            function_name="fused_fold",
+            compile_backend="local_xcrun_air",
+            metal_std="metal3.1",
+            static_tg_bytes=24064,
+            pso_static_tg_bytes=24064,
+            pso_max_threads_per_tg=1024,
+            tg_arrays=[
+                {"name": "partial", "bytes": 512},
+                {"name": "prepared", "bytes": 15360},
+                {"name": "tgm", "bytes": 8192},
+            ],
+            est_live_regs_32b=36,
+            available=True,
+            eligible_for_ranking=True,
+            evidence_kind="compiler_ir",
+        )
+        aliased = air_analyzer.AIRKernelProfile(
+            function_name="fused_fold",
+            compile_backend="local_xcrun_air",
+            metal_std="metal3.1",
+            static_tg_bytes=8192,
+            pso_static_tg_bytes=8192,
+            pso_max_threads_per_tg=1024,
+            tg_arrays=[{"name": "fz_tg_slab", "bytes": 8192}],
+            est_live_regs_32b=36,
+            available=True,
+            eligible_for_ranking=True,
+            evidence_kind="compiler_ir",
+        )
+        dispatch = {"threads": [128, 1, 1], "grid": [384, 1, 1]}
+        workloads = [{"M": 1, "N": 1024, "K": 2048}]
+        for chip in ("m2_max_38c", "m5_max_40c"):
+            est_bloated = cost_model.evaluate_kernel_cost(bloated, dispatch, workloads, chip, family="moe")
+            est_aliased = cost_model.evaluate_kernel_cost(aliased, dispatch, workloads, chip, family="moe")
+            self.assertTrue(
+                any("TG_SRAM_OCCUPANCY_CLIFF(24064B_caps_core_to_1x128=128t,tg_arrays=3_check_branch_aliasing)" in f
+                    for f in est_bloated.bottleneck_flags),
+                (chip, est_bloated.bottleneck_flags),
+            )
+            self.assertFalse(
+                any("TG_SRAM_OCCUPANCY_CLIFF" in f for f in est_aliased.bottleneck_flags),
+                (chip, est_aliased.bottleneck_flags),
+            )
+            self.assertLess(
+                est_bloated.workload_costs[0].occupancy_factor,
+                est_aliased.workload_costs[0].occupancy_factor,
+            )
 
 
 if __name__ == "__main__":

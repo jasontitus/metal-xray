@@ -237,6 +237,17 @@ int main(int argc, const char* argv[]) {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         comp_opts.fastMathEnabled = [req[@"fast_math"] ?: @YES boolValue];
 #pragma clang diagnostic pop
+        if (req[@"metal_std"]) {
+            if (![req[@"metal_std"] isKindOfClass:[NSString class]])
+                fail(@"metal_std must be a string");
+            NSString* std_name = [(NSString*)req[@"metal_std"] lowercaseString];
+            if ([std_name isEqual:@"metal2.4"]) comp_opts.languageVersion = (MTLLanguageVersion)((2 << 16) + 4);
+            else if ([std_name isEqual:@"metal3.0"]) comp_opts.languageVersion = (MTLLanguageVersion)((3 << 16) + 0);
+            else if ([std_name isEqual:@"metal3.1"]) comp_opts.languageVersion = (MTLLanguageVersion)((3 << 16) + 1);
+            else if ([std_name isEqual:@"metal3.2"]) comp_opts.languageVersion = (MTLLanguageVersion)((3 << 16) + 2);
+            else if ([std_name isEqual:@"metal4.0"]) comp_opts.languageVersion = (MTLLanguageVersion)((4 << 16) + 0);
+            else fail(@"unsupported metal_std");
+        }
 
         NSString* src = req[@"source"] ?: @"";
         id<MTLLibrary> default_lib = nil;
@@ -394,10 +405,13 @@ int main(int argc, const char* argv[]) {
                         default: break;
                     }
                 }
-                for (MTLFunctionConstant* fc in base_fn.functionConstantsDictionary.allValues) {
-                    if (fc.required && !supplied_constants.count(fc.index)) {
-                        plan.error_msg = [NSString stringWithFormat:@"missing required function constant %lu", fc.index];
-                        ok = false;
+                if (ok) {
+                    for (MTLFunctionConstant* fc in base_fn.functionConstantsDictionary.allValues) {
+                        if (fc.required && !supplied_constants.count(fc.index)) {
+                            plan.error_msg = [NSString stringWithFormat:@"missing required function constant %lu", fc.index];
+                            ok = false;
+                            break;
+                        }
                     }
                 }
                 if (!ok) break;
@@ -560,30 +574,82 @@ int main(int argc, const char* argv[]) {
             ? std::min(hard_cap_bytes, (uint64_t)[req[@"max_alloc_mb"] unsignedLongLongValue] * 1024ULL * 1024ULL)
             : default_cap_bytes;
 
-        uint64_t total_alloc_bytes = 0;
-        std::vector<BufferState> buffers(buf_specs.count);
-        bool checking = req[@"check_buffer_index"] != nil;
-        size_t check_buffer = 0;
-        uint64_t check_elements = 0, ref_idx = 0;
+        double atol = [req[@"atol"] ?: @1e-2 doubleValue];
+        double rtol = [req[@"rtol"] ?: @1e-2 doubleValue];
+        if (!std::isfinite(atol) || !std::isfinite(rtol) || atol < 0 || rtol < 0)
+            fail(@"tolerances must be finite and nonnegative");
+        bool bit_exact = [req[@"bit_exact"] boolValue];
+
+        struct CheckTarget {
+            NSUInteger binding_slot = 0;
+            size_t buffer_ordinal = 0;
+            uint64_t elements = 0;
+            NSString* dtype_name = nil;
+            OutputType type;
+            double atol = 0.0;
+            double rtol = 0.0;
+        };
+        std::vector<CheckTarget> check_targets;
+        std::map<size_t, size_t> checked_ordinals;
         NSString* check_dtype = req[@"check_dtype"] ?: @"f32";
-        OutputType dtype = output_type(check_dtype);
-        if (checking) {
-            uint64_t slot;
+        uint64_t ref_idx = 0;
+        if (req[@"checks"] != nil) {
+            if (req[@"check_buffer_index"] != nil)
+                fail(@"cannot specify both checks and check_buffer_index");
+            NSArray* raw_checks = req[@"checks"];
+            if (![raw_checks isKindOfClass:[NSArray class]] || raw_checks.count == 0)
+                fail(@"checks must be a nonempty array");
+            std::set<uint64_t> seen_slots;
+            for (id item in raw_checks) {
+                if (![item isKindOfClass:[NSDictionary class]])
+                    fail(@"each entry in checks must be an object");
+                NSDictionary* cdict = item;
+                uint64_t slot = 0, elems = 0;
+                if (!unsigned_number(cdict[@"buffer_index"], slot) || !buffer_slots.count(slot) ||
+                    !seen_slots.insert(slot).second)
+                    fail(@"checks buffer_index must name a unique allocated binding");
+                NSString* dt_name = cdict[@"dtype"] ?: check_dtype;
+                if (![dt_name isKindOfClass:[NSString class]]) fail(@"unsupported check dtype");
+                OutputType dt = output_type(dt_name);
+                if (!dt.bytes) fail(@"unsupported check dtype");
+                if (!unsigned_number(cdict[@"elements"], elems))
+                    fail(@"correctness requires explicit nonnegative elements");
+                double catol = cdict[@"atol"] ? [cdict[@"atol"] doubleValue] : atol;
+                double crtol = cdict[@"rtol"] ? [cdict[@"rtol"] doubleValue] : rtol;
+                if (!std::isfinite(catol) || !std::isfinite(crtol) || catol < 0 || crtol < 0)
+                    fail(@"tolerances must be finite and nonnegative");
+                size_t ord = buffer_slots.at(slot);
+                checked_ordinals[ord] = check_targets.size();
+                check_targets.push_back({(NSUInteger)slot, ord, elems, dt_name, dt, catol, crtol});
+            }
+            if (!unsigned_number(req[@"reference_index"] ?: @0, ref_idx) || ref_idx >= plans.size())
+                fail(@"reference_index is out of range");
+        } else if (req[@"check_buffer_index"] != nil) {
+            uint64_t slot = 0, check_elements = 0;
             if (!unsigned_number(req[@"check_buffer_index"], slot) || !buffer_slots.count(slot))
                 fail(@"check_buffer_index does not name an allocated binding");
-            check_buffer = buffer_slots.at(slot);
+            OutputType dtype = output_type(check_dtype);
             if (!dtype.bytes) fail(@"unsupported check_dtype");
             if (!unsigned_number(req[@"check_elements"], check_elements))
                 fail(@"correctness requires explicit nonnegative check_elements");
             if (!unsigned_number(req[@"reference_index"] ?: @0, ref_idx) || ref_idx >= plans.size())
                 fail(@"reference_index is out of range");
+            size_t ord = buffer_slots.at(slot);
+            checked_ordinals[ord] = 0;
+            check_targets.push_back({(NSUInteger)slot, ord, check_elements, check_dtype, dtype, atol, rtol});
         } else if ([mode isEqual:@"parity_only"]) {
             fail(@"parity_only requires check_buffer_index and check_elements");
         }
-        double atol = [req[@"atol"] ?: @1e-2 doubleValue];
-        double rtol = [req[@"rtol"] ?: @1e-2 doubleValue];
-        if (!std::isfinite(atol) || !std::isfinite(rtol) || atol < 0 || rtol < 0)
-            fail(@"tolerances must be finite and nonnegative");
+        bool checking = !check_targets.empty();
+        bool any_floating_check = false;
+        uint64_t total_requested_check_elems = 0;
+        for (const auto& ct : check_targets) {
+            any_floating_check |= ct.type.floating;
+            total_requested_check_elems += ct.elements;
+        }
+
+        uint64_t total_alloc_bytes = 0;
+        std::vector<BufferState> buffers(buf_specs.count);
         uint64_t warmup, rounds, repeats, abba_rounds = 0;
         if (!unsigned_number(req[@"warmup"] ?: @4, warmup) ||
             !unsigned_number(req[@"iters"] ?: @12, rounds) || rounds == 0 ||
@@ -613,11 +679,14 @@ int main(int argc, const char* argv[]) {
             BufferState& state = buffers[bi];
             state.size = (NSUInteger)sz;
             state.extent = state.size;
-            state.writable = [bs[@"writable"] ?: @(checking && bi == check_buffer) boolValue];
-            if (checking && bi == check_buffer) {
+            auto checked_it = checked_ordinals.find(bi);
+            bool is_checked = checked_it != checked_ordinals.end();
+            state.writable = [bs[@"writable"] ?: @(is_checked) boolValue];
+            if (is_checked) {
+                const CheckTarget& ct = check_targets[checked_it->second];
                 if (!state.writable) fail(@"checked output must be writable");
-                if (check_elements > sz / dtype.bytes) fail(@"check_elements exceeds output buffer size");
-                state.extent = (NSUInteger)check_elements * dtype.bytes;
+                if (ct.elements > sz / ct.type.bytes) fail(@"check_elements exceeds output buffer size");
+                state.extent = (NSUInteger)ct.elements * ct.type.bytes;
             }
             total_alloc_bytes += sz + 2 * GUARD_BYTES;
             state.buffer = [device newBufferWithLength:sz + 2 * GUARD_BYTES options:MTLResourceStorageModeShared];
@@ -785,42 +854,47 @@ int main(int argc, const char* argv[]) {
             pl.timing_error = error;
             pl.error_msg = error;
         };
-        auto record_mismatch = [&](CandidatePlan& pl, size_t index, const uint8_t* cur,
-                                   const uint8_t* ref, NSString* kind, double difference) {
+        auto record_mismatch = [&](CandidatePlan& pl, const CheckTarget& ct, size_t index,
+                                   const uint8_t* cur, const uint8_t* ref, NSString* kind, double difference) {
             ++pl.mismatch_count;
             if (index < pl.thread_exec_width) ++pl.sg0_mismatches;
             else ++pl.sg_later_mismatches;
-            if (pl.first_mismatches.count < 4)
-                [pl.first_mismatches addObject:@{
-                    @"flat_idx": @(index), @"cand_val": output_value(cur, dtype, check_dtype),
-                    @"ref_val": ref ? output_value(ref, dtype, check_dtype) : (id)[NSNull null],
+            if (pl.first_mismatches.count < 4) {
+                NSMutableDictionary* entry = [@{
+                    @"flat_idx": @(index), @"cand_val": output_value(cur, ct.type, ct.dtype_name),
+                    @"ref_val": ref ? output_value(ref, ct.type, ct.dtype_name) : (id)[NSNull null],
                     @"abs_diff": std::isfinite(difference) ? (id)@(difference) : (id)[NSNull null],
                     @"kind": kind
-                }];
+                } mutableCopy];
+                if (req[@"checks"] != nil) entry[@"buffer_index"] = @(ct.binding_slot);
+                [pl.first_mismatches addObject:entry];
+            }
         };
-        auto equal_value = [&](const uint8_t* a, const uint8_t* b, double& difference) {
-            if (!dtype.floating) {
+        auto equal_value = [&](const CheckTarget& ct, const uint8_t* a, const uint8_t* b, double& difference) {
+            if (!ct.type.floating) {
                 // No float conversion, including u64 values beyond the exact double range.
                 difference = 0;
-                return std::memcmp(a, b, dtype.bytes) == 0;
+                return std::memcmp(a, b, ct.type.bytes) == 0;
             }
-            double av = float_value(a, check_dtype), bv = float_value(b, check_dtype);
+            double av = float_value(a, ct.dtype_name), bv = float_value(b, ct.dtype_name);
             difference = std::abs(av - bv);
-            return std::isfinite(av) && std::isfinite(bv) && difference <= atol + rtol * std::abs(bv);
+            if (!std::isfinite(av) || !std::isfinite(bv)) return false;
+            if (bit_exact && std::memcmp(a, b, ct.type.bytes) != 0) return false;
+            return difference <= ct.atol + ct.rtol * std::abs(bv);
         };
-        auto compare_output = [&](CandidatePlan& pl, const uint8_t* data,
+        auto compare_target = [&](CandidatePlan& pl, const CheckTarget& ct, const uint8_t* data,
                                   const std::vector<uint8_t>& expected, NSString* kind) {
             bool matches = true;
-            for (size_t i = 0; i < check_elements; ++i) {
-                const uint8_t* cur = data + i * dtype.bytes;
-                const uint8_t* ref = expected.data() + i * dtype.bytes;
+            for (size_t i = 0; i < ct.elements; ++i) {
+                const uint8_t* cur = data + i * ct.type.bytes;
+                const uint8_t* ref = expected.data() + i * ct.type.bytes;
                 double difference;
-                bool equal = equal_value(cur, ref, difference);
-                if (dtype.floating) {
-                    if (!std::isfinite(float_value(cur, check_dtype))) ++pl.nan_count;
+                bool equal = equal_value(ct, cur, ref, difference);
+                if (ct.type.floating) {
+                    if (!std::isfinite(float_value(cur, ct.dtype_name))) ++pl.nan_count;
                     if (std::isfinite(difference)) {
                         pl.max_abs_diff = std::max(pl.max_abs_diff, difference);
-                        double denominator = std::abs(float_value(ref, check_dtype));
+                        double denominator = std::abs(float_value(ref, ct.dtype_name));
                         double relative = denominator ? difference / denominator : (difference ? INFINITY : 0);
                         pl.max_rel_diff = std::max(pl.max_rel_diff, relative);
                     }
@@ -828,13 +902,23 @@ int main(int argc, const char* argv[]) {
                 if (!equal) {
                     matches = false;
                     pl.parity_ok = false;
-                    record_mismatch(pl, i, cur, ref, kind, difference);
+                    record_mismatch(pl, ct, i, cur, ref, kind, difference);
                 }
             }
             return matches;
         };
+        auto compare_live_outputs = [&](CandidatePlan& pl, const std::vector<std::vector<uint8_t>>& expected,
+                                        NSString* kind) {
+            bool matches = true;
+            for (size_t ti = 0; ti < check_targets.size(); ++ti) {
+                const CheckTarget& ct = check_targets[ti];
+                const uint8_t* data = (const uint8_t*)buffers[ct.buffer_ordinal].buffer.contents + GUARD_BYTES;
+                if (!compare_target(pl, ct, data, expected[ti], kind)) matches = false;
+            }
+            return matches;
+        };
 
-        std::vector<uint8_t> reference;
+        std::vector<std::vector<uint8_t>> references;
         bool reference_ok = !checking;
         if (checking) {
             std::vector<size_t> order{(size_t)ref_idx};
@@ -842,15 +926,19 @@ int main(int argc, const char* argv[]) {
             for (size_t ci : order) {
                 CandidatePlan& pl = plans[ci];
                 if (!pl.valid) continue;
-                std::vector<uint8_t> first;
+                std::vector<std::vector<uint8_t>> first(check_targets.size());
                 bool passes_ok = true;
                 // First execute the declared initializer used by timing, then
                 // independently require both poison passes to reproduce it.
                 for (int pass = 0; pass < 3; ++pass) {
                     restore();
-                    BufferState& out = buffers[check_buffer];
-                    uint8_t* data = (uint8_t*)out.buffer.contents + GUARD_BYTES;
-                    if (pass) std::memset(data, pass == 1 ? 0xA5 : 0x5A, out.extent);
+                    if (pass) {
+                        for (const auto& ct : check_targets) {
+                            BufferState& out = buffers[ct.buffer_ordinal];
+                            uint8_t* data = (uint8_t*)out.buffer.contents + GUARD_BYTES;
+                            std::memset(data, pass == 1 ? 0xA5 : 0x5A, out.extent);
+                        }
+                    }
                     Execution ex = execute(pl, 1, nil, false);
                     if (!ex.ok) {
                         record_failure(pl, ex.error);
@@ -864,31 +952,40 @@ int main(int argc, const char* argv[]) {
                         passes_ok = false;
                     }
                     if (!pass) {
-                        first.assign(data, data + out.extent);
+                        for (size_t ti = 0; ti < check_targets.size(); ++ti) {
+                            const BufferState& out = buffers[check_targets[ti].buffer_ordinal];
+                            const uint8_t* data = (const uint8_t*)out.buffer.contents + GUARD_BYTES;
+                            first[ti].assign(data, data + out.extent);
+                        }
                     } else {
-                        pl.total_checked_elems = check_elements;
-                        for (size_t i = 0; i < check_elements; ++i) {
-                            const uint8_t* a = first.data() + i * dtype.bytes;
-                            const uint8_t* b = data + i * dtype.bytes;
-                            double difference = dtype.floating
-                                ? std::abs(float_value(a, check_dtype) - float_value(b, check_dtype)) : 0;
-                            // Coverage must not be weakened by numerical parity tolerances.
-                            if (std::memcmp(a, b, dtype.bytes) != 0) {
-                                ++pl.unwritten_poison_count;
-                                record_mismatch(pl, i, b, a, @"unwritten_or_initial_value_dependent", difference);
-                                passes_ok = false;
-                            }
-                            if (dtype.floating && (!std::isfinite(float_value(a, check_dtype)) ||
-                                !std::isfinite(float_value(b, check_dtype)))) {
-                                ++pl.nan_count;
-                                passes_ok = false;
+                        pl.total_checked_elems = (size_t)total_requested_check_elems;
+                        for (size_t ti = 0; ti < check_targets.size(); ++ti) {
+                            const CheckTarget& ct = check_targets[ti];
+                            const BufferState& out = buffers[ct.buffer_ordinal];
+                            const uint8_t* data = (const uint8_t*)out.buffer.contents + GUARD_BYTES;
+                            for (size_t i = 0; i < ct.elements; ++i) {
+                                const uint8_t* a = first[ti].data() + i * ct.type.bytes;
+                                const uint8_t* b = data + i * ct.type.bytes;
+                                double difference = ct.type.floating
+                                    ? std::abs(float_value(a, ct.dtype_name) - float_value(b, ct.dtype_name)) : 0;
+                                // Coverage must not be weakened by numerical parity tolerances.
+                                if (std::memcmp(a, b, ct.type.bytes) != 0) {
+                                    ++pl.unwritten_poison_count;
+                                    record_mismatch(pl, ct, i, b, a, @"unwritten_or_initial_value_dependent", difference);
+                                    passes_ok = false;
+                                }
+                                if (ct.type.floating && (!std::isfinite(float_value(a, ct.dtype_name)) ||
+                                    !std::isfinite(float_value(b, ct.dtype_name)))) {
+                                    ++pl.nan_count;
+                                    passes_ok = false;
+                                }
                             }
                         }
                     }
                 }
                 if (ci == ref_idx) {
                     reference_ok = passes_ok;
-                    if (reference_ok) reference = std::move(first);
+                    if (reference_ok) references = std::move(first);
                     else if (!pl.error_msg) pl.error_msg = @"reference output is unwritten, initial-value-dependent, or nonfinite";
                     pl.parity_ok = reference_ok;
                     continue;
@@ -898,7 +995,8 @@ int main(int argc, const char* argv[]) {
                     continue;
                 }
                 pl.parity_ok = true;
-                compare_output(pl, first.data(), reference, @"value_mismatch");
+                for (size_t ti = 0; ti < check_targets.size(); ++ti)
+                    compare_target(pl, check_targets[ti], first[ti].data(), references[ti], @"value_mismatch");
             }
             if (repeats > 1 && !reset_repetitions) {
                 // An idempotence attestation is not proof: inspect every prefix,
@@ -915,9 +1013,7 @@ int main(int argc, const char* argv[]) {
                             pl.oob_write_count += damaged;
                             ex = {false, 0, @"guard corruption during repetition correctness check"};
                         }
-                        if (ex.ok && !compare_output(pl,
-                                (const uint8_t*)buffers[check_buffer].buffer.contents + GUARD_BYTES,
-                                reference, @"repetition_value_mismatch"))
+                        if (ex.ok && !compare_live_outputs(pl, references, @"repetition_value_mismatch"))
                             ex = {false, 0, @"output changed during repetition correctness check"};
                         if (!ex.ok) {
                             pl.parity_ok = false;
@@ -935,8 +1031,8 @@ int main(int argc, const char* argv[]) {
         auto sample_plan = [&](size_t ci, NSUInteger round, NSUInteger position, NSString* phase) {
             CandidatePlan& pl = plans[ci];
             Execution ex;
-            if (!pl.valid || pl.timing_failed || (checking && (!reference_ok || !pl.parity_ok || check_elements == 0))) {
-                ex.error = pl.timing_error ?: pl.error_msg ?: (checking && check_elements == 0
+            if (!pl.valid || pl.timing_failed || (checking && (!reference_ok || !pl.parity_ok || total_requested_check_elems == 0))) {
+                ex.error = pl.timing_error ?: pl.error_msg ?: (checking && total_requested_check_elems == 0
                     ? @"empty correctness extent is diagnostic only" : @"candidate is not eligible for timing");
             } else {
                 restore();
@@ -955,9 +1051,7 @@ int main(int argc, const char* argv[]) {
                             ex = {false, 0, @"guard corruption during timing"};
                             break;
                         }
-                        if (checking && !compare_output(pl,
-                                (const uint8_t*)buffers[check_buffer].buffer.contents + GUARD_BYTES,
-                                reference, @"timed_value_mismatch")) {
+                        if (checking && !compare_live_outputs(pl, references, @"timed_value_mismatch")) {
                             ex = {false, 0, @"output mismatch during timing"};
                             break;
                         }
@@ -970,9 +1064,7 @@ int main(int argc, const char* argv[]) {
                         pl.oob_write_count += damaged;
                         ex = {false, 0, @"guard corruption during timing"};
                     }
-                    if (ex.ok && checking && !compare_output(pl,
-                            (const uint8_t*)buffers[check_buffer].buffer.contents + GUARD_BYTES,
-                            reference, @"timed_value_mismatch"))
+                    if (ex.ok && checking && !compare_live_outputs(pl, references, @"timed_value_mismatch"))
                         ex = {false, 0, @"output mismatch during timing"};
                 }
                 if (ex.ok && (!std::isfinite(ex.gpu_us) || ex.gpu_us <= 0))
@@ -1115,8 +1207,8 @@ int main(int argc, const char* argv[]) {
                 @"error": pl.error_msg ?: (id)[NSNull null],
                 @"parity_ok": @(pl.parity_ok), @"correctness_checked": @(checking),
                 @"timing_ok": @(timing_ok), @"timing_error": pl.timing_error ?: (id)[NSNull null],
-                @"max_abs_diff": dtype.floating ? (id)@(pl.max_abs_diff) : (id)[NSNull null],
-                @"max_rel_diff": dtype.floating && std::isfinite(pl.max_rel_diff) ? (id)@(pl.max_rel_diff) : (id)[NSNull null],
+                @"max_abs_diff": any_floating_check ? (id)@(pl.max_abs_diff) : (id)[NSNull null],
+                @"max_rel_diff": any_floating_check && std::isfinite(pl.max_rel_diff) ? (id)@(pl.max_rel_diff) : (id)[NSNull null],
                 @"mismatch_count": @(pl.mismatch_count), @"total_checked_elems": @(pl.total_checked_elems),
                 @"nan_count": @(pl.nan_count), @"unwritten_poison_count": @(pl.unwritten_poison_count),
                 @"oob_write_count": @(pl.oob_write_count), @"guard_corrupted_bytes": @(pl.oob_write_count),
@@ -1141,8 +1233,9 @@ int main(int argc, const char* argv[]) {
             @"evidence": @{@"source": src, @"buffers": buf_specs,
                 @"compile_options": @{@"fast_math": req[@"fast_math"] ?: @YES,
                     @"language_version": @(comp_opts.languageVersion)},
-                @"check_dtype": check_dtype, @"check_elements": checking ? (id)@(check_elements) : (id)[NSNull null],
-                @"check_buffer_index": req[@"check_buffer_index"] ?: (id)[NSNull null]},
+                @"check_dtype": check_dtype, @"check_elements": checking ? (id)@(total_requested_check_elems) : (id)[NSNull null],
+                @"check_buffer_index": req[@"check_buffer_index"] ?: (id)[NSNull null],
+                @"checks": req[@"checks"] ?: (id)[NSNull null]},
             @"counters": @{@"requested": @(counters_requested), @"available": @(counters_available),
                 @"sets": counter_results, @"reason": counters_available ? (id)[NSNull null] : counter_reason}
         }, 0);

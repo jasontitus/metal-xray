@@ -10,7 +10,7 @@
   - *Turn 2+ (`render_compact_turn2_digest`)*: Post-attempt AIR diagnostics, PSO thread/threadgroup limits and mismatch coordinates. PSO limits do not measure register use or occupancy.
 - **`diff_tester.py` — Differential Tiny-Shape Bug Localizer:** Requires declared input/output extents and buffer ABI. Checks typed output parity and independent guards, distinguishes baseline failures, and rejects missing execution evidence. Representative performance cases and work contracts are explicit; tiny-shape parity alone never selects a performance winner.
 - **`fusion_planner.py` — Quotient-DAG Subgraph Fusion Planner:** Determines optimal `S=1` decode vs. `S>>1` prefill fusion boundaries while preventing single-threadgroup core-starvation traps and prefill GEMM fusions.
-- **`native/metal_runner.mm` & `autotuner.py` — Native Objective-C++ Runner:** Zero-GPU-queue PSO reflection (`maxTotalThreadsPerThreadgroup`, `staticThreadgroupMemoryLength`, `MTLCounterSet` enumeration), dynamic `recommendedMaxWorkingSetSize` memory caps, `gpu-lock.sh` coordination, and symmetric **ABBA** command-buffer timing across local and SSH Apple Silicon workers.
+- **`native/metal_runner.mm`, `autotuner.py` & `pick.py` — Native Objective-C++ Runner & Per-Device Probe-and-Pick:** Zero-GPU-queue PSO reflection (`maxTotalThreadsPerThreadgroup`, `staticThreadgroupMemoryLength`, `MTLCounterSet` enumeration), dynamic `recommendedMaxWorkingSetSize` memory caps, FIFO `gpu-lock.sh run` coordination, hardware `IOAccelerator` GPU-utilization + CPU-load contention refusal, symmetric **ABBA** command-buffer timing across local and SSH Apple Silicon workers, and device/toolchain-scoped bit-exact `metal-xray pick` / `read_pick` selection.
 - **`measurement.py` & `experiments.py` — Controlled GPU Experiments:** Frozen, integrity-checked source/input bundles, ordered ABBA/BAAB samples, before/after A/A controls, paired uncertainty, representative matrices and independent confirmation.
 - **`workload.py` & `search.py` — Evidence-Bound Search:** Provenance-checked telemetry, preregistered diagnostic probes, scoped rejected-attempt history and held-out search evaluation.
 
@@ -58,6 +58,9 @@ metal-xray diff-test \
 
 # 5. Plan optimal S=1 decode vs S=512 prefill fusion boundaries for an operator DAG
 metal-xray plan-fusion subgraph.json --chip m4_pro_14c,m5_max_40c
+
+# 6. Bit-exact paired ABBA probe-and-pick on an uncontended local or remote Apple Silicon worker
+metal-xray pick spec.json [--host m1-mini.local] [--cache ~/.metal-xray/pick.json] [--force]
 ```
 
 ### Metal embedded in Zig

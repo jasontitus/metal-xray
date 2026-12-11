@@ -479,6 +479,72 @@ class TestNativeRunner(unittest.TestCase):
             for row in counters["sets"]:
                 self.assertTrue(row["reason"])
 
+    def test_multi_output_checks_metal_std_and_bit_exact_signed_zero(self) -> None:
+        source = (
+            "#include <metal_stdlib>\nusing namespace metal;\n"
+            "kernel void base(device float* a [[buffer(0)]], device float* b [[buffer(1)]]) { a[0] = 0.0f; b[0] = 3.5f; }\n"
+            "kernel void same(device float* a [[buffer(0)]], device float* b [[buffer(1)]]) { a[0] = 0.0f; b[0] = 3.5f; }\n"
+            "kernel void bad_second(device float* a [[buffer(0)]], device float* b [[buffer(1)]]) { a[0] = 0.0f; b[0] = 4.5f; }\n"
+            "kernel void neg_zero(device float* a [[buffer(0)]], device float* b [[buffer(1)]]) { a[0] = -0.0f; b[0] = 3.5f; }\n"
+        )
+        req = {
+            "mode": "parity_only",
+            "metal_std": "metal3.2",
+            "bit_exact": True,
+            "source": source,
+            "candidates": [
+                {"label": "base", "function_name": "base", "grid": [1], "threads": [1]},
+                {"label": "same", "function_name": "same", "grid": [1], "threads": [1]},
+                {"label": "bad_second", "function_name": "bad_second", "grid": [1], "threads": [1]},
+                {"label": "neg_zero", "function_name": "neg_zero", "grid": [1], "threads": [1]},
+            ],
+            "buffers": [
+                {"binding_index": 0, "size_bytes": 4, "writable": True},
+                {"binding_index": 1, "size_bytes": 4, "writable": True},
+            ],
+            "checks": [
+                {"buffer_index": 0, "elements": 1, "dtype": "f32"},
+                {"buffer_index": 1, "elements": 1, "dtype": "f32"},
+            ],
+            "atol": 0.0,
+            "rtol": 0.0,
+        }
+        result = self.run_request(req)
+        self.assertEqual(result["evidence"]["compile_options"]["language_version"], (3 << 16) + 2)
+        by_label = {row["label"]: row for row in result["results"]}
+        self.assertTrue(by_label["base"]["parity_ok"], result)
+        self.assertTrue(by_label["same"]["parity_ok"], result)
+        self.assertEqual(by_label["same"]["total_checked_elems"], 2)
+        self.assertFalse(by_label["bad_second"]["parity_ok"], result)
+        self.assertEqual(by_label["bad_second"]["first_mismatches"][0]["buffer_index"], 1)
+        self.assertFalse(by_label["neg_zero"]["parity_ok"], "-0.0f must fail bit_exact check against +0.0f")
+        bad_std = copy.deepcopy(req)
+        bad_std["metal_std"] = "metal9.9"
+        self.assertFalse(self.run_request(bad_std)["ok"])
+
+    def test_undeclared_function_constant_error_is_not_masked_by_later_required_constant(self) -> None:
+        src = (
+            "#include <metal_stdlib>\nusing namespace metal;\n"
+            "constant int FC_USED [[function_constant(13)]];\n"
+            "kernel void k(device int* out [[buffer(0)]]) { out[0] = FC_USED; }\n"
+        )
+        res = self.run_request({
+            "mode": "reflect",
+            "source": src,
+            "function_name": "k",
+            "candidates": [{
+                "label": "bad_fc",
+                "constants": [
+                    {"index": 5, "type": "int", "value": 8},
+                    {"index": 13, "type": "int", "value": 42},
+                ],
+            }],
+        })
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["results"][0]["ok"])
+        self.assertIn("declared index", res["results"][0]["error"])
+        self.assertNotIn("missing required function constant 13", res["results"][0]["error"])
+
 
 class TestDifferentialResponseValidation(unittest.TestCase):
     def test_malformed_and_global_failures_remain_fatal_with_healthy_rows(self) -> None:

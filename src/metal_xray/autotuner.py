@@ -68,11 +68,26 @@ class _ProbeFailure(RuntimeError):
         self.result = {"ok": False, "error_kind": kind, "error": message, **details}
 
 
-def _run_owned(command: list[str], *, input: str | None = None, timeout: float = 60) -> subprocess.CompletedProcess:
+def _gpu_lock_env() -> dict[str, str]:
+    """Micro-probes allocate MBs, not 100+ GB LLMs; skip gpu-lock.sh's 2s vm_stat RAM-settle sleep unless requested."""
+    env = dict(os.environ)
+    env.setdefault("GPU_LOCK_SETTLE_MAX_S", "0")
+    env.setdefault("GPU_LOCK_POLL_S", "1")
+    return env
+
+
+def _run_owned(
+    command: list[str],
+    *,
+    input: str | None = None,
+    timeout: float = 60,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
     """Run only our process group; cancellation never targets another worker."""
     try:
         proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+                                stderr=subprocess.PIPE, text=True, start_new_session=True,
+                                env=env)
     except OSError as exc:
         raise _ProbeFailure("spawn", str(exc)) from exc
     try:
@@ -98,6 +113,25 @@ def _run_owned(command: list[str], *, input: str | None = None, timeout: float =
         raise _ProbeFailure("exit", (stderr or stdout or "Command failed").strip(),
                             returncode=proc.returncode)
     return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+
+
+_DEFAULT_RUN_OWNED = _run_owned
+_LOCAL_CLANG_TOOLCHAIN_CACHE: dict[tuple[str | None, ...], tuple[tuple[int, int, int, int, int], dict[str, str]]] = {}
+_LOCK_SUPPORTS_RUN_CACHE: dict[str, tuple[tuple[int, int, int, int, int], bool]] = {}
+
+
+def _path_stat_sig(path: Path) -> tuple[int, int, int, int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    except OSError:
+        return None
+
+
+def clear_runner_caches() -> None:
+    """Clear in-process clang toolchain and lock-capability memoization caches."""
+    _LOCAL_CLANG_TOOLCHAIN_CACHE.clear()
+    _LOCK_SUPPORTS_RUN_CACHE.clear()
 
 
 def _decode_probe(proc: subprocess.CompletedProcess) -> dict[str, Any]:
@@ -145,9 +179,25 @@ def _validate_ssh_target(target: str) -> None:
         raise _ProbeFailure("validation", "SSH target must be a nonempty host, not an option")
 
 
-def build_local_runner_binary(out_bin: Path | None = None) -> Path:
-    """Publish an immutable source/compiler/SDK-addressed runner atomically."""
-    source = RUNNER_SRC.read_bytes()
+def _resolve_local_clang_toolchain() -> tuple[str, str, str, str, str, str]:
+    can_cache = _run_owned is _DEFAULT_RUN_OWNED
+    env_key = (
+        os.environ.get("DEVELOPER_DIR"),
+        os.environ.get("SDKROOT"),
+        os.environ.get("TOOLCHAINS"),
+        os.environ.get("PATH"),
+    )
+    if can_cache and env_key in _LOCAL_CLANG_TOOLCHAIN_CACHE:
+        expected_sig, cached = _LOCAL_CLANG_TOOLCHAIN_CACHE[env_key]
+        if _path_stat_sig(Path(cached["compiler"])) == expected_sig:
+            return (
+                cached["compiler"],
+                cached["sdk"],
+                cached["version"],
+                cached["sdk_version"],
+                cached["sdk_build"],
+                cached["compiler_sha256"],
+            )
     compiler = _run_owned(["/usr/bin/xcrun", "--find", "clang++"], timeout=10).stdout.strip()
     sdk = _run_owned(["/usr/bin/xcrun", "--show-sdk-path"], timeout=10).stdout.strip()
     version = _run_owned([compiler, "--version"], timeout=10).stdout
@@ -155,8 +205,30 @@ def build_local_runner_binary(out_bin: Path | None = None) -> Path:
     sdk_build = _run_owned(["/usr/bin/xcrun", "--show-sdk-build-version"], timeout=10).stdout.strip()
     if not sdk_build:
         raise _ProbeFailure("setup", "SDK build identity unavailable")
+    comp_path = Path(compiler)
+    compiler_sha256 = _file_sha256(comp_path)
+    comp_sig = _path_stat_sig(comp_path)
+    if can_cache and comp_sig is not None:
+        _LOCAL_CLANG_TOOLCHAIN_CACHE[env_key] = (
+            comp_sig,
+            {
+                "compiler": compiler,
+                "sdk": sdk,
+                "version": version,
+                "sdk_version": sdk_version,
+                "sdk_build": sdk_build,
+                "compiler_sha256": compiler_sha256,
+            },
+        )
+    return compiler, sdk, version, sdk_version, sdk_build, compiler_sha256
+
+
+def build_local_runner_binary(out_bin: Path | None = None) -> Path:
+    """Publish an immutable source/compiler/SDK-addressed runner atomically."""
+    source = RUNNER_SRC.read_bytes()
+    compiler, sdk, version, sdk_version, sdk_build, compiler_sha256 = _resolve_local_clang_toolchain()
     provenance = {"compiler": compiler + "\n" + version, "sdk": sdk + "\n" + sdk_version,
-                  "compiler_sha256": _file_sha256(Path(compiler)), "sdk_build": sdk_build,
+                  "compiler_sha256": compiler_sha256, "sdk_build": sdk_build,
                   "flags": _COMPILE_FLAGS, "runner_source_sha256": hashlib.sha256(source).hexdigest()}
     fingerprint = hashlib.sha256(json.dumps(provenance, sort_keys=True).encode()).hexdigest()
     base = Path(out_bin) if out_bin is not None else _get_local_bin_cache()
@@ -184,23 +256,211 @@ def build_local_runner_binary(out_bin: Path | None = None) -> Path:
     return target
 
 
-def _local_result(runner: Path, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+def _local_result(runner: Path, payload: dict[str, Any], timeout: float,
+                  *, command_prefix: list[str] | None = None,
+                  env: dict[str, str] | None = None) -> dict[str, Any]:
     receipt = _verified_runner_receipt(runner)
-    result = _decode_probe(_run_owned([str(runner)], input=json.dumps(payload), timeout=timeout))
+    cmd = [*(command_prefix or []), str(runner)]
+    extra_kwargs = {"env": env} if env is not None else {}
+    result = _decode_probe(_run_owned(cmd, input=json.dumps(payload), timeout=timeout, **extra_kwargs))
     if _verified_runner_receipt(runner) != receipt:
         raise _ProbeFailure("cache_integrity", "Runner receipt changed during execution")
     result["provenance"] = receipt
     return result
 
 
+def _encode_single_line(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("\n", "\\n")
+
+
+def _decode_single_line(text: str) -> str:
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        if text[i] == "\\" and i + 1 < len(text):
+            nxt = text[i + 1]
+            if nxt == "n":
+                out.append("\n")
+                i += 2
+                continue
+            if nxt == "\\":
+                out.append("\\")
+                i += 2
+                continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+GPU_BUSY_UTIL_PCT = 15
+CPU_BUSY_LOAD_MIN = 6.0
+CPU_BUSY_PER_CORE = 0.5
+
+_GPU_IOREG_SH = (
+    'if [ -x /usr/sbin/ioreg ]; then '
+    'gmax=0; ginuse=0; '
+    'for _gs in 1 2; do '
+    'gline=$(/usr/sbin/ioreg -r -d 1 -w 0 -c IOAccelerator 2>/dev/null | /usr/bin/grep \'"PerformanceStatistics"\' | /usr/bin/head -n 1 || true); '
+    'if [ -n "$gline" ]; then '
+    'for _gk in "Device Utilization %" "Renderer Utilization %" "Tiler Utilization %"; do '
+    '_gv=$(printf "%s\\n" "$gline" | /usr/bin/sed -n "s/.*\\"$_gk\\"=\\([0-9][0-9]*\\).*/\\1/p"); '
+    'if [ -n "$_gv" ] && [ "$_gv" -gt "$gmax" ] 2>/dev/null; then gmax=$_gv; fi; '
+    'done; '
+    '_gi=$(printf "%s\\n" "$gline" | /usr/bin/sed -n \'s/.*"In use system memory"=\\([0-9][0-9]*\\).*/\\1/p\'); '
+    'if [ -n "$_gi" ] && [ "$_gi" -gt "$ginuse" ] 2>/dev/null; then ginuse=$_gi; fi; '
+    'fi; '
+    '[ "$_gs" = 1 ] && /bin/sleep 0.1; '
+    'done; '
+    'printf "GPU_UTIL=%s\\nGPU_IN_USE=%s\\n" "$gmax" "$ginuse"; '
+    'fi; '
+)
+
+_WORKLOAD_INSPECT_SH = (
+    'QUIET_FILE="$HOME/.sushi/runs/QUIET"; '
+    'if [ -f "$QUIET_FILE" ]; then '
+    'qtxt=$(head -c 200 "$QUIET_FILE" 2>/dev/null | tr "\\r\\n" "  "); '
+    'printf "QUIET=%s\\n" "${qtxt:-present}"; '
+    'fi; '
+    + _GPU_IOREG_SH +
+    'ncpu=$(/usr/sbin/sysctl -n hw.ncpu 2>/dev/null || true); '
+    '[ -n "$ncpu" ] && printf "NCPU=%s\\n" "$ncpu"; '
+    'lavg=$(/usr/sbin/sysctl -n vm.loadavg 2>/dev/null | /usr/bin/awk \'{print $2}\' || true); '
+    '[ -n "$lavg" ] && printf "LOAD1=%s\\n" "$lavg"; '
+    'busy=$(ps -axo pid=,pcpu=,command= 2>/dev/null | /usr/bin/awk \''
+    '/awk|ps -axo|metal_runner|gpu-lock\\.sh/ { next } '
+    '/(train_.*mlx|varloop|eval_kbench|kbench\\.py|llmprobe|sushi-ubench|llama-bench|mlx_lm\\.(benchmark|generate|lora)|zig[[:space:]]+build)/ { print; next } '
+    '/(^|\\/| )sushi(-[A-Za-z0-9_.-]+)?[[:space:]]+(bench|eval|kld)([[:space:]]|$)/ { print; next } '
+    '/(mlx-serve|llama-server|ollama[[:space:]]+runner)/ && ($2 + 0 >= 2.0) { print; next } '
+    '/(^|\\/| )sushi(-[A-Za-z0-9_.-]+)?[[:space:]]+(--)?serve([[:space:]]|$)/ && ($2 + 0 >= 2.0) { print }\' | head -n 5); '
+    'if [ -n "$busy" ]; then '
+    'busy_enc=${busy//\\\\/\\\\\\\\}; busy_enc=${busy_enc//$\'\\n\'/\\\\n}; '
+    'printf "WORKLOADS=%s\\n" "$busy_enc"; '
+    'fi'
+)
+
+
+_LOCAL_SKIP_WORKLOAD_RE = re.compile(r"awk|ps -axo|metal_runner|gpu-lock\.sh")
+_LOCAL_GPU_JOB_RE = re.compile(
+    r"(train_.*mlx|varloop|eval_kbench|kbench\.py|llmprobe|sushi-ubench|llama-bench|"
+    r"mlx_lm\.(?:benchmark|generate|lora)|zig\s+build|"
+    r"(?:^|/|\s)sushi(?:-[A-Za-z0-9_.-]+)?\s+(?:bench|eval|kld)(?:\s|$))"
+)
+_LOCAL_SERVE_JOB_RE = re.compile(
+    r"(mlx-serve|llama-server|ollama\s+runner|"
+    r"(?:^|/|\s)sushi(?:-[A-Za-z0-9_.-]+)?\s+(?:--)?serve(?:\s|$))"
+)
+_IOREG_UTIL_RE = re.compile(r'"(?:Device|Renderer|Tiler) Utilization %"\s*=\s*(\d+)')
+_IOREG_IN_USE_RE = re.compile(r'"In use system memory"\s*=\s*(\d+)')
+
+
+def _parse_ioreg_gpu_stats(text: str) -> tuple[int | None, int | None]:
+    utils: list[int] = []
+    in_use: list[int] = []
+    for line in text.splitlines():
+        if '"PerformanceStatistics"' not in line:
+            continue
+        for m in _IOREG_UTIL_RE.finditer(line):
+            utils.append(int(m.group(1)))
+        m_mem = _IOREG_IN_USE_RE.search(line)
+        if m_mem:
+            in_use.append(int(m_mem.group(1)))
+    if not utils and not in_use:
+        return None, None
+    return (max(utils) if utils else 0), (max(in_use) if in_use else 0)
+
+
+def _sample_local_gpu_stats() -> tuple[int | None, int | None]:
+    ioreg = Path("/usr/sbin/ioreg")
+    if _run_owned is not _DEFAULT_RUN_OWNED or not ioreg.is_file():
+        return None, None
+    best_util: int | None = None
+    best_mem: int | None = None
+    for idx in range(2):
+        try:
+            p = _run_owned([str(ioreg), "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"], timeout=2)
+            u, m = _parse_ioreg_gpu_stats(p.stdout)
+            if u is not None:
+                best_util = u if best_util is None else max(best_util, u)
+            if m is not None:
+                best_mem = m if best_mem is None else max(best_mem, m)
+        except (OSError, _ProbeFailure):
+            break
+        if idx == 0:
+            time.sleep(0.1)
+    return best_util, best_mem
+
+
+def local_worker_hygiene(lock_sh: Path = DEFAULT_LOCK_SH) -> dict[str, Any]:
+    """Inspect local GPU lock, QUIET marker, hardware AGX GPU utilization, and unlocked GPU/build workloads."""
+    free, lock_status = local_gpu_lock_is_free(lock_sh)
+    quiet_marker: str | None = None
+    workloads: list[str] = []
+    try:
+        quiet_file = Path.home() / ".sushi" / "runs" / "QUIET"
+        if quiet_file.is_file():
+            raw_q = quiet_file.read_bytes()[:200].decode("utf-8", errors="replace")
+            quiet_marker = raw_q.replace("\r", " ").replace("\n", " ").strip() or "present"
+    except OSError:
+        pass
+    try:
+        p = _run_owned(["/bin/ps", "-axo", "pid=,pcpu=,command="], timeout=4)
+        for line in p.stdout.splitlines():
+            stripped = line.strip()
+            if not stripped or _LOCAL_SKIP_WORKLOAD_RE.search(stripped):
+                continue
+            if _LOCAL_GPU_JOB_RE.search(stripped):
+                workloads.append(stripped)
+            elif _LOCAL_SERVE_JOB_RE.search(stripped):
+                parts = stripped.split(None, 2)
+                if len(parts) >= 2:
+                    try:
+                        if float(parts[1]) >= 2.0:
+                            workloads.append(stripped)
+                    except ValueError:
+                        pass
+            if len(workloads) >= 5:
+                break
+    except (OSError, _ProbeFailure):
+        pass
+    gpu_util, gpu_in_use = _sample_local_gpu_stats()
+    gpu_busy = gpu_util is not None and gpu_util >= GPU_BUSY_UTIL_PCT
+    load_1m: float | None = None
+    ncpu: int | None = os.cpu_count()
+    try:
+        load_1m = round(os.getloadavg()[0], 2)
+    except OSError:
+        pass
+    cpu_busy = (
+        load_1m is not None
+        and load_1m >= max(CPU_BUSY_LOAD_MIN, CPU_BUSY_PER_CORE * (ncpu or 8))
+    )
+    return {
+        "lock_free": free,
+        "lock_status": lock_status,
+        "quiet_marker": quiet_marker,
+        "active_workloads": workloads,
+        "gpu_utilization_pct": gpu_util,
+        "gpu_in_use_gib": round(gpu_in_use / (1024**3), 2) if gpu_in_use is not None else None,
+        "gpu_busy": gpu_busy,
+        "ncpu": ncpu,
+        "load_1m": load_1m,
+        "cpu_busy": cpu_busy,
+        "contended": (not free) or bool(quiet_marker) or bool(workloads) or gpu_busy or cpu_busy,
+    }
+
+
 def local_gpu_lock_is_free(lock_sh: Path = DEFAULT_LOCK_SH) -> tuple[bool, str]:
-    """Do not treat a broken lock script as an available GPU."""
+    """Do not treat a broken lock script or an active /tmp/sushi-gpu.lock.d directory as an available GPU."""
     try:
         if not lock_sh.is_file():
+            raw_lock_dir = Path("/tmp/sushi-gpu.lock.d")
+            if lock_sh == DEFAULT_LOCK_SH and raw_lock_dir.is_dir():
+                return False, "held (/tmp/sushi-gpu.lock.d)"
             return True, "no_lock_script"
         p = _run_owned(["/bin/bash", str(lock_sh), "status"], timeout=5)
-        status = p.stdout.strip().splitlines()
-        return bool(status and status[0].lower() == "free"), status[0] if status else "empty_lock_status"
+        full = p.stdout.strip()
+        lines = full.splitlines()
+        return bool(lines and lines[0].strip().lower() == "free"), full if lines else "empty_lock_status"
     except (OSError, _ProbeFailure) as exc:
         if isinstance(exc, _ProbeFailure) and exc.result.get("error_kind") == "interrupt":
             raise KeyboardInterrupt from exc
@@ -209,7 +469,9 @@ def local_gpu_lock_is_free(lock_sh: Path = DEFAULT_LOCK_SH) -> tuple[bool, str]:
 
 @contextmanager
 def acquire_local_gpu_lock_if_needed(label: str = "xray", max_min: int = 5,
-                                    lock_sh: Path = DEFAULT_LOCK_SH, *, deadline: float | None = None):
+                                    lock_sh: Path = DEFAULT_LOCK_SH, *,
+                                    deadline: float | None = None,
+                                    acquire_timeout_s: float = 30):
     """Release only an acquired lock; preserve an execution failure."""
     def remaining(limit):
         if deadline is None:
@@ -220,11 +482,15 @@ def acquire_local_gpu_lock_if_needed(label: str = "xray", max_min: int = 5,
         return min(limit, seconds)
 
     remaining(30)
+    if os.environ.get("INKLING_GPU_LOCK_HELD"):
+        yield
+        remaining(30)
+        return
     try:
         has_lock = lock_sh.is_file()
     except OSError as exc:
         raise _ProbeFailure("lock", str(exc)) from exc
-    if os.environ.get("INKLING_GPU_LOCK_HELD") or not has_lock:
+    if not has_lock:
         yield
         remaining(30)
         return
@@ -233,8 +499,9 @@ def acquire_local_gpu_lock_if_needed(label: str = "xray", max_min: int = 5,
     cmd = ["/bin/bash", str(lock_sh), "acquire", owner]
     if "--pid" in text and "--max-min" in text:
         cmd.extend(["--pid", str(os.getpid()), "--max-min", str(max_min)])
+    lock_kwargs = {"env": _gpu_lock_env()} if _run_owned is _DEFAULT_RUN_OWNED else {}
     try:
-        _run_owned(cmd, timeout=remaining(30))
+        _run_owned(cmd, timeout=remaining(max(1.0, float(acquire_timeout_s))), **lock_kwargs)
     except _ProbeFailure as exc:
         exc.result["stage"] = "lock_acquire"
         raise
@@ -248,7 +515,7 @@ def acquire_local_gpu_lock_if_needed(label: str = "xray", max_min: int = 5,
         raise
     finally:
         try:
-            _run_owned(["/bin/bash", str(lock_sh), "release", owner], timeout=15)
+            _run_owned(["/bin/bash", str(lock_sh), "release", owner], timeout=15, **lock_kwargs)
         except _ProbeFailure:
             if not failed:
                 raise
@@ -266,23 +533,58 @@ def reflect_pso_local(
                             "function_name": function_name, "candidates": candidates})
 
 
+def _local_lock_supports_run(lock_sh: Path = DEFAULT_LOCK_SH) -> bool:
+    if os.environ.get("INKLING_GPU_LOCK_HELD"):
+        return False
+    try:
+        if not lock_sh.is_file():
+            return False
+        key = str(lock_sh)
+        sig = _path_stat_sig(lock_sh)
+        if sig is not None and key in _LOCK_SUPPORTS_RUN_CACHE:
+            cached_sig, supports = _LOCK_SUPPORTS_RUN_CACHE[key]
+            if cached_sig == sig:
+                return supports
+        text = lock_sh.read_text(encoding="utf-8")
+        supports = "run)" in text and "--max-min" in text
+        if sig is not None:
+            _LOCK_SUPPORTS_RUN_CACHE[key] = (sig, supports)
+        return supports
+    except OSError:
+        return False
+
+
 def run_probe_local(
     payload: dict[str, Any],
     *,
     require_free_lock: bool = True,
     max_lock_min: int = 5,
+    timeout_s: float = 60,
+    lock_sh: Path = DEFAULT_LOCK_SH,
 ) -> dict[str, Any]:
-    """Execute a probe with structured failures and owned-process cancellation."""
+    """Execute a probe with structured failures, FIFO lock `run`, and owned-process cancellation."""
     try:
         runner = build_local_runner_binary()
         if payload.get("mode") in ("reflect", "device_info"):
             return _local_result(runner, payload, 20)
         if require_free_lock and not os.environ.get("INKLING_GPU_LOCK_HELD"):
-            is_free, status = local_gpu_lock_is_free()
+            is_free, status = local_gpu_lock_is_free(lock_sh)
             if not is_free:
                 return {"ok": False, "error_kind": "lock", "skipped_busy_lock": True, "lock_status": status}
-        with acquire_local_gpu_lock_if_needed("probe", max_min=max_lock_min):
-            result = _local_result(runner, payload, 60)
+        eff_timeout = max(1.0, float(timeout_s))
+        if _local_lock_supports_run(lock_sh):
+            owner = f"metal-xray-probe-{uuid.uuid4().hex}"
+            prefix = ["/bin/bash", str(lock_sh), "run", owner, "--max-min", str(int(max_lock_min)), "--"]
+            lock_env = _gpu_lock_env() if _run_owned is _DEFAULT_RUN_OWNED else None
+            result = _local_result(runner, payload, eff_timeout, command_prefix=prefix, env=lock_env)
+            if not result.get("ok"):
+                failure = _ProbeFailure(result.get("error_kind", "runner"), str(result.get("error", "Runner failed")))
+                failure.result = result
+                raise failure
+            return result
+        acq_timeout = 30.0 if require_free_lock else max(30.0, eff_timeout)
+        with acquire_local_gpu_lock_if_needed("probe", max_min=max_lock_min, lock_sh=lock_sh, acquire_timeout_s=acq_timeout):
+            result = _local_result(runner, payload, eff_timeout)
             if not result.get("ok"):
                 failure = _ProbeFailure(result.get("error_kind", "runner"), str(result.get("error", "Runner failed")))
                 failure.result = result
@@ -297,25 +599,73 @@ def run_probe_local(
 
 
 def check_remote_worker_status(ssh_target: str, timeout_s: int = 4) -> dict[str, Any]:
-    """Report reachability and lock failures without interpreting silence as free."""
+    """Report reachability, full multi-line lock state, QUIET markers, hardware AGX GPU utilization, and unlocked GPU workloads."""
     # The remote login shell is zsh on current macOS, where `status` is a read-only
     # special parameter: `status=$(...)` aborts the whole probe with
     # "zsh:1: read-only variable: status". Run under bash and use a name no shell reserves.
     command = "/bin/bash -c " + shlex.quote(
         'echo CHIP=$(sysctl -n machdep.cpu.brand_string); echo MEM=$(sysctl -n hw.memsize); '
         'LOCK_SH="$HOME/experiments/sushi/scripts/gpu-lock.sh"; '
+        'if [ ! -f "$LOCK_SH" ]; then '
+        'for _cand in "$HOME"/experiments/sushi-*/scripts/gpu-lock.sh "$HOME"/experiments/*/scripts/gpu-lock.sh; do '
+        'if [ -f "$_cand" ]; then LOCK_SH="$_cand"; break; fi; '
+        'done; '
+        'fi; '
         'if [ -f "$LOCK_SH" ]; then lock_state=$(/bin/bash "$LOCK_SH" status) || exit $?; '
-        'echo "LOCK=$lock_state"; else echo LOCK=no_lock_script; fi'
+        'lock_enc=${lock_state//\\\\/\\\\\\\\}; lock_enc=${lock_enc//$\'\\n\'/\\\\n}; '
+        'printf "LOCK=%s\\n" "$lock_enc"; '
+        'elif [ -d /tmp/sushi-gpu.lock.d ]; then echo "LOCK=held (/tmp/sushi-gpu.lock.d)"; '
+        'else echo LOCK=no_lock_script; fi; '
+        + _WORKLOAD_INSPECT_SH
     )
     try:
         _validate_ssh_target(ssh_target)
         p = _run_owned(["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={timeout_s}",
-                        ssh_target, command], timeout=timeout_s + 3)
+                        ssh_target, command], timeout=timeout_s + 4)
         kv = dict(line.split("=", 1) for line in p.stdout.splitlines() if "=" in line)
-        lock = kv.get("LOCK", "unknown")
-        return {"host": ssh_target, "reachable": True, "chip": kv.get("CHIP", "unknown"),
-                "mem_gib": round(int(kv.get("MEM", "0")) / (1024**3), 1),
-                "lock_status": lock, "lock_free": lock.lower() in ("free", "no_lock_script")}
+        lock = _decode_single_line(kv.get("LOCK", "unknown")).strip() or "unknown"
+        first_line = lock.splitlines()[0].strip().lower()
+        lock_free = first_line in ("free", "no_lock_script")
+        quiet_marker = (kv["QUIET"].strip() or "present") if "QUIET" in kv else None
+        workloads = (
+            [ln.strip() for ln in _decode_single_line(kv["WORKLOADS"]).splitlines() if ln.strip()]
+            if "WORKLOADS" in kv and kv["WORKLOADS"].strip() else []
+        )
+        gpu_util: int | None = None
+        if "GPU_UTIL" in kv and kv["GPU_UTIL"].strip().isdigit():
+            gpu_util = int(kv["GPU_UTIL"].strip())
+        gpu_in_use_gib: float | None = None
+        if "GPU_IN_USE" in kv and kv["GPU_IN_USE"].strip().isdigit():
+            gpu_in_use_gib = round(int(kv["GPU_IN_USE"].strip()) / (1024**3), 2)
+        gpu_busy = gpu_util is not None and gpu_util >= GPU_BUSY_UTIL_PCT
+        load_1m: float | None = None
+        if "LOAD1" in kv:
+            try:
+                load_1m = round(float(kv["LOAD1"].strip()), 2)
+            except ValueError:
+                pass
+        ncpu: int | None = int(kv["NCPU"].strip()) if "NCPU" in kv and kv["NCPU"].strip().isdigit() else None
+        cpu_busy = (
+            load_1m is not None
+            and load_1m >= max(CPU_BUSY_LOAD_MIN, CPU_BUSY_PER_CORE * (ncpu or 8))
+        )
+        return {
+            "host": ssh_target,
+            "reachable": True,
+            "chip": kv.get("CHIP", "unknown"),
+            "mem_gib": round(int(kv.get("MEM", "0")) / (1024**3), 1),
+            "ncpu": ncpu,
+            "load_1m": load_1m,
+            "cpu_busy": cpu_busy,
+            "lock_status": lock,
+            "lock_free": lock_free,
+            "quiet_marker": quiet_marker,
+            "active_workloads": workloads,
+            "gpu_utilization_pct": gpu_util,
+            "gpu_in_use_gib": gpu_in_use_gib,
+            "gpu_busy": gpu_busy,
+            "contended": (not lock_free) or bool(quiet_marker) or bool(workloads) or gpu_busy or cpu_busy,
+        }
     except (_ProbeFailure, ValueError) as exc:
         result = exc.result if isinstance(exc, _ProbeFailure) else {"error": str(exc)}
         return {**result, "host": ssh_target, "reachable": False, "lock_free": False}
@@ -384,9 +734,12 @@ def run_probe_on_remote_mac(
         status = check_remote_worker_status(ssh_target)
         if not status.get("reachable"):
             return {"ok": False, **status}
-        if not status.get("lock_free"):
+        if not status.get("lock_free") or status.get("contended"):
             return {"ok": False, "error_kind": "lock", "skipped_busy_lock": True,
-                    "lock_status": status.get("lock_status")}
+                    "lock_status": status.get("lock_status"),
+                    "gpu_utilization_pct": status.get("gpu_utilization_pct"),
+                    "active_workloads": status.get("active_workloads"),
+                    "quiet_marker": status.get("quiet_marker")}
     try:
         source_bytes = RUNNER_SRC.read_bytes()
         source = base64.b64encode(source_bytes).decode("ascii")
@@ -405,7 +758,13 @@ child=''
 watchdog=''
 owned=0
 owner={shlex.quote(owner)}
+export GPU_LOCK_SETTLE_MAX_S="${{GPU_LOCK_SETTLE_MAX_S:-0}}" GPU_LOCK_POLL_S="${{GPU_LOCK_POLL_S:-1}}"
 LOCK_SH="$HOME/experiments/sushi/scripts/gpu-lock.sh"
+if [ ! -f "$LOCK_SH" ]; then
+    for _cand in "$HOME"/experiments/sushi-*/scripts/gpu-lock.sh "$HOME"/experiments/*/scripts/gpu-lock.sh; do
+        if [ -f "$_cand" ]; then LOCK_SH="$_cand"; break; fi
+    done
+fi
 {_REMOTE_CLEANUP}
 trap cleanup EXIT
 trap 'exit 124' HUP INT TERM
@@ -416,10 +775,27 @@ stage=$(mktemp -d {shlex.quote(remote_dir + '/.stage.XXXXXXXX')})
 printf %s {shlex.quote(source)} | /usr/bin/base64 -D > "$stage/metal_runner.mm"
 compiler=$(/usr/bin/xcrun --find clang++)
 sdk=$(/usr/bin/xcrun --show-sdk-path)
-compiler_hash=$(/usr/bin/shasum -a 256 "$compiler"); compiler_hash=${{compiler_hash%% *}}
+compiler_stat=$(/usr/bin/stat -f '%d:%i:%z:%m:%c' "$compiler" 2>/dev/null || true)
+compiler_hash=''
+compiler_cache_file={shlex.quote(remote_dir + '/.compiler_sha256')}
+if [ -n "$compiler_stat" ] && [ -f "$compiler_cache_file" ]; then
+    cached_line=$(cat "$compiler_cache_file" 2>/dev/null || true)
+    if [ "${{cached_line%% *}}" = "$compiler_stat" ]; then
+        compiler_hash=${{cached_line#* }}
+    fi
+fi
+if [ -z "$compiler_hash" ]; then
+    compiler_hash=$(/usr/bin/shasum -a 256 "$compiler"); compiler_hash=${{compiler_hash%% *}}
+    if [ -n "$compiler_stat" ] && [ -n "$compiler_hash" ]; then
+        printf '%s %s\\n' "$compiler_stat" "$compiler_hash" > "$stage/compiler_sha256"
+        mv -f "$stage/compiler_sha256" "$compiler_cache_file" 2>/dev/null || true
+    fi
+fi
 sdk_build=$(/usr/bin/xcrun --show-sdk-build-version)
 [ -n "$sdk_build" ] || {{ echo 'SDK build identity unavailable' >&2; exit 125; }}
-{{ cat "$stage/metal_runner.mm"; printf '\\0%s\\0' "$compiler" "$compiler_hash" "$sdk" "$sdk_build" {shlex.quote(' '.join(_COMPILE_FLAGS))}; "$compiler" --version; /usr/bin/xcrun --show-sdk-version; }} > "$stage/provenance"
+compiler_ver=$("$compiler" --version)
+sdk_ver=$(/usr/bin/xcrun --show-sdk-version)
+{{ cat "$stage/metal_runner.mm"; printf '\\0%s\\0' "$compiler" "$compiler_hash" "$sdk" "$sdk_build" {shlex.quote(' '.join(_COMPILE_FLAGS))}; printf '%s\\n' "$compiler_ver"; printf '%s\\n' "$sdk_ver"; }} > "$stage/provenance"
 fingerprint=$(/usr/bin/shasum -a 256 "$stage/provenance")
 fingerprint=${{fingerprint%% *}}
 cache={shlex.quote(remote_dir)}/metal_runner-$fingerprint
@@ -437,10 +813,10 @@ printf 'XRAY_FINGERPRINT=%s\\n' "$fingerprint" >&2
 printf 'XRAY_RUNNER=%s\\n' "$runner_hash" >&2
 printf 'XRAY_COMPILER=%s\\n' "$compiler" >&2
 printf 'XRAY_COMPILER_SHA256=%s\\n' "$compiler_hash" >&2
-"$compiler" --version | /usr/bin/sed 's/^/XRAY_COMPILER_VERSION=/' >&2
+printf '%s\\n' "$compiler_ver" | /usr/bin/sed 's/^/XRAY_COMPILER_VERSION=/' >&2
 printf 'XRAY_SDK=%s\\n' "$sdk" >&2
 printf 'XRAY_SDK_BUILD=%s\\n' "$sdk_build" >&2
-/usr/bin/xcrun --show-sdk-version | /usr/bin/sed 's/^/XRAY_SDK_VERSION=/' >&2
+printf '%s\\n' "$sdk_ver" | /usr/bin/sed 's/^/XRAY_SDK_VERSION=/' >&2
 if [ {1 if gpu else 0} = 1 ] && [ -f "$LOCK_SH" ] && grep -q -- '--max-min' "$LOCK_SH" && grep -q 'run)' "$LOCK_SH"; then
     exec 3<&0
     {run_lock} &

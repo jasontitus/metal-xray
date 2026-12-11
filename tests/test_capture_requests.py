@@ -14,8 +14,12 @@ from metal_xray import capture_requests
 
 class TestRequestAdmissionABI(unittest.TestCase):
     def test_json_identity_owned_across_nested_phase_and_background_scopes(self) -> None:
-        zig = Path(os.environ.get("METAL_XRAY_TEST_ZIG", "/Users/you/experiments/sushi/.zig-toolchain/zig"))
-        compiler = str(zig) if zig.is_file() else shutil.which("zig")
+        zig = Path(os.environ.get("METAL_XRAY_TEST_ZIG", str(Path.home() / "experiments/sushi/.zig-toolchain/zig")))
+        try:
+            has_zig = zig.is_file()
+        except OSError:
+            has_zig = False
+        compiler = str(zig) if has_zig else shutil.which("zig")
         if not compiler:
             self.skipTest("Zig compiler unavailable")
         native = Path(capture_requests.__file__).parent / "native"
