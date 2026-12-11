@@ -290,6 +290,65 @@ class PickTests(unittest.TestCase):
             self.assertEqual(len(probe_calls), 2, "toolchain receipt change must invalidate device_identity memo")
         pick_mod.clear_device_identity_cache()
 
+    def test_pick_across_hosts_runs_distinct_machines_in_parallel_and_isolates_busy_host(self):
+        import threading
+
+        barrier = threading.Barrier(2, timeout=3.0)
+        host_threads: dict[str, list[int]] = {"local": [], "m1-box": []}
+        lock = threading.Lock()
+
+        def fake_identity(host=None):
+            if host is None:
+                return {"name": "Apple M2 Max", "families": ["apple8"]}
+            if host == "m1-box":
+                return {"name": "Apple M1", "families": ["apple7"]}
+            return {"name": "Apple M5 Max", "families": ["apple10"]}
+
+        def fake_local_probe(payload, **kwargs):
+            with lock:
+                host_threads["local"].append(threading.get_ident())
+            if len(host_threads["local"]) == 1:
+                barrier.wait()
+            return rows(us=(100.0, 25.0))
+
+        def fake_remote_probe(host, payload, **kwargs):
+            if host == "busy-m5":
+                raise ValueError("GPU on busy-m5 is busy with unlocked workload (device utilization 98%)")
+            with lock:
+                host_threads[host].append(threading.get_ident())
+            if len(host_threads[host]) == 1:
+                barrier.wait()
+            return rows(us=(120.0, 40.0))
+
+        s1 = spec(id="demo.k1", source="kernel void k1() {}")
+        s2 = spec(id="demo.k2", source="kernel void k2() {}")
+
+        with patch.object(pick_mod, "device_identity", side_effect=fake_identity), \
+             patch.object(pick_mod, "local_worker_hygiene", return_value={"lock_free": True, "gpu_busy": False, "cpu_busy": False, "active_workloads": []}), \
+             patch.object(pick_mod, "check_remote_worker_status", return_value={"reachable": True, "lock_free_before": True, "gpu_busy": False, "cpu_busy": False, "active_workloads": []}):
+            report = pick_mod.pick_across_hosts(
+                [s1, s2],
+                ["local", None, "m1-box", "busy-m5"],
+                cache_path=self.cache,
+                probe=fake_local_probe,
+                remote_probe=fake_remote_probe,
+            )
+
+        self.assertFalse(report["ok"], "one failed host should mark aggregate ok=False while keeping sibling results")
+        self.assertEqual(report["hosts"], ["local", "m1-box", "busy-m5"])
+        self.assertEqual(len(report["results"]), 6)
+        ok_entries = [r for r in report["results"] if r.get("ok")]
+        err_entries = [r for r in report["results"] if not r.get("ok")]
+        self.assertEqual(len(ok_entries), 4)
+        self.assertEqual(len(err_entries), 2)
+        self.assertTrue(all(r["host"] == "busy-m5" for r in err_entries))
+        # Specs on the same host ran sequentially on that host's worker thread, while distinct hosts ran on distinct threads
+        self.assertEqual(len(set(host_threads["local"])), 1)
+        self.assertEqual(len(set(host_threads["m1-box"])), 1)
+        self.assertNotEqual(host_threads["local"][0], host_threads["m1-box"][0])
+        cached_doc = json.loads(self.cache.read_text(encoding="utf-8"))
+        self.assertEqual(len(cached_doc["picks"]), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

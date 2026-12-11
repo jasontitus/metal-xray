@@ -25,6 +25,7 @@ correctness for speed. `read_pick` is the engine-side half: it returns the cache
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -447,6 +448,91 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
         fresh_cache["picks"][key] = entry
         _store_cache(path, fresh_cache)
     return entry
+
+
+def _normalize_host(host: str | None) -> str | None:
+    if host is None:
+        return None
+    stripped = host.strip()
+    if not stripped or stripped.lower() == "local":
+        return None
+    return stripped
+
+
+def pick_across_hosts(
+    specs: Any,
+    hosts: list[str | None] | tuple[str | None, ...],
+    *,
+    cache_path: Any = None,
+    force: bool = False,
+    rounds: int = 5,
+    repeats: int = 20,
+    warmup: int = 6,
+    probe: Any = run_probe_local,
+    remote_probe: Any = run_probe_on_remote_mac,
+    lock_max_min: int = 2,
+    timeout_s: int = 900,
+    require_free_lock: bool = False,
+    allow_contended: bool = False,
+) -> dict:
+    """Run `pick` concurrently across distinct hosts, serializing multiple specs per host."""
+    if not hosts:
+        raise ValueError("pick_across_hosts requires at least one target host")
+    spec_list = list(specs) if isinstance(specs, (list, tuple)) else [specs]
+    if not spec_list:
+        raise ValueError("pick_across_hosts requires at least one spec")
+
+    distinct_hosts: list[str | None] = []
+    seen_hosts: set[str | None] = set()
+    for raw_host in hosts:
+        norm = _normalize_host(raw_host)
+        if norm not in seen_hosts:
+            seen_hosts.add(norm)
+            distinct_hosts.append(norm)
+
+    def _run_host(target_host: str | None) -> list[dict]:
+        host_label = target_host or "local"
+        entries: list[dict] = []
+        for sp in spec_list:
+            try:
+                res = pick(
+                    sp,
+                    cache_path=cache_path,
+                    force=force,
+                    host=target_host,
+                    rounds=rounds,
+                    repeats=repeats,
+                    warmup=warmup,
+                    probe=probe,
+                    remote_probe=remote_probe,
+                    lock_max_min=lock_max_min,
+                    timeout_s=timeout_s,
+                    require_free_lock=require_free_lock,
+                    allow_contended=allow_contended,
+                )
+                entries.append({"host": host_label, **res})
+            except Exception as exc:
+                spec_id = sp.get("id") if isinstance(sp, dict) else str(sp)
+                entries.append({
+                    "ok": False,
+                    "host": host_label,
+                    "id": spec_id,
+                    "error": str(exc),
+                })
+        return entries
+
+    if len(distinct_hosts) > 1:
+        with ThreadPoolExecutor(max_workers=len(distinct_hosts)) as pool:
+            per_host = list(pool.map(_run_host, distinct_hosts))
+    else:
+        per_host = [_run_host(distinct_hosts[0])]
+
+    flat_results = [item for group in per_host for item in group]
+    return {
+        "ok": all(bool(item.get("ok")) for item in flat_results),
+        "hosts": [h or "local" for h in distinct_hosts],
+        "results": flat_results,
+    }
 
 
 def read_pick(spec: Any, *, cache_path: Any = None, host: str | None = None) -> dict | None:

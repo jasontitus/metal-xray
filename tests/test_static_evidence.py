@@ -619,6 +619,51 @@ entry:
                 profile = air.parse_air_llvm_ir(text, original_msl=guarded_source, backend_tag=backend)
                 self.assertEqual(profile.eligible_for_ranking, expected_eligible)
 
+    def test_compile_msl_batch_to_air_deduplicates_and_compiles_misses_in_parallel(self) -> None:
+        import threading
+
+        barrier = threading.Barrier(2, timeout=3.0)
+        compile_inputs: list[str] = []
+        compile_threads: set[int] = set()
+        lock = threading.Lock()
+
+        src_a = "kernel void k_a() {}"
+        src_b = "kernel void k_b() {}"
+
+        def fake_subprocess_run(command, **kwargs):
+            code = kwargs.get("input", "")
+            if "-v" in command:
+                return subprocess.CompletedProcess(command, 0, "", "Apple metal version 32023.850")
+            if "-E" in command:
+                return subprocess.CompletedProcess(command, 0, code, "")
+            if "-emit-llvm" in command:
+                with lock:
+                    compile_inputs.append(code)
+                    compile_threads.add(threading.get_ident())
+                barrier.wait()
+                fn = "k_a" if "k_a" in code else "k_b"
+                ir_out = f'target triple = "air64-apple-macosx"\ndefine void @{fn}() {{\nentry:\n  ret void\n}}\n'
+                return subprocess.CompletedProcess(command, 0, ir_out, "")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        air.clear_toolchain_caches()
+        with patch.object(air, "_run_single_local_preprocess", self._real_local_preprocess), \
+             patch.object(air, "_DEFAULT_LOCAL_PREPROCESS", self._real_local_preprocess), \
+             patch.object(air.subprocess, "run", side_effect=fake_subprocess_run) as patched_run, \
+             patch.object(air, "_DEFAULT_SUBPROCESS_RUN", patched_run):
+            outcomes = air.compile_msl_batch_to_air(
+                [(src_a, "metal3.1"), (src_b, "metal3.1"), (src_a, "metal3.1")],
+                allow_remote=False,
+            )
+
+        self.assertEqual(len(outcomes), 3)
+        self.assertTrue(all(err is None and ir is not None for ir, _, err in outcomes))
+        self.assertIn("@k_a()", outcomes[0][0])
+        self.assertIn("@k_b()", outcomes[1][0])
+        self.assertIn("@k_a()", outcomes[2][0])
+        self.assertEqual(len(compile_inputs), 2, "duplicate (code, std) in batch must compile only once")
+        self.assertEqual(len(compile_threads), 2, "distinct misses must compile concurrently across worker threads")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -256,11 +256,23 @@ def cmd_engine_workflow(args: argparse.Namespace) -> int:
         report = run_campaign(args.manifest, args.output, resume=args.resume, on_progress=progress)
         return 0 if report["ok"] else 2
     if args.cmd == "pick":
-        from .pick import pick
-        report = pick(args.manifest, cache_path=args.cache, force=args.force, host=args.host,
-                      rounds=args.rounds, repeats=args.repeats, warmup=args.warmup,
-                      lock_max_min=args.lock_max_min, timeout_s=args.timeout,
-                      require_free_lock=args.require_free_lock, allow_contended=args.allow_contended)
+        from .pick import pick, pick_across_hosts
+        if getattr(args, "hosts", None) and args.host:
+            raise ValueError("Specify either --host or --hosts, not both")
+        if getattr(args, "hosts", None):
+            host_list = [h.strip() for h in args.hosts.split(",") if h.strip()]
+            report = pick_across_hosts(
+                args.manifest, host_list,
+                cache_path=args.cache, force=args.force,
+                rounds=args.rounds, repeats=args.repeats, warmup=args.warmup,
+                lock_max_min=args.lock_max_min, timeout_s=args.timeout,
+                require_free_lock=args.require_free_lock, allow_contended=args.allow_contended,
+            )
+        else:
+            report = pick(args.manifest, cache_path=args.cache, force=args.force, host=args.host,
+                          rounds=args.rounds, repeats=args.repeats, warmup=args.warmup,
+                          lock_max_min=args.lock_max_min, timeout_s=args.timeout,
+                          require_free_lock=args.require_free_lock, allow_contended=args.allow_contended)
         print(json.dumps(report, indent=2, allow_nan=False))
         return 0 if report.get("ok") else 2
     if args.cmd == "optimize-engine":
@@ -495,6 +507,7 @@ def build_parser() -> argparse.ArgumentParser:
     pk.add_argument("--cache", default=None, help="Pick cache path (default: $METAL_XRAY_PICK_CACHE or ~/.metal-xray/pick.json)")
     pk.add_argument("--force", action="store_true", help="Re-time even when this device has a cached pick")
     pk.add_argument("--host", default=None, help="Run the probe on this SSH host instead of locally")
+    pk.add_argument("--hosts", default=None, help="Comma-separated target hosts (e.g. local,m1-mini.local) to probe concurrently in parallel")
     pk.add_argument("--rounds", type=int, default=5, help="Paired ABBA rounds (two variants)")
     pk.add_argument("--repeats", type=int, default=20, help="Dispatches per sample")
     pk.add_argument("--warmup", type=int, default=6)

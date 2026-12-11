@@ -57,15 +57,19 @@ A spec names one source and two or more variants of the same kernel:
 
 `metal-xray pick` prints the full entry. Exit code 2 on any refusal or probe failure.
 
-### 1.2 `read_pick` (the engine-side half)
+### 1.2 `read_pick` (the engine-side half) and `pick_across_hosts` (parallel fleet probing)
 
 ```python
-from metal_xray.pick import read_pick
+from metal_xray.pick import pick_across_hosts, read_pick
 entry = read_pick("spec.json")          # -> None or {"winner": ..., "variants": [...], ...}
+fleet = pick_across_hosts(["d8-rows7.json", "d8-rows8.json"], ["local", "m1-mini.local"])
 ```
 
-It returns `None` when this device has no pick — **never a guess** — so an engine keeps its shipped default
-until a pick is recorded. That is the contract the engine integration should use.
+`read_pick` returns `None` when this device has no pick — **never a guess** — so an engine keeps its shipped default
+until a pick is recorded. `pick_across_hosts` (and `metal-xray pick spec.json --hosts local,m1-mini.local,...`) runs
+distinct target machines concurrently in parallel via `ThreadPoolExecutor` while serializing multiple specs per machine
+and merging results atomically into the `flock`-protected pick cache. Likewise, `compile_msl_batch_to_air` compiles
+distinct cold AIR specializations concurrently across all local CPU cores.
 
 ### 1.3 GPU-lock interop
 

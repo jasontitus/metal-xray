@@ -518,17 +518,22 @@ def compile_msl_batch_to_air(
         return []
     toolchain = _toolchain_identity()
     if toolchain.get("compiler_path") and toolchain.get("compiler_version"):
-        results: list[tuple[str | None, str, str | None]] = []
+        results: list[tuple[str | None, str, str | None] | None] = [None] * len(items)
         cache_dir = _get_air_cache_dir()
         can_fast_prep = (
             subprocess.run is _DEFAULT_SUBPROCESS_RUN
             and _run_single_local_preprocess is _DEFAULT_LOCAL_PREPROCESS
         )
-        for code, requested in items:
+        can_parallel = (
+            can_fast_prep
+            and _run_single_local_xcrun is _DEFAULT_LOCAL_XCRUN
+        )
+
+        miss_groups: dict[tuple[str, str | None], list[int]] = {}
+        miss_order: list[tuple[str, str | None]] = []
+
+        for idx, (code, requested) in enumerate(items):
             provenance = _compile_provenance(code, requested, toolchain, "local", fast_math=fast_math)
-            prep_key: str | None = None
-            ir: str | None = None
-            err: str | None = None
             if provenance["cache_eligible"] and can_fast_prep:
                 prep_key = _pre_preprocess_key(provenance)
                 cached_ev = _PREP_EVIDENCE_CACHE.get(prep_key)
@@ -545,49 +550,84 @@ def compile_msl_batch_to_air(
                     fast_key = _cache_key(candidate_prov)
                     cached_ir = _try_load_cached_air(cache_dir, fast_key, candidate_prov)
                     if cached_ir is not None:
-                        provenance = candidate_prov
-                        provenance["cache_hit"] = True
-                        ir = cached_ir
+                        candidate_prov["cache_hit"] = True
+                        candidate_prov["compile_succeeded"] = True
+                        candidate_prov["error"] = None
+                        backend = _CompileBackend("local_xcrun_air", candidate_prov)
+                        results[idx] = (_with_provenance(cached_ir, candidate_prov), backend, None)
+                        continue
+            pair = (code, requested)
+            if can_parallel:
+                if pair not in miss_groups:
+                    miss_groups[pair] = []
+                    miss_order.append(pair)
+                miss_groups[pair].append(idx)
+            else:
+                miss_order.append((code, requested, idx))  # type: ignore[arg-type]
+
+        def _compile_miss(code: str, requested: str | None) -> tuple[str | None, _CompileBackend, str | None]:
+            provenance = _compile_provenance(code, requested, toolchain, "local", fast_math=fast_math)
+            prep_key = _pre_preprocess_key(provenance) if (provenance["cache_eligible"] and can_fast_prep) else None
+            ir: str | None = None
+            err: str | None = None
+            if fast_math:
+                preprocessed, preprocess_error = _run_single_local_preprocess(
+                    code, provenance["effective_metal_std"]
+                )
+            else:
+                preprocessed, preprocess_error = _run_single_local_preprocess(
+                    code, provenance["effective_metal_std"], fast_math=False
+                )
+            provenance["specialization_evidence"] = _preprocessed_specialization_evidence(preprocessed, preprocess_error)
+            provenance["cache_eligible"] = (
+                provenance["cache_eligible"] and provenance["specialization_evidence"]["status"] != "unavailable"
+            )
+            key = _cache_key(provenance)
+            if provenance["cache_eligible"]:
+                ir = _try_load_cached_air(cache_dir, key, provenance)
+                if ir is not None:
+                    provenance["cache_hit"] = True
+                    if can_fast_prep:
+                        pk = prep_key or _pre_preprocess_key(provenance)
+                        _save_prep_sidecar(cache_dir, pk, provenance["specialization_evidence"])
             if ir is None:
                 if fast_math:
-                    preprocessed, preprocess_error = _run_single_local_preprocess(
+                    ir, err = _run_single_local_xcrun(
                         code, provenance["effective_metal_std"]
                     )
                 else:
-                    preprocessed, preprocess_error = _run_single_local_preprocess(
+                    ir, err = _run_single_local_xcrun(
                         code, provenance["effective_metal_std"], fast_math=False
                     )
-                provenance["specialization_evidence"] = _preprocessed_specialization_evidence(preprocessed, preprocess_error)
-                provenance["cache_eligible"] = provenance["cache_eligible"] and provenance["specialization_evidence"]["status"] != "unavailable"
-                key = _cache_key(provenance)
-                if provenance["cache_eligible"]:
-                    ir = _try_load_cached_air(cache_dir, key, provenance)
-                    if ir is not None:
-                        provenance["cache_hit"] = True
-                        if can_fast_prep:
-                            pk = prep_key or _pre_preprocess_key(provenance)
-                            _save_prep_sidecar(cache_dir, pk, provenance["specialization_evidence"])
-                if ir is None:
-                    if fast_math:
-                        ir, err = _run_single_local_xcrun(
-                            code, provenance["effective_metal_std"]
-                        )
-                    else:
-                        ir, err = _run_single_local_xcrun(
-                            code, provenance["effective_metal_std"], fast_math=False
-                        )
-                    provenance["compile_succeeded"] = ir is not None
-                    provenance["error"] = err
-                    if ir and provenance["cache_eligible"]:
-                        _save_cache(cache_dir, key, ir, provenance)
-                        if can_fast_prep:
-                            pk = prep_key or _pre_preprocess_key(provenance)
-                            _save_prep_sidecar(cache_dir, pk, provenance["specialization_evidence"])
+                provenance["compile_succeeded"] = ir is not None
+                provenance["error"] = err
+                if ir and provenance["cache_eligible"]:
+                    _save_cache(cache_dir, key, ir, provenance)
+                    if can_fast_prep:
+                        pk = prep_key or _pre_preprocess_key(provenance)
+                        _save_prep_sidecar(cache_dir, pk, provenance["specialization_evidence"])
             provenance["compile_succeeded"] = ir is not None
             provenance["error"] = err
             backend = _CompileBackend("local_xcrun_air" if ir else "compile_failed", provenance)
-            results.append((_with_provenance(ir, provenance) if ir else None, backend, err))
-        return results
+            return (_with_provenance(ir, provenance) if ir else None, backend, err)
+
+        if can_parallel:
+            if len(miss_order) > 1:
+                local_xcrun_env()
+                workers = min(len(miss_order), max(1, os.cpu_count() or 8))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    compiled_misses = list(pool.map(lambda p: _compile_miss(p[0], p[1]), miss_order))
+            else:
+                compiled_misses = [_compile_miss(c, r) for c, r in miss_order]
+            for pair, outcome in zip(miss_order, compiled_misses):
+                for idx in miss_groups[pair]:
+                    results[idx] = outcome
+        else:
+            for entry in miss_order:
+                c, r, idx = entry  # type: ignore[misc]
+                results[idx] = _compile_miss(c, r)
+
+        return [res for res in results if res is not None]
 
     if allow_remote and os.environ.get("METAL_XRAY_NO_REMOTE") != "1":
         remote_script = (
@@ -745,12 +785,30 @@ def _run_single_local_xcrun(
     return None, p.stderr[-2000:] or "Compiler produced no AIR"
 
 
+_DEFAULT_LOCAL_XCRUN = _run_single_local_xcrun
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    import tempfile
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_path, target)
+    except OSError:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
 def _save_prep_sidecar(cache_dir: Path, prep_key: str, specialization_evidence: dict[str, Any]) -> None:
     _PREP_EVIDENCE_CACHE[prep_key] = dict(specialization_evidence)
     try:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        (cache_dir / f"{prep_key}.prep").write_text(
-            json.dumps(specialization_evidence, sort_keys=True), encoding="utf-8"
+        _atomic_write_text(
+            cache_dir / f"{prep_key}.prep",
+            json.dumps(specialization_evidence, sort_keys=True),
         )
     except OSError:
         pass
@@ -758,10 +816,9 @@ def _save_prep_sidecar(cache_dir: Path, prep_key: str, specialization_evidence: 
 
 def _save_cache(cache_dir: Path, key: str, ir: str, provenance: dict[str, Any]) -> None:
     try:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        (cache_dir / f"{key}.json").write_text(
+        _atomic_write_text(
+            cache_dir / f"{key}.json",
             json.dumps({"ir": ir, "ir_sha256": hashlib.sha256(ir.encode("utf-8")).hexdigest(), "provenance": provenance}),
-            encoding="utf-8",
         )
     except OSError:
         pass
