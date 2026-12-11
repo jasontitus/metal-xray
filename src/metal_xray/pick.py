@@ -107,6 +107,24 @@ def _variants(spec: dict) -> list[dict]:
     return variants
 
 
+def _raise_if_interrupted(result: Any) -> None:
+    # The probe helpers turn Ctrl-C into a structured result; it must stay an interrupt,
+    # not become an ordinary failure the caller moves past.
+    if isinstance(result, dict) and result.get("error_kind") == "interrupt":
+        raise KeyboardInterrupt(str(result.get("error") or "probe interrupted"))
+
+
+def _contended(hygiene: dict[str, Any] | None) -> bool:
+    if hygiene is None:
+        return True
+    lock_free = hygiene.get("lock_free", hygiene.get("lock_free_before", True))
+    return bool(
+        hygiene.get("quiet_marker") or hygiene.get("active_workloads")
+        or hygiene.get("gpu_busy") or hygiene.get("cpu_busy")
+        or (lock_free is False and hygiene.get("lock_script") is False)
+    )
+
+
 def device_identity(host: str | None = None) -> dict:
     """What makes a pick valid only here: the device, its family, and the toolchain."""
     host = _normalize_host(host)
@@ -136,6 +154,7 @@ def device_identity(host: str | None = None) -> dict:
     result = run_probe_local(payload) if host is None else run_probe_on_remote_mac(
         host, payload, require_free_lock=False
     )
+    _raise_if_interrupted(result)
     if not result.get("ok"):
         raise ValueError("device identity unavailable: " + str(result.get("error") or result.get("error_kind")))
     device = result.get("device") or {}
@@ -201,7 +220,8 @@ def _check_contract(spec: dict) -> Any:
         raise ValueError("spec `check_elements` must be a positive integer")
     if dtype is not None and (not isinstance(dtype, str) or not dtype):
         raise ValueError("spec `check_dtype` must be a nonempty string")
-    return [idx, elems, dtype, spec.get("atol", 0.0), spec.get("rtol", 0.0)]
+    # 0 and 0.0 are the same tolerance; key them alike (floats keep existing keys).
+    return [idx, elems, dtype, _tolerance(spec.get("atol", 0.0), "atol"), _tolerance(spec.get("rtol", 0.0), "rtol")]
 
 
 def cache_key(spec: dict, source: str, identity: dict, variants: list[dict]) -> str:
@@ -225,7 +245,8 @@ def cache_key(spec: dict, source: str, identity: dict, variants: list[dict]) -> 
     reset = spec.get("reset", "before_sample")
     if reset != "before_sample":
         document["reset"] = reset
-    if "idempotent" in spec:
+    # Only an idempotence that differs from the reset policy's default changes the run.
+    if "idempotent" in spec and spec.get("idempotent") != (reset != "before_dispatch"):
         document["idempotent"] = spec.get("idempotent")
     return _digest(document)
 
@@ -284,6 +305,12 @@ def _load_cache(path: Path, *, strict: bool = False) -> dict:
             raise ValueError(f"Invalid pick cache schema at {path}")
         return {"version": 1, "picks": {}}
     return data
+
+
+def _cache_path(cache_path: Any) -> Path:
+    # Resolve once: the lock, the load and the atomic replace must all name the real file,
+    # or a symlinked cache is replaced by a plain file and the lock moves with it.
+    return Path(cache_path or os.environ.get(CACHE_ENV, DEFAULT_CACHE)).expanduser().resolve()
 
 
 def _store_cache(path: Path, data: dict) -> None:
@@ -394,10 +421,12 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
     payload["metal_std"] = _metal_std(document)
     identity = device_identity(host)
     key = cache_key(document, source, identity, variants)
-    path = Path(cache_path or os.environ.get(CACHE_ENV, DEFAULT_CACHE)).expanduser()
+    path = _cache_path(cache_path)
     # A corrupt cache is never overwritten (see below), so refuse before spending a probe on it.
     cache = _load_cache(path, strict=True)
-    if not force and key in cache["picks"]:
+    cached_entry = cache["picks"].get(key)
+    # A pick measured under contention is only reused by a caller that also accepts contention.
+    if not force and isinstance(cached_entry, dict) and (allow_contended or not cached_entry.get("contended")):
         entry = dict(cache["picks"][key])
         entry.update(ok=True, cached=True, cache_key=key, identity=identity)
         return entry
@@ -407,6 +436,7 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
         hygiene = local_worker_hygiene()
     elif host is not None and (remote_probe is run_probe_on_remote_mac or remote_probe is _DEFAULT_RUN_PROBE_REMOTE):
         st = check_remote_worker_status(host)
+        _raise_if_interrupted(st)
         if not st.get("reachable"):
             if not allow_contended:
                 raise ValueError(
@@ -418,6 +448,7 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
             hygiene = {
                 "lock_free_before": st.get("lock_free"),
                 "lock_status": st.get("lock_status"),
+                "lock_script": st.get("lock_script", True),
                 "quiet_marker": st.get("quiet_marker"),
                 "active_workloads": st.get("active_workloads") or [],
                 "gpu_utilization_pct": st.get("gpu_utilization_pct"),
@@ -442,6 +473,12 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
         # If the lock is NOT held (`lock_free` / `lock_free_before` is True) yet GPU workloads, hardware
         # AGX activity, or heavy host CPU load are running, `gpu-lock.sh run` would enter immediately and collide.
         lock_is_free = hygiene.get("lock_free", hygiene.get("lock_free_before", True))
+        # A held lock only means "we will queue behind it" when a lock script exists to queue on.
+        if not lock_is_free and hygiene.get("lock_script") is False:
+            raise ValueError(
+                f"GPU on {host or 'local'} is locked ({hygiene.get('lock_status')}) but no gpu-lock.sh "
+                "was found to queue on; refusing to collide (pass --allow-contended to override)"
+            )
         if (unlocked_jobs or gpu_busy or cpu_busy) and lock_is_free:
             details: list[str] = []
             if hygiene.get("gpu_utilization_pct") is not None and (gpu_busy or unlocked_jobs):
@@ -467,25 +504,22 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
         result = eff_remote(
             host, payload, require_free_lock=require_free_lock, lock_max_min=lock_max_min, timeout_s=timeout_s
         )
+    _raise_if_interrupted(result)
     rows = result.get("results") or []
     if len(rows) != len(variants):
         raise ValueError("probe failed: " + str(result.get("error") or result.get("error_kind") or "no results"))
     if [row.get("label") for row in rows] != [variant["label"] for variant in variants]:
         raise ValueError("probe results do not match the requested variants")
 
-    reference = rows[0]
-    mismatched = [
-        row.get("label") for row in rows
-        if not row.get("parity_ok") or (row.get("max_abs_diff") or 0.0) != 0.0
-    ]
-    if mismatched:
-        raise ValueError("variants are not bit-identical to %r: %s" % (reference.get("label"), ", ".join(map(str, mismatched))))
-    # A candidate can keep parity_ok and partial samples after a later failure (guard
-    # corruption, GPU error, bad timestamp); only a clean, fully correct run may be cached.
+    # Execution and memory failures first: the runner also clears parity_ok for them (and
+    # for every row when the reference fails), so checking parity first would misreport
+    # an out-of-bounds write or a missing function as "not bit-identical".
     problems = []
     for row in rows:
         reasons = []
-        if row.get("ok") is not True or row.get("timing_ok") is not True:
+        # `ok` is false for a build failure or any failure while running; a plain value
+        # mismatch leaves it true (the candidate is just never timed) and is reported below.
+        if row.get("ok") is not True:
             reasons.append(str(row.get("timing_error") or row.get("error") or "failed"))
         if (row.get("oob_write_count") or 0) != 0:
             reasons.append("corrupted memory (%s guard bytes overwritten)" % row.get("oob_write_count"))
@@ -493,9 +527,24 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
             reasons.append("corrupted memory (%s input bytes mutated)" % row.get("input_mutated_bytes"))
         if reasons:
             problems.append("%s: %s" % (row.get("label"), "; ".join(reasons)))
-    if problems or result.get("ok") is not True or result.get("correctness_eligible") is not True:
-        detail = ", ".join(problems) or str(
-            result.get("error") or result.get("error_kind") or "correctness not established")
+    if problems or result.get("ok") is not True:
+        detail = ", ".join(problems) or str(result.get("error") or result.get("error_kind") or "failed")
+        raise ValueError("probe did not complete cleanly: " + detail)
+    reference = rows[0]
+    mismatched = [
+        # The runner's own reason (e.g. "reference correctness failed") beats a bare label.
+        "%s (%s)" % (row.get("label"), row["error"]) if row.get("error") else str(row.get("label"))
+        for row in rows
+        if not row.get("parity_ok") or (row.get("max_abs_diff") or 0.0) != 0.0
+    ]
+    if mismatched:
+        raise ValueError("variants are not bit-identical to %r: %s" % (reference.get("label"), ", ".join(mismatched)))
+    untimed = [row for row in rows if row.get("timing_ok") is not True]
+    if untimed or result.get("correctness_eligible") is not True:
+        detail = ", ".join(
+            "%s: %s" % (row.get("label"), row.get("timing_error") or row.get("error") or "not timed")
+            for row in untimed
+        ) or str(result.get("error") or result.get("error_kind") or "correctness not established")
         raise ValueError("probe did not complete cleanly: " + detail)
     empty = [row.get("label") for row in rows if not row.get("samples_us")]
     if empty:
@@ -559,6 +608,8 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
         "recorded_at": int(time.time()),
         "probe": probe_meta,
     }
+    if allow_contended and _contended(hygiene):
+        entry["contended"] = True
     with _cache_lock(path):
         fresh_cache = _load_cache(path, strict=True)
         fresh_cache["picks"][key] = entry
@@ -606,10 +657,14 @@ def pick_across_hosts(
             seen_hosts.add(norm)
             distinct_hosts.append(norm)
 
+    cancelled = threading.Event()
+
     def _run_host(target_host: str | None) -> list[dict]:
         host_label = target_host or "local"
         entries: list[dict] = []
         for sp in spec_list:
+            if cancelled.is_set():
+                break
             try:
                 res = pick(
                     sp,
@@ -638,8 +693,18 @@ def pick_across_hosts(
         return entries
 
     if len(distinct_hosts) > 1:
-        with ThreadPoolExecutor(max_workers=len(distinct_hosts)) as pool:
-            per_host = list(pool.map(_run_host, distinct_hosts))
+        pool = ThreadPoolExecutor(max_workers=len(distinct_hosts))
+        try:
+            futures = [pool.submit(_run_host, target) for target in distinct_hosts]
+            per_host = [future.result() for future in futures]
+        except KeyboardInterrupt:
+            # SIGINT reaches only this thread, and probes run in their own sessions: stop the
+            # workers from starting more specs and kill the probes they are waiting on.
+            cancelled.set()
+            _autotuner.terminate_owned_processes()
+            raise
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
     else:
         per_host = [_run_host(distinct_hosts[0])]
 
@@ -659,12 +724,15 @@ def read_pick(spec: Any, *, cache_path: Any = None, host: str | None = None) -> 
     source = _source(document, base)
     try:
         # A spec whose check contract `pick` would refuse has no valid pick: no guess, no crash.
-        _payload(document, source, variants, 5, 20, 6)
+        # Timing parameters are the measuring caller's; validate only the contract.
+        _payload(document, source, variants, 5, 1, 6)
         _metal_std(document)
     except ValueError:
         return None
     identity = device_identity(host)
     key = cache_key(document, source, identity, variants)
-    path = Path(cache_path or os.environ.get(CACHE_ENV, DEFAULT_CACHE)).expanduser()
-    entry = _load_cache(path)["picks"].get(key)
-    return None if entry is None else {**entry, "cached": True}
+    entry = _load_cache(_cache_path(cache_path))["picks"].get(key)
+    # A contended measurement is not evidence an engine should act on.
+    if not isinstance(entry, dict) or entry.get("contended"):
+        return None
+    return {**entry, "cached": True}

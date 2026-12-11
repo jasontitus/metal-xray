@@ -52,12 +52,20 @@ A spec names one source and two or more variants of the same kernel:
    language standard;
 3. unless cached (or `--force`), runs every variant in one probe process, paired ABBA for two variants and
    interleaved repeats for three or more, with `idempotent: true` and a `before_sample` reset;
-4. **refuses** any variant that is not bit-identical to the first (`parity_ok` and `max_abs_diff == 0`), and any
-   spec whose check contract covers zero elements;
+4. **refuses** a probe in which any variant failed to build or run, overwrote guard bytes or mutated a
+   read-only input (reported as "did not complete cleanly", with the runner's reason), then any variant that is
+   not bit-identical to the first (`parity_ok` and `max_abs_diff == 0`), and any spec whose check contract covers
+   zero elements;
 5. records the winner, every variant's median, and its `max_threads_per_tg` / `static_tg_bytes`;
 6. writes the cache atomically (`mkstemp` + `rename`) and merges, so concurrent picks do not clobber.
 
-`metal-xray pick` prints the full entry. Exit code 2 on any refusal or probe failure.
+`metal-xray pick` prints the full entry. Exit code 2 on any refusal or probe failure; Ctrl-C stays an interrupt
+(also across `pick_across_hosts`, which kills its in-flight probes and starts no further specs).
+
+Contention: a held GPU lock means "queue behind it" only when a `gpu-lock.sh` was found to queue on; a held raw
+lock directory with no script is refused as a collision. A pick measured with `--allow-contended` on a contended
+host is cached with `"contended": true`: `read_pick` never serves it, and a later `pick` without the flag
+re-measures it.
 
 ### 1.2 `read_pick` (the engine-side half) and `pick_across_hosts` (parallel fleet probing)
 

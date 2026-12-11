@@ -535,6 +535,152 @@ class PickTests(unittest.TestCase):
             pick_mod.pick(spec(id="demo.noclobber"), cache_path=corrupt_cache, probe=lambda _: rows())
         self.assertEqual(corrupt_cache.read_text(encoding="utf-8"), "{not valid json")
 
+    def test_interrupts_stay_interrupts(self):
+        interrupted = {"ok": False, "error_kind": "interrupt", "error": "Probe interrupted"}
+        with self.assertRaises(KeyboardInterrupt):
+            pick_mod.pick(spec(), cache_path=self.cache, probe=lambda payload: interrupted)
+        # A Ctrl-C during the remote status check is not "unreachable", even with --allow-contended.
+        ran = []
+        with patch.object(pick_mod, "check_remote_worker_status",
+                          return_value={"reachable": False, "error_kind": "interrupt", "error": "interrupt"}), \
+             patch.object(pick_mod, "run_probe_on_remote_mac", side_effect=lambda *a, **k: ran.append(1) or rows()):
+            with self.assertRaises(KeyboardInterrupt):
+                pick_mod.pick(spec(), cache_path=self.cache, host="m1", allow_contended=True)
+        self.assertEqual(ran, [])
+        # pick_across_hosts must not carry on with the next spec.
+        calls = []
+        with self.assertRaises(KeyboardInterrupt):
+            pick_mod.pick_across_hosts([spec(id="a"), spec(id="b")], [None], cache_path=self.cache,
+                                       probe=lambda payload: calls.append(1) or interrupted)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(self.cache.exists())
+
+    def test_multi_host_interrupt_kills_worker_probes_and_starts_no_more(self):
+        import os
+        import signal
+        import threading
+        import time
+        from metal_xray import autotuner
+
+        started = []
+
+        def slow_remote(host, payload, **kwargs):
+            started.append(host)
+            autotuner._run_owned(["sleep", "30"], timeout=60)
+            return rows()
+
+        with patch.object(pick_mod, "check_remote_worker_status", return_value={
+                "reachable": True, "lock_free": True, "lock_script": True}):
+            timer = threading.Timer(0.5, lambda: os.kill(os.getpid(), signal.SIGINT))
+            timer.start()
+            began = time.monotonic()
+            with self.assertRaises(KeyboardInterrupt):
+                pick_mod.pick_across_hosts([spec(id="a"), spec(id="b")], ["h1", "h2"],
+                                           cache_path=self.cache, remote_probe=slow_remote)
+            timer.cancel()
+        self.assertLess(time.monotonic() - began, 10, "Ctrl-C must not wait out the probes")
+        self.assertEqual(sorted(started), ["h1", "h2"], "no spec may start after the interrupt")
+        self.assertFalse(self.cache.exists())
+
+    def test_held_lock_without_a_lock_script_is_a_collision_not_a_queue(self):
+        held = {"lock_free": False, "lock_status": "held (/tmp/sushi-gpu.lock.d)", "lock_script": False,
+                "quiet_marker": None, "active_workloads": [], "gpu_busy": True, "cpu_busy": False}
+        ran = []
+        with patch.object(pick_mod, "local_worker_hygiene", return_value=held), \
+             patch.object(pick_mod, "run_probe_local", side_effect=lambda payload, **k: ran.append(1) or rows()):
+            with self.assertRaisesRegex(ValueError, "no gpu-lock.sh was found to queue on"):
+                pick_mod.pick(spec(), cache_path=self.cache)
+            self.assertEqual(ran, [])
+        # With a lock script, a held lock still means "queue behind it".
+        queued = dict(held, lock_script=True, lock_status="held by sushi")
+        with patch.object(pick_mod, "local_worker_hygiene", return_value=queued), \
+             patch.object(pick_mod, "run_probe_local", side_effect=lambda payload, **k: ran.append(1) or rows()):
+            self.assertTrue(pick_mod.pick(spec(), cache_path=self.cache)["ok"])
+        self.assertEqual(ran, [1])
+
+    def test_runner_faithful_failures_are_not_reported_as_parity(self):
+        # The runner clears parity_ok on any failure while running, and on every row when
+        # the reference fails; the real cause must still be the reported one.
+        def result(row_b, row_a=None, ok=False):
+            row_a = row_a or {"label": "unrolled", "ok": True, "timing_ok": True, "samples_us": [1.0] * 10,
+                              "parity_ok": True, "max_abs_diff": 0.0, "error": None}
+            return {"ok": ok, "correctness_eligible": False, "results": [row_a, row_b]}
+        missing = result({"label": "no-unroll", "ok": False, "timing_ok": False, "samples_us": [],
+                          "parity_ok": False, "error": "missing function opt"})
+        guard = result({"label": "no-unroll", "ok": False, "timing_ok": False, "samples_us": [],
+                        "parity_ok": False, "oob_write_count": 4,
+                        "error": "guard corruption during timing",
+                        "timing_error": "guard corruption during timing"})
+        reference = result(
+            {"label": "no-unroll", "ok": False, "timing_ok": False, "samples_us": [], "parity_ok": False,
+             "error": "reference failed: guard corruption during timing"},
+            {"label": "unrolled", "ok": False, "timing_ok": False, "samples_us": [], "parity_ok": False,
+             "oob_write_count": 8, "error": "guard corruption during timing"})
+        for broken, expected in ((missing, "missing function opt"),
+                                 (guard, "no-unroll: guard corruption during timing; corrupted memory"),
+                                 (reference, "unrolled: guard corruption")):
+            with self.subTest(expected=expected), self.assertRaises(ValueError) as caught:
+                pick_mod.pick(spec(), cache_path=self.cache, probe=lambda payload, r=broken: r)
+            self.assertIn("did not complete cleanly", str(caught.exception))
+            self.assertIn(expected, str(caught.exception))
+            self.assertNotIn("bit-identical", str(caught.exception))
+        # A plain value mismatch (never timed, row still ok) is a parity refusal.
+        mismatch = rows(parity=False)
+        mismatch["results"][1].update(timing_ok=False, samples_us=[])
+        with self.assertRaisesRegex(ValueError, "not bit-identical"):
+            pick_mod.pick(spec(), cache_path=self.cache, probe=lambda payload: mismatch)
+        self.assertFalse(self.cache.exists())
+
+    def test_read_pick_serves_non_idempotent_specs(self):
+        document = spec(idempotent=False)
+        pick_mod.pick(document, cache_path=self.cache, repeats=1, probe=lambda payload: rows())
+        self.assertIsNotNone(pick_mod.read_pick(document, cache_path=self.cache))
+
+    def test_symlinked_cache_is_updated_in_place(self):
+        target = Path(self.directory.name) / "dotfiles" / "picks.json"
+        target.parent.mkdir()
+        self.cache.symlink_to(target)
+        pick_mod.pick(spec(), cache_path=self.cache, probe=lambda payload: rows())
+        self.assertTrue(self.cache.is_symlink(), "the cache link must not be replaced by a plain file")
+        self.assertEqual(len(json.loads(target.read_text(encoding="utf-8"))["picks"]), 1)
+        self.assertTrue((target.parent / ".picks.json.lock").exists())
+
+    def test_contended_measurement_is_never_served_as_a_clean_pick(self):
+        busy = {"lock_free": True, "quiet_marker": "training", "active_workloads": ["1 90.0 train_x_mlx.py"],
+                "gpu_busy": True, "cpu_busy": False, "lock_script": True}
+        calls = []
+
+        def probe(payload, **kwargs):
+            calls.append(1)
+            return rows()
+
+        with patch.object(pick_mod, "local_worker_hygiene", return_value=busy), \
+             patch.object(pick_mod, "run_probe_local", side_effect=probe):
+            entry = pick_mod.pick(spec(), cache_path=self.cache, allow_contended=True)
+            self.assertTrue(entry["contended"])
+            self.assertIsNone(pick_mod.read_pick(spec(), cache_path=self.cache))
+            self.assertTrue(pick_mod.pick(spec(), cache_path=self.cache, allow_contended=True)["cached"])
+        quiet = {"lock_free": True, "quiet_marker": None, "active_workloads": [], "gpu_busy": False,
+                 "cpu_busy": False, "lock_script": True}
+        with patch.object(pick_mod, "local_worker_hygiene", return_value=quiet), \
+             patch.object(pick_mod, "run_probe_local", side_effect=probe):
+            clean = pick_mod.pick(spec(), cache_path=self.cache)
+        self.assertFalse(clean["cached"], "a clean caller must re-measure a contended pick")
+        self.assertNotIn("contended", clean)
+        self.assertEqual(len(calls), 2)
+        self.assertIsNotNone(pick_mod.read_pick(spec(), cache_path=self.cache))
+
+    def test_equivalent_specs_share_a_cache_key(self):
+        identity = {"name": "Apple M2 Max"}
+
+        def key(document):
+            return pick_mod.cache_key(document, document["source"], identity, document["variants"])
+
+        self.assertEqual(key(spec(atol=0, rtol=0)), key(spec()))
+        self.assertEqual(key(spec(idempotent=True)), key(spec()))
+        self.assertNotEqual(key(spec(idempotent=False)), key(spec()))
+        self.assertNotEqual(key(spec(reset="before_dispatch")), key(spec()))
+
 
 if __name__ == "__main__":
     unittest.main()

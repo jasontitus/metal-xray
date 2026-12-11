@@ -7,6 +7,7 @@ import signal
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -500,6 +501,56 @@ class AcquisitionSafetyTests(unittest.TestCase):
             autotuner.run_probe_on_remote_mac("host", {"mode": "sweep"}, require_free_lock=False)
         self.assertIn('GPU_LOCK_SETTLE_MAX_S="${GPU_LOCK_SETTLE_MAX_S:-0}"', captured["script"])
         self.assertIn(".compiler_sha256", captured["script"])
+
+    @unittest.skipUnless(shutil.which("ps") and os.path.exists("/usr/bin/awk") and os.path.exists("/bin/ps"),
+                         "needs ps and /usr/bin/awk")
+    def test_workload_scan_ignores_itself_and_idle_name_matches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "train_qwen_mlx.log"
+            log.write_text("", encoding="utf-8")
+            # A pager on a training log matches a GPU-job name but runs nothing.
+            pager = subprocess.Popen(["tail", "-f", str(log)])
+            self.addCleanup(pager.kill)
+            busy = subprocess.Popen(["/bin/bash", "-c", "exec -a kbench.py /bin/bash -c 'while :; do :; done'"])
+            self.addCleanup(busy.kill)
+            deadline = time.monotonic() + 10
+            while True:
+                remote = subprocess.run(["/bin/bash", "-c", autotuner._WORKLOAD_INSPECT_SH],
+                                        capture_output=True, text=True, timeout=20).stdout
+                with patch.object(autotuner, "_sample_local_gpu_stats", return_value=(None, None)):
+                    local = autotuner.local_worker_hygiene()["active_workloads"]
+                if (str(busy.pid) in remote and any(line.split()[0] == str(busy.pid) for line in local)) \
+                        or time.monotonic() > deadline:
+                    break
+                time.sleep(0.3)
+        flagged = [line for line in remote.splitlines() if line.startswith("WORKLOADS=")]
+        self.assertEqual(len(flagged), 1, remote)
+        # Exactly the busy job: not this scan's own shell or subshells, not the idle pager.
+        self.assertEqual([entry.split()[0] for entry in flagged[0][len("WORKLOADS="):].split("\\n")],
+                         [str(busy.pid)])
+        self.assertEqual([entry.split()[0] for entry in local], [str(busy.pid)])
+
+    def test_lock_script_presence_is_reported_locally_and_remotely(self):
+        class Status:
+            stdout = "CHIP=x\nMEM=0\nLOCK=held (/tmp/sushi-gpu.lock.d)\n"
+
+        with patch.object(autotuner, "_run_owned", return_value=Status()):
+            status = autotuner.check_remote_worker_status("host")
+        self.assertFalse(status["lock_free"])
+        self.assertFalse(status["lock_script"])
+        Status.stdout = "CHIP=x\nMEM=0\nLOCK_SCRIPT=1\nLOCK=held by sushi\n"
+        with patch.object(autotuner, "_run_owned", return_value=Status()):
+            self.assertTrue(autotuner.check_remote_worker_status("host")["lock_script"])
+        with tempfile.TemporaryDirectory() as directory:
+            held = Path(directory) / "lock.d"
+            held.mkdir()
+            with patch.dict(os.environ, {"GPU_LOCK_DIR": str(held)}), \
+                 patch.object(autotuner, "_resolve_default_lock_sh", return_value=Path(directory) / "none.sh"), \
+                 patch.object(autotuner, "_sample_local_gpu_stats", return_value=(None, None)):
+                hygiene = autotuner.local_worker_hygiene()
+        self.assertFalse(hygiene["lock_free"])
+        self.assertFalse(hygiene["lock_script"])
+        self.assertTrue(hygiene["contended"])
 
     def test_remote_work_dir_fallback_must_be_an_owned_private_directory(self):
         captured = {}

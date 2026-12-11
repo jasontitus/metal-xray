@@ -1,6 +1,7 @@
 """Regression tests for AIR compiler-cache, IR-parser, dispatch and planner correctness fixes."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import shlex
@@ -210,6 +211,46 @@ class ToolchainMemoRegressionTests(_FakeToolchainCase):
         expected = 0o666 & ~current_umask
         for path in files:
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), expected, path.name)
+
+
+class UnpinnableToolchainRegressionTests(_FakeToolchainCase):
+    def test_switch_to_an_unhashable_compiler_never_serves_the_old_identity(self) -> None:
+        cached = "kernel void k_cached() {}"
+        self.assertIn("compiled_by=A", self.compile(cached)[0])
+        # Compiler B cannot be hashed (it is a directory), so its identity cannot be memoized.
+        (self.root / "tc" / "metal_B").unlink()
+        (self.root / "tc" / "metal_B").mkdir()
+        self.activate("B")
+        outcomes = air.compile_msl_batch_to_air(
+            [(cached, "metal3.1"), ("kernel void k_new() {}", "metal3.1")], allow_remote=False,
+        )
+        for ir, backend, err in outcomes:
+            self.assertIsNone(err)
+            self.assertIn("compiled_by=B", ir)
+            self.assertFalse(backend.provenance["cache_hit"])
+            self.assertTrue(backend.provenance["toolchain"]["compiler_path"].endswith("metal_B"))
+
+
+class MalformedRemoteReplyRegressionTests(unittest.TestCase):
+    def test_malformed_reply_falls_through_to_the_next_host(self) -> None:
+        contacted = []
+        good = {"ir": "; ModuleID = 'x'\n", "err": None, "specialization_evidence": {},
+                "toolchain": {"compiler_path": "/x/metal", "compiler_version": "1"}}
+
+        def fake_run(argv, **kwargs):
+            contacted.append(argv[5])
+            reply = [{"ir": None, "err": "x", "toolchain": ["bad"], "specialization_evidence": {}}] \
+                if argv[5] == "h1" else [good]
+            return subprocess.CompletedProcess(argv, 0, json.dumps(reply), "")
+
+        with patch.dict(os.environ, {"METAL_XRAY_NO_REMOTE": ""}), \
+             patch.object(air, "_toolchain_identity", return_value={}), \
+             patch.object(air, "_select_polite_remote_host", return_value=["h1", "h2"]), \
+             patch.object(air.subprocess, "run", side_effect=fake_run):
+            ir, backend, err = air.compile_msl_batch_to_air([("kernel void k(){}", "metal3.1")])[0]
+        self.assertEqual(contacted, ["h1", "h2"])
+        self.assertIsNone(err)
+        self.assertIn("remote_xcrun_air:h2", str(backend))
 
 
 class RemoteCompileRegressionTests(unittest.TestCase):

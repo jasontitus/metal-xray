@@ -269,7 +269,7 @@ _AUTO_XCRUN_ENV = object()
 def _env_toolchain_key() -> tuple[str | None, ...]:
     xcode_link_sig: tuple[int, int, int, int, int] | None = None
     try:
-        st = Path("/var/db/xcode_select_link").lstat()
+        st = Path(_XCODE_SELECT_LINK).lstat()
         xcode_link_sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
     except OSError:
         xcode_link_sig = None
@@ -403,9 +403,13 @@ def _toolchain_identity_ex(
             identity["compiler_sha256"] = digest.hexdigest()
         except OSError:
             comp_sig = None
-    if can_cache and comp_sig is not None and identity.get("compiler_sha256"):
-        with _AIR_CACHE_LOCK:
+    with _AIR_CACHE_LOCK:
+        if can_cache and comp_sig is not None and identity.get("compiler_sha256"):
             _TOOLCHAIN_IDENTITY_CACHE[cache_key] = (comp_sig, dict(identity))
+        elif can_cache:
+            # A toolchain we cannot pin (unhashable compiler, missing tool) must not leave
+            # an older pinned identity in place to be served again.
+            _TOOLCHAIN_IDENTITY_CACHE.pop(cache_key, None)
     return identity, False
 
 
@@ -782,6 +786,13 @@ def compile_msl_batch_to_air(
                     batch_outs.extend(json.loads(proc.stdout))
                 if len(batch_outs) != len(items):
                     raise ValueError("Incomplete remote compiler response")
+                if not all(
+                    isinstance(res, dict) and isinstance(res.get("toolchain"), dict)
+                    and isinstance(res.get("specialization_evidence"), dict)
+                    and (res.get("ir") is None or isinstance(res.get("ir"), str))
+                    for res in batch_outs
+                ):
+                    raise ValueError("Malformed remote compiler response")
                 results = []
                 any_success = False
                 for (code, requested), res in zip(items, batch_outs):
@@ -862,7 +873,8 @@ def _run_single_local_preprocess(
             )
             if retry.returncode == 0:
                 if subprocess.run is _DEFAULT_SUBPROCESS_RUN:
-                    _XCRUN_ENV_CACHE[_env_toolchain_key()] = True
+                    with _AIR_CACHE_LOCK:
+                        _XCRUN_ENV_CACHE[_env_toolchain_key()] = True
                 process = retry
     except (OSError, subprocess.SubprocessError) as exc:
         return None, str(exc)
@@ -896,7 +908,8 @@ def _run_single_local_xcrun(
             )
             if retry.returncode == 0:
                 if subprocess.run is _DEFAULT_SUBPROCESS_RUN:
-                    _XCRUN_ENV_CACHE[_env_toolchain_key()] = True
+                    with _AIR_CACHE_LOCK:
+                        _XCRUN_ENV_CACHE[_env_toolchain_key()] = True
                 p = retry
     except (OSError, subprocess.SubprocessError) as exc:
         return None, str(exc)

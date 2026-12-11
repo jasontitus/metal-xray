@@ -26,6 +26,7 @@ import shlex
 import subprocess
 import signal
 import tempfile
+import threading
 import time
 from typing import Any
 import uuid
@@ -90,6 +91,22 @@ def _gpu_lock_env() -> dict[str, str]:
     return env
 
 
+_LIVE_OWNED: set[subprocess.Popen] = set()
+_LIVE_OWNED_LOCK = threading.Lock()
+
+
+def terminate_owned_processes() -> int:
+    """SIGTERM every live owned process group (e.g. probes in worker threads on Ctrl-C)."""
+    with _LIVE_OWNED_LOCK:
+        live = list(_LIVE_OWNED)
+    for proc in live:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    return len(live)
+
+
 def _run_owned(
     command: list[str],
     *,
@@ -104,6 +121,17 @@ def _run_owned(
                                 env=env)
     except OSError as exc:
         raise _ProbeFailure("spawn", str(exc)) from exc
+    with _LIVE_OWNED_LOCK:
+        _LIVE_OWNED.add(proc)
+    try:
+        return _communicate_owned(proc, command, input, timeout)
+    finally:
+        with _LIVE_OWNED_LOCK:
+            _LIVE_OWNED.discard(proc)
+
+
+def _communicate_owned(proc: subprocess.Popen, command: list[str], input: str | None,
+                       timeout: float) -> subprocess.CompletedProcess:
     try:
         stdout, stderr = proc.communicate(input, timeout=timeout)
     except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
@@ -344,12 +372,14 @@ _WORKLOAD_INSPECT_SH = (
     'lavg=$(/usr/sbin/sysctl -n vm.loadavg 2>/dev/null | LC_ALL=C /usr/bin/awk \'{print $2}\' || true); '
     '[ -n "$lavg" ] && printf "LOAD1=%s\\n" "$lavg"; '
     'self_pid=$$; '
-    'busy=$(LC_ALL=C ps -axo pid=,pcpu=,command= 2>/dev/null | LC_ALL=C /usr/bin/awk -v sp="$self_pid" \''
+    'busy=$(LC_ALL=C ps -axww -o pid=,pcpu=,command= 2>/dev/null | LC_ALL=C /usr/bin/awk -v sp="$self_pid" \''
     '$1 == sp { next } '
-    '$3 ~ /(^|\\/)g?awk$/ || ($3 ~ /(^|\\/)ps$/ && $4 == "-axo") { next } '
+    # Our own status/probe shells (and their command-substitution subshells) carry this marker.
+    '/METAL_XRAY_OWNED/ { next } '
+    '$3 ~ /(^|\\/)g?awk$/ || ($3 ~ /(^|\\/)ps$/ && $4 ~ /^-ax/) { next } '
     '/(^|\\/| )gpu-lock\\.sh[[:space:]]+(run|acquire|release|status|break|rule)([[:space:]]|$)/ { next } '
-    '/(train_.*mlx|varloop|eval_kbench|kbench\\.py|llmprobe|sushi-ubench|metal_runner|llama-(bench|cli|batched-bench|perplexity)|mlx_lm\\.(benchmark|generate|lora|evaluate|chat)|zig[[:space:]]+build)/ { print; next } '
-    '/(^|\\/| )sushi(-[A-Za-z0-9_.-]+)?[[:space:]]+(bench|eval|kld)([[:space:]]|$)/ { print; next } '
+    '/(train_.*mlx|varloop|eval_kbench|kbench\\.py|llmprobe|sushi-ubench|metal_runner|llama-(bench|cli|batched-bench|perplexity)|mlx_lm\\.(benchmark|generate|lora|evaluate|chat)|zig[[:space:]]+build)/ && ($2 + 0 >= 0.5) { print; next } '
+    '/(^|\\/| )sushi(-[A-Za-z0-9_.-]+)?[[:space:]]+(bench|eval|kld)([[:space:]]|$)/ && ($2 + 0 >= 0.5) { print; next } '
     '/(mlx-serve|mlx_lm\\.server|llama-server|ollama[[:space:]]+(runner|serve))/ && ($2 + 0 >= 2.0) { print; next } '
     '/(^|\\/| )sushi(-[A-Za-z0-9_.-]+)?[[:space:]]+(--)?serve([[:space:]]|$)/ && ($2 + 0 >= 2.0) { print }\' | head -n 5); '
     'if [ -n "$busy" ]; then '
@@ -359,8 +389,13 @@ _WORKLOAD_INSPECT_SH = (
 )
 
 
+# Marks metal-xray's own status and probe shells (local ssh argv, remote bash -c).
+OWNED_PROCESS_MARKER = "METAL_XRAY_OWNED"
+# A name match alone (a pager on a training log, an editor on metal_runner.mm) is not a
+# running job: GPU-job names must also be using some CPU.
+GPU_JOB_MIN_PCPU = 0.5
 _LOCAL_SKIP_WORKLOAD_RE = re.compile(
-    r"^\s*\d+\s+[0-9.,]+\s+(?:(?:/[^\s]*/)?(?:g?awk|ps)\s+-axo|"
+    r"^\s*\d+\s+[0-9.,]+\s+(?:(?:/[^\s]*/)?(?:g?awk|ps)\s+-ax|"
     r"(?:/bin/bash\s+)?(?:/[^\s]*/)?gpu-lock\.sh\s+(?:run|acquire|release|status|break|rule)(?:\s|$))"
 )
 _LOCAL_GPU_JOB_RE = re.compile(
@@ -416,10 +451,17 @@ def _sample_local_gpu_stats() -> tuple[int | None, int | None]:
     return best_util, best_mem
 
 
+def _is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def local_worker_hygiene(lock_sh: Path | None = None) -> dict[str, Any]:
     """Inspect local GPU lock, QUIET marker, hardware AGX GPU utilization, and unlocked GPU/build workloads."""
     eff_lock_sh = _resolve_default_lock_sh() if lock_sh is None else lock_sh
-    free, lock_status = local_gpu_lock_is_free(eff_lock_sh)
+    free, lock_status = local_gpu_lock_is_free(lock_sh)
     quiet_marker: str | None = None
     workloads: list[str] = []
     total_pcpu = 0.0
@@ -433,10 +475,10 @@ def local_worker_hygiene(lock_sh: Path | None = None) -> dict[str, Any]:
         pass
     try:
         ps_env = {**os.environ, "LC_ALL": "C"} if _run_owned is _DEFAULT_RUN_OWNED else None
-        p = _run_owned(["/bin/ps", "-axo", "pid=,pcpu=,command="], timeout=4, env=ps_env)
+        p = _run_owned(["/bin/ps", "-axww", "-o", "pid=,pcpu=,command="], timeout=4, env=ps_env)
         for line in p.stdout.splitlines():
             stripped = line.strip()
-            if not stripped or _LOCAL_SKIP_WORKLOAD_RE.search(stripped):
+            if not stripped or _LOCAL_SKIP_WORKLOAD_RE.search(stripped) or OWNED_PROCESS_MARKER in stripped:
                 continue
             parts = stripped.split(None, 2)
             if len(parts) >= 2:
@@ -452,7 +494,7 @@ def local_worker_hygiene(lock_sh: Path | None = None) -> dict[str, Any]:
                     pcpu_val = 0.0
             else:
                 pcpu_val = 0.0
-            if _LOCAL_GPU_JOB_RE.search(stripped) and len(workloads) < 5:
+            if _LOCAL_GPU_JOB_RE.search(stripped) and pcpu_val >= GPU_JOB_MIN_PCPU and len(workloads) < 5:
                 workloads.append(stripped)
             elif _LOCAL_SERVE_JOB_RE.search(stripped) and pcpu_val >= 2.0 and len(workloads) < 5:
                 workloads.append(stripped)
@@ -477,6 +519,9 @@ def local_worker_hygiene(lock_sh: Path | None = None) -> dict[str, Any]:
     )
     return {
         "lock_free": free,
+        # Without a lock script there is nothing to queue on: a held lock directory then
+        # means a collision, not a wait.
+        "lock_script": _is_file(eff_lock_sh),
         "lock_status": lock_status,
         "quiet_marker": quiet_marker,
         "active_workloads": workloads,
@@ -496,7 +541,10 @@ def local_gpu_lock_is_free(lock_sh: Path | None = None) -> tuple[bool, str]:
     try:
         if not eff_lock_sh.is_file():
             raw_lock_dir = Path(os.environ.get("GPU_LOCK_DIR", "/tmp/sushi-gpu.lock.d"))
-            if (lock_sh is None or lock_sh == DEFAULT_LOCK_SH) and raw_lock_dir.is_dir():
+            # The default lock (however it resolved: at import or now) also guards the raw
+            # lock directory; an explicitly chosen script does not.
+            is_default = lock_sh is None or lock_sh in (DEFAULT_LOCK_SH, _resolve_default_lock_sh())
+            if is_default and raw_lock_dir.is_dir():
                 return False, f"held ({raw_lock_dir})"
             return True, "no_lock_script"
         p = _run_owned(["/bin/bash", str(eff_lock_sh), "status"], timeout=5)
@@ -673,7 +721,7 @@ def check_remote_worker_status(ssh_target: str, timeout_s: int = 4) -> dict[str,
         'if [ -f "$_cand" ]; then LOCK_SH="$_cand"; break; fi; '
         'done; '
         'fi; '
-        'if [ -f "$LOCK_SH" ]; then lock_state=$(/bin/bash "$LOCK_SH" status) || exit $?; '
+        'if [ -f "$LOCK_SH" ]; then echo LOCK_SCRIPT=1; lock_state=$(/bin/bash "$LOCK_SH" status) || exit $?; '
         'lock_enc=${lock_state//\\\\/\\\\\\\\}; lock_enc=${lock_enc//$\'\\n\'/\\\\n}; '
         'printf "LOCK=%s\\n" "$lock_enc"; '
         'elif [ -d /tmp/sushi-gpu.lock.d ]; then echo "LOCK=held (/tmp/sushi-gpu.lock.d)"; '
@@ -721,6 +769,7 @@ def check_remote_worker_status(ssh_target: str, timeout_s: int = 4) -> dict[str,
             "cpu_busy": cpu_busy,
             "lock_status": lock,
             "lock_free": lock_free,
+            "lock_script": kv.get("LOCK_SCRIPT", "").strip() == "1",
             "quiet_marker": quiet_marker,
             "active_workloads": workloads,
             "gpu_utilization_pct": gpu_util,
@@ -815,6 +864,7 @@ def run_probe_on_remote_mac(
         settle_def = _sanitized_lock_int_env("GPU_LOCK_SETTLE_MAX_S", "0")
         poll_def = _sanitized_lock_int_env("GPU_LOCK_POLL_S", "1")
         script = f"""
+# {OWNED_PROCESS_MARKER}
 set -eu
 umask 077
 stage=''

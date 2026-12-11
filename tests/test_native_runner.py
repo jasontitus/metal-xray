@@ -616,6 +616,120 @@ class TestNativeRunner(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["error"], "checks rtol must be a number")
 
+    def test_untyped_request_fields_fail_with_structured_errors(self) -> None:
+        def mutate_buffer(**fields):
+            req = self.request()
+            req["buffers"][0].update(fields)
+            return req
+
+        def mutate_request(**fields):
+            req = self.request()
+            req.update(fields)
+            return req
+
+        cases = [
+            (mutate_buffer(writable="yes"), "buffer writable must be a boolean"),
+            (mutate_buffer(init=5), "buffer init must be a string"),
+            (mutate_buffer(init="hex_bytes", hex=12), "hex_bytes hex must be a string"),
+            (mutate_buffer(init="scalar_f32", value="1"), "scalar_f32 value must be a number"),
+            (mutate_buffer(init="scalar_f32", value=True), "scalar_f32 value must be a number"),
+            (mutate_buffer(init="u32_array", values="1"), "u32_array values must be an array"),
+            (mutate_buffer(init="u32_array", values=[1, -1]), "u32_array values must be unsigned 32-bit integers"),
+            (mutate_buffer(init="u32_array", values=[2**32]), "u32_array values must be unsigned 32-bit integers"),
+            (mutate_buffer(init="f32_array", values={"0": 1.0}), "f32_array values must be an array"),
+            (mutate_buffer(init="f32_array", values=[None]), "f32_array values must be numbers"),
+            (mutate_request(mode="sweep", diagnostic_counters="yes"), "diagnostic_counters must be a boolean"),
+            (mutate_request(mode="sweep", counter_set=5), "counter_set must be a string"),
+        ]
+        for value in (-1, 1.5, 2**32, "7", True):
+            cases.append((mutate_buffer(init="scalar_u32", value=value),
+                          "scalar_u32 value must be an unsigned 32-bit integer"))
+        for req, error in cases:
+            with self.subTest(error=error, buffer=req["buffers"][0]):
+                result = self.run_request(req)
+                self.assertEqual(result, {"ok": False, "error": error})
+
+    def test_json_null_request_fields_mean_absent(self) -> None:
+        # Null initializer fields take their documented defaults.
+        for fields in ({"writable": None}, {"init": None}, {"init": "scalar_u32", "value": None},
+                       {"init": "scalar_f32", "value": None}, {"init": "u32_array", "values": None},
+                       {"init": "hex_bytes", "hex": None}):
+            with self.subTest(fields=fields):
+                req = self.request()
+                req["buffers"][0].update(fields)
+                result = self.run_request(req)
+                self.assertTrue(all(row["parity_ok"] for row in result["results"]), result)
+        # Null launch fields behave exactly like omitted keys.
+        omitted = self.request()
+        nulls = self.request()
+        for candidate in omitted["candidates"]:
+            for key in ("grid", "threads"):
+                del candidate[key]
+        for candidate in nulls["candidates"]:
+            candidate.update(grid=None, threads=None, dynamic_tg_bytes=None, buffer_indices=None)
+        expected = self.run_request(omitted)
+        result = self.run_request(nulls)
+        self.assertTrue(all(row["parity_ok"] for row in result["results"]), result)
+        for got, want in zip(result["results"], expected["results"]):
+            self.assertEqual(got["evidence"][0]["grid"], want["evidence"][0]["grid"])
+            self.assertEqual(got["evidence"][0]["threads"], want["evidence"][0]["threads"])
+            self.assertEqual(got["evidence"][0]["dynamic_tg_bytes"], 0)
+            self.assertIsNone(got["evidence"][0]["buffer_indices"])
+        # Null mode is the default sweep; a null counter_set does not filter every set away.
+        req = self.request()
+        req.update(mode=None, counter_set=None, diagnostic_counters=None)
+        result = self.run_request(req)
+        self.assertEqual(result["mode"], "sweep")
+        self.assertFalse(result["counters"]["requested"])
+
+    def test_evidence_records_effective_fast_math(self) -> None:
+        for value, expected in ((None, True), (True, True), (False, False)):
+            with self.subTest(fast_math=value):
+                req = self.request()
+                req["fast_math"] = value
+                result = self.run_request(req)
+                self.assertIs(result["evidence"]["compile_options"]["fast_math"], expected)
+                for row in result["results"]:
+                    self.assertIs(row["evidence"][0]["compile_options"]["fast_math"], expected)
+
+    def test_repeats_is_not_an_alias_for_iters(self) -> None:
+        req = self.request()
+        req.update(mode="sweep", warmup=0, repeats=3)
+        del req["iters"]
+        result = self.run_request(req)
+        self.assertTrue(all(row["timing_ok"] for row in result["results"]), result)
+        self.assertEqual([row["samples_count"] for row in result["results"]], [12, 12])
+        self.assertEqual(result["repeats_per_cb"], 1)
+
+    def test_huge_max_alloc_mb_clamps_instead_of_wrapping(self) -> None:
+        req = self.request()
+        req["max_alloc_mb"] = 2**44  # 2**44 MiB is 2**64 bytes: wraps to zero if multiplied first.
+        result = self.run_request(req)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(all(row["parity_ok"] for row in result["results"]), result)
+
+    def test_reference_failure_gives_collateral_rows_an_error(self) -> None:
+        toggle = "out[gid] = out[gid] == 1u ? 2u : 1u;"
+        req = self.request(toggle, candidate="out[gid] = 1;")
+        req["candidates"].append({"label": "invalid", "function_name": "does_not_exist", "grid": [1], "threads": [1]})
+        req.update(mode="sweep", repeats_per_cb=2, idempotent=True)
+        result = self.run_request(req)
+        self.assertFalse(result["ok"], result)
+        baseline, candidate, invalid = result["results"]
+        # The reference reports its own failure unchanged.
+        self.assertFalse(baseline["ok"])
+        self.assertEqual(baseline["error"], "output changed during repetition correctness check")
+        # A healthy candidate no longer reports ok:true with no explanation.
+        self.assertFalse(candidate["ok"])
+        self.assertFalse(candidate["parity_ok"])
+        self.assertFalse(candidate["timing_ok"])
+        self.assertEqual(candidate["samples_us"], [])
+        expected = "reference failed: output changed during repetition correctness check"
+        self.assertEqual(candidate["error"], expected)
+        self.assertEqual(candidate["timing_error"], expected)
+        # A row that already failed on its own keeps its own error.
+        self.assertIn("missing function does_not_exist", invalid["error"])
+
 
 class TestNativeRunnerSourceContracts(unittest.TestCase):
     """Platform-independent guards for runner contracts that only real Metal can execute."""
@@ -643,12 +757,109 @@ class TestNativeRunnerSourceContracts(unittest.TestCase):
         self.assertIn('nonnull_json(cdict[@"dtype"]) ?: check_dtype', self.source)
         self.assertNotIn('[req[@"atol"] ?: @1e-2 doubleValue]', self.source)
         self.assertNotIn('[cdict[@"atol"] doubleValue]', self.source)
-        for call in ('json_double(req[@"atol"], 1e-2, atol)',
-                     'json_double(req[@"rtol"], 1e-2, rtol)',
-                     'json_double(cdict[@"atol"], atol, catol)',
-                     'json_double(cdict[@"rtol"], rtol, crtol)'):
+        # Tolerances must not go through json_double, which maps JSON null to the default.
+        for key in ("atol", "rtol"):
+            self.assertNotIn(f'json_double(req[@"{key}"]', self.source)
+            self.assertNotIn(f'json_double(cdict[@"{key}"]', self.source)
+        for call in ('if (!json_strict_double(req[@"atol"], 1e-2, atol)) fail(@"atol must be a number");',
+                     'if (!json_strict_double(req[@"rtol"], 1e-2, rtol)) fail(@"rtol must be a number");',
+                     'if (!json_strict_double(cdict[@"atol"], atol, catol)) fail(@"checks atol must be a number");',
+                     'if (!json_strict_double(cdict[@"rtol"], rtol, crtol)) fail(@"checks rtol must be a number");'):
             self.assertIn(call, self.source)
+        self.assertEqual(self.source.count('fail(@"tolerances must be finite and nonnegative")'), 2)
+        # Only an omitted key (nil) defaults; NSNull, booleans and other types are rejected.
+        start = self.source.index("static bool json_strict_double(")
+        helper = self.source[start:self.source.index("\n}\n", start)]
+        self.assertIn("if (value == nil) {", helper)
+        self.assertNotIn("nonnull_json", helper)
+        self.assertIn("[value isKindOfClass:[NSNumber class]]", helper)
+        self.assertIn("CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()", helper)
         self.assertIn("CFGetTypeID((__bridge CFTypeRef)v) == CFBooleanGetTypeID()", self.source)
+
+    def test_untyped_request_reads_are_validated_before_messaging(self) -> None:
+        import re
+
+        # No raw JSON object is sent a coercing message without a type check.
+        self.assertIsNone(re.search(
+            r'\[(?:req|cand|st|bs|cdict|spec)\[@"\w+"\][^\]]*\b'
+            r'(?:boolValue|doubleValue|floatValue|unsignedIntValue|intValue|length|count)\]',
+            self.source))
+        self.assertNotIn("[vals[i] unsignedIntValue]", self.source)
+        self.assertNotIn("[vals[i] floatValue]", self.source)
+        # Defaults apply to nonnull_json(...) so JSON null means absent; only the
+        # evidence passthrough of raw request values may default a raw read.
+        raw_defaults = re.findall(
+            r'(?<!nonnull_json\()\b(?:req|cand|st|bs|cdict|spec)\[@"(\w+)"\] \?: (?!\(id\)\[NSNull null\])',
+            self.source)
+        self.assertEqual(raw_defaults, [])
+        for snippet in (
+            'NSString* mode = nonnull_json(req[@"mode"]) ?: @"sweep";',
+            'nonnull_json(st[@"grid"]) ?: @[@1, @1, @1]',
+            'nonnull_json(st[@"threads"]) ?: @[@32, @1, @1]',
+            'unsigned_number(nonnull_json(st[@"dynamic_tg_bytes"]) ?: @0, dyn_tg_value)',
+            'id bmap = nonnull_json(st[@"buffer_indices"]);',
+            'if (!json_bool(bs[@"writable"], is_checked, writable))',
+            'id raw_init = nonnull_json(bs[@"init"]) ?: @"zeros";',
+            'id raw_hex = nonnull_json(bs[@"hex"]) ?: @"";',
+            'if (!u32_number(nonnull_json(bs[@"value"]) ?: @0, v))',
+            'if (!json_double(bs[@"value"], 0.0, dv))',
+        ):
+            self.assertIn(snippet, self.source)
+        for message in (
+            "buffer writable must be a boolean", "buffer init must be a string",
+            "hex_bytes hex must be a string", "scalar_u32 value must be an unsigned 32-bit integer",
+            "scalar_f32 value must be a number", "u32_array values must be an array",
+            "u32_array values must be unsigned 32-bit integers", "f32_array values must be an array",
+            "f32_array values must be numbers", "diagnostic_counters must be a boolean",
+            "counter_set must be a string",
+        ):
+            self.assertIn(f'fail(@"{message}")', self.source)
+        # u32 values reuse unsigned_number (no sign, fraction, or bool) plus a 32-bit bound.
+        start = self.source.index("static bool u32_number(")
+        helper = self.source[start:self.source.index("\n}\n", start)]
+        self.assertIn("!unsigned_number(value, n) || n > UINT32_MAX", helper)
+
+    def test_diagnostic_flags_are_validated_before_gpu_work(self) -> None:
+        validated = self.source.index('fail(@"diagnostic_counters must be a boolean")')
+        counter_set = self.source.index('fail(@"counter_set must be a string")')
+        first_gpu_work = self.source.index("id<MTLCommandQueue> queue = [device newCommandQueue];")
+        self.assertLess(validated, first_gpu_work)
+        self.assertLess(counter_set, first_gpu_work)
+        self.assertNotIn('[req[@"diagnostic_counters"] boolValue]', self.source)
+        self.assertIn("bool counters_requested = diagnostic_counters ||", self.source)
+        self.assertEqual(self.source.count('req[@"counter_set"]'), 1)
+        self.assertIn("if (counter_set_filter && ![set.name isEqual:counter_set_filter]) continue;", self.source)
+
+    def test_iters_has_no_repeats_alias(self) -> None:
+        self.assertNotIn('req[@"repeats"]', self.source)
+        self.assertIn('id raw_iters = nonnull_json(req[@"iters"]) ?: @12;', self.source)
+
+    def test_max_alloc_mb_is_clamped_before_multiplying(self) -> None:
+        self.assertNotIn("max_alloc_mb * 1024ULL * 1024ULL", self.source)
+        clamp = self.source.index("max_alloc_mb > hard_cap_bytes / mib")
+        self.assertLess(clamp, self.source.index("max_alloc_mb * mib", clamp))
+
+    def test_evidence_records_effective_fast_math(self) -> None:
+        self.assertNotIn('req[@"fast_math"] ?:', self.source)
+        self.assertEqual(self.source.count('@"fast_math": @(fast_math_val)'), 2)
+
+    def test_reference_failure_gives_collateral_rows_an_error(self) -> None:
+        self.assertNotIn("for (auto& other : plans) other.parity_ok = false;", self.source)
+        self.assertEqual(self.source.count("record_reference_failure(ci);"), 2)
+        self.assertIn("if (ci == ref_idx) record_reference_failure(ci);", self.source)
+        self.assertIn("if (checking && ci == ref_idx) record_reference_failure(ci);", self.source)
+        start = self.source.index("auto record_reference_failure = [&](size_t ref) {")
+        body = self.source[start:self.source.index("\n        };\n", start)]
+        self.assertIn('@"reference failed: %@"', body)
+        self.assertIn("plans[ref].timing_error ?: plans[ref].error_msg", body)
+        # Rows that already failed on their own keep their own error.
+        self.assertIn("if (oi == ref || !other.valid || other.timing_failed || other.error_msg) continue;", body)
+        for assignment in ("other.timing_failed = true;", "other.timing_error = reason;",
+                           "other.error_msg = reason;", "other.samples_us.clear();"):
+            self.assertIn(assignment, body)
+        # The row status those fields feed.
+        self.assertIn('@"ok": @(pl.valid && !pl.timing_failed)', self.source)
+        self.assertIn('@"timing_error": pl.timing_error ?: (id)[NSNull null]', self.source)
 
 
 class TestDifferentialResponseValidation(unittest.TestCase):
