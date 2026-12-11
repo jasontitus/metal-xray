@@ -228,9 +228,9 @@ def cmd_dossier(args: argparse.Namespace) -> int:
     if args.phase == "turn1":
         print(render_turn1_guardrails(chips[0], family=args.family))
     elif args.phase == "turn2":
-        print(render_compact_turn2_digest(code, dispatch, workloads, chips[0], family=args.family, function_name=args.function, require_available=True))
+        print(render_compact_turn2_digest(code, dispatch, workloads, chips[0], family=args.family, function_name=args.function, require_available=True, allow_remote=not args.offline))
     else:
-        print(render_synthesis_dossier(code, dispatch, workloads, chips, family=args.family, function_name=args.function, require_available=True))
+        print(render_synthesis_dossier(code, dispatch, workloads, chips, family=args.family, function_name=args.function, require_available=True, allow_remote=not args.offline))
     return 0
 
 
@@ -588,7 +588,7 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("kernel", help="Path to .metal or .zig source")
     pa.add_argument("--zig-symbol", default=None, help="Unique Zig const containing MSL (auto-select if unambiguous)")
     pa.add_argument("--function", default=None, help="Entry kernel function name")
-    pa.add_argument("--chip", default="m5_max_40c", help=f"Chip profile ({', '.join(APPLE_SILICON_PROFILES)})")
+    pa.add_argument("--chip", default="m5_max_40c", help=f"Chip profile (`local`, `<chip>:<N>c` override, or one of: {', '.join(APPLE_SILICON_PROFILES)})")
     pa.add_argument("--family", default="", help="Kernel family hint (e.g. quant, norm, matmul, attention)")
     pa.add_argument("--dispatch", default=None, help="Dispatch JSON string or file (`{\"threads\":[128,1,1],\"grid\":[64,1,1]}`)")
     pa.add_argument("--workloads", default=None, help="Workloads JSON list or file")
@@ -607,7 +607,7 @@ def build_parser() -> argparse.ArgumentParser:
     pat.add_argument("--source-dir", action="append", required=True, dest="source_dirs", help="Directory or .metal file containing shader sources (repeatable)")
     pat.add_argument("--top", type=int, default=8, help="Maximum number of hottest kernels to analyze (default: 8)")
     pat.add_argument("--min-share", type=float, default=0.0, help="Minimum GPU share [0..1] to include")
-    pat.add_argument("--chip", default="m5_max_40c", help=f"Chip profile ({', '.join(APPLE_SILICON_PROFILES)})")
+    pat.add_argument("--chip", default="m5_max_40c", help=f"Chip profile (`local`, `<chip>:<N>c` override, or one of: {', '.join(APPLE_SILICON_PROFILES)})")
     pat.add_argument("-I", "--include-dir", action="append", default=[], dest="include_dirs", help="Include directory passed to `xcrun metal` (repeatable)")
     pat.add_argument("-D", "--define", action="append", default=[], dest="defines", help="Preprocessor macro definition NAME or NAME=VALUE (repeatable)")
     pat.add_argument("--fc", action="append", default=[], dest="fc_items", help="Materialize function_constant INDEX=VALUE (repeatable)")
@@ -652,11 +652,12 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--kernel", default="", help="Path to .metal or .zig source (required for turn2 and full)")
     pd.add_argument("--zig-symbol", default=None, help="Unique Zig const containing MSL")
     pd.add_argument("--phase", choices=["turn1", "turn2", "full"], default="full", help="Prompt phase (`turn1` lean guardrails, `turn2` forensics, or `full`)")
-    pd.add_argument("--chips", default="m4_pro_14c,m5_max_40c", help="Comma-separated chip IDs")
+    pd.add_argument("--chips", default="m4_pro_14c,m5_max_40c", help="Comma-separated chip IDs (supports `local` and `<chip>:<N>c`)")
     pd.add_argument("--function", default=None, help="Entry kernel function name")
     pd.add_argument("--family", default="", help="Kernel family hint")
-    pd.add_argument("--dispatch", default=None, help="Dispatch JSON string or file")
+    pd.add_argument("--dispatch", default=None, help="Dispatch JSON string or file (`{\"threads\":[128,1,1],\"grid\":[64,1,1]}`)")
     pd.add_argument("--workloads", default=None, help="Workloads JSON string or file")
+    pd.add_argument("--offline", action="store_true", help="Disable remote SSH `xcrun metal` compiler fallback")
     pd.set_defaults(func=cmd_dossier)
 
     pt = sub.add_parser("diff-test", help="Run differential aligned + odd-tail poison-buffer micro-fuzzer against baseline")

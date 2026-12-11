@@ -95,16 +95,28 @@ def _source(spec: dict, base: Path) -> str:
         raise ValueError("source_file unreadable: %s: %s" % (name, exc)) from exc
 
 
+_ALLOWED_VARIANT_KEYS = frozenset({"label", "function_name", "constants", "grid", "threads"})
+
+
 def _variants(spec: dict) -> list[dict]:
     variants = spec.get("variants")
-    if not isinstance(variants, list) or len(variants) < 2:
-        raise ValueError("spec needs at least two `variants`")
+    if not isinstance(variants, list) or len(variants) < 2 or not all(isinstance(v, dict) for v in variants):
+        raise ValueError("spec needs at least two object `variants`")
     labels = [v.get("label") for v in variants]
     if any(not isinstance(v, str) or not v for v in labels) or len(set(labels)) != len(labels):
         raise ValueError("variant labels must be distinct nonempty strings")
     for variant in variants:
+        lbl = variant.get("label")
+        if "source" in variant or "source_file" in variant:
+            raise ValueError(
+                f"variant {lbl!r} cannot set per-variant `source`/`source_file`: all variants compile from one "
+                "top-level `source`/`source_file` into a single Metal library under distinct `function_name`s or `constants`"
+            )
+        unknown = sorted(set(variant) - _ALLOWED_VARIANT_KEYS)
+        if unknown:
+            raise ValueError(f"variant {lbl!r} has unsupported keys: {', '.join(unknown)}")
         if not isinstance(variant.get("function_name"), str) or not variant["function_name"]:
-            raise ValueError(f"variant {variant.get('label')!r} needs a function_name")
+            raise ValueError(f"variant {lbl!r} needs a function_name")
     return variants
 
 

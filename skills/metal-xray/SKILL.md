@@ -15,6 +15,8 @@ description: >-
 
 Use [`./scripts/metal-xray`](./scripts/metal-xray) as the shader profiler, `air64` compiler-forensics engine, bit-exactness oracle, and cross-generation GPU benchmark gate. Never guess hotspots from source reading, never claim GPU speedups on a contended Mac, and never ship an occupancy pragma across Apple Silicon generations without checking `Apple7/8` (fixed partitions) vs. `Apple9/10` (Dynamic Caching).
 
+**Prerequisites:** macOS on Apple Silicon (`Apple7`–`Apple10`), Python 3.9+, Apple Command Line Tools (`clang++` + `Metal.framework`), and Apple Metal Toolchain (`xcrun metal`; zero pip dependencies). Symlinking `skills/metal-xray` into `~/.claude/skills/` or `~/.agents/skills/` runs directly from the checkout; if you copy `skills/metal-xray` out of the repo as a standalone folder, install `pip install -e /path/to/metal-xray` once so `metal-xray` is on `PATH`.
+
 ## Fast path: optimizing an engine or kernel
 
 Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, `read_pick`, `diff-test`, and autonomous Inkling adapter search: [references/WORKFLOWS.md](references/WORKFLOWS.md). Bottleneck physics & concrete MSL levers: [references/REGIME_PLAYBOOK.md](references/REGIME_PLAYBOOK.md) and empirically measured wins/losses: [references/PLAYBOOK.md](references/PLAYBOOK.md).
@@ -42,13 +44,14 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, `read_pick`, `diff-test`, and a
    Works directly on `.metal` files (with `-I`/`-D`/`--fc` specialization), `.zig` files embedding Metal multiline strings or `@embedFile(...)`, and across a trace's top-N hotspots via `analyze-trace` (use `--chip local` on a regular shell, or pass an explicit profile like `m2_max_38c` / `m5_max:32c` inside sandboxes that filter IOKit `IOAccelerator` properties):
    ```bash
    ./scripts/metal-xray analyze path/to/kernel.zig --zig-symbol MY_SOURCE \
-     --function my_kernel --chip m2_max_38c --reflect-pso --format markdown
+     --function my_kernel --chip m2_max_38c \
+     --dispatch '{"threads":[256,1,1],"grid":[128,1,1]}' --reflect-pso --offline --format markdown
    ./scripts/metal-xray analyze path/to/quantized.metal -I path/to/include \
      --fc 0=64 --fc 1=8 --function affine_qmv_fast_fc_bfloat16_t --format table
    ./scripts/metal-xray analyze-trace runs/profile-sushi/shader-intervals.xml \
      --start-after 4.0 --source-dir path/to/generated-metal --top 8 --format markdown
    ./scripts/metal-xray dossier --phase turn2 --kernel path/to/kernel.zig \
-     --zig-symbol MY_SOURCE --function my_kernel --chips m2_max_38c,m4_pro_14c
+     --zig-symbol MY_SOURCE --function my_kernel --chips m2_max_38c,m4_pro_14c --offline
    ```
    Check four mechanism numbers in `air_profile` / `cost_estimate.bottleneck_flags` before writing any candidate:
    - `pso_max_threads_per_tg`: `< 1024` (`384`, `448`, `512`, `640`) on `Apple7/8` signals register-spill occupancy capping. (Function-constant-specialized kernels must be compiled with concrete `--fc` or `pick` constants to read their specialized PSO caps.)
@@ -60,7 +63,7 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, `read_pick`, `diff-test`, and a
    Put the original and candidate side by side as two kernel functions in one scratch `.metal` source (or one function specialized by `constants`) **outside the user's repository**. Edit the user's project sources only after a winner is proven or when the user asks for the patch. Pick one lever from [references/REGIME_PLAYBOOK.md](references/REGIME_PLAYBOOK.md) / [references/PLAYBOOK.md](references/PLAYBOOK.md) per candidate.
 
 5. **Prove bit-exactness and time with symmetric ABBA (`pick` / `diff-test` / `capture-*`).**
-   - **Tiny + odd-tail canary parity:** `./scripts/metal-xray diff-test --baseline ref.metal --candidate cand.metal ...` checks poison guards, unwritten outputs, and read-only input mutation before timing.
+   - **Tiny + odd-tail canary parity:** `./scripts/metal-xray diff-test --baseline ref.metal --candidate cand.metal --function my_kernel --dims M,N --output-elements 'M*N' --buffer-elements '{"0":"M*N","1":"N"}'` checks poison guards, unwritten outputs, and read-only input mutation before timing.
    - **Isolated sub-millisecond kernels (`20–500 µs`) & cross-generation variant selection:** Run `./scripts/metal-xray pick spec.json [--hosts local,m4-mini.local]` (`repeats >= 20`, `rounds >= 5`). `pick` refuses any variant that is not bit-identical to the baseline, writes out of bounds, or mutates a read-only input (exit 2 = refused; do not loosen `atol`/`rtol` without user agreement), runs paired ABBA (2 variants) or **4-way palindromic ABBA** (`0,1,2,3, 3,2,1,0` for 3–4 variants), and writes a `flock`-safe device+toolchain-scoped cache (`~/.metal-xray/pick.json`).
    - **Captured real engine dispatches:** Use `capture-prepare --backend sushi-cooler|mlx`, `capture-run` / `engine-capture`, `capture-validate`, and `capture-benchmark` (byte-for-byte GPU oracle on actual model weights and KV state).
 
@@ -97,8 +100,9 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, `read_pick`, `diff-test`, and a
 ```
 
 - `grid` counts **threadgroups**, not threads (unlike MLX `dispatchThreads`). Convert MLX thread grids before comparing.
+- All variants in `spec.json` compile from **one** top-level `source`/`source_file` under distinct `function_name`s or `constants` (per-variant `source_file` is rejected).
 - List every buffer binding the kernel reads. `init` accepts `zeros`, `f32_rand`, `f16_rand`, `bf16_rand`, `u8_quant`, `u32_array`, `f32_array`, `scalar_u32`, `scalar_f32`, or `hex_bytes`.
-- Multiple written outputs: replace `check_*` with `"checks": [{"buffer_index": 1, "elements": 2048, "dtype": "bf16"}, ...]`.
+- Check `dtype` accepts `f32`, `f16`, `bf16`, `u32`, `i32`, or `u8`. Multiple written outputs: replace `check_*` with `"checks": [{"buffer_index": 1, "elements": 2048, "dtype": "bf16"}, ...]`.
 
 ## Autonomous LLM-driven kernel optimization (140 MB Inkling Metal-Loop Adapter)
 

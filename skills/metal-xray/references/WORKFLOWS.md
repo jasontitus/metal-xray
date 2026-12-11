@@ -18,7 +18,7 @@ Invoke the skill's launcher via `<skill-dir>/scripts/metal-xray` (shown below as
 ```
 
 ### 1.2 Probe function-constant-specialized kernels & cache per-device picks (`pick`)
-Production `.metallib` kernels in Sushi specialize on Metal `function_constant`s (`ROWS`, `BK`, `DK`, `BITS`, `NSG`, `HAS_GATE`). Build a variant JSON spec (`spec.json`) with concrete `"constants"` arrays, `"size_bytes"` + `"binding_index"` buffers, and `"checks"` (or single `"check_buffer_index"`, checking **every** written output buffer for `atol: 0, rtol: 0` when bit-exact):
+Production `.metallib` kernels in Sushi specialize on Metal `function_constant`s (`ROWS`, `BK`, `DK`, `BITS`, `NSG`, `HAS_GATE`). Put all variants inside **one** `.metal` source file (under distinct `function_name`s or specialized via `"constants"`; per-variant `source_file` keys are rejected so a variant can never accidentally benchmark baseline against itself). Supported buffer `"init"` strings: `zeros`, `f32_rand`, `f16_rand`, `bf16_rand`, `u8_quant`, `u32_array`, `f32_array`, `scalar_u32`, `scalar_f32`, `hex_bytes`. Supported check `"dtype"` strings: `f32`, `f16`, `bf16`, `u32`, `i32`, `u8` (check **every** written output buffer for `atol: 0, rtol: 0` when bit-exact):
 
 ```json
 {
@@ -178,6 +178,6 @@ Requires `pip install --isolated -e '.[export,proposals]'` inside `metal-xray/.v
    # Summarize & export a clean PR patch + Markdown dossier:
    ./scripts/metal-xray optimize-report runs/opt-01 --export-pr runs/opt-01-pr
    ```
-   Key manifest rules (see [`../../../docs/adapter-workflow.md`](../../../docs/adapter-workflow.md)):
+   Key manifest rules (see `docs/adapter-workflow.md` in the `metal-xray` repository):
    - Keep `request` at trained defaults: `"reasoning_effort": "low"`, `"temperature": 0.45`, `"top_p": 0.95`, `"max_tokens": 9216`.
    - Put exact member types / template guards / alignment invariants on **line 1 of `"context"`** so they appear alongside the 9 compiler-derived `diagnostics` AIR lines.

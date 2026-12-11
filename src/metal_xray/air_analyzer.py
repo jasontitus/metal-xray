@@ -358,8 +358,19 @@ def local_xcrun_env(*, refresh: bool = False) -> dict[str, str] | None:
                 if not found:
                     # Sandboxed `xcrun` calls on macOS 26+/27 (where Metal.xctoolchain mounts
                     # under /var/run/com.apple.security.cryptexd/mnt) can poison xcrun_db.
-                    kill_res = subprocess.run(["xcrun", "-k"], capture_output=True, text=True, timeout=5)
-                    if kill_res.returncode == 0:
+                    # If we are currently inside a sandbox that blocks reading cryptexd/mnt,
+                    # skip `xcrun -k` so we neither waste ~20s nor poison xcrun_db for the host.
+                    cryptex_blocked = (
+                        subprocess.run is _DEFAULT_SUBPROCESS_RUN
+                        and os.path.exists("/var/run/com.apple.security.cryptexd")
+                        and not os.access("/var/run/com.apple.security.cryptexd/mnt", os.R_OK)
+                    )
+                    kill_res = (
+                        None
+                        if cryptex_blocked
+                        else subprocess.run(["xcrun", "-k"], capture_output=True, text=True, timeout=5)
+                    )
+                    if kill_res is not None and kill_res.returncode == 0:
                         reprobe = subprocess.run(["xcrun", "metal", "-v"], capture_output=True, text=True, timeout=10)
                         if reprobe.returncode == 0:
                             resolved = None
@@ -2857,6 +2868,57 @@ def parse_air_llvm_ir(
     return prof
 
 
+_MSL_SCALAR_BYTES = {
+    "bool": 1, "char": 1, "uchar": 1, "int8_t": 1, "uint8_t": 1,
+    "short": 2, "ushort": 2, "int16_t": 2, "uint16_t": 2, "half": 2, "bfloat": 2,
+    "int": 4, "uint": 4, "int32_t": 4, "uint32_t": 4, "float": 4,
+    "long": 8, "ulong": 8, "int64_t": 8, "uint64_t": 8, "size_t": 8, "ptrdiff_t": 8, "double": 8,
+}
+
+
+def _msl_type_bytes_fallback(type_tok: str) -> int:
+    packed = type_tok.startswith("packed_")
+    t = type_tok[len("packed_"):] if packed else type_tok
+    m = re.match(r"^([A-Za-z_]+?)(2|3|4|8|16)?$", t)
+    if not m:
+        return 4
+    base, lanes_s = m.group(1), m.group(2)
+    sb = _MSL_SCALAR_BYTES.get(base, 4)
+    if not lanes_s:
+        return sb
+    lanes = int(lanes_s)
+    if lanes == 3 and not packed:
+        return sb * 4  # Metal non-packed vec3 aligns to 4 elements
+    return sb * lanes
+
+
+def _count_barriers_in_loops_fallback(code: str) -> int:
+    # Strip single/multi-line comments before tracking loop brace scopes
+    clean = re.sub(r"//[^\n]*|/\*.*?\*/", " ", code, flags=re.S)
+    tokens = re.findall(r"\b(?:for|while)\b|\bthreadgroup_barrier\s*\(|[{}]", clean)
+    depth = 0
+    loop_depths: list[int] = []
+    pending_loop = False
+    in_loop_barriers = 0
+    for tok in tokens:
+        if tok in ("for", "while"):
+            pending_loop = True
+        elif tok == "{":
+            depth += 1
+            if pending_loop:
+                loop_depths.append(depth)
+                pending_loop = False
+        elif tok == "}":
+            while loop_depths and loop_depths[-1] == depth:
+                loop_depths.pop()
+            depth = max(0, depth - 1)
+            pending_loop = False
+        elif tok.startswith("threadgroup_barrier"):
+            if loop_depths or pending_loop:
+                in_loop_barriers += 1
+    return in_loop_barriers
+
+
 def analyze_msl_source_fallback(
     code: str, function_name: str | None = None, *,
     backend_tag: str = "static_msl_fallback", metal_std: str | None = None,
@@ -2902,26 +2964,41 @@ def analyze_msl_source_fallback(
     if len(functions) != 1:
         prof.limitations.append("Multi-function source cannot be isolated reliably without compilation.")
         return prof
-    prof.num_loops = len(re.findall(r"\b(?:for|while)\s*\(", code))
+    clean = re.sub(r"//[^\n]*|/\*.*?\*/", " ", code, flags=re.S)
+    prof.num_loops = len(re.findall(r"\b(?:for|while)\s*\(", clean))
     prof.max_loop_depth = min(2, prof.num_loops)
-    vec_hits = len(re.findall(r"\b(?:float|half|bfloat|uint|int)[48]\b|\b(?:uchar16|ushort8|ulong2|ulong4)\b", code))
+    vec_hits = len(re.findall(r"\b(?:float|half|bfloat|uint|int)[48]\b|\b(?:uchar16|ushort8|ulong2|ulong4)\b", clean))
     prof.loop_vec_coalesced_loads = vec_hits
     prof.max_vec_load_bytes = 16 if vec_hits else 4
     prof.loop_coalesced_bytes_per_iter = 16 * max(1, min(vec_hits, 4)) if vec_hits else 4
     if vec_hits == 0 and prof.num_loops > 0:
         prof.loop_scalar_coalesced_loads = max(1, prof.num_loops)
-    if re.search(r"\b(?:uchar|char)\s*\*", code) and vec_hits == 0:
+    if re.search(r"\b(?:uchar|char)\s*\*", clean) and vec_hits == 0:
         prof.loop_strided_or_gather_loads += 2
         prof.loop_gather_bytes_per_iter += 4
-    prof.simd_collectives = len(re.findall(r"\bsimd_(?:sum|max|min|shuffle|shuffle_down|shuffle_xor|broadcast|prefix)\w*\b", code))
-    prof.mma_ops = len(re.findall(r"\bsimdgroup_(?:multiply_accumulate|matrix)\w*\b|\bcooperative_tensor\b|\bmatmul2d\b", code))
-    prof.barriers_total = len(re.findall(r"\bthreadgroup_barrier\s*\(", code))
-    prof.barriers_in_loop = max(0, prof.barriers_total - 1) if prof.num_loops >= 2 else 0
+    prof.simd_collectives = len(re.findall(r"\bsimd_(?:sum|max|min|shuffle|shuffle_down|shuffle_xor|broadcast|prefix)\w*\b", clean))
+    prof.mma_ops = len(re.findall(r"\bsimdgroup_(?:multiply_accumulate|matrix)\w*\b|\bcooperative_tensor\b|\bmatmul2d\b", clean))
+    prof.barriers_total = len(re.findall(r"\bthreadgroup_barrier\s*\(", clean))
+    prof.barriers_in_loop = _count_barriers_in_loops_fallback(clean)
     prof.est_live_regs_32b = 0
-    for m in re.finditer(r"\bthreadgroup\s+([A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)\s*\[(\d+)\]", code):
-        eb = 2 if m.group(1) in ("half", "bfloat", "ushort", "short") else 4
-        cnt = int(m.group(3))
-        prof.static_tg_bytes += cnt * eb
-        if cnt >= 256 and (cnt & (cnt - 1)) == 0:
-            prof.bank_conflict_arrays.append(f"{m.group(2)}[{cnt}]")
+    for m in re.finditer(r"\bthreadgroup\s+(?:alignas\s*\(\s*\d+\s*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)((?:\s*\[\s*\d+\s*\])+)", clean):
+        eb = _msl_type_bytes_fallback(m.group(1))
+        name = m.group(2)
+        dims = [int(d) for d in re.findall(r"\[\s*(\d+)\s*\]", m.group(3))]
+        total_elems = 1
+        for d in dims:
+            total_elems *= d
+        arr_bytes = total_elems * eb
+        prof.static_tg_bytes += arr_bytes
+        if len(dims) >= 2 and dims[-1] >= 16 and (dims[-1] * eb) % 64 == 0:
+            dim_str = ", ".join(str(d) for d in dims)
+            prof.bank_conflict_arrays.append(f"{name}[{dim_str}]")
+            prof.bank_conflict_details.append({
+                "array": f"{name}[{dim_str}]",
+                "raw_name": name,
+                "bytes": arr_bytes,
+                "inner_dim": dims[-1],
+                "bank_stride_bytes": dims[-1] * eb,
+                "suggestion": f"pad inner dim {dims[-1]} -> {dims[-1] + max(1, 4 // max(1, eb))} or apply XOR lane swizzle",
+            })
     return prof

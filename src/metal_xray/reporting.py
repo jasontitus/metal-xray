@@ -99,7 +99,9 @@ def format_analyze_report(payload: dict[str, Any], fmt: str = "markdown") -> str
         lines.append(f"AIR Analysis: {fn}")
     if payload.get("compile_error"):
         lines.append(f"Compile error: {payload['compile_error']}")
-        return "\n".join(lines)
+        if payload.get("backend") != "static_msl_fallback":
+            return "\n".join(lines)
+        lines.append("")
 
     metric_rows = [
         ["Backend / Std", f"{payload.get('backend', '?')} / {ap.get('metal_std', '?')}"],

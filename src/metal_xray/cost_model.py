@@ -742,10 +742,11 @@ def render_compact_turn2_digest(
     measured_score_row: dict[str, Any] | None = None,
     diff_verdict: Any | None = None,
     require_available: bool = False,
+    allow_remote: bool = True,
 ) -> str:
     """Phase 2 (Turn-2+) surgical forensics block (~220 tokens): AIR loop/memory metrics + PSO cap + diff-fuzz root cause."""
     ch = resolve_chip_profile(chip) if isinstance(chip, str) else chip
-    ir_txt, backend, err = compile_msl_to_air(code, metal_std=ch.metal_std)
+    ir_txt, backend, err = compile_msl_to_air(code, metal_std=ch.metal_std, allow_remote=allow_remote)
     air = (
         parse_air_llvm_ir(ir_txt, function_name=function_name, backend_tag=backend, metal_std=ch.metal_std, original_msl=code)
         if ir_txt else analyze_msl_source_fallback(code, function_name, backend_tag=backend, metal_std=ch.metal_std, compile_error=err)
@@ -814,6 +815,7 @@ def render_synthesis_dossier(
     function_name: str | None = None,
     measured_score_row: dict[str, Any] | None = None,
     require_available: bool = False,
+    allow_remote: bool = True,
 ) -> str:
     """Produce a full multi-chip Synthesis Dossier for deep offline kernel analysis + autotuning."""
     chips = [resolve_chip_profile(c) if isinstance(c, str) else c for c in (target_chips or ["m5_max_40c"])]
@@ -821,7 +823,7 @@ def render_synthesis_dossier(
     estimates: list[tuple[ChipProfile, AIRKernelProfile, KernelCostEstimate]] = []
     for chip in chips:
         if chip.metal_std not in profiles:
-            ir_txt, backend, err = compile_msl_to_air(code, metal_std=chip.metal_std)
+            ir_txt, backend, err = compile_msl_to_air(code, metal_std=chip.metal_std, allow_remote=allow_remote)
             profiles[chip.metal_std] = (
                 parse_air_llvm_ir(ir_txt, function_name=function_name, backend_tag=backend, metal_std=chip.metal_std, original_msl=code)
                 if ir_txt else analyze_msl_source_fallback(code, function_name, backend_tag=backend, metal_std=chip.metal_std, compile_error=err)
