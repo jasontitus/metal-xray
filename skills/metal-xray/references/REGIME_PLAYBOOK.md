@@ -1,0 +1,71 @@
+# Apple Silicon AGX Optimization Playbook (`Apple7` – `Apple10`)
+
+Use this reference after `metal-xray analyze --reflect-pso` or `dossier --phase turn2` identifies the limiting mechanism. Pick **one** falsifiable hypothesis per iteration so parity or timing regressions stay attributable.
+
+---
+
+## 1. Threadgroup SRAM Occupancy Cliffs (`pso_static_tg_bytes`)
+
+Every Apple Silicon GPU core exposes **32,768 B (32 KiB)** of threadgroup memory, partitioned across resident threadgroups:
+
+| `pso_static_tg_bytes` | Max Resident TGs / Core (`Apple7/8`) | Dynamic Caching Effect (`Apple9/10`) |
+| ---: | :---: | :--- |
+| `<= 8,192 B` (`8 KiB`) | **4 TGs / core** | Minimal SRAM footprint; maximum L1 + register pool |
+| `8,193 .. 10,922 B` | **3 TGs / core** | Moderate shared-pool reservation |
+| `10,923 .. 16,384 B` (`16 KiB`) | **2 TGs / core** | Halves resident wave capacity on 32 KiB ceiling |
+| `16,385 .. 32,768 B` | **1 TG / core** | Severe serialization; starves register/L1 Dynamic Cache |
+
+### Proven Levers
+1. **Alias mutually exclusive branch buffers (`threadgroup_alias_opportunity_bytes > 0`):**
+   - **Trap:** The Metal `air64` compiler allocates separate static threadgroup address ranges for `threadgroup` arrays declared in mutually exclusive runtime/function-constant branches (`if (HAS_GATE) { threadgroup half a[4096]; ... } else { threadgroup half b[4096]; ... }`), summing them (`24,064 B` -> **1 TG/core**).
+   - **Fix:** Hoist **one** `alignas(16) threadgroup uchar raw_tg[MAX_BRANCH_BYTES];` at kernel scope and `reinterpret_cast<threadgroup T*>(raw_tg + offset)` inside each disjoint phase or branch (inserting a `threadgroup_barrier(mem_flags::mem_threadgroup)` when reusing across sequential phases). Real engine win: `24,064 B -> 8,192 B` (`1 -> 4 TGs/core`), **`1.28×–1.70×`** across M1 Ultra, M2 Max, and M4 Pro.
+2. **Replace `+8` bank-conflict row padding with zero-overhead XOR swizzling:**
+   - **Trap:** Padding `half KVs[16][256 + 8]` or `[256][16 + 8]` to avoid 32-bank conflicts inflates an `8,192 B` tile to `12,288 B`, dropping residency from **4 TGs/core -> 2 TGs/core**.
+   - **Fix:** Allocate the exact unpadded `8,192 B` tile (`half KVs[256 * 16]`) and apply a bijection XOR swizzle to the `half4` (`8-byte`) / `float4` (`16-byte`) sub-chunk index on both write and read:
+     ```metal
+     // Example for 16-half (32-byte = 8-bank) rows accessed as 4-half (8-byte = 2-bank) chunks c in 0..3:
+     // Fold d's low bits into c so threads reading column c across rows d=0..15 hit distinct banks.
+     uint c_swz = c ^ ((d >> 1) & 3u);
+     ```
+   - Verify **zero** extra bytes (`pso_static_tg_bytes == 8192`) and **bit-exact** (`0` ULP) parity when accumulation order is preserved!
+
+---
+
+## 2. Register Pressure & `maxTotalThreadsPerThreadgroup` Cliffs
+
+On `Apple7` (M1) and `Apple8` (M2), register file partitioning caps `pso_max_threads_per_tg` as per-thread 32-bit live registers grow:
+- `<= 64 regs` -> `1024` threads/TG
+- `~80–96 regs` -> `640` or `512` threads/TG
+- `> 104 regs` -> **`384` threads/TG** (severe occupancy cliff)
+
+On `Apple9` (M3/M4) and `Apple10` (M5), Dynamic Caching frequently grants `1024` threads/TG on the exact same shader!
+
+### Proven Levers
+1. **Conditional / Dual-PSO `#pragma clang loop unroll(disable)` via `metal-xray pick`:**
+   - Full unrolling of an outer row loop (`ROWS = 4..8`) explodes live registers and drops `Apple7/8` to `384` threads/TG, whereas `unroll(disable)` lifts `pso_max_threads_per_tg` to `640` (**`2.5×–4.7×` speedup** on M1/M1 Ultra/M2 Max).
+   - **CRITICAL:** Never ship `unroll(disable)` unconditionally! On `Apple9/10` (where `pso_max_threads_per_tg` is already `1024`), disabling unroll forfeits ILP and regresses (`0.88×` on M4 Pro, **`0.38×` on M5 Max**).
+   - **Ship pattern:** Compile both `"kernel"` (`unroll(full)`) and `"kernel_nu"` (`unroll(disable)`). When `full.max_threads >= nu.max_threads` (`1024 >= 1024` on `Apple9/10`), pick `full` with zero probe cost; when `nu.max_threads > full.max_threads`, consult `~/.metal-xray/pick.json` / embedded generation table / micro-probe.
+2. **Stream stationary query vectors instead of holding `Q[DK]` in registers when `gqa` is small:**
+   - Holding 8–16 floats of `Q` per thread across an attention split-K loop can cap `maxTotalThreadsPerThreadgroup = 384`, forcing an engine's simdgroup ladder from `16` down to `8` simdgroups/TG. Streaming `Q` (`device const T* Qrow`) with `float4` loads lifts `max_threads` to `768–1024` and unlocks `16` simdgroups/TG for low-TG-count decode launches.
+
+---
+
+## 3. Quantized Dequantization & Coalesced Vector Loaders (`vec_width < 4`)
+
+AIR symptoms: `strided_or_gather_loads > 0`, `uncoalesced_loads`, byte-wise LUT lookups (`device const uint8_t*`), or 8-bit/16-bit scalar stores into `threadgroup` memory inside K-loops.
+
+### Proven Levers
+1. **32-bit/64-bit packed device loads + SIMD bitwise nibble unpack + 128-bit `uint4` threadgroup stores:**
+   - Replace scalar `fp4_e2m1` / 4-bit / 8-bit LUT reads with `uint32_t` (`4B`, 8×fp4) or `uint2` (`8B`, 16×fp4) aligned device loads (`packed_uint2` when only 4-byte alignment is guaranteed!).
+   - Unpack `fp4_e2m1` in registers via `half2` bitwise masks/shifts (`as_type<half2>(...)`) — zero LUT memory traffic, zero bank conflicts.
+   - For MXFP4 (`e8m0` power-of-two exponent scales) targeting `bfloat16`, compute `float` scale multiplication (`float(val) * float_scale`) before `bfloat` round-to-nearest-even (`e8m0` covers `2^-127 .. 2^127`, which underflows/overflows `fp16`!).
+   - Write unpacked 8-element `half`/`bfloat` blocks to `threadgroup` memory using a single 128-bit `*(reinterpret_cast<threadgroup uint4*>(dst))` store.
+2. **Guard alignment and tail boundaries explicitly:**
+   - Verify whether `dst_ld` / row strides can be odd (`dst_ld % 8 != 0`) or buffer views 4-byte offset (`offset % 8 == 4`). Use `if constexpr (...)` or runtime alignment guards (`(uintptr_t(ptr) & 7u) == 0`) and test odd-tail shapes with `metal-xray diff-test`.
+
+---
+
+## 4. Grid Under-Subscription & Core-Count Scaling (`S=1` Decode)
+
+- **Trap:** Hard-coding launch-width thresholds like `if (tgs <= 32) nsgt = 16; else if (tgs <= 96) nsgt = 4;` assumes a ~32-core Max GPU. On a **64-core Ultra GPU** (`M1/M2/M3 Ultra`), `tgs = 64` is still only **1 TG/core** (`tgs = 128` is 2 TGs/core), so stepping down `nsgt` early under-subscribes every shader core!
+- **Fix:** Scale wave-fill thresholds by detected `gpu_core_count` (e.g., `tgs <= cores`, `tgs <= 3 * cores`, `tgs <= 6 * cores`) rather than fixed constants.

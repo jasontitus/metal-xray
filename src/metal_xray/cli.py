@@ -328,6 +328,27 @@ def cmd_engine_workflow(args: argparse.Namespace) -> int:
     return 0 if report["ok"] is True else 2
 
 
+def cmd_export_adapter(args: argparse.Namespace) -> int:
+    from .inkling_export import export_pack, verify_export
+    if args.verify is not None:
+        if args.base or args.adapter or args.out:
+            raise ValueError("--verify cannot be combined with --base, --adapter, or --out")
+        receipt = verify_export(Path(args.verify))
+        print(json.dumps({"ok": True, "verified": str(args.verify), "serve_passes": receipt.get("serve_passes")}, indent=2))
+        return 0
+    if not (args.base and args.adapter and args.out):
+        raise ValueError("--base, --adapter, and --out are required unless --verify is set")
+    report = export_pack(
+        Path(args.base),
+        Path(args.adapter),
+        Path(args.out),
+        int(args.passes),
+        allow_cross_baseline=not args.strict_baseline,
+    )
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0
+
+
 def cmd_optimize_report(args: argparse.Namespace) -> int:
     from .optimization_report import export_pr_dossier, summarize
     if args.export_pr is not None and not args.export_pr.strip():
@@ -530,6 +551,15 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--export-pr", default=None, help="Export PR patch and Markdown summary dossier to this new directory")
     report.add_argument("--target-relpath", default=None, help="Override target relative path for unified diff headers")
     report.set_defaults(func=cmd_optimize_report)
+
+    ea = sub.add_parser("export-adapter", help="Fuse a 140 MB Inkling Metal-Loop adapter onto a local quantized MLX base using shard symlinks")
+    ea.add_argument("--base", default=None, help="Local ddalcu/Inkling-2-Mini-MLX-8bit base directory")
+    ea.add_argument("--adapter", default=None, help="Local sliderforthewin/inkling-2-mini-metal-loop-r6 adapter directory")
+    ea.add_argument("--out", default=None, help="New output pack directory (must not exist)")
+    ea.add_argument("--passes", type=int, default=3, help="Recurrent loop passes num_passes (default: 3; trained on 3, 6, 9, 12)")
+    ea.add_argument("--strict-baseline", action="store_true", help="Refuse quantized bases whose upstream full-precision commit is UNKNOWN")
+    ea.add_argument("--verify", default=None, help="Verify an existing exported pack directory instead of exporting")
+    ea.set_defaults(func=cmd_export_adapter)
 
     return p
 

@@ -1,0 +1,17 @@
+#!/bin/sh
+# Self-contained launcher for `metal-xray` (resolves symlinks from `~/.claude/skills/metal-xray` or `~/.agents/skills/metal-xray`).
+set -e
+REPO_ROOT="$(/usr/bin/python3 -c 'import os, pathlib, sys; print(pathlib.Path(os.path.realpath(sys.argv[1])).parents[3])' "$0")"
+if [ -d "$REPO_ROOT/src/metal_xray" ]; then
+    if [ -x "$REPO_ROOT/.venv/bin/python" ]; then
+        PY_BIN="$REPO_ROOT/.venv/bin/python"
+    else
+        PY_BIN="/usr/bin/python3"
+    fi
+    PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" exec "$PY_BIN" -m metal_xray.cli "$@"
+fi
+if command -v metal-xray >/dev/null 2>&1; then
+    exec metal-xray "$@"
+fi
+echo "Error: could not locate metal_xray package from $0" >&2
+exit 1

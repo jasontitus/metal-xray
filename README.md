@@ -13,15 +13,36 @@
 - **`native/metal_runner.mm`, `autotuner.py` & `pick.py` — Native Objective-C++ Runner & Per-Device Probe-and-Pick:** Zero-GPU-queue PSO reflection (`maxTotalThreadsPerThreadgroup`, `staticThreadgroupMemoryLength`, `MTLCounterSet` enumeration), dynamic `recommendedMaxWorkingSetSize` memory caps, FIFO `gpu-lock.sh run` coordination, hardware `IOAccelerator` GPU-utilization + CPU-load contention refusal, symmetric **ABBA** command-buffer timing across local and SSH Apple Silicon workers, and device/toolchain-scoped bit-exact `metal-xray pick` / `read_pick` selection.
 - **`measurement.py` & `experiments.py` — Controlled GPU Experiments:** Frozen, integrity-checked source/input bundles, ordered ABBA/BAAB samples, before/after A/A controls, paired uncertainty, representative matrices and independent confirmation.
 - **`workload.py` & `search.py` — Evidence-Bound Search:** Provenance-checked telemetry, preregistered diagnostic probes, scoped rejected-attempt history and held-out search evaluation.
+- **`skills/metal-xray/SKILL.md` — Installable Coding-Agent Skill:** Plug-and-play agent runbook, [AGX Regime Playbook](skills/metal-xray/references/REGIME_PLAYBOOK.md), [Sushi/MLX Workflows](skills/metal-xray/references/WORKFLOWS.md), and zero-install `./scripts/metal-xray` launcher for Claude Code, Antigravity, and Codex.
 
 ---
 
-## Installation
+## Installation & Dependencies
 
-Requires macOS with Apple Command Line Tools (`/usr/bin/clang++` + `Metal.framework`) and Python 3.9+.
+Core `metal-xray` (including `skills/metal-xray`) has **zero external Python package dependencies** (`dependencies = []`), **does not require `kbench`**, and **does not require Inkling or `mlx-serve`** when driven directly by a human or coding agent (Claude Code, Codex, Antigravity).
+
+| Mode | Required Tools & Packages | Not Required |
+|---|---|---|
+| **Core CLI & Coding-Agent Skill** (`analyze`, `dossier`, `diff-test`, `abba`, `pick`, `capture-*`, `shader-profile`) | macOS on Apple Silicon (`Apple7`–`Apple10`), Python 3.9+, Apple Command Line Tools (`/usr/bin/clang++` + `Metal.framework`), Apple Metal Toolchain (`xcrun metal` for AIR LLVM-IR; `xcrun xctrace` optional for `shader-profile`) | Zero pip deps, no `kbench`, no Inkling model, no `mlx-serve` |
+| **Optional Autonomous Local-LLM Search** (`export-adapter`, `optimize-engine`, `optimize-engines`) | Above + `mlx-serve`, `pip install --isolated -e '.[proposals,export]'` (`transformers`, `mlx`, `numpy`, `safetensors`), and the 140 MB [`sliderforthewin/inkling-2-mini-metal-loop-r6`](https://huggingface.co/sliderforthewin/inkling-2-mini-metal-loop-r6) adapter fused onto `ddalcu/Inkling-2-Mini-MLX-8bit` | No `kbench`, no separate training repo |
 
 ```bash
 pip install -e .
+```
+
+### Install the Coding-Agent Skill (Claude Code, Antigravity, Codex)
+
+Symlink `skills/metal-xray` into your agent's skill directory (the `./scripts/metal-xray` wrapper resolves symlinks back to your checkout without requiring a global pip install):
+
+```bash
+# Claude Code
+mkdir -p ~/.claude/skills && ln -sfn "$(pwd)/skills/metal-xray" ~/.claude/skills/metal-xray
+
+# Antigravity / .agents standard
+mkdir -p ~/.agents/skills && ln -sfn "$(pwd)/skills/metal-xray" ~/.agents/skills/metal-xray
+
+# Codex
+mkdir -p ~/.codex/skills && ln -sfn "$(pwd)/skills/metal-xray" ~/.codex/skills/metal-xray
 ```
 
 Run the unit and native regression tests. Native tests require an available Metal device:
@@ -467,12 +488,19 @@ source-backed recompilation.
 
 ### Drive recorded searches with a local model
 
-For a complete end-to-end setup and usage walkthrough with the trained
-Inkling-2-Mini Metal-Loop adapter (`r4`/`r5`/`r6`), see
+For a complete end-to-end setup and usage walkthrough with the optional trained
+140 MB Inkling-2-Mini Metal-Loop adapter ([`sliderforthewin/inkling-2-mini-metal-loop-r6`](https://huggingface.co/sliderforthewin/inkling-2-mini-metal-loop-r6)), see
 [`docs/adapter-workflow.md`](docs/adapter-workflow.md) and
 [`docs/training-alignment.md`](docs/training-alignment.md).
 
 ```bash
+# Fuse the 140 MB adapter onto a local ddalcu/Inkling-2-Mini-MLX-8bit base (symlinks untouched shards):
+hf download sliderforthewin/inkling-2-mini-metal-loop-r6 --local-dir ./r6-adapter
+metal-xray export-adapter \
+  --base ~/.mlx-serve/models/ddalcu/Inkling-2-Mini-MLX-8bit \
+  --adapter ./r6-adapter --out ./packs/inkling-r6-3p --passes 3
+
+# Run autonomous proposal + GPU replay search:
 metal-xray optimize-engine optimizer.json --output results/optimization-001
 metal-xray optimize-engine optimizer.json --output results/optimization-001 --resume
 ```

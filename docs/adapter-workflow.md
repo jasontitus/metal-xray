@@ -65,12 +65,12 @@ When `diagnostics` is enabled, the coordinator constructs the 10-line diagnostic
   pmset -g custom | grep -E "Power|lowpower"
   ```
 
-### Step 1: Install `metal-xray` with Local Tokenizer Support
+### Step 1: Install `metal-xray` with Proposal & Adapter-Export Support
 If your machine has a stale pip index configured, pass `--isolated`:
 
 ```bash
 cd /path/to/metal-xray
-/path/to/.venv/bin/pip install --isolated -e '.[proposals]'
+/path/to/.venv/bin/pip install --isolated -e '.[proposals,export]'
 ```
 
 Verify the CLI and test suite:
@@ -79,27 +79,33 @@ Verify the CLI and test suite:
 PYTHONPATH=src /path/to/.venv/bin/python -m unittest discover -s tests -p "test_*.py" -q
 ```
 
-### Step 2: Export the Inkling-2-Mini Metal-Loop Adapter Pack
-Inside your `inkling-adaptive-loop` checkout (using the same `.venv` with `mlx`, `mlx-vlm`, `safetensors`, `huggingface_hub`, `transformers`):
+### Step 2: Download & Export the 140 MB Inkling-2-Mini Metal-Loop Adapter
+No separate training repository (`inkling-adaptive-loop`) or 19 GB fp16 base model is required. Because the Round 6 Metal-Loop adapter ([`sliderforthewin/inkling-2-mini-metal-loop-r6`](https://huggingface.co/sliderforthewin/inkling-2-mini-metal-loop-r6), `140 MB`) trains 48 recurrent message-gate controller matrices (`layers.6..17.*_message_gate.*`) and `message_input.query` in addition to attention LoRAs, `mlx-serve --lora` cannot attach it as a standard PEFT-only runtime LoRA. Instead, `metal-xray export-adapter` fuses the 140 MB adapter onto a local [`ddalcu/Inkling-2-Mini-MLX-8bit`](https://huggingface.co/ddalcu/Inkling-2-Mini-MLX-8bit) directory in ~15 seconds while keeping the untouched 15.65 GB base shards as symlinks:
 
 ```bash
-cd /path/to/inkling-adaptive-loop
+# 1. Ensure the quantized base checkpoint is present locally (via mlx-serve or hf)
+mlx-serve pull ddalcu/Inkling-2-Mini-MLX-8bit
 
-# Export Round 6 adapter at t=3 (recommended: ~3x faster decode, high compile rate)
-./.venv/bin/python varloop_metal_train.py export ./r6-adapter \
-  --serve-passes 3 --name inkling-r6-3p --out-root ./packs
+# 2. Download ONLY the 140 MB Round 6 adapter from HuggingFace
+hf download sliderforthewin/inkling-2-mini-metal-loop-r6 --local-dir ./r6-adapter
 
-# Verify exported pack files and pass count
-ls -la ./packs/inkling-r6-3p/inkling-2-mini/{config.json,model-loop-override.safetensors}
-grep num_passes ./packs/inkling-r6-3p/inkling-2-mini/config.json
+# 3. Export a ready-to-serve pack at t=3 recurrent passes (recommended: ~3x faster decode, 80% Metal-4 verified-fast)
+/path/to/.venv/bin/metal-xray export-adapter \
+  --base ~/.mlx-serve/models/ddalcu/Inkling-2-Mini-MLX-8bit \
+  --adapter ./r6-adapter \
+  --out ./packs/inkling-r6-3p \
+  --passes 3
+
+# Optional: re-verify all input/output SHA-256 hashes and tensor ownership
+/path/to/.venv/bin/metal-xray export-adapter --verify ./packs/inkling-r6-3p
 ```
 
-> Note: You can export `r4`/`r5` at `t=9` (`--serve-passes 9 --name inkling-r4-9p`) or `t=6` (`--serve-passes 6`) the same way. If you do not want to download the 19 GB fp16 base weights, `varloop_metal_train.py` can also build against a local quantized `Inkling-2-Mini-MLX-8bit` checkpoint (e.g. `~/.mlx-serve/models/ddalcu/Inkling-2-Mini-MLX-8bit`).
+> **Note:** Pass `--passes 6`, `9`, or `12` to export other recurrent loop depths from the exact same 140 MB adapter (`r4`/`r5` adapters work identically). If you prefer downloading a pre-merged standalone directory without running `export-adapter`, [`sliderforthewin/Inkling-2-Mini-Metal-Loop-R6-MLX-8bit`](https://huggingface.co/sliderforthewin/Inkling-2-Mini-Metal-Loop-R6-MLX-8bit) is also available directly via `hf download`.
 
 Smoke-test serving the exported pack manually (the coordinator will later launch and stop its own owned instance on a free port):
 ```bash
 mlx-serve \
-  --model ./packs/inkling-r6-3p/inkling-2-mini \
+  --model ./packs/inkling-r6-3p \
   --host 127.0.0.1 --port 11234 \
   --ctx-size 32768 --max-concurrent 8 \
   --warmup-full --no-plugins --no-vision
