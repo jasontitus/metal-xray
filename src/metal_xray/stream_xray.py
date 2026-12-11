@@ -1,0 +1,751 @@
+"""Cross-boundary CPU / GPU / SSD streaming profiler, critical-path analyzer, and Perfetto exporter.
+
+Unifies two capture tiers onto one event schema (`sushi.timeline.v1`):
+- Tier 1 (zero instrumentation): macOS `xctrace` (`Metal System Trace` + `File Activity`) + `macmon`.
+- Tier 2 (exact Metal 4 causality): Sushi's opt-in `SUSHI_TIMELINE_TRACE=<path.jsonl>` hook.
+
+Produces:
+- Exact 3-lane critical-path decomposition (GPU compute, SSD-stalled GPU idle, CPU-stalled GPU idle,
+  and hidden/overlapped SSD & CPU work).
+- SSD boundary forensics (active NVMe GB/s vs ceiling, read-size histogram, p50/p95/p99 latency,
+  direct-I/O ratio, expert cache hit rate).
+- CPU boundary forensics (`verify_build`, `ple_sync`, `engram_wait`, `bounce_copy`, `lock_wait`).
+- Per-layer stall hotspot table + actionable bottleneck prescriptions.
+- Chrome / Perfetto Trace Event JSON (`.pftrace.json`) for `https://ui.perfetto.dev`.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+from typing import Any
+import xml.etree.ElementTree as ET
+
+from . import engine_adapter as engine
+from .engine_profile import (
+    _check_clean_environment,
+    _launched_process,
+    _parse_nonneg_seconds,
+    _prompt_argv,
+    _save,
+    _sha,
+    _terminate_process_group,
+    _write_private,
+    _xctrace_env_args,
+    _xml_reference_resolver,
+    parse_metal_intervals,
+    parse_sushi_engine_log,
+)
+from .thermal_guard import ClockThermalRecorder, wait_thermal_gate
+
+VALID_LANES = frozenset({"gpu", "cpu", "ssd", "mem"})
+_SSD_WAIT_EVENTS = frozenset({"gpu.wait_slab", "gpu.wait_kvp", "ssd.wait_slab", "ssd.wait_kvp"})
+_CPU_BLOCKING_EVENTS = frozenset({
+    "cpu.verify_build",
+    "cpu.draft",
+    "cpu.ple_sync",
+    "cpu.engram_wait",
+    "cpu.route",
+    "cpu.bounce_copy",
+    "cpu.lock_wait",
+    "cpu.prepare",
+})
+_SSD_READ_EVENTS = frozenset({"ssd.pread", "ssd.fill_pread", "ssd.kvp_read", "ssd.prefix_read", "ssd.read"})
+_SSD_WRITE_EVENTS = frozenset({"ssd.pwrite", "ssd.kvp_write", "ssd.prefix_write", "ssd.write"})
+_LANE_PID = {"gpu": 1, "cpu": 2, "ssd": 3, "mem": 4}
+
+
+def _merge_intervals(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    valid = sorted((a, b) for a, b in spans if b > a)
+    if not valid:
+        return []
+    merged: list[tuple[int, int]] = [valid[0]]
+    for a, b in valid[1:]:
+        pa, pb = merged[-1]
+        if a <= pb:
+            if b > pb:
+                merged[-1] = (pa, b)
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def _interval_total(spans: list[tuple[int, int]]) -> int:
+    return sum(b - a for a, b in spans)
+
+
+def _intersect_intervals(a_list: list[tuple[int, int]], b_list: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    i = j = 0
+    while i < len(a_list) and j < len(b_list):
+        lo = max(a_list[i][0], b_list[j][0])
+        hi = min(a_list[i][1], b_list[j][1])
+        if hi > lo:
+            out.append((lo, hi))
+        if a_list[i][1] < b_list[j][1]:
+            i += 1
+        else:
+            j += 1
+    return out
+
+
+def _subtract_intervals(base: list[tuple[int, int]], cut: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not base or not cut:
+        return list(base)
+    out: list[tuple[int, int]] = []
+    j = 0
+    for a, b in base:
+        cur = a
+        while j < len(cut) and cut[j][1] <= cur:
+            j += 1
+        k = j
+        while k < len(cut) and cut[k][0] < b:
+            if cut[k][0] > cur:
+                out.append((cur, cut[k][0]))
+            cur = max(cur, cut[k][1])
+            if cur >= b:
+                break
+            k += 1
+        if cur < b:
+            out.append((cur, b))
+    return out
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    pos = (pct / 100.0) * (len(ordered) - 1)
+    lo = int(math.floor(pos))
+    hi = min(lo + 1, len(ordered) - 1)
+    frac = pos - lo
+    return ordered[lo] + frac * (ordered[hi] - ordered[lo])
+
+
+def _size_bucket(nbytes: int) -> str:
+    if nbytes < 16 * 1024:
+        return "<16KiB"
+    if nbytes < 64 * 1024:
+        return "16-64KiB"
+    if nbytes < 256 * 1024:
+        return "64-256KiB"
+    if nbytes < 1024 * 1024:
+        return "256KiB-1MiB"
+    return ">=1MiB"
+
+
+def parse_timeline_jsonl(
+    source: str | Path,
+    *,
+    start_after: float | None = None,
+    end_before: float | None = None,
+) -> list[dict[str, Any]]:
+    """Load `sushi.timeline.v1` JSONL events, normalizing timestamps relative to trace start."""
+    start_s = _parse_nonneg_seconds(start_after, "start_after", allow_zero=True)
+    end_s = _parse_nonneg_seconds(end_before, "end_before", allow_zero=False)
+    if start_s is not None and end_s is not None and end_s <= start_s:
+        raise ValueError("end_before must be greater than start_after")
+
+    path = Path(source).expanduser()
+    text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else str(source)
+    raw_events: list[dict[str, Any]] = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError as exc:
+            raise ValueError(f"invalid timeline JSON on line {lineno}: {exc}") from exc
+        if not isinstance(obj, dict):
+            continue
+        lane = str(obj.get("lane", "")).lower()
+        event = str(obj.get("event", "")).strip()
+        if lane not in VALID_LANES or not event:
+            continue
+        try:
+            ts_ns = int(obj["ts_ns"])
+            dur_ns = int(obj.get("dur_ns", 0))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"timeline line {lineno} lacks integer ts_ns/dur_ns") from exc
+        if ts_ns < 0 or dur_ns < 0:
+            raise ValueError(f"timeline line {lineno} has negative ts_ns or dur_ns")
+        raw_events.append({
+            "v": int(obj.get("v", 1)),
+            "ts_ns": ts_ns,
+            "dur_ns": dur_ns,
+            "lane": lane,
+            "event": event,
+            "tid": str(obj.get("tid") or lane),
+            "layer": int(obj["layer"]) if obj.get("layer") is not None else -1,
+            "bytes": int(obj.get("bytes") or 0),
+            "meta": dict(obj["meta"]) if isinstance(obj.get("meta"), dict) else {},
+        })
+
+    if not raw_events:
+        return []
+    origin = min(ev["ts_ns"] for ev in raw_events)
+    start_ns = None if start_s is None else int(round(start_s * 1e9))
+    end_ns = None if end_s is None else int(round(end_s * 1e9))
+
+    normalized: list[dict[str, Any]] = []
+    for ev in raw_events:
+        rel = ev["ts_ns"] - origin
+        if start_ns is not None and rel + ev["dur_ns"] <= start_ns:
+            continue
+        if end_ns is not None and rel >= end_ns:
+            continue
+        ev_copy = dict(ev)
+        ev_copy["ts_ns"] = rel
+        normalized.append(ev_copy)
+    normalized.sort(key=lambda e: (e["ts_ns"], e["lane"], e["event"]))
+    return normalized
+
+
+def parse_xctrace_file_activity(xml_text: str, *, pid: int | None = None) -> list[dict[str, Any]]:
+    """Parse `xctrace` File Activity / syscall XML table into `sushi.timeline.v1` SSD events."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise ValueError("invalid xctrace file-activity XML") from exc
+    resolve = _xml_reference_resolver(root)
+    schemas = root.findall(".//schema")
+    if not schemas:
+        return []
+    schema = schemas[0]
+    cols = [c.findtext("mnemonic") or "" for c in schema.findall("col")]
+    events: list[dict[str, Any]] = []
+    for row in root.iter("row"):
+        cells = list(row)
+        if len(cells) != len(cols):
+            continue
+        vals: dict[str, Any] = {}
+        for col, cell in zip(cols, cells):
+            rc = resolve(cell)
+            vals[col] = None if (rc is None or rc.tag == "sentinel") else rc
+        if pid is not None and vals.get("process") is not None:
+            pnode = vals["process"]
+            pid_el = pnode.find("pid")
+            rpid = None
+            if pid_el is not None:
+                rp = resolve(pid_el)
+                if rp is not None and (rp.text or "").strip().isdigit():
+                    rpid = int(rp.text.strip())
+            else:
+                m = re.search(r"\((\d+)\)\s*$", pnode.get("fmt") or pnode.text or "")
+                if m:
+                    rpid = int(m.group(1))
+            if rpid is not None and rpid != pid:
+                continue
+        def _first(*keys: str) -> Any:
+            for k in keys:
+                if vals.get(k) is not None:
+                    return vals[k]
+            return None
+
+        st_node = _first("start", "time")
+        dur_node = _first("duration")
+        if st_node is None or dur_node is None:
+            continue
+        try:
+            ts_ns = int((st_node.text or "").strip())
+            dur_ns = int((dur_node.text or "").strip())
+        except ValueError:
+            continue
+        if ts_ns < 0 or dur_ns < 0:
+            continue
+        op_node = _first("operation", "syscall", "name")
+        op = ((op_node.get("fmt") or op_node.text or "") if op_node is not None else "").lower()
+        size_node = _first("bytes", "size", "byte-count")
+        nbytes = 0
+        if size_node is not None:
+            txt = (size_node.text or "").strip()
+            if txt.isdigit():
+                nbytes = int(txt)
+        path_node = _first("path", "file-path")
+        fpath = ((path_node.get("fmt") or path_node.text or "") if path_node is not None else "").strip()
+        if "write" in op:
+            ev_name = "ssd.kvp_write" if fpath.endswith(".kvp") else "ssd.pwrite"
+        elif "read" in op:
+            ev_name = "ssd.kvp_read" if fpath.endswith(".kvp") else "ssd.pread"
+        else:
+            continue
+        events.append({
+            "v": 1,
+            "ts_ns": ts_ns,
+            "dur_ns": dur_ns,
+            "lane": "ssd",
+            "event": ev_name,
+            "tid": "xctrace-io",
+            "layer": -1,
+            "bytes": nbytes,
+            "meta": {"path": fpath, "op": op} if fpath else {"op": op},
+        })
+    return events
+
+
+def analyze_stream_timeline(
+    events: list[dict[str, Any]],
+    *,
+    nvme_ceiling_gbs: float = 6.5,
+) -> dict[str, Any]:
+    """Compute 3-lane CPU/GPU/SSD critical-path decomposition, forensics, and actionable findings."""
+    if not events:
+        return {
+            "ok": False,
+            "kind": "stream_xray",
+            "reason": "no timeline events in window",
+            "event_count": 0,
+        }
+
+    gpu_pass_spans: list[tuple[int, int]] = []
+    ssd_wait_spans: list[tuple[int, int]] = []
+    ssd_all_spans: list[tuple[int, int]] = []
+    ssd_read_spans: list[tuple[int, int]] = []
+    cpu_block_spans: list[tuple[int, int]] = []
+
+    read_lat_us: list[float] = []
+    write_lat_us: list[float] = []
+    read_size_hist: dict[str, int] = {
+        "<16KiB": 0, "16-64KiB": 0, "64-256KiB": 0, "256KiB-1MiB": 0, ">=1MiB": 0,
+    }
+    total_read_bytes = 0
+    total_write_bytes = 0
+    reads_total = 0
+    reads_direct = 0
+    writes_total = 0
+    cache_hits = 0
+    cache_misses = 0
+
+    cpu_by_event: dict[str, list[float]] = defaultdict(list)
+    layer_stats: dict[int, dict[str, Any]] = defaultdict(lambda: {
+        "wait_ns": 0, "ssd_ns": 0, "engram_ns": 0,
+        "read_bytes": 0, "write_bytes": 0, "reads": 0,
+        "hits": 0, "misses": 0,
+    })
+    ssd_workers: set[str] = set()
+
+    for ev in events:
+        a = int(ev["ts_ns"])
+        d = int(ev["dur_ns"])
+        b = a + d
+        lane = ev["lane"]
+        name = ev["event"]
+        layer = int(ev.get("layer", -1))
+        nbytes = int(ev.get("bytes", 0))
+        meta = ev.get("meta") or {}
+
+        if "hits" in meta:
+            cache_hits += int(meta["hits"])
+            if layer >= 0:
+                layer_stats[layer]["hits"] += int(meta["hits"])
+        if "misses" in meta:
+            cache_misses += int(meta["misses"])
+            if layer >= 0:
+                layer_stats[layer]["misses"] += int(meta["misses"])
+
+        if name == "gpu.pass" or (lane == "gpu" and name not in _SSD_WAIT_EVENTS):
+            gpu_pass_spans.append((a, b))
+        elif name in _SSD_WAIT_EVENTS:
+            ssd_wait_spans.append((a, b))
+            if layer >= 0:
+                layer_stats[layer]["wait_ns"] += d
+
+        if lane == "ssd":
+            ssd_all_spans.append((a, b))
+            ssd_workers.add(str(ev.get("tid") or "ssd"))
+            if name in _SSD_READ_EVENTS or ("read" in name and "write" not in name):
+                ssd_read_spans.append((a, b))
+                reads_total += 1
+                total_read_bytes += nbytes
+                read_lat_us.append(d / 1e3)
+                if nbytes > 0:
+                    read_size_hist[_size_bucket(nbytes)] += 1
+                if meta.get("direct"):
+                    reads_direct += 1
+                if layer >= 0:
+                    layer_stats[layer]["ssd_ns"] += d
+                    layer_stats[layer]["read_bytes"] += nbytes
+                    layer_stats[layer]["reads"] += 1
+            elif name in _SSD_WRITE_EVENTS or "write" in name:
+                writes_total += 1
+                total_write_bytes += nbytes
+                write_lat_us.append(d / 1e3)
+                if layer >= 0:
+                    layer_stats[layer]["ssd_ns"] += d
+                    layer_stats[layer]["write_bytes"] += nbytes
+
+        if lane == "cpu":
+            cpu_by_event[name].append(d / 1e3)
+            if name in _CPU_BLOCKING_EVENTS or name != "cpu.gpu_wait":
+                cpu_block_spans.append((a, b))
+            if name == "cpu.engram_wait" and layer >= 0:
+                layer_stats[layer]["engram_ns"] += d
+
+    # Window span: bound to GPU active window if GPU passes exist, else all events
+    all_spans = gpu_pass_spans or [(int(e["ts_ns"]), int(e["ts_ns"]) + int(e["dur_ns"])) for e in events]
+    win_start = min(a for a, _ in all_spans)
+    win_end = max(b for _, b in all_spans)
+    window_ns = max(1, win_end - win_start)
+
+    gpu_busy = _merge_intervals(gpu_pass_spans)
+    gpu_idle = _subtract_intervals([(win_start, win_end)], gpu_busy) if gpu_busy else [(win_start, win_end)]
+    ssd_active = _merge_intervals(ssd_all_spans)
+    ssd_reads_merged = _merge_intervals(ssd_read_spans)
+    cpu_block = _merge_intervals(cpu_block_spans)
+
+    # Causal attribution of GPU idle gaps:
+    # 1) Explicit wait_slab/wait_kvp spans overlapping GPU idle (or temporal SSD overlap if no explicit waits)
+    if ssd_wait_spans:
+        explicit_ssd_wait = _merge_intervals(ssd_wait_spans)
+        ssd_stalled = _intersect_intervals(gpu_idle, explicit_ssd_wait)
+        attribution_mode = "explicit_causal"
+    else:
+        ssd_stalled = _intersect_intervals(gpu_idle, ssd_active)
+        attribution_mode = "temporal_overlap"
+
+    remaining_idle = _subtract_intervals(gpu_idle, ssd_stalled)
+    cpu_stalled = _intersect_intervals(remaining_idle, cpu_block)
+    unattributed_idle = _subtract_intervals(remaining_idle, cpu_stalled)
+
+    # Hidden / overlapped work (masked behind GPU compute)
+    ssd_overlapped = _intersect_intervals(ssd_active, gpu_busy)
+    cpu_overlapped = _intersect_intervals(cpu_block, gpu_busy)
+
+    gpu_busy_ns = _interval_total(gpu_busy)
+    gpu_idle_ns = _interval_total(gpu_idle)
+    ssd_stalled_ns = _interval_total(ssd_stalled)
+    cpu_stalled_ns = _interval_total(cpu_stalled)
+    unattrib_ns = _interval_total(unattributed_idle)
+    ssd_active_ns = _interval_total(ssd_active)
+    ssd_reads_ns = _interval_total(ssd_reads_merged)
+    ssd_overlapped_ns = _interval_total(ssd_overlapped)
+    cpu_overlapped_ns = _interval_total(cpu_overlapped)
+
+    ssd_active_gbs = (total_read_bytes / ssd_reads_ns) if ssd_reads_ns > 0 else 0.0
+    ssd_wall_gbs = (total_read_bytes / window_ns) if window_ns > 0 else 0.0
+    small_reads = read_size_hist["<16KiB"] + read_size_hist["16-64KiB"]
+    sized_reads = sum(read_size_hist.values())
+    small_read_frac = (small_reads / sized_reads) if sized_reads > 0 else 0.0
+    total_lookups = cache_hits + cache_misses
+    hit_rate = (cache_hits / total_lookups) if total_lookups > 0 else None
+
+    critical_path = {
+        "attribution_mode": attribution_mode,
+        "window_ms": round(window_ns / 1e6, 3),
+        "gpu_busy_ms": round(gpu_busy_ns / 1e6, 3),
+        "gpu_busy_pct": round(100.0 * gpu_busy_ns / window_ns, 2),
+        "gpu_idle_ms": round(gpu_idle_ns / 1e6, 3),
+        "stalled_on_ssd_ms": round(ssd_stalled_ns / 1e6, 3),
+        "stalled_on_ssd_pct": round(100.0 * ssd_stalled_ns / window_ns, 2),
+        "stalled_on_cpu_ms": round(cpu_stalled_ns / 1e6, 3),
+        "stalled_on_cpu_pct": round(100.0 * cpu_stalled_ns / window_ns, 2),
+        "unattributed_idle_ms": round(unattrib_ns / 1e6, 3),
+        "unattributed_idle_pct": round(100.0 * unattrib_ns / window_ns, 2),
+        "ssd_overlapped_ms": round(ssd_overlapped_ns / 1e6, 3),
+        "ssd_overlap_pct": round(100.0 * ssd_overlapped_ns / ssd_active_ns, 1) if ssd_active_ns else 0.0,
+        "cpu_overlapped_ms": round(cpu_overlapped_ns / 1e6, 3),
+    }
+
+    ssd_forensics = {
+        "workers_observed": len(ssd_workers),
+        "reads": reads_total,
+        "reads_direct": reads_direct,
+        "writes": writes_total,
+        "read_mb": round(total_read_bytes / (1024 * 1024), 2),
+        "write_mb": round(total_write_bytes / (1024 * 1024), 2),
+        "active_read_gbs": round(ssd_active_gbs, 2),
+        "wall_read_gbs": round(ssd_wall_gbs, 2),
+        "nvme_ceiling_gbs": float(nvme_ceiling_gbs),
+        "read_lat_p50_us": round(_percentile(read_lat_us, 50), 1),
+        "read_lat_p95_us": round(_percentile(read_lat_us, 95), 1),
+        "read_lat_p99_us": round(_percentile(read_lat_us, 99), 1),
+        "write_lat_p50_us": round(_percentile(write_lat_us, 50), 1),
+        "read_size_histogram": read_size_hist,
+        "small_read_pct": round(small_read_frac * 100.0, 1),
+        "cache_hits": cache_hits,
+        "cache_misses": cache_misses,
+        "cache_hit_pct": round(hit_rate * 100.0, 1) if hit_rate is not None else None,
+    }
+
+    cpu_forensics = {
+        ev_name: {
+            "count": len(lats),
+            "total_ms": round(sum(lats) / 1e3, 3),
+            "p50_us": round(_percentile(lats, 50), 1),
+            "p95_us": round(_percentile(lats, 95), 1),
+        }
+        for ev_name, lats in sorted(cpu_by_event.items(), key=lambda kv: -sum(kv[1]))
+    }
+
+    layer_hotspots = []
+    for layer_id, st in layer_stats.items():
+        l_tot = st["hits"] + st["misses"]
+        layer_hotspots.append({
+            "layer": layer_id,
+            "wait_ms": round(st["wait_ns"] / 1e6, 3),
+            "ssd_ms": round(st["ssd_ns"] / 1e6, 3),
+            "engram_ms": round(st["engram_ns"] / 1e6, 3),
+            "read_mb": round(st["read_bytes"] / (1024 * 1024), 2),
+            "reads": st["reads"],
+            "hit_pct": round(100.0 * st["hits"] / l_tot, 1) if l_tot > 0 else None,
+        })
+    layer_hotspots.sort(key=lambda r: (-r["wait_ms"], -r["ssd_ms"], -r["engram_ms"], r["layer"]))
+
+    # Actionable bottleneck classification & prescriptions
+    findings: list[dict[str, str]] = []
+    if critical_path["stalled_on_ssd_pct"] >= 10.0:
+        top_l = ", ".join(f"L{r['layer']}({r['wait_ms']:.1f}ms)" for r in layer_hotspots[:3] if r["wait_ms"] > 0)
+        suffix = f" [top: {top_l}]" if top_l else ""
+        findings.append({
+            "severity": "high",
+            "category": "ssd_stall",
+            "message": (
+                f"SSD-bound: {critical_path['stalled_on_ssd_pct']:.1f}% of wall time "
+                f"({critical_path['stalled_on_ssd_ms']:.1f} ms) stalled waiting on SSD I/O; "
+                f"only {critical_path['ssd_overlap_pct']:.0f}% of SSD I/O was hidden behind GPU{suffix}."
+            ),
+        })
+    if sized_reads >= 8 and small_read_frac >= 0.40 and ssd_active_gbs < nvme_ceiling_gbs * 0.65:
+        findings.append({
+            "severity": "medium",
+            "category": "ssd_fragmentation",
+            "message": (
+                f"Small-read fragmentation: {ssd_forensics['small_read_pct']:.0f}% of SSD reads are <64 KiB "
+                f"({ssd_active_gbs:.2f} GB/s active vs ~{nvme_ceiling_gbs:.1f} GB/s NVMe ceiling); "
+                "coalesce adjacent expert/page reads to >=256 KiB."
+            ),
+        })
+    if hit_rate is not None and hit_rate < 0.50 and total_lookups >= 10:
+        findings.append({
+            "severity": "medium",
+            "category": "cache_thrash",
+            "message": (
+                f"Low streamed expert cache hit rate ({ssd_forensics['cache_hit_pct']:.1f}% across {total_lookups} lookups); "
+                "check LRU residency budget or prefetch over-eviction."
+            ),
+        })
+    if critical_path["stalled_on_cpu_pct"] >= 8.0:
+        top_cpu = next(iter(cpu_forensics.items()), None)
+        detail = f" (top: {top_cpu[0]} {top_cpu[1]['total_ms']:.1f} ms, p95 {top_cpu[1]['p95_us']:.0f} µs)" if top_cpu else ""
+        findings.append({
+            "severity": "high" if critical_path["stalled_on_cpu_pct"] >= 15.0 else "medium",
+            "category": "cpu_stall",
+            "message": (
+                f"CPU-side GPU bubble: {critical_path['stalled_on_cpu_pct']:.1f}% of wall time "
+                f"({critical_path['stalled_on_cpu_ms']:.1f} ms) GPU idle overlapped CPU work{detail}."
+            ),
+        })
+    if not findings and critical_path["gpu_busy_pct"] >= 85.0:
+        findings.append({
+            "severity": "info",
+            "category": "gpu_bound",
+            "message": (
+                f"GPU-bound ({critical_path['gpu_busy_pct']:.1f}% busy); CPU/SSD overlap is healthy — "
+                "optimize GPU kernels via `metal-xray shader-profile` / `analyze-trace`."
+            ),
+        })
+
+    return {
+        "ok": True,
+        "kind": "stream_xray",
+        "event_count": len(events),
+        "critical_path": critical_path,
+        "ssd": ssd_forensics,
+        "cpu": cpu_forensics,
+        "layer_hotspots": layer_hotspots[:20],
+        "findings": findings,
+    }
+
+
+def export_perfetto_trace(events: list[dict[str, Any]], output_path: str | Path) -> Path:
+    """Export normalized `sushi.timeline.v1` events as Chrome/Perfetto Trace Event JSON (`.pftrace.json`)."""
+    out = Path(output_path).expanduser()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    trace_events: list[dict[str, Any]] = [
+        {"ph": "M", "pid": 1, "tid": 0, "name": "process_name", "args": {"name": "GPU"}},
+        {"ph": "M", "pid": 2, "tid": 0, "name": "process_name", "args": {"name": "CPU"}},
+        {"ph": "M", "pid": 3, "tid": 0, "name": "process_name", "args": {"name": "SSD / NVMe"}},
+        {"ph": "M", "pid": 4, "tid": 0, "name": "process_name", "args": {"name": "Memory"}},
+    ]
+    tid_map: dict[tuple[int, str], int] = {}
+    next_tid: dict[int, int] = defaultdict(lambda: 1)
+
+    for ev in events:
+        pid = _LANE_PID.get(ev["lane"], 2)
+        tlabel = str(ev.get("tid") or ev["lane"])
+        key = (pid, tlabel)
+        if key not in tid_map:
+            tid_num = next_tid[pid]
+            next_tid[pid] += 1
+            tid_map[key] = tid_num
+            trace_events.append({
+                "ph": "M", "pid": pid, "tid": tid_num,
+                "name": "thread_name", "args": {"name": tlabel},
+            })
+        tid_num = tid_map[key]
+        args: dict[str, Any] = dict(ev.get("meta") or {})
+        if int(ev.get("layer", -1)) >= 0:
+            args["layer"] = int(ev["layer"])
+        if int(ev.get("bytes", 0)) > 0:
+            args["bytes"] = int(ev["bytes"])
+            if int(ev["dur_ns"]) > 0:
+                args["gbps"] = round(int(ev["bytes"]) / int(ev["dur_ns"]), 2)
+        label = ev["event"]
+        if int(ev.get("layer", -1)) >= 0:
+            label = f"{label} L{ev['layer']}"
+        trace_events.append({
+            "ph": "X",
+            "pid": pid,
+            "tid": tid_num,
+            "cat": ev["lane"],
+            "name": label,
+            "ts": round(int(ev["ts_ns"]) / 1e3, 3),
+            "dur": round(int(ev["dur_ns"]) / 1e3, 3),
+            "args": args,
+        })
+
+    out.write_text(json.dumps({"traceEvents": trace_events}, separators=(",", ":")), encoding="utf-8")
+    return out
+
+
+def stream_profile(
+    manifest_path: str | Path,
+    output: str | Path,
+    *,
+    prompt: str | None = None,
+    seconds: int = 35,
+    max_tokens: int = 256,
+    start_after: float | None = None,
+    end_before: float | None = None,
+    thermal_gate_c: float | None = None,
+    use_xctrace: bool = False,
+    nvme_ceiling_gbs: float = 6.5,
+    perfetto_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run an owned engine under Tier 2 (`SUSHI_TIMELINE_TRACE`) and/or Tier 1 (`xctrace`), then analyze."""
+    manifest, command, cwd, executable_hash, _, frozen = engine._manifest(Path(manifest_path))
+    if manifest.get("capture"):
+        raise ValueError("stream profile cannot use capture options")
+    out = Path(output).expanduser().absolute()
+    out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    _save(out / "manifest.json", manifest)
+
+    engine_name = manifest.get("engine")
+    bench_output = (out / "sushi-bench") if engine_name == "sushi" else None
+    argv = _prompt_argv(command, prompt, max_tokens=max_tokens, engine_name=engine_name, bench_output=bench_output)
+
+    launch_env = dict(manifest["launch"].get("env", {}))
+    timeline_file = out / "timeline.jsonl"
+    if engine_name == "sushi":
+        launch_env["SUSHI_TIMELINE_TRACE"] = str(timeline_file)
+    environment = {**os.environ, **launch_env}
+    _check_clean_environment(environment, "stream profile")
+
+    gate_info = wait_thermal_gate(thermal_gate_c) if thermal_gate_c is not None else None
+    recorder = ClockThermalRecorder() if thermal_gate_c is not None else None
+    if recorder is not None:
+        recorder.start()
+
+    trace_path = out / "stream.trace"
+    if use_xctrace:
+        if sys.platform != "darwin" or not shutil.which("xcrun"):
+            raise ValueError("xctrace stream profiling requires macOS and Xcode xctrace")
+        xctrace_env = _xctrace_env_args(launch_env)
+        run_cmd = [
+            "xcrun", "xctrace", "record",
+            "--template", "Metal System Trace",
+            "--instrument", "File Activity",
+            "--time-limit", f"{int(seconds)}s",
+            "--no-prompt", *xctrace_env,
+            "--output", str(trace_path),
+            "--launch", "--", *argv,
+        ]
+    else:
+        run_cmd = argv
+
+    log_path = out / "run.log"
+    telemetry = None
+    try:
+        with log_path.open("wb") as log_stream:
+            proc = subprocess.Popen(
+                run_cmd, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
+                stdout=log_stream, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+            try:
+                proc.wait(timeout=int(seconds) + 180)
+            except BaseException as exc:
+                _terminate_process_group(proc)
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    raise ValueError("stream profile timed out; see run.log") from None
+                raise
+    finally:
+        if recorder is not None:
+            telemetry = recorder.stop()
+
+    if proc.returncode:
+        raise ValueError(f"stream profile command failed (rc={proc.returncode}); see run.log")
+    if _sha(command[0]) != executable_hash:
+        raise ValueError("launch executable changed during stream profile")
+    for original, resolved, digest in frozen:
+        if original.resolve(strict=True) != resolved or _sha(resolved) != digest:
+            raise ValueError("declared artifact changed during stream profile")
+
+    events: list[dict[str, Any]] = []
+    if timeline_file.is_file() and timeline_file.stat().st_size > 0:
+        events.extend(parse_timeline_jsonl(timeline_file, start_after=start_after, end_before=end_before))
+    elif use_xctrace and trace_path.exists():
+        target = _launched_process(trace_path, out)
+        # Export Metal intervals + File Activity XML
+        for schema, fname, kind in (
+            ("metal-gpu-intervals", "gpu-intervals.xml", "gpu"),
+            ("syscall", "file-activity.xml", "ssd"),
+        ):
+            xp = f'/trace-toc/run[1]/data/table[@schema="{schema}"]'
+            exp = subprocess.run(
+                ["xcrun", "xctrace", "export", "--input", str(trace_path), "--xpath", xp],
+                capture_output=True, text=True, timeout=60,
+            )
+            if exp.returncode == 0 and exp.stdout.strip():
+                _write_private(out / fname, exp.stdout)
+                if kind == "gpu":
+                    for row in parse_metal_intervals(exp.stdout, target["pid"]):
+                        if row.get("gpu_active") and row["end_ns"] > row["start_ns"]:
+                            events.append({
+                                "v": 1, "ts_ns": row["start_ns"], "dur_ns": row["end_ns"] - row["start_ns"],
+                                "lane": "gpu", "event": "gpu.pass", "tid": "gpu0", "layer": -1, "bytes": 0, "meta": {},
+                            })
+                else:
+                    events.extend(parse_xctrace_file_activity(exp.stdout, pid=target["pid"]))
+
+    report = analyze_stream_timeline(events, nvme_ceiling_gbs=nvme_ceiling_gbs)
+    report["output_dir"] = str(out)
+    if timeline_file.is_file():
+        report["timeline_path"] = str(timeline_file)
+    if gate_info is not None:
+        report["thermal_gate"] = gate_info
+    if telemetry is not None:
+        report["telemetry"] = telemetry
+    if bench_output is not None:
+        bench_log = bench_output / "server.log"
+        if bench_log.is_file():
+            eng = parse_sushi_engine_log(bench_log.read_text(encoding="utf-8", errors="replace"))
+            if eng:
+                report["engine_telemetry"] = eng
+
+    pf_target = Path(perfetto_path) if perfetto_path is not None else (out / "stream.pftrace.json")
+    if events:
+        export_perfetto_trace(events, pf_target)
+        report["perfetto_path"] = str(pf_target)
+
+    _save(out / "stream-report.json", report)
+    return report

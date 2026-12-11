@@ -1,0 +1,129 @@
+"""Unit & CLI tests for cross-boundary CPU / GPU / SSD stream-xray analysis and Perfetto export."""
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+
+from metal_xray import cli, reporting, stream_xray
+
+
+class StreamXrayTests(unittest.TestCase):
+    def _sample_events_jsonl(self) -> str:
+        # 10 ms total window [0, 10_000_000 ns]:
+        # GPU passes: [0, 4ms] and [7ms, 10ms] -> 7ms busy (70%), 3ms idle [4ms, 7ms]
+        # SSD pread L18: [2ms, 6ms] (4ms total; 2ms overlapped with GPU, 2ms during idle), 16 MiB (2x 8 MiB or 1x 16 MiB)
+        # Explicit gpu.wait_slab L18: [4ms, 6ms] -> 2ms stalled on SSD (20%)
+        # CPU verify_build: [6ms, 7ms] -> 1ms stalled on CPU (10%)
+        base = 1_000_000_000_000
+        rows = [
+            {"v": 1, "ts_ns": base + 0,         "dur_ns": 4_000_000, "lane": "gpu", "event": "gpu.pass",         "tid": "gpu0",   "layer": -1, "bytes": 0},
+            {"v": 1, "ts_ns": base + 2_000_000, "dur_ns": 4_000_000, "lane": "ssd", "event": "ssd.pread",        "tid": "fill-0", "layer": 18, "bytes": 16 * 1024 * 1024, "meta": {"direct": True, "hits": 2, "misses": 8}},
+            {"v": 1, "ts_ns": base + 4_000_000, "dur_ns": 2_000_000, "lane": "gpu", "event": "gpu.wait_slab",    "tid": "main",   "layer": 18, "bytes": 0},
+            {"v": 1, "ts_ns": base + 6_000_000, "dur_ns": 1_000_000, "lane": "cpu", "event": "cpu.verify_build", "tid": "main",   "layer": -1, "bytes": 0},
+            {"v": 1, "ts_ns": base + 7_000_000, "dur_ns": 3_000_000, "lane": "gpu", "event": "gpu.pass",         "tid": "gpu0",   "layer": -1, "bytes": 0},
+        ]
+        return "\n".join(json.dumps(r) for r in rows) + "\n"
+
+    def test_critical_path_exact_decomposition_and_ssd_forensics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tl = Path(directory) / "timeline.jsonl"
+            tl.write_text(self._sample_events_jsonl(), encoding="utf-8")
+            events = stream_xray.parse_timeline_jsonl(tl)
+            self.assertEqual(len(events), 5)
+
+            rep = stream_xray.analyze_stream_timeline(events, nvme_ceiling_gbs=6.5)
+            self.assertTrue(rep["ok"])
+            cp = rep["critical_path"]
+            self.assertEqual(cp["attribution_mode"], "explicit_causal")
+            self.assertAlmostEqual(cp["window_ms"], 10.0)
+            self.assertAlmostEqual(cp["gpu_busy_ms"], 7.0)
+            self.assertAlmostEqual(cp["gpu_busy_pct"], 70.0)
+            self.assertAlmostEqual(cp["stalled_on_ssd_ms"], 2.0)
+            self.assertAlmostEqual(cp["stalled_on_ssd_pct"], 20.0)
+            self.assertAlmostEqual(cp["stalled_on_cpu_ms"], 1.0)
+            self.assertAlmostEqual(cp["stalled_on_cpu_pct"], 10.0)
+            self.assertAlmostEqual(cp["unattributed_idle_ms"], 0.0)
+            # 2ms of the 4ms SSD pread overlapped with GPU [2ms, 4ms] => 50% hidden!
+            self.assertAlmostEqual(cp["ssd_overlapped_ms"], 2.0)
+            self.assertAlmostEqual(cp["ssd_overlap_pct"], 50.0)
+
+            ssd = rep["ssd"]
+            self.assertEqual(ssd["reads"], 1)
+            self.assertEqual(ssd["reads_direct"], 1)
+            self.assertAlmostEqual(ssd["read_mb"], 16.0)
+            self.assertAlmostEqual(ssd["cache_hit_pct"], 20.0)
+            self.assertEqual(ssd["read_size_histogram"][">=1MiB"], 1)
+            self.assertEqual(rep["layer_hotspots"][0]["layer"], 18)
+            self.assertAlmostEqual(rep["layer_hotspots"][0]["wait_ms"], 2.0)
+
+            cats = {f["category"] for f in rep["findings"]}
+            self.assertIn("ssd_stall", cats)
+            self.assertIn("cache_thrash", cats)
+            self.assertIn("cpu_stall", cats)
+
+    def test_perfetto_export_and_cli_stream_analyze_markdown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tl = root / "timeline.jsonl"
+            tl.write_text(self._sample_events_jsonl(), encoding="utf-8")
+            pf = root / "out.pftrace.json"
+            md = root / "report.md"
+
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = cli.main([
+                    "stream-analyze", str(tl),
+                    "--perfetto", str(pf),
+                    "--report-md", str(md),
+                    "--format", "markdown",
+                ])
+            self.assertEqual(code, 0, err.getvalue())
+            rendered = out.getvalue()
+            self.assertIn("### CPU / GPU / SSD Stream X-Ray", rendered)
+            self.assertIn("GPU Stalled on SSD", rendered)
+            self.assertIn("L18", rendered)
+            self.assertTrue(md.is_file())
+            self.assertTrue(pf.is_file())
+
+            pf_data = json.loads(pf.read_text(encoding="utf-8"))
+            self.assertIn("traceEvents", pf_data)
+            x_events = [e for e in pf_data["traceEvents"] if e.get("ph") == "X"]
+            self.assertEqual(len(x_events), 5)
+            self.assertTrue(any(e["name"] == "ssd.pread L18" and e["pid"] == 3 for e in x_events))
+
+    def test_xctrace_file_activity_parser_and_temporal_fallback(self):
+        xml = """<trace-query-result><node><schema name="syscall">
+<col><mnemonic>start</mnemonic></col><col><mnemonic>duration</mnemonic></col>
+<col><mnemonic>operation</mnemonic></col><col><mnemonic>bytes</mnemonic></col>
+<col><mnemonic>path</mnemonic></col><col><mnemonic>process</mnemonic></col></schema>
+<row><start>2000000</start><duration>3000000</duration><operation fmt="pread"/><bytes>32768</bytes>
+<path fmt="/models/shard.safetensors"/><process fmt="sushi (42)"><pid id="p42">42</pid></process></row>
+<row><start>6000000</start><duration>1000000</duration><operation fmt="pwrite"/><bytes>65536</bytes>
+<path fmt="/tmp/cache.kvp"/><process fmt="sushi (42)"><pid ref="p42"/></process></row>
+<row><start>7000000</start><duration>500000</duration><operation fmt="pread"/><bytes>4096</bytes>
+<path fmt="/other"/><process fmt="other (9)"><pid id="p9">9</pid></process></row>
+</node></trace-query-result>"""
+        io_events = stream_xray.parse_xctrace_file_activity(xml, pid=42)
+        self.assertEqual(len(io_events), 2)
+        self.assertEqual(io_events[0]["event"], "ssd.pread")
+        self.assertEqual(io_events[0]["bytes"], 32768)
+        self.assertEqual(io_events[1]["event"], "ssd.kvp_write")
+
+        # Combined with GPU passes (no explicit wait_slab) -> falls back to temporal_overlap cleanly
+        combined = [
+            {"v": 1, "ts_ns": 0, "dur_ns": 3_000_000, "lane": "gpu", "event": "gpu.pass", "tid": "gpu0", "layer": -1, "bytes": 0, "meta": {}},
+            {"v": 1, "ts_ns": 5_000_000, "dur_ns": 2_000_000, "lane": "gpu", "event": "gpu.pass", "tid": "gpu0", "layer": -1, "bytes": 0, "meta": {}},
+            *io_events,
+        ]
+        rep = stream_xray.analyze_stream_timeline(combined)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["critical_path"]["attribution_mode"], "temporal_overlap")
+        self.assertAlmostEqual(rep["critical_path"]["stalled_on_ssd_ms"], 2.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

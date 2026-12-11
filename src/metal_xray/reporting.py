@@ -255,3 +255,93 @@ def format_shader_profile_report(report: dict[str, Any], fmt: str = "markdown") 
             f"CPU peak {tel.get('cpu_temp_peak_c')}°C"
         )
     return "\n".join(lines)
+
+
+def format_stream_report(report: dict[str, Any], fmt: str = "markdown") -> str:
+    """Render CPU/GPU/SSD cross-boundary `stream-xray` report as Markdown or terminal table."""
+    markdown = fmt == "markdown"
+    if not report.get("ok"):
+        return f"stream-xray failed: {report.get('reason', 'unknown error')}"
+    cp = report.get("critical_path") or {}
+    ssd = report.get("ssd") or {}
+    cpu = report.get("cpu") or {}
+    lines: list[str] = []
+
+    hdr = (
+        f"CPU / GPU / SSD Stream X-Ray ({cp.get('window_ms', 0):.1f} ms window, "
+        f"{report.get('event_count', 0):,} events, {cp.get('attribution_mode', '?')})"
+    )
+    lines.append(f"### {hdr}" if markdown else hdr)
+    lines.append("")
+
+    cp_rows = [
+        ["GPU Busy (Compute)", f"{cp.get('gpu_busy_ms', 0):.2f} ms", f"{cp.get('gpu_busy_pct', 0):.1f}%"],
+        ["GPU Stalled on SSD", f"{cp.get('stalled_on_ssd_ms', 0):.2f} ms", f"{cp.get('stalled_on_ssd_pct', 0):.1f}%"],
+        ["GPU Stalled on CPU", f"{cp.get('stalled_on_cpu_ms', 0):.2f} ms", f"{cp.get('stalled_on_cpu_pct', 0):.1f}%"],
+        ["Unattributed GPU Idle", f"{cp.get('unattributed_idle_ms', 0):.2f} ms", f"{cp.get('unattributed_idle_pct', 0):.1f}%"],
+        ["Hidden / Overlapped SSD", f"{cp.get('ssd_overlapped_ms', 0):.2f} ms", f"{cp.get('ssd_overlap_pct', 0):.1f}% of SSD time"],
+    ]
+    lines.append(_render_table(["Critical-Path Component", "Time", "Share"], cp_rows, markdown=markdown))
+
+    if ssd.get("reads") or ssd.get("writes"):
+        lines.append("")
+        lines.append("#### SSD / NVMe Forensics" if markdown else "SSD / NVMe Forensics:")
+        hit_s = f"{ssd['cache_hit_pct']:.1f}% ({ssd['cache_hits']}/{ssd['cache_hits'] + ssd['cache_misses']})" if ssd.get("cache_hit_pct") is not None else "n/a"
+        hist = ssd.get("read_size_histogram") or {}
+        hist_s = ", ".join(f"{k}:{v}" for k, v in hist.items() if v) or "none"
+        s_rows = [
+            ["Reads / Direct / Workers", f"{ssd.get('reads', 0)} / {ssd.get('reads_direct', 0)} / {ssd.get('workers_observed', 0)}"],
+            ["Read / Write Volume", f"{ssd.get('read_mb', 0):.2f} MiB read, {ssd.get('write_mb', 0):.2f} MiB written"],
+            ["Active / Wall Read GB/s", f"{ssd.get('active_read_gbs', 0):.2f} GB/s active, {ssd.get('wall_read_gbs', 0):.2f} GB/s wall (ceiling ~{ssd.get('nvme_ceiling_gbs', 6.5):.1f} GB/s)"],
+            ["Read Latency p50 / p95 / p99", f"{ssd.get('read_lat_p50_us', 0):.1f} / {ssd.get('read_lat_p95_us', 0):.1f} / {ssd.get('read_lat_p99_us', 0):.1f} µs"],
+            ["Read Size Histogram", f"{hist_s} (<64KiB: {ssd.get('small_read_pct', 0):.1f}%)"],
+            ["Streamed Cache Hit Rate", hit_s],
+        ]
+        lines.append(_render_table(["Metric", "Value"], s_rows, markdown=markdown))
+
+    if cpu:
+        lines.append("")
+        lines.append("#### CPU Boundary Breakdown" if markdown else "CPU Boundary Breakdown:")
+        c_rows = [
+            [f"`{name}`" if markdown else name, str(st["count"]), f"{st['total_ms']:.2f} ms", f"{st['p50_us']:.1f} µs", f"{st['p95_us']:.1f} µs"]
+            for name, st in list(cpu.items())[:10]
+        ]
+        lines.append(_render_table(["Event", "Count", "Total", "p50", "p95"], c_rows, markdown=markdown))
+
+    layers = [r for r in (report.get("layer_hotspots") or []) if r["wait_ms"] > 0 or r["ssd_ms"] > 0 or r["engram_ms"] > 0][:10]
+    if layers:
+        lines.append("")
+        lines.append("#### Top Stalled Layers" if markdown else "Top Stalled Layers:")
+        l_rows = [
+            [
+                f"L{r['layer']}",
+                f"{r['wait_ms']:.2f} ms",
+                f"{r['ssd_ms']:.2f} ms",
+                f"{r['read_mb']:.2f} MiB",
+                str(r["reads"]),
+                f"{r['hit_pct']:.0f}%" if r.get("hit_pct") is not None else "—",
+                f"{r['engram_ms']:.2f} ms",
+            ]
+            for r in layers
+        ]
+        lines.append(_render_table(["Layer", "GPU Wait", "SSD I/O", "Read", "Reads", "Hit%", "Engram"], l_rows, markdown=markdown))
+
+    findings = report.get("findings") or []
+    if findings:
+        lines.append("")
+        lines.append("#### Findings" if markdown else "Findings:")
+        for f in findings:
+            lines.append(f"- **[{f['severity'].upper()}]** {f['message']}" if markdown else f"  - [{f['severity'].upper()}] {f['message']}")
+
+    if report.get("perfetto_path"):
+        lines.append("")
+        lines.append(f"Perfetto trace: `{report['perfetto_path']}` (open in https://ui.perfetto.dev)" if markdown else f"Perfetto trace: {report['perfetto_path']}")
+
+    tel = report.get("telemetry") or {}
+    if tel.get("available"):
+        lines.append(
+            f"Thermal/Clock: median {tel.get('gpu_mhz_median')} MHz (min {tel.get('gpu_mhz_min')} MHz), "
+            f"GPU {tel.get('gpu_temp_start_c')}→{tel.get('gpu_temp_peak_c')}°C, "
+            f"CPU peak {tel.get('cpu_temp_peak_c')}°C"
+        )
+    return "\n".join(lines)

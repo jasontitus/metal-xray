@@ -166,6 +166,52 @@ def cmd_analyze_trace(args: argparse.Namespace) -> int:
     return 0 if report.get("analyzed_count", 0) > 0 else 2
 
 
+def cmd_stream_analyze(args: argparse.Namespace) -> int:
+    from .reporting import format_stream_report
+    from .stream_xray import analyze_stream_timeline, export_perfetto_trace, parse_timeline_jsonl
+    events = parse_timeline_jsonl(args.timeline, start_after=args.start_after, end_before=args.end_before)
+    report = analyze_stream_timeline(events, nvme_ceiling_gbs=args.nvme_ceiling_gbs)
+    if args.perfetto and events:
+        pf = export_perfetto_trace(events, args.perfetto)
+        report["perfetto_path"] = str(pf)
+    if args.report_md:
+        md_path = Path(args.report_md).expanduser()
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(format_stream_report(report, fmt="markdown") + "\n", encoding="utf-8")
+    if args.output_format == "json":
+        print(json.dumps(report, indent=2, allow_nan=False))
+    else:
+        print(format_stream_report(report, fmt=args.output_format))
+    return 0 if report.get("ok") else 2
+
+
+def cmd_stream_profile(args: argparse.Namespace) -> int:
+    from .reporting import format_stream_report
+    from .stream_xray import stream_profile
+    report = stream_profile(
+        args.manifest,
+        args.output,
+        prompt=args.prompt,
+        seconds=args.seconds,
+        max_tokens=args.max_tokens,
+        start_after=args.start_after,
+        end_before=args.end_before,
+        thermal_gate_c=args.thermal_gate,
+        use_xctrace=args.xctrace,
+        nvme_ceiling_gbs=args.nvme_ceiling_gbs,
+        perfetto_path=args.perfetto,
+    )
+    if args.report_md:
+        md_path = Path(args.report_md).expanduser()
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(format_stream_report(report, fmt="markdown") + "\n", encoding="utf-8")
+    if args.output_format == "json":
+        print(json.dumps(report, indent=2, allow_nan=False))
+    else:
+        print(format_stream_report(report, fmt=args.output_format))
+    return 0 if report.get("ok") else 2
+
+
 def cmd_dossier(args: argparse.Namespace) -> int:
     code = load_metal_source(args.kernel, zig_symbol=args.zig_symbol) if args.kernel else ""
     if args.zig_symbol is not None and not args.kernel:
@@ -573,6 +619,32 @@ def build_parser() -> argparse.ArgumentParser:
     pat.add_argument("--report-md", default=None, help="Also write a PR-ready Markdown report to this path")
     pat.add_argument("--offline", action="store_true", help="Disable remote SSH `xcrun metal` compiler fallback")
     pat.set_defaults(func=cmd_analyze_trace)
+
+    psa = sub.add_parser("stream-analyze", help="Analyze a CPU/GPU/SSD timeline JSONL (`SUSHI_TIMELINE_TRACE`) for critical-path stalls and SSD forensics")
+    psa.add_argument("timeline", help="Path to sushi.timeline.v1 JSONL file")
+    psa.add_argument("--start-after", type=float, default=None, help="Exclude events ending before this relative second")
+    psa.add_argument("--end-before", type=float, default=None, help="Exclude events starting at or after this relative second")
+    psa.add_argument("--nvme-ceiling-gbs", type=float, default=6.5, help="Reference NVMe sequential read ceiling in GB/s (default: 6.5)")
+    psa.add_argument("--perfetto", default=None, help="Export Perfetto/Chrome Trace JSON (.pftrace.json) to this path")
+    psa.add_argument("--format", choices=["json", "table", "markdown"], default="json", dest="output_format", help="Output format (default: json)")
+    psa.add_argument("--report-md", default=None, help="Also write a PR-ready Markdown report to this path")
+    psa.set_defaults(func=cmd_stream_analyze)
+
+    psp = sub.add_parser("stream-profile", help="Run an owned engine under CPU/GPU/SSD timeline tracing (Metal 4 native) and/or xctrace")
+    psp.add_argument("manifest", help="Path to version-1 engine manifest JSON")
+    psp.add_argument("--output", required=True, help="New private evidence directory")
+    psp.add_argument("--prompt", default=None, help="Prompt text (required for mlx-serve; optional for sushi)")
+    psp.add_argument("--seconds", type=int, default=35)
+    psp.add_argument("--max-tokens", type=int, default=256)
+    psp.add_argument("--start-after", type=float, default=None)
+    psp.add_argument("--end-before", type=float, default=None)
+    psp.add_argument("--thermal-gate", type=float, default=None, help="Wait for GPU & CPU < TEMP_C via macmon before profiling")
+    psp.add_argument("--xctrace", action="store_true", help="Also capture Tier 1 xctrace Metal System Trace + File Activity")
+    psp.add_argument("--nvme-ceiling-gbs", type=float, default=6.5)
+    psp.add_argument("--perfetto", default=None, help="Optional custom output path for Perfetto JSON")
+    psp.add_argument("--format", choices=["json", "table", "markdown"], default="json", dest="output_format", help="Output format (default: json)")
+    psp.add_argument("--report-md", default=None, help="Also write a PR-ready Markdown report to this path")
+    psp.set_defaults(func=cmd_stream_profile)
 
     pd = sub.add_parser("dossier", help="Render Two-Phase (`turn1`, `turn2`) or `full` LLM synthesis dossier")
     pd.add_argument("--kernel", default="", help="Path to .metal or .zig source (required for turn2 and full)")
