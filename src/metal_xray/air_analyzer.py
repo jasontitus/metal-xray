@@ -331,19 +331,36 @@ def local_xcrun_env() -> dict[str, str] | None:
     resolved: dict[str, str] | None = None
     found = False
     try:
-        probe = subprocess.run(["xcrun", "metal", "-v"], capture_output=True, text=True, timeout=5)
+        probe = subprocess.run(["xcrun", "metal", "-v"], capture_output=True, text=True, timeout=10)
         if probe.returncode == 0:
             resolved = None
             found = True
         else:
             err = (probe.stderr or "") + (probe.stdout or "")
-            if "missing Metal Toolchain" in err and not os.environ.get("TOOLCHAINS"):
-                alt_env = {**os.environ, "TOOLCHAINS": "Metal"}
-                retry = subprocess.run(["xcrun", "metal", "-v"], env=alt_env, capture_output=True, text=True, timeout=5)
-                if retry.returncode == 0:
-                    resolved = alt_env
-                    found = True
-            else:
+            if "missing Metal Toolchain" in err and "Operation not permitted" not in err:
+                if not os.environ.get("TOOLCHAINS"):
+                    alt_env = {**os.environ, "TOOLCHAINS": "Metal"}
+                    retry = subprocess.run(["xcrun", "metal", "-v"], env=alt_env, capture_output=True, text=True, timeout=10)
+                    if retry.returncode == 0:
+                        resolved = alt_env
+                        found = True
+                if not found:
+                    # Sandboxed `xcrun` calls on macOS 26+/27 (where Metal.xctoolchain mounts
+                    # under /var/run/com.apple.security.cryptexd/mnt) can poison xcrun_db.
+                    kill_res = subprocess.run(["xcrun", "-k"], capture_output=True, text=True, timeout=5)
+                    if kill_res.returncode == 0:
+                        reprobe = subprocess.run(["xcrun", "metal", "-v"], capture_output=True, text=True, timeout=10)
+                        if reprobe.returncode == 0:
+                            resolved = None
+                            found = True
+                        elif not os.environ.get("TOOLCHAINS"):
+                            alt_env = {**os.environ, "TOOLCHAINS": "Metal"}
+                            retry2 = subprocess.run(["xcrun", "metal", "-v"], env=alt_env, capture_output=True, text=True, timeout=10)
+                            if retry2.returncode == 0:
+                                resolved = alt_env
+                                found = True
+                found = True
+            elif "Operation not permitted" not in err:
                 found = True
     except (OSError, subprocess.SubprocessError):
         pass

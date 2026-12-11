@@ -22,9 +22,10 @@ class MetalProvenanceTests(unittest.TestCase):
     def setUpClass(cls):
         if not shutil.which("xcrun"):
             raise unittest.SkipTest("offline Apple Metal toolchain unavailable")
+        cls._xc_env = local_xcrun_env()
         def xcrun(*arguments):
             result = subprocess.run(["xcrun", "--sdk", "macosx", *arguments],
-                                    env=local_xcrun_env(),
+                                    env=cls._xc_env,
                                     capture_output=True, text=True, timeout=10)
             if result.returncode:
                 raise unittest.SkipTest("offline Apple Metal toolchain unavailable")
@@ -32,6 +33,12 @@ class MetalProvenanceTests(unittest.TestCase):
         cls.compiler = xcrun("--find", "metal")
         cls.linker = xcrun("--find", "metallib")
         cls.sdk = xcrun("--show-sdk-path")
+        probe_env = {"PATH": "/usr/bin:/bin", "SDKROOT": cls.sdk}
+        if cls._xc_env and cls._xc_env.get("TOOLCHAINS"):
+            probe_env["TOOLCHAINS"] = cls._xc_env["TOOLCHAINS"]
+        ver = subprocess.run([cls.compiler, "-v"], env=probe_env, capture_output=True, text=True, timeout=10)
+        if ver.returncode:
+            raise unittest.SkipTest("offline Apple Metal toolchain unavailable")
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="metal-xray-provenance-")
@@ -45,6 +52,8 @@ class MetalProvenanceTests(unittest.TestCase):
             'kernel void add(device float *x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] += VALUE; }\n')
         self.flags = ["-std=metal3.0", "-fno-fast-math"]
         self.environment = {"PATH": "/usr/bin:/bin", "SDKROOT": self.sdk}
+        if self._xc_env and self._xc_env.get("TOOLCHAINS"):
+            self.environment["TOOLCHAINS"] = self._xc_env["TOOLCHAINS"]
         self.captured = self.root / "captured.metallib"
         subprocess.run([self.compiler, *self.flags, "-isysroot", self.sdk, "-c",
                         "unit.metal", "-o", str(self.root / "original.air")],

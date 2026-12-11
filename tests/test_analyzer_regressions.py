@@ -28,6 +28,14 @@ _FAKE_XCRUN = textwrap.dedent(
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     state = open(os.path.join(root, "active")).read().strip()
     args = sys.argv[1:]
+    if args == ["-k"]:
+        p = os.path.join(root, "poisoned_xcrun_db")
+        if os.path.exists(p):
+            os.remove(p)
+        sys.exit(0)
+    if os.path.exists(os.path.join(root, "poisoned_xcrun_db")) and args[:1] in (["metal"], ["--find"]):
+        sys.stderr.write("error: cannot execute tool 'metal' due to missing Metal Toolchain\\n")
+        sys.exit(1)
     if (os.path.exists(os.path.join(root, "need_toolchains")) and os.environ.get("TOOLCHAINS") != "Metal"
             and args[:1] in (["metal"], ["--find"])):
         sys.stderr.write("error: cannot execute tool 'metal' due to missing Metal Toolchain\\n")
@@ -447,6 +455,17 @@ class DispatchAndReportRegressionTests(unittest.TestCase):
                           [OpNode("a", "elementwise", ["x"], ["y"], 1e3)])
         plan = plan_subgraph_fusion(dag, "m1")
         self.assertEqual(plan.launches_after, 1)
+
+
+class PoisonedXcrunCacheTests(_FakeToolchainCase):
+    def test_local_xcrun_env_self_heals_poisoned_xcrun_db_via_xcrun_k(self) -> None:
+        poison = self.root / "tc" / "poisoned_xcrun_db"
+        poison.write_text("1", encoding="utf-8")
+        (self.root / "tc" / "need_toolchains").write_text("1", encoding="utf-8")
+        env = air.local_xcrun_env()
+        self.assertFalse(poison.exists())
+        self.assertIsNotNone(env)
+        self.assertEqual(env.get("TOOLCHAINS"), "Metal")
 
 
 if __name__ == "__main__":

@@ -510,9 +510,9 @@ class AcquisitionSafetyTests(unittest.TestCase):
             log.write_text("", encoding="utf-8")
             # A pager on a training log matches a GPU-job name but runs nothing.
             pager = subprocess.Popen(["tail", "-f", str(log)])
-            self.addCleanup(pager.kill)
+            self.addCleanup(lambda: (pager.kill(), pager.wait()))
             busy = subprocess.Popen(["/bin/bash", "-c", "exec -a kbench.py /bin/bash -c 'while :; do :; done'"])
-            self.addCleanup(busy.kill)
+            self.addCleanup(lambda: (busy.kill(), busy.wait()))
             deadline = time.monotonic() + 10
             while True:
                 remote = subprocess.run(["/bin/bash", "-c", autotuner._WORKLOAD_INSPECT_SH],
