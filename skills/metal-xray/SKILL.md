@@ -17,14 +17,14 @@ Use [`./scripts/metal-xray`](./scripts/metal-xray) as the shader profiler, `air6
 
 ## Fast path: optimizing an engine or kernel
 
-Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, and autonomous Inkling adapter search: [references/WORKFLOWS.md](references/WORKFLOWS.md). Bottleneck physics & concrete MSL levers: [references/REGIME_PLAYBOOK.md](references/REGIME_PLAYBOOK.md).
+Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, `read_pick`, `diff-test`, and autonomous Inkling adapter search: [references/WORKFLOWS.md](references/WORKFLOWS.md). Bottleneck physics & concrete MSL levers: [references/REGIME_PLAYBOOK.md](references/REGIME_PLAYBOOK.md) and empirically measured wins/losses: [references/PLAYBOOK.md](references/PLAYBOOK.md).
 
 1. **Check worker GPUs and locks first.**
    ```bash
    ./scripts/metal-xray worker-status --deep-device-info
    ```
    - Configure remote Macs via `METAL_XRAY_WORKER_HOSTS="m1-mini.local,m4-mini.local,local"` and `METAL_XRAY_HOST_CHIPS="m4-mini.local=m4_pro_14c"` (never hardcode personal hostnames or LAN IPs in committed code).
-   - **Contention rule:** `lock_free` alone does not prove an idle GPU — check `gpu_busy == false`, `active_workloads == []`, and `quiet_marker == null`. On a busy machine, **compile-only PSO reflection (`analyze --reflect-pso`) is still 100% exact**, while GPU timings must wait or queue cleanly via `gpu-lock.sh run`.
+   - **Contention rule:** `lock_free` alone does not prove an idle GPU — check `gpu_busy == false`, `active_workloads == []`, and `quiet_marker == null` (`~/.sushi/runs/QUIET`). On a busy machine, **compile-only PSO reflection (`analyze --reflect-pso`) is still 100% exact**, while GPU timings must wait or queue cleanly via `gpu-lock.sh run`.
 
 2. **Rank real GPU hotspots before touching code.**
    ```bash
@@ -39,7 +39,7 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, and autonomous Inkling adapter 
    Inspect `runs/profile-01/shader-profile.json` (or `--format markdown` / `--report-md`) and target kernels with `>= 5–10%` decode or prefill GPU share. Stop optimizing a kernel once its share or remaining headroom cannot move end-to-end tok/s.
 
 3. **Run AIR compiler forensics + hardware PSO reflection.**
-   Works directly on `.metal` files (with `-I`/`-D`/`--fc` specialization), `.zig` files embedding Metal multiline strings or `@embedFile(...)`, and directly across a trace's top-N hotspots via `analyze-trace` (use `--chip local` on a regular shell, or pass an explicit profile like `m2_max_38c` / `m5_max:32c` inside sandboxes that filter IOKit `IOAccelerator` properties):
+   Works directly on `.metal` files (with `-I`/`-D`/`--fc` specialization), `.zig` files embedding Metal multiline strings or `@embedFile(...)`, and across a trace's top-N hotspots via `analyze-trace` (use `--chip local` on a regular shell, or pass an explicit profile like `m2_max_38c` / `m5_max:32c` inside sandboxes that filter IOKit `IOAccelerator` properties):
    ```bash
    ./scripts/metal-xray analyze path/to/kernel.zig --zig-symbol MY_SOURCE \
      --function my_kernel --chip m2_max_38c --reflect-pso --format markdown
@@ -51,31 +51,54 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, and autonomous Inkling adapter 
      --zig-symbol MY_SOURCE --function my_kernel --chips m2_max_38c,m4_pro_14c
    ```
    Check four mechanism numbers in `air_profile` / `cost_estimate.bottleneck_flags` before writing any candidate:
-   - `pso_max_threads_per_tg`: `< 1024` (`384`, `448`, `512`, `640`) on `Apple7/8` signals register-spill occupancy capping. (Note: function-constant-specialized kernels must be compiled with concrete constants via `pick` / `run_probe_local` to read their specialized PSO caps.)
-   - `pso_static_tg_bytes`: `<= 8,192 B` allows **4 TGs/core** (`<= 10,922 B` for 3, `<= 16,384 B` for 2, `> 16,384 B` serializes to **1 TG/core** out of the 32 KiB pool). Check `disjoint_tg_reclaimable_bytes` / `disjoint_tg_peak_bytes` (flag `DISJOINT_BRANCH_TG_ALIASING`) for non-overlapping branch allocations (`if (MODE_A) { threadgroup ... } else { ... }`) that Metal adds linearly unless explicitly aliased into one shared buffer!
+   - `pso_max_threads_per_tg`: `< 1024` (`384`, `448`, `512`, `640`) on `Apple7/8` signals register-spill occupancy capping. (Function-constant-specialized kernels must be compiled with concrete `--fc` or `pick` constants to read their specialized PSO caps.)
+   - `pso_static_tg_bytes`: `<= 8,192 B` allows **4 TGs/core** (`<= 10,922 B` for 3, `<= 16,384 B` for 2, `> 16,384 B` serializes to **1 TG/core** out of the 32 KiB pool). Check `disjoint_tg_reclaimable_bytes` / `disjoint_tg_peak_bytes` (flag `DISJOINT_BRANCH_TG_ALIASING`) for runtime non-overlapping branch allocations (`if (MODE_A) { threadgroup ... } else { ... }`) that Metal sums linearly unless explicitly aliased into one shared buffer.
    - `bank_conflict_arrays` (flag `SMEM_POW2_BANK_CONFLICT`), `loop_strided_or_gather_loads`, `loop_scalar_coalesced_loads`, `loop_vec_coalesced_loads`, and `max_vec_load_bytes`: stride-32 / stride-16 32-bit bank conflicts or scalar byte/nibble table lookups (`max_vec_load_bytes < 8`).
    - `barriers_total` (`barriers_in_loop`): redundant `threadgroup_barrier` inside K-loops or single-simdgroup reductions.
 
-4. **Verify bit-exactness / tight parity and benchmark with symmetric ABBA.**
-   - ** Tiny + odd-tail canary parity:** `./scripts/metal-xray diff-test --baseline ref.metal --candidate cand.metal ...` checks poison guards, unwritten outputs, and read-only input mutation before timing.
-   - **Isolated sub-millisecond kernels (`20–500 µs`) & cross-generation variant selection:** Use `./scripts/metal-xray pick spec.json [--hosts local,m4-mini.local]` (`repeats >= 20`, `rounds >= 5`). It enforces parity on every checked output buffer first, runs paired ABBA (2 variants) or **4-way palindromic ABBA** (`0,1,2,3, 3,2,1,0` inside single command buffers for 3–4 variants so linear clock/thermal drift cancels), and writes a `flock`-safe device+toolchain-scoped cache (`~/.metal-xray/pick.json`).
-   - **Captured real engine dispatches:** Use `capture-prepare --backend sushi-cooler|mlx`, `engine-capture`, and `capture-benchmark` (byte-for-byte GPU oracle on actual model weights and KV state).
+4. **Make one falsifiable change in a scratch file outside the user's project.**
+   Put the original and candidate side by side as two kernel functions in one scratch `.metal` source (or one function specialized by `constants`) **outside the user's repository**. Edit the user's project sources only after a winner is proven or when the user asks for the patch. Pick one lever from [references/REGIME_PLAYBOOK.md](references/REGIME_PLAYBOOK.md) / [references/PLAYBOOK.md](references/PLAYBOOK.md) per candidate.
 
-5. **Enforce cross-generation non-regression (`Apple7/8` vs. `Apple9/10`).**
+5. **Prove bit-exactness and time with symmetric ABBA (`pick` / `diff-test` / `capture-*`).**
+   - **Tiny + odd-tail canary parity:** `./scripts/metal-xray diff-test --baseline ref.metal --candidate cand.metal ...` checks poison guards, unwritten outputs, and read-only input mutation before timing.
+   - **Isolated sub-millisecond kernels (`20–500 µs`) & cross-generation variant selection:** Run `./scripts/metal-xray pick spec.json [--hosts local,m4-mini.local]` (`repeats >= 20`, `rounds >= 5`). `pick` refuses any variant that is not bit-identical to the baseline, writes out of bounds, or mutates a read-only input (exit 2 = refused; do not loosen `atol`/`rtol` without user agreement), runs paired ABBA (2 variants) or **4-way palindromic ABBA** (`0,1,2,3, 3,2,1,0` for 3–4 variants), and writes a `flock`-safe device+toolchain-scoped cache (`~/.metal-xray/pick.json`).
+   - **Captured real engine dispatches:** Use `capture-prepare --backend sushi-cooler|mlx`, `capture-run` / `engine-capture`, `capture-validate`, and `capture-benchmark` (byte-for-byte GPU oracle on actual model weights and KV state).
+
+6. **Enforce cross-generation non-regression (`Apple7/8` vs. `Apple9/10`).**
    - `Apple7/8` (M1/M2) have fixed register and threadgroup partitions; `Apple9/10` (M3/M4/M5) use **Dynamic Caching** (one unified SRAM pool shared across registers, L1, and threadgroup memory) and often permit `1024` threads/TG without spilling.
-   - A pragma like `#pragma clang loop unroll(disable)` can win **`3.0–4.7×`** on M1/M2 (`384 -> 640` threads/TG) while **regressing `0.88×` on M4 Pro and `0.38×` on M5 Max** (`1024 -> 1024`, pure ILP loss). When generations disagree, compile both PSOs and gate on PSO `maxTotalThreadsPerThreadgroup` + `metal-xray pick` / `read_pick`!
-   - Conversely, shrinking `staticThreadgroupMemoryLength` (e.g., `24 KiB -> 8 KiB` via disjoint-branch aliasing, or `12 KiB -> 8 KiB` via XOR bank-conflict swizzling instead of `+8` row padding) helps **both** `Apple7/8` (more TGs/core) **and** `Apple9/10` (frees Dynamic Caching SRAM for registers and L1).
+   - A pragma like `#pragma clang loop unroll(disable)` can win **`3.0–4.7×`** on M1/M2 (`384 -> 640` threads/TG) while **regressing `0.88×` on M4 Pro and `0.38×` on M5 Max** (`1024 -> 1024`, pure ILP loss). When generations disagree, compile both PSOs and gate on PSO `maxTotalThreadsPerThreadgroup` + `metal-xray pick` / `read_pick`, never an unconditional patch!
+   - Conversely, shrinking `staticThreadgroupMemoryLength` (`24 KiB -> 8 KiB` via disjoint-branch aliasing, or `12 KiB -> 8 KiB` via XOR bank-conflict swizzling instead of `+8` row padding) helps **both** `Apple7/8` (more TGs/core) **and** `Apple9/10` (frees Dynamic Caching SRAM for registers and L1).
 
-6. **Confirm end-to-end from the outside with `npx llmprobe --bench-only`.**
+7. **Confirm end-to-end from the outside with `npx llmprobe --bench-only`.**
    - Isolated kernel speedups and capture-replay timings are **never** end-to-end throughput claims.
-   - Rebuild the clean uninstrumented engine and probe it externally via **`npx -y llmprobe@latest ... --bench-only`** (`./scripts/metal-xray llmprobe`), which applies the exact same warmup-discarding decode, prefill, TTFT, speculative `tokensPerStep`, and context-ladder protocol to **any** OpenAI-compatible engine (`sushi`, `mlx-serve`, `omlx`, `llama-server`) under symmetric ABBA boots:
+   - Rebuild the clean uninstrumented engine and probe it externally via **`npx -y llmprobe@latest ... --bench-only`** (`./scripts/metal-xray llmprobe`) under symmetric ABBA boots:
      ```bash
      ./scripts/metal-xray llmprobe \
-       --baseline-cmd '/path/to/base-engine --serve --model /path/to/model --host 127.0.0.1 --port {port} --warmup-full' \
-       --candidate-cmd '/path/to/cand-engine --serve --model /path/to/model --host 127.0.0.1 --port {port} --warmup-full' \
+       --baseline-cmd '/path/to/base/sushi --serve --model /path/to/model --host 127.0.0.1 --port {port} --no-vision' \
+       --candidate-cmd '/path/to/cand/sushi --serve --model /path/to/model --host 127.0.0.1 --port {port} --no-vision' \
        --rungs 4k,16k --rounds 1 --settle-seconds 10 --thermal-gate 50 --max-clock-drift-mhz 25 --output runs/llmprobe-abba
      ```
    - Verify `[spec-stats] mode=` engagement (`baseline_spec_modes` vs `candidate_spec_modes` in `summary.json`) so a speculative-decoding mode drop is never misread, and never diff numbers across different benchmark methodologies (`llmprobe --bench-only` vs internal `sushi bench`).
+
+## Pick spec
+
+```json
+{
+  "id": "my_kernel.shape8",
+  "source_file": "variants.metal",
+  "variants": [{"label": "baseline", "function_name": "my_kernel"},
+               {"label": "candidate", "function_name": "my_kernel_v2"}],
+  "grid": [1, 256, 1], "threads": [128, 1, 1],
+  "buffers": [{"binding_index": 0, "size_bytes": 114688, "init": "bf16_rand", "writable": false},
+              {"binding_index": 1, "size_bytes": 4096, "init": "zeros", "writable": true}],
+  "check_buffer_index": 1, "check_elements": 2048, "check_dtype": "bf16",
+  "atol": 0.0, "rtol": 0.0
+}
+```
+
+- `grid` counts **threadgroups**, not threads (unlike MLX `dispatchThreads`). Convert MLX thread grids before comparing.
+- List every buffer binding the kernel reads. `init` accepts `zeros`, `f32_rand`, `f16_rand`, `bf16_rand`, `u8_quant`, `u32_array`, `f32_array`, `scalar_u32`, `scalar_f32`, or `hex_bytes`.
+- Multiple written outputs: replace `check_*` with `"checks": [{"buffer_index": 1, "elements": 2048, "dtype": "bf16"}, ...]`.
 
 ## Autonomous LLM-driven kernel optimization (140 MB Inkling Metal-Loop Adapter)
 
@@ -90,5 +113,5 @@ To let the domain-tuned **Inkling-2-Mini Metal-Loop (`r6`, `t=3`)** adapter prop
 
 ## Reporting rules
 
-- Quote the exact evidence tier (`GPU_TIMESTAMP_VERIFIED_FASTER`, `SERVED_VERIFIED_FASTER`, or `metal-xray pick` paired ratio + `bit_exact: true`), sample counts, and confidence intervals or min/median ranges.
-- Always state which Apple Silicon GPU families (`apple7`, `apple8`, `apple9`, `apple10`) were measured on hardware vs. inferred from static PSO caps.
+- Report exact PSO caps (`pso_max_threads_per_tg`, `pso_static_tg_bytes`) first, then quote the exact evidence tier (`GPU_TIMESTAMP_VERIFIED_FASTER`, `SERVED_VERIFIED_FASTER`, or `metal-xray pick` paired ratio + `bit_exact: true`), chip, shape, and rounds.
+- Always state which Apple Silicon GPU families (`apple7`, `apple8`, `apple9`, `apple10`) were measured on hardware vs. not yet measured. A refused or contended result is never a speedup, and never break or bypass someone else's GPU lock.

@@ -331,11 +331,11 @@ def clear_toolchain_caches() -> None:
         _PREP_EVIDENCE_CACHE.clear()
 
 
-def local_xcrun_env() -> dict[str, str] | None:
+def local_xcrun_env(*, refresh: bool = False) -> dict[str, str] | None:
     """Return an env dict for local `xcrun metal`, falling back to `TOOLCHAINS=Metal` on macOS 26+/27 cryptex installs."""
     can_cache = subprocess.run is _DEFAULT_SUBPROCESS_RUN
     env_key = _env_toolchain_key()
-    if can_cache:
+    if can_cache and not refresh:
         with _AIR_CACHE_LOCK:
             if env_key in _XCRUN_ENV_CACHE:
                 return _override_env(_XCRUN_ENV_CACHE[env_key])
@@ -392,8 +392,9 @@ def _toolchain_identity_ex(
     xcrun_env: Any = _AUTO_XCRUN_ENV, *, refresh: bool = False
 ) -> tuple[dict[str, Any], bool]:
     """Return `(identity, served_from_memo)`; `refresh=True` bypasses the memo (and repopulates it)."""
-    if xcrun_env is _AUTO_XCRUN_ENV:
-        xcrun_env = local_xcrun_env()
+    auto_env = xcrun_env is _AUTO_XCRUN_ENV
+    if auto_env:
+        xcrun_env = local_xcrun_env(refresh=refresh)
     can_cache = subprocess.run is _DEFAULT_SUBPROCESS_RUN
     eff_toolchains = (xcrun_env or {}).get("TOOLCHAINS") or os.environ.get("TOOLCHAINS")
     cache_key = (_env_toolchain_key(), eff_toolchains)
@@ -438,6 +439,9 @@ def _toolchain_identity_ex(
             # A toolchain we cannot pin (unhashable compiler, missing tool) must not leave
             # an older pinned identity in place to be served again.
             _TOOLCHAIN_IDENTITY_CACHE.pop(cache_key, None)
+    if auto_env and can_cache and not refresh and not identity.get("compiler_path"):
+        # A concurrent sandboxed process may have poisoned per-user xcrun_db mid-process; heal once.
+        return _toolchain_identity_ex(_AUTO_XCRUN_ENV, refresh=True)
     return identity, False
 
 
@@ -1101,17 +1105,24 @@ def _run_single_local_preprocess(
             process.returncode != 0
             and xcrun_env is _AUTO_XCRUN_ENV
             and "missing Metal Toolchain" in ((process.stderr or "") + (process.stdout or ""))
-            and not (resolved_env or os.environ).get("TOOLCHAINS")
         ):
-            alt_env = {**os.environ, "TOOLCHAINS": "Metal"}
-            retry = subprocess.run(
-                cmd, env=alt_env, input=code, capture_output=True, text=True, timeout=15,
-            )
-            if retry.returncode == 0:
-                if subprocess.run is _DEFAULT_SUBPROCESS_RUN:
-                    with _AIR_CACHE_LOCK:
-                        _XCRUN_ENV_CACHE[_env_toolchain_key()] = True
-                process = retry
+            if not (resolved_env or os.environ).get("TOOLCHAINS"):
+                alt_env = {**os.environ, "TOOLCHAINS": "Metal"}
+                retry = subprocess.run(
+                    cmd, env=alt_env, input=code, capture_output=True, text=True, timeout=15,
+                )
+                if retry.returncode == 0:
+                    if subprocess.run is _DEFAULT_SUBPROCESS_RUN:
+                        with _AIR_CACHE_LOCK:
+                            _XCRUN_ENV_CACHE[_env_toolchain_key()] = True
+                    process = retry
+            if process.returncode != 0 and subprocess.run is _DEFAULT_SUBPROCESS_RUN:
+                healed_env = local_xcrun_env(refresh=True)
+                retry_healed = subprocess.run(
+                    cmd, env=healed_env, input=code, capture_output=True, text=True, timeout=15,
+                )
+                if retry_healed.returncode == 0:
+                    process = retry_healed
     except (OSError, subprocess.SubprocessError) as exc:
         return None, str(exc)
     if process.returncode == 0:
@@ -1146,17 +1157,24 @@ def _run_single_local_xcrun(
             p.returncode != 0
             and xcrun_env is _AUTO_XCRUN_ENV
             and "missing Metal Toolchain" in ((p.stderr or "") + (p.stdout or ""))
-            and not (resolved_env or os.environ).get("TOOLCHAINS")
         ):
-            alt_env = {**os.environ, "TOOLCHAINS": "Metal"}
-            retry = subprocess.run(
-                cmd, env=alt_env, input=code, capture_output=True, text=True, timeout=15,
-            )
-            if retry.returncode == 0:
-                if subprocess.run is _DEFAULT_SUBPROCESS_RUN:
-                    with _AIR_CACHE_LOCK:
-                        _XCRUN_ENV_CACHE[_env_toolchain_key()] = True
-                p = retry
+            if not (resolved_env or os.environ).get("TOOLCHAINS"):
+                alt_env = {**os.environ, "TOOLCHAINS": "Metal"}
+                retry = subprocess.run(
+                    cmd, env=alt_env, input=code, capture_output=True, text=True, timeout=15,
+                )
+                if retry.returncode == 0:
+                    if subprocess.run is _DEFAULT_SUBPROCESS_RUN:
+                        with _AIR_CACHE_LOCK:
+                            _XCRUN_ENV_CACHE[_env_toolchain_key()] = True
+                    p = retry
+            if p.returncode != 0 and subprocess.run is _DEFAULT_SUBPROCESS_RUN:
+                healed_env = local_xcrun_env(refresh=True)
+                retry_healed = subprocess.run(
+                    cmd, env=healed_env, input=code, capture_output=True, text=True, timeout=15,
+                )
+                if retry_healed.returncode == 0:
+                    p = retry_healed
     except (OSError, subprocess.SubprocessError) as exc:
         return None, str(exc)
     if p.returncode == 0 and p.stdout.strip():

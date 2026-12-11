@@ -70,6 +70,23 @@ Run across local and remote Apple Silicon generations in parallel (automatically
 - **2 variants:** Runs paired ABBA (`A, B, B, A`) per round.
 - **3 or 4 variants:** The native runner automatically executes **4-way palindromic ABBA** (`0, 1, ..., K-1, K-1, ..., 1, 0`) inside single command buffers so linear clock/thermal drift cancels across all candidates in one sweep.
 
+
+### 1.2b Reading cached device picks inside an engine (`read_pick`) & tail-canary testing (`diff-test`)
+```python
+from metal_xray.pick import read_pick
+
+entry = read_pick("sushi_hc_read_d8_rows7.json")  # None if unmeasured on this device, else {"winner": "...", ...}
+```
+`read_pick` returns `None` when the current device+toolchain has no verified pick (never guesses), and `~/.metal-xray/pick.json` can be copied across Macs safely because cache keys embed `registryID`, GPU family flags, compiler SHA-256, and SDK build.
+
+For symbolic aligned + odd-tail canary verification before timing:
+```bash
+./scripts/metal-xray diff-test --baseline ref.metal --candidate cand.metal --function rms_norm \
+  --dims M,N --output-elements 'M*N' --buffer-elements '{"0":"M*N","1":"N"}' \
+  --workload '{"M":5,"N":37,"eps":0.00001}' \
+  --params-abi '[{"name":"M","metal_type":"uint"},{"name":"N","metal_type":"uint"},{"name":"eps","metal_type":"float"}]'
+```
+
 ### 1.3 Capture & replay live Sushi Cooler dispatches
 ```bash
 # Generate a version-checked Cooler capture overlay (never mutates the sushi checkout)

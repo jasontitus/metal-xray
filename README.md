@@ -45,6 +45,8 @@ mkdir -p ~/.agents/skills && ln -sfn "$(pwd)/skills/metal-xray" ~/.agents/skills
 mkdir -p ~/.codex/skills && ln -sfn "$(pwd)/skills/metal-xray" ~/.codex/skills/metal-xray
 ```
 
+With the skill installed, ask the agent to speed up a Metal kernel or engine ("make `my_kernel` in `kernels.zig` faster on this Mac"). It follows [`skills/metal-xray/SKILL.md`](skills/metal-xray/SKILL.md): check GPU contention, inspect compiled AIR and hardware PSO caps, test candidates in a scratch file outside your tree, prove bit-exactness and time via `pick`, verify cross-generation non-regression, and confirm end-to-end with `llmprobe`.
+
 Run the unit and native regression tests. Native tests require an available Metal device:
 
 ```bash
