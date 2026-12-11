@@ -229,7 +229,7 @@ def _evaluate_group_latency_us(
     ext_inputs = sorted(t for t in consumed_inside if t not in produced_inside)
     ext_outputs = sorted(
         t for t in produced_inside
-        if (t in consumed_outside) or dag.tensors[t].is_graph_output
+        if (t in consumed_outside) or (t in dag.tensors and dag.tensors[t].is_graph_output)
     )
     eliminated = sorted(t for t in (produced_inside & consumed_inside) if t not in ext_outputs)
 

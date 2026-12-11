@@ -14,6 +14,7 @@ Hardened post-adversarial review:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import copy
 from dataclasses import asdict, dataclass, field
 import hashlib
 import inspect
@@ -23,6 +24,7 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import threading
 from typing import Any
 
 DEFAULT_REMOTE_COMPILER_HOSTS = ("m4-mini.local", "mac-studio.local")
@@ -252,8 +254,11 @@ class _CompileBackend(str):
 
 
 _DEFAULT_SUBPROCESS_RUN = subprocess.run
-_XCRUN_ENV_CACHE: dict[tuple[str | None, ...], dict[str, str] | None] = {}
-_TOOLCHAIN_IDENTITY_CACHE: dict[tuple[Any, ...], tuple[tuple[int, int, int, int, int] | None, dict[str, Any]]] = {}
+# Value: whether `TOOLCHAINS=Metal` must be added. Never a frozen `os.environ` snapshot:
+# the override env is rebuilt from the live environment on every use.
+_XCRUN_ENV_CACHE: dict[tuple[str | None, ...], bool] = {}
+_TOOLCHAIN_IDENTITY_CACHE: dict[tuple[Any, ...], tuple[tuple[Any, ...] | None, dict[str, Any]]] = {}
+_XCODE_SELECT_LINK = "/var/db/xcode_select_link"
 _PREP_EVIDENCE_CACHE: dict[str, dict[str, Any]] = {}
 _AUTO_XCRUN_ENV = object()
 
@@ -277,6 +282,26 @@ def _file_stat_sig(path: str | Path | None) -> tuple[int, int, int, int, int] | 
         return None
 
 
+def _toolchain_pin(identity: dict[str, Any]) -> tuple[Any, ...] | None:
+    """Spawn-free signature of everything a memoized identity depends on.
+
+    Pins the hashed compiler binary, the SDK directory and the `xcode-select`
+    active-developer link, so switching Xcode/toolchains invalidates the memo.
+    """
+    comp_sig = _file_stat_sig(identity.get("compiler_path"))
+    if comp_sig is None:
+        return None
+    try:
+        xcode_link: str | None = os.readlink(_XCODE_SELECT_LINK)
+    except OSError:
+        xcode_link = None
+    return (comp_sig, _file_stat_sig(identity.get("sdk_path")), xcode_link)
+
+
+def _override_env(needs_toolchains: bool) -> dict[str, str] | None:
+    return {**os.environ, "TOOLCHAINS": "Metal"} if needs_toolchains else None
+
+
 def clear_toolchain_caches() -> None:
     """Clear in-process xcrun/toolchain/preprocess memoization caches."""
     _XCRUN_ENV_CACHE.clear()
@@ -289,8 +314,7 @@ def local_xcrun_env() -> dict[str, str] | None:
     can_cache = subprocess.run is _DEFAULT_SUBPROCESS_RUN
     env_key = _env_toolchain_key()
     if can_cache and env_key in _XCRUN_ENV_CACHE:
-        cached = _XCRUN_ENV_CACHE[env_key]
-        return dict(cached) if cached is not None else None
+        return _override_env(_XCRUN_ENV_CACHE[env_key])
     resolved: dict[str, str] | None = None
     found = False
     try:
@@ -311,23 +335,30 @@ def local_xcrun_env() -> dict[str, str] | None:
     except (OSError, subprocess.SubprocessError):
         pass
     if can_cache and found:
-        _XCRUN_ENV_CACHE[env_key] = dict(resolved) if resolved is not None else None
+        _XCRUN_ENV_CACHE[env_key] = resolved is not None
     return resolved
 
 
 _local_xcrun_env = local_xcrun_env
 
 
-def _toolchain_identity(xcrun_env: Any = _AUTO_XCRUN_ENV) -> dict[str, Any]:
+def _toolchain_identity(xcrun_env: Any = _AUTO_XCRUN_ENV, *, refresh: bool = False) -> dict[str, Any]:
+    return _toolchain_identity_ex(xcrun_env, refresh=refresh)[0]
+
+
+def _toolchain_identity_ex(
+    xcrun_env: Any = _AUTO_XCRUN_ENV, *, refresh: bool = False
+) -> tuple[dict[str, Any], bool]:
+    """Return `(identity, served_from_memo)`; `refresh=True` bypasses the memo (and repopulates it)."""
     if xcrun_env is _AUTO_XCRUN_ENV:
         xcrun_env = local_xcrun_env()
     can_cache = subprocess.run is _DEFAULT_SUBPROCESS_RUN
     eff_toolchains = (xcrun_env or {}).get("TOOLCHAINS") or os.environ.get("TOOLCHAINS")
     cache_key = (_env_toolchain_key(), eff_toolchains)
-    if can_cache and cache_key in _TOOLCHAIN_IDENTITY_CACHE:
+    if can_cache and not refresh and cache_key in _TOOLCHAIN_IDENTITY_CACHE:
         expected_sig, cached_ident = _TOOLCHAIN_IDENTITY_CACHE[cache_key]
-        if expected_sig is not None and _file_stat_sig(cached_ident.get("compiler_path")) == expected_sig:
-            return dict(cached_ident)
+        if expected_sig is not None and _toolchain_pin(cached_ident) == expected_sig:
+            return dict(cached_ident), True
     identity: dict[str, Any] = {}
     for name, args in (
         ("compiler_path", ["--find", "metal"]),
@@ -344,7 +375,7 @@ def _toolchain_identity(xcrun_env: Any = _AUTO_XCRUN_ENV) -> dict[str, Any]:
     if xcrun_env and xcrun_env.get("TOOLCHAINS"):
         identity["toolchains_override"] = xcrun_env["TOOLCHAINS"]
     identity["compiler_sha256"] = None
-    comp_sig = _file_stat_sig(identity.get("compiler_path"))
+    comp_sig = _toolchain_pin(identity)
     if identity["compiler_path"]:
         try:
             digest = hashlib.sha256()
@@ -356,7 +387,10 @@ def _toolchain_identity(xcrun_env: Any = _AUTO_XCRUN_ENV) -> dict[str, Any]:
             comp_sig = None
     if can_cache and comp_sig is not None and identity.get("compiler_sha256"):
         _TOOLCHAIN_IDENTITY_CACHE[cache_key] = (comp_sig, dict(identity))
-    return identity
+    return identity, False
+
+
+_DEFAULT_TOOLCHAIN_IDENTITY = _toolchain_identity
 
 
 def _preprocessed_specialization_evidence(preprocessed: str | None, error: str | None = None) -> dict[str, Any]:
@@ -501,6 +535,13 @@ def _try_load_cached_air(cache_dir: Path, key: str, provenance: dict[str, Any]) 
     return None
 
 
+def _copy_outcome(
+    outcome: tuple[str | None, _CompileBackend, str | None],
+) -> tuple[str | None, _CompileBackend, str | None]:
+    ir, backend, err = outcome
+    return ir, _CompileBackend(str(backend), copy.deepcopy(getattr(backend, "provenance", {}))), err
+
+
 def compile_msl_batch_to_air(
     items: list[tuple[str, str | None]],
     *,
@@ -516,7 +557,10 @@ def compile_msl_batch_to_air(
     """
     if not items:
         return []
-    toolchain = _toolchain_identity()
+    if _toolchain_identity is _DEFAULT_TOOLCHAIN_IDENTITY:
+        toolchain, identity_from_memo = _toolchain_identity_ex()
+    else:
+        toolchain, identity_from_memo = _toolchain_identity(), False
     if toolchain.get("compiler_path") and toolchain.get("compiler_version"):
         results: list[tuple[str | None, str, str | None] | None] = [None] * len(items)
         cache_dir = _get_air_cache_dir()
@@ -564,6 +608,11 @@ def compile_msl_batch_to_air(
                 miss_groups[pair].append(idx)
             else:
                 miss_order.append((code, requested, idx))  # type: ignore[arg-type]
+
+        if miss_order and identity_from_memo:
+            # Misses spawn the compiler anyway: re-derive the identity without the memo so the
+            # IR is never labelled (and cached) under a toolchain `xcrun` no longer resolves to.
+            toolchain = _toolchain_identity(refresh=True)
 
         def _compile_miss(code: str, requested: str | None) -> tuple[str | None, _CompileBackend, str | None]:
             provenance = _compile_provenance(code, requested, toolchain, "local", fast_math=fast_math)
@@ -620,8 +669,9 @@ def compile_msl_batch_to_air(
             else:
                 compiled_misses = [_compile_miss(c, r) for c, r in miss_order]
             for pair, outcome in zip(miss_order, compiled_misses):
-                for idx in miss_groups[pair]:
-                    results[idx] = outcome
+                for n, idx in enumerate(miss_groups[pair]):
+                    # Duplicates get independent backend/provenance objects (no cross-item aliasing).
+                    results[idx] = outcome if n == 0 else _copy_outcome(outcome)
         else:
             for entry in miss_order:
                 c, r, idx = entry  # type: ignore[misc]
@@ -635,24 +685,46 @@ def compile_msl_batch_to_air(
             "import hashlib, json, re, subprocess, sys\n"
             + inspect.getsource(_preprocessed_specialization_evidence) + "\n"
             "items = json.loads(sys.stdin.read())\n"
+            "import os\n"
+            "def _run(argv, env, **kw):\n"
+            "    return subprocess.run(argv, env=env, text=True, capture_output=True, **kw)\n"
+            "xenv = None\n"
+            "try:\n"
+            "    probe = _run(['xcrun', 'metal', '-v'], None, timeout=5)\n"
+            "    if (probe.returncode != 0 and 'missing Metal Toolchain' in (probe.stderr or '') + (probe.stdout or '')\n"
+            "            and not os.environ.get('TOOLCHAINS')):\n"
+            "        alt = dict(os.environ, TOOLCHAINS='Metal')\n"
+            "        if _run(['xcrun', 'metal', '-v'], alt, timeout=5).returncode == 0:\n"
+            "            xenv = alt\n"
+            "except (OSError, subprocess.SubprocessError):\n"
+            "    pass\n"
             "toolchain = {}\n"
             "for name, args in [('compiler_path',['--find','metal']), ('compiler_version',['metal','-v']), "
             "('sdk_path',['--show-sdk-path']), ('sdk_version',['--show-sdk-version']), ('sdk_build',['--show-sdk-build-version'])]:\n"
-            "    p = subprocess.run(['xcrun'] + args, text=True, capture_output=True, timeout=5)\n"
-            "    toolchain[name] = (p.stdout.strip() or p.stderr.strip()) if p.returncode == 0 else None\n"
+            "    try:\n"
+            "        p = _run(['xcrun'] + args, xenv, timeout=5)\n"
+            "        toolchain[name] = (p.stdout.strip() or p.stderr.strip()) if p.returncode == 0 else None\n"
+            "    except (OSError, subprocess.SubprocessError):\n"
+            "        toolchain[name] = None\n"
+            "if xenv is not None:\n"
+            "    toolchain['toolchains_override'] = 'Metal'\n"
             "out = []\n"
             "for it in items:\n"
             "    try:\n"
-            "        pp = subprocess.run(['nice','-n','15','xcrun','metal','-std=' + it['std']] + it['preprocess_options'],\n"
-            "                            input=it['code'], text=True, capture_output=True, timeout=15)\n"
+            "        pp = _run(['nice','-n','15','xcrun','metal','-std=' + it['std']] + it['preprocess_options'], xenv,\n"
+            "                  input=it['code'], timeout=15)\n"
             "        evidence = _preprocessed_specialization_evidence(pp.stdout if pp.returncode == 0 else None,\n"
             "                   None if pp.returncode == 0 else (pp.stderr[-2000:] or 'Preprocessing failed'))\n"
             "    except (OSError, subprocess.SubprocessError) as exc:\n"
             "        evidence = _preprocessed_specialization_evidence(None, str(exc))\n"
-            "    p = subprocess.run(['nice','-n','15','xcrun','metal','-std=' + it['std']] + it['options'],\n"
-            "                       input=it['code'], text=True, capture_output=True, timeout=15)\n"
-            "    ir = p.stdout if p.returncode == 0 and p.stdout.strip() else None\n"
-            "    out.append({'ir':ir, 'err':None if ir else (p.stderr[-2000:] or 'Compiler produced no AIR'), 'toolchain':toolchain, 'specialization_evidence':evidence})\n"
+            "    try:\n"
+            "        p = _run(['nice','-n','15','xcrun','metal','-std=' + it['std']] + it['options'], xenv,\n"
+            "                 input=it['code'], timeout=15)\n"
+            "        ir = p.stdout if p.returncode == 0 and p.stdout.strip() else None\n"
+            "        err = None if ir else (p.stderr[-2000:] or 'Compiler produced no AIR')\n"
+            "    except (OSError, subprocess.SubprocessError) as exc:\n"
+            "        ir, err = None, str(exc)\n"
+            "    out.append({'ir':ir, 'err':err, 'toolchain':toolchain, 'specialization_evidence':evidence})\n"
             "sys.stdout.write(json.dumps(out))\n"
         )
         remote_compile_opts = _COMPILE_OPTIONS if fast_math else ["-fno-fast-math", *_COMPILE_OPTIONS]
@@ -661,6 +733,7 @@ def compile_msl_batch_to_air(
             {"code": code, "std": _detect_metal_std(code, std), "options": remote_compile_opts, "preprocess_options": remote_preprocess_opts}
             for code, std in items
         ]
+        remote_failures: list[tuple[str | None, _CompileBackend, str | None]] | None = None
         for host in _select_polite_remote_host(remote_hosts):
             try:
                 batch_outs: list[dict[str, Any]] = []
@@ -677,6 +750,7 @@ def compile_msl_batch_to_air(
                 if len(batch_outs) != len(items):
                     raise ValueError("Incomplete remote compiler response")
                 results = []
+                any_success = False
                 for (code, requested), res in zip(items, batch_outs):
                     provenance = _compile_provenance(code, requested, res["toolchain"], host, fast_math=fast_math)
                     provenance["specialization_evidence"] = res["specialization_evidence"]
@@ -685,9 +759,16 @@ def compile_msl_batch_to_air(
                     provenance["error"] = err
                     backend = _CompileBackend(f"remote_xcrun_air:{host}" if ir else "compile_failed", provenance)
                     results.append((_with_provenance(ir, provenance) if ir else None, backend, err))
-                return results
+                    any_success = any_success or ir is not None
+                if any_success:
+                    return results
+                # Zero successes may be a broken host toolchain: try the next host, but keep these
+                # genuine compiler verdicts rather than reporting the compiler as unavailable.
+                remote_failures = results
             except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
                 continue
+        if remote_failures is not None:
+            return remote_failures
 
     results = []
     for code, requested in items:
@@ -715,8 +796,7 @@ def _cached_or_default_xcrun_env(xcrun_env: Any) -> dict[str, str] | None:
     if subprocess.run is _DEFAULT_SUBPROCESS_RUN:
         env_key = _env_toolchain_key()
         if env_key in _XCRUN_ENV_CACHE:
-            cached = _XCRUN_ENV_CACHE[env_key]
-            return dict(cached) if cached is not None else None
+            return _override_env(_XCRUN_ENV_CACHE[env_key])
     return None
 
 
@@ -742,7 +822,7 @@ def _run_single_local_preprocess(
             )
             if retry.returncode == 0:
                 if subprocess.run is _DEFAULT_SUBPROCESS_RUN:
-                    _XCRUN_ENV_CACHE[_env_toolchain_key()] = dict(alt_env)
+                    _XCRUN_ENV_CACHE[_env_toolchain_key()] = True
                 process = retry
     except (OSError, subprocess.SubprocessError) as exc:
         return None, str(exc)
@@ -776,7 +856,7 @@ def _run_single_local_xcrun(
             )
             if retry.returncode == 0:
                 if subprocess.run is _DEFAULT_SUBPROCESS_RUN:
-                    _XCRUN_ENV_CACHE[_env_toolchain_key()] = dict(alt_env)
+                    _XCRUN_ENV_CACHE[_env_toolchain_key()] = True
                 p = retry
     except (OSError, subprocess.SubprocessError) as exc:
         return None, str(exc)
@@ -788,11 +868,29 @@ def _run_single_local_xcrun(
 _DEFAULT_LOCAL_XCRUN = _run_single_local_xcrun
 
 
+_UMASK_LOCK = threading.Lock()
+_UMASK_VALUE: list[int] = []
+
+
+def _process_umask() -> int:
+    """Read the umask once (set-and-restore is process-global, so serialize and memoize it)."""
+    with _UMASK_LOCK:
+        if not _UMASK_VALUE:
+            # Probe with the most restrictive mask, so a file another thread creates in
+            # this instant can only come out more private than intended, never less.
+            current = os.umask(0o077)
+            os.umask(current)
+            _UMASK_VALUE.append(current)
+        return _UMASK_VALUE[0]
+
+
 def _atomic_write_text(target: Path, content: str) -> None:
     import tempfile
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
     try:
+        # mkstemp creates 0600; restore the umask-governed mode a plain write would have used.
+        os.fchmod(fd, 0o666 & ~_process_umask())
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
         os.replace(tmp_path, target)
@@ -925,8 +1023,32 @@ def _compute_dominators(entry: str, labels: list[str], preds: dict[str, set[str]
     return dom
 
 
+_CAST_OPS = (
+    "trunc ", "zext ", "sext ", "fptrunc ", "fpext ", "fptoui ", "fptosi ", "uitofp ", "sitofp ",
+    "ptrtoint ", "inttoptr ", "bitcast ", "addrspacecast ",
+)
+
+
 def _reg_width_32b(rhs: str) -> int:
-    """Estimate how many 32-bit register slots an SSA definition occupies."""
+    """Estimate how many 32-bit register slots an SSA definition's *result* occupies."""
+    if rhs.startswith("extractelement "):
+        vm = _VEC_TYPE_RE.search(rhs)
+        if vm:
+            return max(1, (_TYPE_BYTE_MAP.get(vm.group(2), 4) + 3) // 4)
+    elif rhs.startswith(("icmp ", "fcmp ")):
+        return 1
+    elif rhs.startswith(_CAST_OPS):
+        to_m = re.search(r"\bto\s+(.+?)\s*(?:,\s*!.*)?$", rhs)
+        if to_m:
+            return _reg_width_32b(to_m.group(1))
+    elif rhs.startswith("load "):
+        ty_m = re.match(r"load\s+(?:atomic\s+|volatile\s+)*(.+?),", rhs)
+        if ty_m:
+            return _reg_width_32b(ty_m.group(1))
+    else:
+        call_m = re.match(r"(?:(?:tail|musttail|notail)\s+)?call\s+([^@]*)@", rhs)
+        if call_m:
+            return _reg_width_32b(call_m.group(1))
     vm = _VEC_TYPE_RE.search(rhs)
     if vm:
         lanes = int(vm.group(1))
@@ -940,6 +1062,20 @@ def _reg_width_32b(rhs: str) -> int:
 
 def _unquote_ir_sym(sym: str) -> str:
     return sym[1:-1] if len(sym) >= 2 and sym[0] == '"' and sym[-1] == '"' else sym
+
+
+def _tg_global_belongs_to(sym: str, fn: str) -> bool:
+    """Exact Itanium local-entity ownership: `_ZZ <encoding of fn> E <name>`.
+
+    A plain kernel `gemm` owns `_ZZ4gemmE...`; a mangled function `_Z4gemmIDhEv...`
+    owns `_ZZ4gemmIDhEv...E...`. Non-local symbols keep the legacy substring rule.
+    """
+    if not sym.startswith("_ZZ"):
+        return fn in sym
+    prefixes = [f"_ZZ{len(fn.encode('utf-8'))}{fn}E"]
+    if fn.startswith("_Z") and len(fn) > 2:
+        prefixes.append(f"_ZZ{fn[2:]}E")
+    return any(sym.startswith(prefix) for prefix in prefixes)
 
 
 def _extract_paren_contents(text: str, open_idx: int) -> str:
@@ -1026,9 +1162,16 @@ class _AnalyzedIRFunction:
     private_alloca_bytes: int
     est_live_regs_32b: int
     uses_bf16: bool
+    type_names: frozenset[str] = frozenset()
 
 
-def _analyze_ir_function(name: str, sig_str: str, body_lines: list[str]) -> _AnalyzedIRFunction:
+_TYPE_DEF_RE = re.compile(r"^(%[A-Za-z0-9_$.]+)\s*=\s*type\b")
+
+
+def _analyze_ir_function(
+    name: str, sig_str: str, body_lines: list[str], type_names: frozenset[str] = frozenset()
+) -> _AnalyzedIRFunction:
+    """`type_names`: module-level identified types (`%struct.X = type ...`), which are not SSA values."""
     ir_param_names = _parse_ir_param_names(sig_str)
     uses_bf16 = any(tok in (sig_str + "\n".join(body_lines)) for tok in ("bfloat", "bf16"))
 
@@ -1056,6 +1199,7 @@ def _analyze_ir_function(name: str, sig_str: str, body_lines: list[str]) -> _Ana
             blocks=[], block_labels=[], label_set=set(),
             natural_loops=[], block_loop_depth={}, max_loop_depth=0,
             private_alloca_bytes=0, est_live_regs_32b=0, uses_bf16=uses_bf16,
+            type_names=type_names,
         )
 
     block_labels = [lbl for lbl, _ in blocks]
@@ -1125,7 +1269,7 @@ def _analyze_ir_function(name: str, sig_str: str, body_lines: list[str]) -> _Ana
             if rhs.startswith("phi "):
                 used = re.findall(r"\[\s*(%[A-Za-z0-9_$.]+)\s*,", rhs)
             else:
-                used = [r for r in _SSA_REG_RE.findall(rhs) if r[1:] not in label_set]
+                used = [r for r in _SSA_REG_RE.findall(rhs) if r[1:] not in label_set and r not in type_names]
             for r in used:
                 if r not in d_blk:
                     u_blk.add(r)
@@ -1177,6 +1321,7 @@ def _analyze_ir_function(name: str, sig_str: str, body_lines: list[str]) -> _Ana
         private_alloca_bytes=private_alloca_bytes,
         est_live_regs_32b=peak_regs + (private_alloca_bytes // 4),
         uses_bf16=uses_bf16,
+        type_names=type_names,
     )
 
 
@@ -1208,7 +1353,7 @@ def _compute_stride_state(
                 else:
                     ops_used = [
                         r for r in _SSA_REG_RE.findall(rhs)
-                        if r != lhs and r[1:] not in label_set
+                        if r != lhs and r[1:] not in label_set and r not in fn_info.type_names
                     ]
 
                 if rhs.startswith(("getelementptr", "bitcast", "addrspacecast")):
@@ -1418,8 +1563,8 @@ def parse_air_llvm_ir(
     for line in lines:
         gm = _TG_GLOBAL_RE.match(line.strip())
         if gm:
-            sym, ty_part = gm.group(1), gm.group(2)
-            if chosen_fn and chosen_fn not in sym and len(func_blocks) > 1:
+            sym, ty_part = _unquote_ir_sym(gm.group(1)), gm.group(2)
+            if chosen_fn and len(func_blocks) > 1 and not _tg_global_belongs_to(sym, chosen_fn):
                 continue
             ty_clean = re.sub(r"\s+(?:undef|zeroinitializer|poison)\s*$", "", ty_part.strip())
             dims, elem_ty, nbytes = _parse_tg_array_shape(ty_clean)
@@ -1432,7 +1577,8 @@ def parse_air_llvm_ir(
                 prof.bank_conflict_arrays.append(f"{clean_name}{dims}")
 
     sig_str, body_lines = func_blocks[chosen_fn]
-    kernel_info = _analyze_ir_function(chosen_fn, sig_str, body_lines)
+    type_names = frozenset(tm.group(1) for tm in map(_TYPE_DEF_RE.match, lines) if tm)
+    kernel_info = _analyze_ir_function(chosen_fn, sig_str, body_lines, type_names)
     ir_param_names = kernel_info.ir_param_names
 
     stride_state: dict[str, int] = {}
@@ -1644,7 +1790,7 @@ def parse_air_llvm_ir(
                 callee_info = helper_cache.get(callee)
                 if callee_info is None:
                     h_sig, h_body = func_blocks[callee]
-                    callee_info = _analyze_ir_function(callee, h_sig, h_body)
+                    callee_info = _analyze_ir_function(callee, h_sig, h_body, type_names)
                     helper_cache[callee] = callee_info
                 first_visit = callee not in analyzed_helpers
                 analyzed_helpers.add(callee)

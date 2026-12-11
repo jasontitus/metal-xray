@@ -57,7 +57,8 @@ def _c_ternary_to_py(expr: str) -> str:
                     start_idx = i + 1
                     break
                 p_depth -= 1
-            elif ch == "," and p_depth == 0:
+            elif ch in ",?:" and p_depth == 0:
+                # `?`/`:` belong to an enclosing (right-associative) ternary, not this condition.
                 start_idx = i + 1
                 break
         cond = left[start_idx:].strip()
@@ -732,7 +733,7 @@ def render_compact_turn2_digest(
     if measured_score_row and measured_score_row.get("workloads"):
         wls_sorted = sorted(measured_score_row["workloads"], key=lambda w: float(w.get("speedup") or 0.0))
         parts = [
-            f"{w.get('workload')}:{w.get('cand_us',0):.1f}us/{w.get('base_us',0):.1f}us ({w.get('speedup',0):.2f}x)"
+            f"{w.get('workload')}:{float(w.get('cand_us') or 0):.1f}us/{float(w.get('base_us') or 0):.1f}us ({float(w.get('speedup') or 0):.2f}x)"
             for w in wls_sorted[:3]
         ]
         lines.append("Measured Slowest Shapes: " + " | ".join(parts))
@@ -793,7 +794,7 @@ def render_synthesis_dossier(
     if measured_score_row and measured_score_row.get("workloads"):
         wls_sorted = sorted(measured_score_row["workloads"], key=lambda w: float(w.get("speedup") or 0.0))
         parts = [
-            f"{w.get('workload')}:{w.get('cand_us',0):.1f}us/{w.get('base_us',0):.1f}us ({w.get('speedup',0):.2f}x)"
+            f"{w.get('workload')}:{float(w.get('cand_us') or 0):.1f}us/{float(w.get('base_us') or 0):.1f}us ({float(w.get('speedup') or 0):.2f}x)"
             for w in wls_sorted[:4]
         ]
         lines.append("Measured Timing (worst-first): " + " | ".join(parts))
