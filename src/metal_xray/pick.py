@@ -151,6 +151,12 @@ def device_identity(host: str | None = None) -> dict:
     return ident
 
 
+def _tolerance(value: Any, name: str) -> float:
+    if type(value) not in (int, float) or not 0 <= value < float("inf"):
+        raise ValueError(f"spec `{name}` must be a finite nonnegative number")
+    return float(value)
+
+
 def _check_contract(spec: dict) -> Any:
     if "checks" in spec:
         checks = spec.get("checks")
@@ -177,8 +183,8 @@ def _check_contract(spec: dict) -> Any:
                 "buffer_index": idx,
                 "elements": elems,
                 "dtype": dtype,
-                "atol": float(item.get("atol", spec.get("atol", 0.0))),
-                "rtol": float(item.get("rtol", spec.get("rtol", 0.0))),
+                "atol": _tolerance(item.get("atol", spec.get("atol", 0.0)), "atol"),
+                "rtol": _tolerance(item.get("rtol", spec.get("rtol", 0.0)), "rtol"),
             })
         return normalized
     return [spec.get("check_buffer_index"), spec.get("check_elements"), spec.get("check_dtype"),
@@ -266,7 +272,7 @@ def _payload(spec: dict, source: str, variants: list[dict], rounds: int, repeats
     payload: dict[str, Any] = {
         "mode": "sweep", "source": source, "buffers": spec.get("buffers"),
         "candidates": candidates,
-        "atol": spec.get("atol", 0.0), "rtol": spec.get("rtol", 0.0),
+        "atol": _tolerance(spec.get("atol", 0.0), "atol"), "rtol": _tolerance(spec.get("rtol", 0.0), "rtol"),
         "bit_exact": True,
         "idempotent": idempotent,
         "reset_between_repetitions": reset_between,
@@ -278,15 +284,18 @@ def _payload(spec: dict, source: str, variants: list[dict], rounds: int, repeats
         index, elements = spec.get("check_buffer_index"), spec.get("check_elements")
         if type(index) is not int or index < 0 or type(elements) is not int or elements < 1:
             raise ValueError("spec needs `checks` or an integer `check_buffer_index` and positive `check_elements`")
-        payload["check_buffer_index"] = spec.get("check_buffer_index")
-        payload["check_elements"] = spec.get("check_elements")
-        payload["check_dtype"] = spec.get("check_dtype")
+        payload["check_buffer_index"] = index
+        payload["check_elements"] = elements
+        if spec.get("check_dtype") is not None:
+            payload["check_dtype"] = spec["check_dtype"]
+    payload["repeats_per_cb"] = max(1, int(repeats))
     if len(candidates) == 2:
         # Two variants: paired ABBA rounds give the tighter statistic.
         payload["abba_rounds"] = max(1, int(rounds))
-        payload["repeats_per_cb"] = max(1, int(repeats))
     else:
-        payload["repeats"] = max(2, int(repeats))
+        # The runner alternates the candidate order every round; two rounds per requested
+        # round give each variant as many samples as an ABBA pair would.
+        payload["iters"] = 2 * max(1, int(rounds))
     return payload
 
 
@@ -416,6 +425,16 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
     ]
     if mismatched:
         raise ValueError("variants are not bit-identical to %r: %s" % (reference.get("label"), ", ".join(map(str, mismatched))))
+    # A candidate can keep parity_ok and partial samples after a later timing failure (guard
+    # corruption, GPU error, bad timestamp); only a clean, fully correct run may be cached.
+    unhealthy = [row.get("label") for row in rows
+                 if row.get("ok") is not True or row.get("timing_ok") is not True]
+    if unhealthy or result.get("ok") is not True or result.get("correctness_eligible") is not True:
+        detail = ", ".join(
+            "%s: %s" % (row.get("label"), row.get("timing_error") or row.get("error") or "failed")
+            for row in rows if row.get("label") in unhealthy
+        ) or str(result.get("error") or result.get("error_kind") or "correctness not established")
+        raise ValueError("probe did not complete cleanly: " + detail)
     empty = [row.get("label") for row in rows if not row.get("samples_us")]
     if empty:
         raise ValueError("no samples for: " + ", ".join(map(str, empty)))

@@ -28,10 +28,12 @@ def spec(source="kernel void k() {}", **overrides):
 
 
 def rows(us=(100.0, 40.0), parity=True, diff=0.0):
-    return {"ok": True, "results": [
-        {"label": "unrolled", "samples_us": [us[0]] * 3, "parity_ok": True, "max_abs_diff": 0.0,
+    return {"ok": True, "correctness_eligible": parity and diff == 0.0, "results": [
+        {"label": "unrolled", "ok": True, "timing_ok": True,
+         "samples_us": [us[0]] * 3, "parity_ok": True, "max_abs_diff": 0.0,
          "pso_max_threads_per_tg": 384, "pso_static_tg_bytes": 256},
-        {"label": "no-unroll", "samples_us": [us[1]] * 3, "parity_ok": parity, "max_abs_diff": diff,
+        {"label": "no-unroll", "ok": True, "timing_ok": True,
+         "samples_us": [us[1]] * 3, "parity_ok": parity, "max_abs_diff": diff,
          "pso_max_threads_per_tg": 640, "pso_static_tg_bytes": 256},
     ]}
 
@@ -110,14 +112,18 @@ class PickTests(unittest.TestCase):
         def probe(payload):
             payloads.append(payload)
             result = rows()
-            result["results"].append({"label": "third", "samples_us": [30.0] * 3, "parity_ok": True,
+            result["results"].append({"label": "third", "ok": True, "timing_ok": True,
+                                      "samples_us": [30.0] * 3, "parity_ok": True,
                                       "max_abs_diff": 0.0, "pso_max_threads_per_tg": 1024,
                                       "pso_static_tg_bytes": 256})
             return result
 
         result = pick_mod.pick(document, cache_path=self.cache, probe=probe)
         self.assertEqual(result["winner"], "third")
-        self.assertEqual(payloads[0]["repeats"], 20)
+        # The runner reads `iters` and `repeats_per_cb`; an unknown `repeats` key was silently ignored.
+        self.assertEqual(payloads[0]["iters"], 10)
+        self.assertEqual(payloads[0]["repeats_per_cb"], 20)
+        self.assertNotIn("repeats", payloads[0])
         self.assertNotIn("abba_rounds", payloads[0])
 
     def test_spec_validation(self):
@@ -423,6 +429,32 @@ class PickTests(unittest.TestCase):
         self.assertTrue(hygiene["gpu_busy"])
         self.assertEqual(hygiene["gpu_utilization_pct"], 97)
         self.assertTrue(hygiene["allow_contended"])
+
+    def test_timing_failure_after_parity_is_not_cached(self):
+        # The runner keeps parity_ok and the samples taken before a later timing failure.
+        for mutate in (
+            lambda r: r["results"][1].update(ok=False, timing_ok=False,
+                                             timing_error="guard corruption during timing"),
+            lambda r: r["results"][1].update(timing_ok=False),
+            lambda r: r.update(ok=False),
+            lambda r: r.update(correctness_eligible=False),
+        ):
+            broken = rows()
+            mutate(broken)
+            with self.subTest(broken=broken), self.assertRaisesRegex(ValueError, "did not complete cleanly"):
+                pick_mod.pick(spec(), cache_path=self.cache, probe=lambda payload, r=broken: r)
+        self.assertFalse(self.cache.exists())
+
+    def test_tolerances_and_missing_dtype_are_validated_before_the_runner(self):
+        for bad in ({"atol": None}, {"rtol": "0"}, {"atol": -1.0}, {"atol": float("nan")}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                pick_mod.pick(spec(**bad), cache_path=self.cache, probe=lambda payload: rows())
+        captured = {}
+        document = spec()
+        del document["check_dtype"]
+        pick_mod.pick(document, cache_path=self.cache,
+                      probe=lambda payload: captured.update(payload) or rows())
+        self.assertNotIn("check_dtype", captured, "a null check_dtype is not the runner's f32 default")
 
 
 if __name__ == "__main__":
