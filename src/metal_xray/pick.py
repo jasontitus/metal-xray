@@ -168,8 +168,8 @@ def _check_contract(spec: dict) -> Any:
             dtype = item.get("dtype", spec.get("check_dtype", "f32"))
             if type(idx) is not int or idx < 0 or idx in seen:
                 raise ValueError("each check requires a unique nonnegative integer `buffer_index`")
-            if type(elems) is not int or elems < 0:
-                raise ValueError("each check requires a nonnegative integer `elements`")
+            if type(elems) is not int or elems < 1:
+                raise ValueError("each check requires a positive integer `elements`")
             if not isinstance(dtype, str) or not dtype:
                 raise ValueError("each check requires a nonempty `dtype`")
             seen.add(idx)
@@ -186,7 +186,7 @@ def _check_contract(spec: dict) -> Any:
 
 
 def cache_key(spec: dict, source: str, identity: dict, variants: list[dict]) -> str:
-    return _digest({
+    document = {
         "id": spec.get("id"),
         "source": source,
         "variants": [{"label": v["label"], "function_name": v["function_name"],
@@ -196,7 +196,13 @@ def cache_key(spec: dict, source: str, identity: dict, variants: list[dict]) -> 
         "buffers": spec.get("buffers"),
         "check": _check_contract(spec),
         "identity": identity,
-    })
+    }
+    # The Metal language standard changes the compiled kernel, so a pick made under one
+    # standard is not evidence for another. Specs that leave it at the default keep the
+    # keys they have always had.
+    if "metal_std" in spec:
+        document["metal_std"] = spec["metal_std"]
+    return _digest(document)
 
 
 @contextmanager
@@ -269,6 +275,9 @@ def _payload(spec: dict, source: str, variants: list[dict], rounds: int, repeats
     if "checks" in spec:
         payload["checks"] = _check_contract(spec)
     else:
+        index, elements = spec.get("check_buffer_index"), spec.get("check_elements")
+        if type(index) is not int or index < 0 or type(elements) is not int or elements < 1:
+            raise ValueError("spec needs `checks` or an integer `check_buffer_index` and positive `check_elements`")
         payload["check_buffer_index"] = spec.get("check_buffer_index")
         payload["check_elements"] = spec.get("check_elements")
         payload["check_dtype"] = spec.get("check_dtype")
@@ -314,6 +323,7 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
          require_free_lock: bool = False, allow_contended: bool = False,
          probe=run_probe_local, remote_probe=run_probe_on_remote_mac) -> dict:
     """Time every variant on this device, refuse non-bit-identical ones, and cache the winner."""
+    host = _normalize_host(host)
     document, base = load_spec(spec)
     variants = _variants(document)
     source = _source(document, base)
@@ -333,7 +343,14 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
         hygiene = local_worker_hygiene()
     elif host is not None and (remote_probe is run_probe_on_remote_mac or remote_probe is _DEFAULT_RUN_PROBE_REMOTE):
         st = check_remote_worker_status(host)
-        if st.get("reachable"):
+        if not st.get("reachable"):
+            if not allow_contended:
+                raise ValueError(
+                    f"cannot inspect GPU contention on {host}: "
+                    f"{st.get('error') or st.get('error_kind') or 'status unavailable'} "
+                    "(pass --allow-contended to probe without the check)"
+                )
+        else:
             hygiene = {
                 "lock_free_before": st.get("lock_free"),
                 "lock_status": st.get("lock_status"),
@@ -389,6 +406,8 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
     rows = result.get("results") or []
     if len(rows) != len(variants):
         raise ValueError("probe failed: " + str(result.get("error") or result.get("error_kind") or "no results"))
+    if [row.get("label") for row in rows] != [variant["label"] for variant in variants]:
+        raise ValueError("probe results do not match the requested variants")
 
     reference = rows[0]
     mismatched = [
@@ -433,6 +452,11 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
             "quiet_marker": hygiene.get("quiet_marker"),
             "active_workloads": hygiene.get("active_workloads") or [],
             "contended_unlocked_workloads": bool(hygiene.get("quiet_marker") or hygiene.get("active_workloads")),
+            "gpu_utilization_pct": hygiene.get("gpu_utilization_pct"),
+            "gpu_busy": bool(hygiene.get("gpu_busy")),
+            "load_1m": hygiene.get("load_1m"),
+            "cpu_busy": bool(hygiene.get("cpu_busy")),
+            "allow_contended": bool(allow_contended),
         }
     entry = {
         "ok": True, "cached": False, "cache_key": key, "id": document.get("id"),
@@ -537,6 +561,7 @@ def pick_across_hosts(
 
 def read_pick(spec: Any, *, cache_path: Any = None, host: str | None = None) -> dict | None:
     """Engine-side half: the cached winner for this device, or None. Never guesses."""
+    host = _normalize_host(host)
     document, base = load_spec(spec)
     variants = _variants(document)
     source = _source(document, base)

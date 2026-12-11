@@ -7,7 +7,7 @@ import math
 import struct
 from typing import Any
 
-from .autotuner import _strict_dispatch, check_remote_worker_status, local_gpu_lock_is_free, run_probe_local, run_probe_on_remote_mac
+from .autotuner import _strict_dispatch, check_remote_worker_status, local_worker_hygiene, run_probe_local, run_probe_on_remote_mac
 from .cost_model import eval_grid_dim_strict
 
 _BUFFER_PARAM_RE = re.compile(
@@ -186,12 +186,13 @@ def _execute_probe_any_worker(payload: dict[str, Any], preferred_hosts: tuple[st
     unavailable = []
     for host in preferred_hosts:
         if host == "local":
+            # Same contention rule as a remote worker: a free lock alone is not an idle GPU.
             try:
-                free, status = local_gpu_lock_is_free()
+                hygiene = local_worker_hygiene()
             except KeyboardInterrupt:
                 return {"ok": False, "error_kind": "interrupt", "error": "Worker selection interrupted"}, host
-            if not free:
-                unavailable.append({"host": host, "lock_status": status})
+            if not hygiene.get("lock_free") or hygiene.get("contended"):
+                unavailable.append({"host": host, **hygiene})
                 continue
             return run_probe_local(payload, require_free_lock=True), host
         status = check_remote_worker_status(host)

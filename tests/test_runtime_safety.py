@@ -104,7 +104,8 @@ class DifferentialSafetyTests(unittest.TestCase):
 
     def test_worker_execution_failure_is_not_relabelled(self):
         failure = {"ok": False, "error_kind": "timeout", "error": "dispatch deadline"}
-        with patch.object(diff_tester, "local_gpu_lock_is_free", return_value=(True, "free")), \
+        with patch.object(diff_tester, "local_worker_hygiene",
+                          return_value={"lock_free": True, "lock_status": "free", "contended": False}), \
              patch.object(diff_tester, "run_probe_local", return_value=failure):
             response, host = diff_tester._execute_probe_any_worker({}, ("local", "other"))
         self.assertIs(response, failure)
@@ -113,6 +114,17 @@ class DifferentialSafetyTests(unittest.TestCase):
             verdict = self.fuzz()
         self.assertFalse(verdict.ok)
         self.assertIn("dispatch deadline", verdict.diagnostic_summary)
+
+    def test_contended_local_worker_is_skipped_like_a_remote_one(self):
+        busy = {"lock_free": True, "lock_status": "free", "contended": True, "gpu_busy": True,
+                "gpu_utilization_pct": 95}
+        with patch.object(diff_tester, "local_worker_hygiene", return_value=busy), \
+             patch.object(diff_tester, "run_probe_local") as local_probe:
+            response, host = diff_tester._execute_probe_any_worker({}, ("local",))
+        local_probe.assert_not_called()
+        self.assertEqual(host, "none")
+        self.assertEqual(response["error_kind"], "unavailable")
+        self.assertEqual(response["workers"][0]["gpu_utilization_pct"], 95)
 
     def test_candidate_execution_error_cannot_pass(self):
         response = {"ok": True, "results": [{"ok": True, "parity_ok": True},

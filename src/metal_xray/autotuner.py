@@ -383,7 +383,9 @@ def _sample_local_gpu_stats() -> tuple[int | None, int | None]:
                 best_util = u if best_util is None else max(best_util, u)
             if m is not None:
                 best_mem = m if best_mem is None else max(best_mem, m)
-        except (OSError, _ProbeFailure):
+        except (OSError, _ProbeFailure) as exc:
+            if isinstance(exc, _ProbeFailure) and exc.result.get("error_kind") == "interrupt":
+                raise KeyboardInterrupt from exc
             break
         if idx == 0:
             time.sleep(0.1)
@@ -420,8 +422,9 @@ def local_worker_hygiene(lock_sh: Path = DEFAULT_LOCK_SH) -> dict[str, Any]:
                         pass
             if len(workloads) >= 5:
                 break
-    except (OSError, _ProbeFailure):
-        pass
+    except (OSError, _ProbeFailure) as exc:
+        if isinstance(exc, _ProbeFailure) and exc.result.get("error_kind") == "interrupt":
+            raise KeyboardInterrupt from exc
     gpu_util, gpu_in_use = _sample_local_gpu_stats()
     gpu_busy = gpu_util is not None and gpu_util >= GPU_BUSY_UTIL_PCT
     load_1m: float | None = None

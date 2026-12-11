@@ -48,10 +48,12 @@ A spec names one source and two or more variants of the same kernel:
 1. reads the device identity (`mode="device_info"`: name, registry id, Apple family flags, max threadgroup
    memory, compiler sha256, SDK build) — this is **CPU-only**, no dispatch, safe on a busy box;
 2. keys the cache on `sha256(spec + source + variant labels/constants + buffers + check contract + identity)`,
-   so a pick is valid for exactly one device and toolchain;
+   plus `metal_std` when the spec declares one, so a pick is valid for exactly one device, toolchain and
+   language standard;
 3. unless cached (or `--force`), runs every variant in one probe process, paired ABBA for two variants and
    interleaved repeats for three or more, with `idempotent: true` and a `before_sample` reset;
-4. **refuses** any variant that is not bit-identical to the first (`parity_ok` and `max_abs_diff == 0`);
+4. **refuses** any variant that is not bit-identical to the first (`parity_ok` and `max_abs_diff == 0`), and any
+   spec whose check contract covers zero elements;
 5. records the winner, every variant's median, and its `max_threads_per_tg` / `static_tg_bytes`;
 6. writes the cache atomically (`mkstemp` + `rename`) and merges, so concurrent picks do not clobber.
 

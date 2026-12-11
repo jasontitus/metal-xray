@@ -349,6 +349,81 @@ class PickTests(unittest.TestCase):
         cached_doc = json.loads(self.cache.read_text(encoding="utf-8"))
         self.assertEqual(len(cached_doc["picks"]), 4)
 
+    def test_metal_std_scopes_the_cache_key_only_when_declared(self):
+        base = spec()
+        identity = {"name": "Apple M2 Max"}
+        default_key = pick_mod.cache_key(base, base["source"], identity, base["variants"])
+        older = spec(metal_std="metal3.1")
+        newer = spec(metal_std="metal3.2")
+        older_key = pick_mod.cache_key(older, older["source"], identity, older["variants"])
+        newer_key = pick_mod.cache_key(newer, newer["source"], identity, newer["variants"])
+        self.assertNotEqual(older_key, newer_key, "a pick under one Metal standard must not serve another")
+        # Specs without metal_std keep their previously recorded keys.
+        self.assertEqual(default_key, pick_mod._digest({
+            "id": base.get("id"), "source": base["source"],
+            "variants": [{"label": v["label"], "function_name": v["function_name"], "constants": None,
+                          "grid": None, "threads": None} for v in base["variants"]],
+            "grid": base["grid"], "threads": base["threads"], "buffers": base["buffers"],
+            "check": pick_mod._check_contract(base), "identity": identity}))
+
+    def test_check_contract_must_verify_at_least_one_element(self):
+        for broken in (spec(check_elements=0), spec(check_buffer_index=None),
+                       spec(checks=[{"buffer_index": 0, "elements": 0}], check_buffer_index=None)):
+            if broken.get("check_buffer_index") is None:
+                broken.pop("check_buffer_index")
+            with self.subTest(broken=broken), self.assertRaises(ValueError):
+                pick_mod.pick(broken, cache_path=self.cache, probe=lambda payload: rows())
+        self.assertFalse(self.cache.exists())
+
+    def test_result_rows_must_match_requested_variants(self):
+        swapped = rows()
+        swapped["results"].reverse()
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            pick_mod.pick(spec(), cache_path=self.cache, probe=lambda payload: swapped)
+        self.assertFalse(self.cache.exists())
+
+    def test_local_host_name_means_this_machine(self):
+        seen = {}
+
+        def fake_local(payload, **kwargs):
+            seen["local"] = True
+            return rows()
+
+        with patch.object(pick_mod, "run_probe_local", side_effect=fake_local), \
+             patch.object(pick_mod, "run_probe_on_remote_mac", side_effect=AssertionError("ssh to 'local'")), \
+             patch.object(pick_mod, "local_worker_hygiene", return_value={
+                 "lock_free": True, "quiet_marker": None, "active_workloads": []}):
+            entry = pick_mod.pick(spec(), cache_path=self.cache, host="local")
+        self.assertTrue(seen["local"])
+        self.assertEqual(entry["probe"]["host"], "local")
+        self.assertEqual(self.identity.call_args.args, (None,))
+        self.assertIsNotNone(pick_mod.read_pick(spec(), cache_path=self.cache, host=" Local "))
+
+    def test_unreadable_remote_status_fails_closed_unless_contention_is_allowed(self):
+        ran = []
+        with patch.object(pick_mod, "run_probe_on_remote_mac",
+                          side_effect=lambda *a, **kw: ran.append(kw) or rows()), \
+             patch.object(pick_mod, "check_remote_worker_status", return_value={
+                 "reachable": False, "lock_free": False, "error": "status exited 1"}):
+            with self.assertRaisesRegex(ValueError, "cannot inspect GPU contention"):
+                pick_mod.pick(spec(), cache_path=self.cache, host="m1-box")
+            self.assertEqual(ran, [])
+            entry = pick_mod.pick(spec(), cache_path=self.cache, host="m1-box", allow_contended=True)
+        self.assertTrue(entry["ok"])
+        self.assertEqual(len(ran), 1)
+
+    def test_contended_measurement_is_recorded_as_contended(self):
+        with patch.object(pick_mod, "run_probe_on_remote_mac", side_effect=lambda *a, **kw: rows()), \
+             patch.object(pick_mod, "check_remote_worker_status", return_value={
+                 "reachable": True, "lock_free": True, "lock_status": "free", "quiet_marker": None,
+                 "active_workloads": [], "gpu_utilization_pct": 97, "gpu_busy": True,
+                 "load_1m": 1.0, "cpu_busy": False}):
+            entry = pick_mod.pick(spec(), cache_path=self.cache, host="m5-box", allow_contended=True)
+        hygiene = entry["probe"]["hygiene"]
+        self.assertTrue(hygiene["gpu_busy"])
+        self.assertEqual(hygiene["gpu_utilization_pct"], 97)
+        self.assertTrue(hygiene["allow_contended"])
+
 
 if __name__ == "__main__":
     unittest.main()
