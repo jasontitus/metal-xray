@@ -369,7 +369,7 @@ def capture_engine(manifest_path, output) -> dict:
             if original.resolve(strict=True) != resolved or _sha(resolved) != digest:
                 raise ValueError("declared engine artifact changed during capture")
         report["ok"] = True
-    except (OSError, ValueError, TimeoutError, http.client.HTTPException) as exc:
+    except (OSError, ValueError, TimeoutError, http.client.HTTPException, subprocess.SubprocessError) as exc:
         report["error"] = str(exc)
         if isinstance(exc, _HTTPStatusError):
             _save(output / "http-error.json", {

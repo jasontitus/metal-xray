@@ -7,6 +7,7 @@ from pathlib import Path
 import os
 import sys
 import tempfile
+import subprocess
 import threading
 import time
 import unittest
@@ -139,6 +140,12 @@ class ReceiptBindingTests(unittest.TestCase):
 
 
 class NominalGateTests(unittest.TestCase):
+    def setUp(self):
+        # The gate reads Darwin thermal state; exercise its policy on any host.
+        platform = patch.object(bench.sys, "platform", "darwin")
+        platform.start()
+        self.addCleanup(platform.stop)
+
     def test_fair_sustained_load_state_is_suitable(self):
         with patch.object(bench, "host_state",
                           return_value={"thermal": "fair", "low_power": False}):
@@ -957,6 +964,129 @@ class ServedAcceptanceTests(unittest.TestCase):
         self.assertIn("| null_fields_case | screen | 10 | n/a | 12.50 | n/a | n/a | NO_VERIFIED_GAIN |", malformed_md)
         self.assertIn("| nonfinite_fields_case | screen | 10 | n/a | n/a | n/a | n/a | NO_VERIFIED_GAIN |", malformed_md)
 
+
+
+class ServedSubprocessFailureTests(unittest.TestCase):
+    def test_sampler_subprocess_failure_is_recorded_evidence_failure(self):
+        # ps (via _rss) uses check=True and a 2 s timeout; neither may escape
+        # without publishing a terminal served receipt.
+        for error in (subprocess.CalledProcessError(1, ["ps"]), subprocess.TimeoutExpired(["ps"], 2)):
+            with self.subTest(error=type(error).__name__), tempfile.TemporaryDirectory() as raw:
+                output = Path(raw) / "run"
+                manifest = {"cases": [{"id": "case"}], "metric": "tokens_per_second"}
+                with patch.object(bench, "_load", return_value=(manifest, [object(), object()], [], [], 5)), \
+                        patch.object(bench, "_wait_nominal", lambda *a, **k: None), \
+                        patch.object(bench, "_run_sample", side_effect=error):
+                    report = bench.run_served_experiment("unused", output)
+                self.assertFalse(report["ok"])
+                self.assertFalse(report["accepted_optimization"])
+                self.assertEqual(report["verdict"], "EVIDENCE_FAILED")
+                self.assertEqual(json.loads((output / "result.json").read_text()), report)
+
+
+class PrimeCachePolicyTests(unittest.TestCase):
+    """A prefix-caching fake engine: an exact repeated prompt reports cached tokens."""
+
+    def run_sample(self, case):
+        cache, primes = set(), []
+
+        def key(request):
+            return json.dumps(request["messages"], sort_keys=True)
+
+        def http(endpoint, method, suffix, body, timeout):
+            primes.append(copy.deepcopy(body))
+            cached = 10 if key(body) in cache else 0
+            cache.add(key(body))
+            return {"model": "m", "usage": {"prompt_tokens": 10, "completion_tokens": body["max_tokens"],
+                                            "prompt_tokens_details": {"cached_tokens": cached}},
+                    "choices": [{"finish_reason": "length", "message": {"role": "assistant"}}]}
+
+        def stream(endpoint, request, timeout):
+            cached = 10 if key(request) in cache else 0
+            cache.add(key(request))
+            return {"latency_ms": 10.0, "ttft_ms": 2.0, "text_chunk_times_ms": [2.0, 10.0],
+                    "output_sha256": "x", "finish_reason": "length",
+                    "usage": {"prompt_tokens": 10, "completion_tokens": case["completion_tokens"],
+                              "prompt_tokens_details": {"cached_tokens": cached}}}
+
+        @contextmanager
+        def process():
+            yield object()
+
+        manifest = {"model": "m", "launch": {"env": {}}, "timeouts": {"request": 5}}
+        prepared = (manifest, ["/bin/true"], Path("/"), "digest", _endpoint("http://127.0.0.1:1/v1"), [])
+        with tempfile.TemporaryDirectory() as raw, \
+                patch.object(bench, "_start_server", lambda item, out: (process(), item[4])), \
+                patch.object(bench.adapter, "ready_engine", lambda *a, **k: None), \
+                patch.object(bench.adapter, "_http", side_effect=http), \
+                patch.object(bench, "stream_completion", side_effect=stream), \
+                patch.object(bench.adapter, "_owned_listener", lambda *a: True), \
+                patch.object(bench, "_rss", lambda process: 1), \
+                patch.object(bench, "host_state", lambda: {"thermal": "nominal", "low_power": False}):
+            sample = bench._run_sample(prepared, case, Path(raw) / "sample")
+        return sample, primes
+
+    def case(self, policy, cached, content="Explain the cache."):
+        return {"id": "c", "request": {"messages": [{"role": "user", "content": content}], "max_tokens": 4},
+                "completion_tokens": 4, "cached_tokens": cached, "cache_policy": policy, "concurrency": 1}
+
+    def test_cold_case_is_not_primed_with_its_own_prompt(self):
+        case = self.case("cold", 0)
+        sample, primes = self.run_sample(case)
+        self.assertEqual(sample["responses"][0]["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
+        self.assertEqual(len(primes), 2)
+        for prime in primes:
+            # Same untimed decode work and roles, but a different first message.
+            self.assertEqual(prime["max_tokens"], 2)
+            self.assertEqual([m["role"] for m in prime["messages"]], ["user"])
+            self.assertNotEqual(prime["messages"][0]["content"], case["request"]["messages"][0]["content"])
+            self.assertFalse(prime["messages"][0]["content"].startswith(case["request"]["messages"][0]["content"][:1]))
+
+    def test_cold_case_list_content_is_also_distinct(self):
+        content = [{"type": "text", "text": "Explain the cache."}]
+        _, primes = self.run_sample(self.case("cold", 0, content))
+        self.assertNotEqual(primes[0]["messages"][0]["content"], content)
+        self.assertEqual(primes[0]["messages"][0]["content"][1:], content)
+
+    def test_warm_case_primes_its_exact_request(self):
+        case = self.case("warm", 10)
+        sample, primes = self.run_sample(case)
+        self.assertEqual(sample["responses"][0]["usage"]["prompt_tokens_details"]["cached_tokens"], 10)
+        self.assertEqual([p["messages"] for p in primes], [case["request"]["messages"]] * 2)
+
+
+class ArmPolicyPrimingTests(unittest.TestCase):
+    def test_both_arm_servers_are_primed_before_control_samples(self):
+        events = []
+        rows = ServedAcceptanceTests().rows()
+
+        @contextmanager
+        def server(name):
+            yield name
+
+        def request(item, process, case, location):
+            events.append(("sample", item[0], location.parts[-2]))
+            if len(events) > 30:
+                raise ValueError("stop after first comparison samples")
+            sample = copy.deepcopy(rows[0]["sample"])
+            sample["rss_after_bytes"] = 100
+            return sample
+
+        manifest = {"cases": [{"id": "a"}, {"id": "b"}], "metric": "tokens_per_second", "server_policy": "arm"}
+        prepared = [("A",), ("B",)]
+        with tempfile.TemporaryDirectory() as raw, \
+                patch.object(bench, "_load", return_value=(manifest, prepared, [], [], 5)), \
+                patch.object(bench, "_wait_nominal", lambda *a, **k: None), \
+                patch.object(bench, "_start_server", lambda item, out: (server(item[0]), None)), \
+                patch.object(bench.adapter, "ready_engine", lambda *a, **k: None), \
+                patch.object(bench, "_prime_server",
+                             lambda item, process, case, out: events.append(("prime", item[0], case["id"]))), \
+                patch.object(bench, "_request_sample", side_effect=request):
+            report = bench.run_served_experiment("unused", Path(raw) / "run")
+        self.assertEqual(report["verdict"], "EVIDENCE_FAILED")
+        self.assertEqual(events[:2], [("prime", "A", "a"), ("prime", "B", "a")])
+        self.assertEqual(sum(event[0] == "prime" for event in events), 2)
+        self.assertEqual(events[2], ("sample", "A", "before"))
 
 
 if __name__ == "__main__":

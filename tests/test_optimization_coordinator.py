@@ -5,8 +5,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1809,6 +1811,28 @@ class OptimizationCoordinatorTests(unittest.TestCase):
             inputs = coordinator._inputs(manifest, cache)
         self.assertEqual(inputs[str(weights)], self.ref(weights)["sha256"])
         self.assertFalse(self.output.exists())
+
+    def test_finalization_subprocess_failure_publishes_terminal_failure(self):
+        # A build step exceeding its timeout raises subprocess.TimeoutExpired, which
+        # is neither OSError nor TimeoutError; it must still yield a terminal receipt.
+        self.manifest["finalization"] = self.finalization_references({})
+        for error in (subprocess.TimeoutExpired(["cmake", "--build"], 600),
+                      subprocess.CalledProcessError(1, ["ps"])):
+            with self.subTest(error=type(error).__name__):
+                if self.output.exists():
+                    shutil.rmtree(self.output)
+                self.requests.clear()
+                self.searches.clear()
+                with patch.object(coordinator, "_finalize", side_effect=error):
+                    report = self.run_coordinator()
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["verdict"], "EVIDENCE_FAILED")
+                self.assertFalse(report["accepted_optimization"])
+                self.assertTrue((self.output / "optimization.json").is_file())
+                self.requests.clear()
+                self.searches.clear()
+                self.assertEqual(self.run_coordinator(resume=True), report)
+                self.assertFalse(self.requests)
 
     def test_pruned_final_budget_failure_resumes_without_stale_success_metadata(self):
         self.manifest["budgets"].update(generation_bytes=2 * 1024**2, iteration_bytes=4 * 1024**2,

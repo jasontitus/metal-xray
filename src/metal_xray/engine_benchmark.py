@@ -193,11 +193,44 @@ def _start_server(prepared, output):
     return adapter.owned_process(command, cwd, environment, output), endpoint
 
 
+def _cold_prime_request(request):
+    """Same roles, shape and decode work, but a prompt that diverges at its first content.
+
+    A cold case must not be primed with its own prompt: a prefix-caching engine
+    would then serve the measured request from cache. Only the chat-template
+    prefix before the first message content remains shared.
+    """
+    messages = list(request["messages"])
+    first = messages[0]
+    if not isinstance(first, dict):
+        raise ValueError("served case messages must be objects")
+    content = first.get("content")
+
+    def marker(text):
+        return ("(" if text.startswith("[") else "[") + "untimed prime] "
+
+    if isinstance(content, str):
+        content = marker(content) + content
+    elif isinstance(content, list) and content:
+        text = next((part.get("text") for part in content if isinstance(part, dict)
+                     and part.get("type") == "text" and isinstance(part.get("text"), str)), "")
+        content = [{"type": "text", "text": marker(text).rstrip()}, *content]
+    else:
+        raise ValueError("cold-case priming requires text content in the first message")
+    messages[0] = dict(first, content=content)
+    return dict(request, messages=messages)
+
+
 def _prime_server(prepared, process, case, output):
-    """Warm prefill+decode kernels and allocators with two untimed requests."""
+    """Warm prefill+decode kernels and allocators with two untimed requests.
+
+    Warm cases prime their exact request; cold cases prime a distinct prompt.
+    """
     manifest, _, _, _, endpoint, _ = prepared
     output.mkdir(mode=0o700, parents=True, exist_ok=True)
     request = _case_request(manifest, case)
+    if case.get("cache_policy") != "warm":
+        request = _cold_prime_request(request)
     timeout = manifest.get("timeouts", {}).get("request", 60)
     prime_tokens = min(request.get("max_tokens", 2), 2) if isinstance(request.get("max_tokens", 2), int) else 1
     prime_req = dict(request, max_tokens=max(1, prime_tokens))
@@ -614,10 +647,15 @@ def run_served_experiment(manifest_path, output):
                 context.__exit__(*sys.exc_info())
                 raise
             servers[arm] = (context, process, case["id"])
-        elif servers[arm][2] != case["id"]:
+        else:
+            prime_arm(arm, case)
+        return _request_sample(prepared[arm], servers[arm][1], case, location)
+
+    def prime_arm(arm, case):
+        if servers[arm][2] != case["id"]:
+            server_dir = output / "servers" / ("arm-%d" % arm)
             _prime_server(prepared[arm], servers[arm][1], case, server_dir / case["id"])
             servers[arm] = (servers[arm][0], servers[arm][1], case["id"])
-        return _request_sample(prepared[arm], servers[arm][1], case, location)
     try:
         if policy == "arm":
             _wait_nominal()
@@ -639,6 +677,11 @@ def run_served_experiment(manifest_path, output):
                 case_report = {"id": case["id"], "phases": {}, "eligible": False}
                 cases.append(case_report)
                 infos = {}
+                if policy == "arm":
+                    # Prime both resident servers before any timed sample of this
+                    # case, rather than the candidate only at its first comparison.
+                    for arm in (0, 1):
+                        prime_arm(arm, case)
                 cooldown = float(manifest.get("sample_cooldown_seconds", 0.0))
                 for phase in ("before", "comparison", "after"):
                     rows = []
@@ -691,7 +734,7 @@ def run_served_experiment(manifest_path, output):
                 raise ValueError("served build receipt changed")
             from .engine_build import verify_build_receipt
             verify_build_receipt(receipt["path"])
-    except (OSError, ValueError, TimeoutError, http.client.HTTPException) as exc:
+    except (OSError, ValueError, TimeoutError, http.client.HTTPException, subprocess.SubprocessError) as exc:
         report.update(ok=False, accepted_optimization=False, verdict="EVIDENCE_FAILED", error=str(exc))
     except KeyboardInterrupt:
         report.update(ok=False, accepted_optimization=False, verdict="INTERRUPTED")

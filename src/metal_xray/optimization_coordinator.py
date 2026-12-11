@@ -37,7 +37,9 @@ from .function_proposals import (
 )
 from .optimization_prompts import compact_feedback, fit_messages, fit_multi_messages, hypothesis_for
 
-_ERRORS = (ValueError, OSError, TimeoutError, http.client.HTTPException)
+# subprocess.TimeoutExpired/CalledProcessError (build steps, ps, xcrun) are not
+# OSError/TimeoutError; they are operational failures that still need a receipt.
+_ERRORS = (ValueError, OSError, TimeoutError, http.client.HTTPException, subprocess.SubprocessError)
 _RESERVE = 1024 * 1024
 _MAX_EXTERNAL_ARTIFACT_BYTES = 128 * 1024**3
 

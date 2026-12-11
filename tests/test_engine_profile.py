@@ -356,7 +356,8 @@ class ProfileOwnershipTests(unittest.TestCase):
                 patch.object(profile, "_wait_sample_started", return_value={"status": "sampling_announced"}), \
                 patch.object(profile.engine, "_http", side_effect=TimeoutError("request deadline")), \
                 patch.object(profile.Path, "is_file", autospec=True,
-                             side_effect=lambda path: str(path) == "/usr/bin/sample" or is_file(path)):
+                             side_effect=lambda path: str(path) == "/usr/bin/sample" or is_file(path)), \
+                patch.object(profile, "_sha", return_value="fixture-sha256"):
             result = profile.profile_engine(self.path, self.root / "profile")
         self.assertFalse(result["ok"])
         self.assertEqual(result["error"], "request deadline")
@@ -572,6 +573,8 @@ class ShaderProfileTests(unittest.TestCase):
         shas = iter(sha_values) if sha_values is not None else None
         sha_mock = (lambda path: next(shas)) if shas is not None else (lambda path: "sha")
         return [patch.dict(os.environ, {}, clear=True),
+                patch.object(profile.sys, "platform", "darwin"),
+                patch.object(profile.shutil, "which", return_value="/usr/bin/xcrun"),
                 patch.object(profile.engine, "_manifest",
                              return_value=(self.manifest(), ["/bin/engine"], Path("/tmp"), "sha", None, [])),
                 patch.object(profile.subprocess, "Popen", return_value=popen),
@@ -587,6 +590,8 @@ class ShaderProfileTests(unittest.TestCase):
         ):
             with tempfile.TemporaryDirectory() as directory, \
                  patch.dict(os.environ, {}, clear=True), \
+                 patch.object(profile.sys, "platform", "darwin"), \
+                 patch.object(profile.shutil, "which", return_value="/usr/bin/xcrun"), \
                  patch.object(profile.engine, "_manifest",
                               return_value=(manifest, ["/bin/engine"], Path("/tmp"), "sha", None, [])):
                 with self.assertRaises(ValueError):

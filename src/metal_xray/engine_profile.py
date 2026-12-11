@@ -1055,7 +1055,7 @@ def profile_engine(manifest_path, output, config=None):
             if original.resolve(strict=True) != resolved or _sha(resolved) != digest:
                 raise ValueError("declared artifact changed during profile")
         report["ok"] = True
-    except (OSError, ValueError, TimeoutError, subprocess.TimeoutExpired, http.client.HTTPException) as exc:
+    except (OSError, ValueError, TimeoutError, subprocess.SubprocessError, http.client.HTTPException) as exc:
         report["error"] = str(exc)
         if isinstance(exc, engine._HTTPStatusError):
             _save(output / "http-error.json", {

@@ -330,14 +330,29 @@ between samples outside request timing to prevent laptop sustained-power
 throttling), and `cases`. Each case provides `id`, a deterministic text
 `request`, fixed `completion_tokens` matching `request.max_tokens`,
 `concurrency`, `cache_policy` (`cold` or `warm`), and exact `cached_tokens`.
-The objective `metric` is `tokens_per_second`, `ttft_ms`, or `latency_ms`.
+The objective `metric` is `tokens_per_second`, `ttft_ms`, `latency_ms`,
+`prefill_tok_per_sec` (uncached prompt tokens over client-observed TTFT; every
+case must use `concurrency: 1`), or `decode_tok_per_sec` (completion tokens
+after the first, over latency minus TTFT; every case must use `concurrency: 1`
+and `completion_tokens >= 2`). Both phase rates include transport and SSE
+buffering, so they are client-observed rates, not kernel phase timings.
 `server_policy: "sample"` (default) starts a fresh owned process for every
 sample, so startup/warmup is outside request timing; `server_policy: "arm"`
 starts one owned server per arm and reuses it, and is accepted only for
 cold-cache cases whose launch disables the engine prefix cache. Both arms prime
-prefill and decode paths with two untimed requests before timed rounds, and
-single-concurrency requests avoid thread-pool wrapper overhead. Warm-cache
-cases explicitly prime the same request. Finalization builds both arms with
+prefill and decode paths with two untimed requests (at most two completion
+tokens each) before timed samples; under `server_policy: "arm"` both resident
+servers are primed for a case before its first A/A control sample.
+Single-concurrency requests avoid thread-pool wrapper overhead. Warm-cache cases prime
+their exact request. Cold-cache cases prime a request with the same roles and
+token limit whose first message content is prefixed with an untimed-prime
+marker, so only the chat-template prefix before that content is shared with
+the measured request (the distinct warmup also shares it). A cold case therefore
+requires the engine to report exactly `0` cached prompt tokens for the measured
+request after that warmup and priming: disable the engine prefix cache, or use
+one whose reuse granularity exceeds the shared template prefix. Any other
+reported cache state fails the served run rather than being relabeled.
+Finalization builds both arms with
 the proposer's pack; the engine recipe's declared model is replaced by that
 model under test and recorded in both build receipts.
 Build receipts must bind the complete launch argv, working directory and explicit
