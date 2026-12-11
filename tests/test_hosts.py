@@ -36,7 +36,7 @@ class HostConfigurationTests(unittest.TestCase):
 
     def test_source_has_no_private_network_addresses(self) -> None:
         root = Path(__file__).resolve().parents[1] / "src"
-        private = re.compile(r"\b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\.\d{1,3}\b")
+        private = re.compile(r"\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b")
         offenders = [str(path) for path in root.rglob("*") if path.is_file()
                      and path.suffix in {".py", ".mm", ".h", ".cpp", ".zig", ".metal", ".sh"}
                      and private.search(path.read_text(encoding="utf-8", errors="replace"))]
