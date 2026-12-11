@@ -15,16 +15,29 @@ from . import capture_requests
 
 # A boundary revision is audited as a unit, including its RDMA and host-fill paths.
 # Unknown revisions must be reviewed, not patched by best-effort string matching.
-_SUPPORTED = {
+_SUPPORTED_LEGACY = {
     "src/metal.zig": "eb8e7ea59ff43c540c558d6d3f0f64eea0a0bc3fba3e9d344a68b05ea9740963",
     "src/tensor/pass.zig": "9bbc2d9ad6d1bff9f4c683a32c94540971c8af818fb11c07a8a41bb1f6259593",
     "src/fill_marks.zig": "0bf54ac21246f646450d4d3b9805fb477dc79a1254bdbcc82fbac1388fa8a7c5",
     "src/tensor/core.zig": "3efe501628d253018711cc8f235e8b2e6045bb27f101f7218051997da33ca969",
 }
-_BUILD_HASHES = {
-    "9f7a8cab1307aae541b39a4300c7234abd1e53749fd3263e5cb7f4311f982350",
-    "0810c2750b0e58a995e4709a88ab6e94175becac9c436ca1a08fa2d7eeb2a501",
+_SUPPORTED_MAIN_475C = {
+    "src/metal.zig": "2fddbd5d6f67feebe939ef8d0466c54ad7b7860480b14120fe360f80bb6620f4",
+    "src/tensor/pass.zig": "8653cc653236c635666a39061787fd568caaa1ede3666a837e7e51ec6a38d4be",
+    "src/fill_marks.zig": "0bf54ac21246f646450d4d3b9805fb477dc79a1254bdbcc82fbac1388fa8a7c5",
+    "src/tensor/core.zig": "c4900e6406f962a4f170f2e123e4b7656c871748594042d40a0b41728d69ec33",
 }
+_SUPPORTED = _SUPPORTED_LEGACY
+_SUPPORTED_REVISIONS = (
+    ("legacy", _SUPPORTED_LEGACY, {
+        "9f7a8cab1307aae541b39a4300c7234abd1e53749fd3263e5cb7f4311f982350",
+        "0810c2750b0e58a995e4709a88ab6e94175becac9c436ca1a08fa2d7eeb2a501",
+    }),
+    ("main-475c41c6", _SUPPORTED_MAIN_475C, {
+        "99e227bbab857608182cfbd4544f37af30eb219a62a5f854917af9ee808fc2c6",
+    }),
+)
+_BUILD_HASHES = {h for _, _, hashes in _SUPPORTED_REVISIONS for h in hashes}
 _IMPORT = 'const mxray = @import("metal_xray_capture_cooler.zig");\n'
 
 _C_ABI = r'''
@@ -115,6 +128,19 @@ fn mxrayBefore(target: id, comptime name: [:0]const u8, args: anytype) void {
         mxrayCaptureUnsupported(null, "{\"reason\":\"Cooler host buffer access during capture\",\"scope\":\"active\"}");
     } else if (comptime std.mem.eql(u8, name, "blitCommandEncoder")) {
         mxray.mxray_event("external_command", target, null, null, null, 0);
+    } else if (comptime std.mem.eql(u8, name, "setAddress:atIndex:") or
+        std.mem.eql(u8, name, "setArgumentTable:") or
+        std.mem.eql(u8, name, "waitForEvent:value:") or
+        std.mem.eql(u8, name, "signalEvent:value:") or
+        std.mem.eql(u8, name, "commit:count:") or
+        std.mem.eql(u8, name, "commit:count:options:") or
+        std.mem.eql(u8, name, "newMTL4CommandQueueWithDescriptor:error:") or
+        std.mem.eql(u8, name, "beginCommandBufferWithAllocator:") or
+        std.mem.eql(u8, name, "waitForFence:beforeEncoderStages:") or
+        std.mem.eql(u8, name, "updateFence:afterEncoderStages:") or
+        std.mem.eql(u8, name, "barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:") or
+        std.mem.eql(u8, name, "barrierAfterQueueStages:beforeStages:visibilityOptions:")) {
+        mxrayCaptureUnsupported(null, "{\"reason\":\"Cooler Metal 4 command path unsupported during capture\"}");
     }
 }
 
@@ -179,14 +205,29 @@ def instrumentation(source_root: Path, hook_header: str) -> dict[str, str]:
     if not header.is_absolute() or any(c in hook_header for c in ('\x00', '\n', '\r')):
         raise ValueError("capture hook header must be an absolute single-line path")
     root = Path(source_root)
-    files = {}
-    for relative, expected in _SUPPORTED.items():
+    metal_data = (root / "src/metal.zig").read_bytes()
+    metal_hash = hashlib.sha256(metal_data).hexdigest()
+    revision = None
+    expected_map = None
+    build_hashes = None
+    for name, rev_map, rev_builds in _SUPPORTED_REVISIONS:
+        if metal_hash == rev_map["src/metal.zig"]:
+            revision = name
+            expected_map = rev_map
+            build_hashes = rev_builds
+            break
+    if revision is None:
+        raise ValueError(f"unsupported Cooler source revision: src/metal.zig SHA256 {metal_hash}")
+    files = {"src/metal.zig": metal_data.decode("utf-8")}
+    for relative, expected in expected_map.items():
+        if relative == "src/metal.zig":
+            continue
         data = (root / relative).read_bytes()
         actual = hashlib.sha256(data).hexdigest()
         if actual != expected:
             raise ValueError(f"unsupported Cooler source revision: {relative} SHA256 {actual}")
         files[relative] = data.decode("utf-8")
-
+    is_main_475c = revision == "main-475c41c6"
     metal = _replace(files["src/metal.zig"], 'const std = @import("std");\n',
                      'const std = @import("std");\n' + _IMPORT)
     original_send = '    return @call(.auto, f, .{ target, sel(name) } ++ args);'
@@ -217,8 +258,38 @@ def instrumentation(source_root: Path, hook_header: str) -> dict[str, str]:
                      '        if (p.encoder) |enc| {\n'
                      '            mxray.mxray_event("encoder_end", enc, null, null, null, 0);\n'
                      '            send(void, enc, "endEncoding", .{});\n'
-                     '        }', 2)
-    # Recorder owns work before physical encoding, potentially across a hosted
+                     '        }', 3 if is_main_475c else 2)
+    if is_main_475c:
+        # Keep diagnostic capture on Metal 3 MTLComputeCommandEncoder while leaving non-capture Metal 4 intact.
+        m4_probe = '        const m4: ?*M4State = if (m4_env != .force_off) probeMetal4(raw) else null;'
+        metal = _replace(metal, m4_probe,
+                         '        const m4: ?*M4State = if (m4_env != .force_off and mxray.mxray_cooler_enabled() == 0) probeMetal4(raw) else null;')
+        # Observe Cooler's Metal 3 same-buffer offset reuse shortcut with its exact buffer + offset.
+        offset_reuse = '                        send(void, p.encoder, "setBufferOffset:atIndex:", .{ b.offset, idx });'
+        metal = _replace(metal, offset_reuse,
+                         '                        mxray.mxray_cooler_buffer(p.encoder, b.raw, b.offset, idx);\n' + offset_reuse)
+        # encodePassWaitFences opens p.encoder before Pass.replay(); bind r.mxray_owner before creating it.
+        ensure_enc = (
+            '            p.encoder = if (p.rec != null)\n'
+            '                send(id, p.cmd, "computeCommandEncoderWithDispatchType:", .{@as(usize, 1)})\n'
+            '            else\n'
+            '                send(id, p.cmd, "computeCommandEncoder", .{});'
+        )
+        metal = _replace(metal, ensure_enc, r'''            const bind_owner = mxray.mxray_cooler_enabled() != 0 and p.rec != null and p.rec.?.cmds.items.len != 0;
+            var prev_owner: [2048:0]u8 = undefined;
+            if (bind_owner) {
+                const rec = p.rec.?;
+                const context = std.mem.span(mxray.mxray_request_current());
+                @memcpy(prev_owner[0..context.len], context);
+                prev_owner[context.len] = 0;
+                mxray.mxray_request_set(if (rec.mxray_mixed or rec.mxray_owner[0] == 0)
+                    "{\"verified\":false}" else &rec.mxray_owner);
+                mxray.mxray_request_bind(p.cmd, 0);
+                if (rec.mxray_mixed) mxrayCaptureUnsupported(p.cmd,
+                    "{\"reason\":\"mixed request scopes in Cooler recorder\"}");
+            }
+            defer if (bind_owner) mxray.mxray_request_set(&prev_owner);
+''' + ensure_enc)
     # turn's return. Bind that immutable owner during the real deferred replay.
     metal = _replace(metal, "    pipe: id = null,\n",
                      "    mxray_owner: [2048:0]u8 = @splat(0),\n"
@@ -267,6 +338,10 @@ def instrumentation(source_root: Path, hook_header: str) -> dict[str, str]:
     scheduler = _replace(scheduler, '\n' + rdma_signal,
                          '\n' + rdma_signal +
                          '        metal.mxrayCaptureUnsupported(open_pass.encoder, "{\\"reason\\":\\"Cooler RDMA external-memory signal\\"}");\n')
+    if is_main_475c:
+        rdma_host = '    pub fn recordHostSyncedRdma(self: *Scheduler, src: *const Tensor, dst: *Tensor, rdma_seq: u64) void {\n'
+        scheduler = _replace(scheduler, rdma_host, rdma_host +
+                             '        metal.mxrayCaptureUnsupported(null, "{\\"reason\\":\\"Cooler host-synced RDMA external-memory operation\\"}");\n')
     files["src/tensor/pass.zig"] = scheduler
 
     marks = _replace(files["src/fill_marks.zig"], 'const std = @import("std");\n',
@@ -321,15 +396,18 @@ fn mxrayQuiesceHost() Error!void {
     )
     build_data = (root / "build.zig").read_bytes()
     build_hash = hashlib.sha256(build_data).hexdigest()
-    if build_hash not in _BUILD_HASHES:
+    if build_hash not in build_hashes:
         raise ValueError(f"unsupported Cooler build revision: build.zig SHA256 {build_hash}")
     build = build_data.decode("utf-8")
-    for old, new, count in (
+    link_sites = (
         ("linkApple(mod, macos_sdk_frameworks);", "linkApple(b, mod, macos_sdk_frameworks);", 2),
         ("linkApple(host_mod, macos_sdk_frameworks);", "linkApple(b, host_mod, macos_sdk_frameworks);", 1),
         ("linkApple(policy_host_mod, macos_sdk_frameworks);", "linkApple(b, policy_host_mod, macos_sdk_frameworks);", 1),
-        ("linkApple(m, env.macos_sdk_frameworks);", "linkApple(b, m, env.macos_sdk_frameworks);", 1),
-    ):
+        (("linkApple(device_test_mod, macos_sdk_frameworks);", "linkApple(b, device_test_mod, macos_sdk_frameworks);", 1)
+         if is_main_475c else
+         ("linkApple(m, env.macos_sdk_frameworks);", "linkApple(b, m, env.macos_sdk_frameworks);", 1)),
+    )
+    for old, new, count in link_sites:
         build = _replace(build, old, new, count)
     link_apple = "fn linkApple(module: *std.Build.Module, macos_sdk_frameworks: ?[]const u8) void {\n"
     build = _replace(build, link_apple,
@@ -338,10 +416,18 @@ fn mxrayQuiesceHost() Error!void {
                      "    module.link_libc = true;\n"
                      "    if (macos_sdk_frameworks) |fw_path|\n"
                      '        module.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/../../../usr/include", .{fw_path}) });\n')
-    executable = '    const exe = b.addExecutable(.{\n        .name = "sushi",\n        .root_module = mod,\n    });'
-    build = _replace(build, executable, executable +
-                     '\n    const capture_install = b.addInstallArtifact(exe, .{});\n'
-                     '    b.step("capture-sushi", "Build instrumented server only").dependOn(&capture_install.step);')
+    if is_main_475c:
+        metallib_install = '    const install_metallib = b.addInstallFileWithDir(sushi_metallibs.ship, .lib, "sushi.metallib");'
+        build = _replace(build, metallib_install, metallib_install +
+                         '\n    const capture_install = b.addInstallArtifact(exe, .{});\n'
+                         '    const capture_step = b.step("capture-sushi", "Build instrumented server and metallib");\n'
+                         '    capture_step.dependOn(&capture_install.step);\n'
+                         '    capture_step.dependOn(&install_metallib.step);')
+    else:
+        executable = '    const exe = b.addExecutable(.{\n        .name = "sushi",\n        .root_module = mod,\n    });'
+        build = _replace(build, executable, executable +
+                         '\n    const capture_install = b.addInstallArtifact(exe, .{});\n'
+                         '    b.step("capture-sushi", "Build instrumented server only").dependOn(&capture_install.step);')
     files["build.zig"] = build
     files["lib/metal_xray_capture_cooler.c"] = _C_ABI
     files["src/metal_xray_capture_cooler.zig"] = _ZIG_ABI

@@ -270,3 +270,73 @@ Running the workflow above on an **Apple M2 Max (64 GB)** with local **Inkling-2
 4. **End-to-End Uninstrumented Served Gate (`engine-benchmark`, 10+10 ABBA/BAAB rounds, `1.5s` cooldown):** **`SERVED_VERIFIED_FASTER`** (`ok: true`, `accepted_optimization: true`, identical outputs, `memory_ratio: 1.0004`):
    - **Screen:** `tokens_per_second` **`1.0454×` (+4.54%)**, CI `[1.0355, 1.0563]`; `ttft_ms` **`1.0504×` (+5.04%)**, CI `[1.0405, 1.0620]` (A/A before `1.0034×`, after `0.9934×`).
    - **Confirm:** `tokens_per_second` **`1.0369×` (+3.69%)**, CI `[1.0240, 1.0502]`; `ttft_ms` **`1.0435×` (+4.35%)**, CI `[1.0317, 1.0555]` (A/A before `1.0038×`, after `0.9985×`).
+
+---
+
+## 6. Reference Result: One-Pragma Decode Win on Sushi Qwen4 (`sushi_hc_read_d8`)
+
+Same workflow, aimed at a **hand-written Zig/Metal engine** rather than MLX's C++ kernel headers. Sushi Qwen4 (`475c41c6`, `mlx-c` 1.9.3 release dylibs, M2 Max 64 GB) emits **147,480 shader intervals** in a `Metal System Trace` of a 4k/8k/16k `sushi bench`; ranking them by sampled GPU time splits cleanly into prefill and decode bursts and names the targets (no capture instrumentation needed):
+
+| Kernel | Decode share | Prefill share | Notes |
+| :--- | ---: | ---: | :--- |
+| `sushi_gated_fold_pair_tr_simd` | **14.87%** | 5.58% | fused routed pair + shared gate/up |
+| `sushi_attn_qsa256_qsplit` | 8.94% | 3.76% | paged quantized KV decode attention |
+| `sushi_gated_fold_down_tr_simd` | 8.22% | 3.04% | fused routed down + shared down |
+| `sushi_hc_read_d8` | **11.68%** | 4.70% | hyper-connection fused 4-bit down-read |
+| `sushi_hc_read_u8` | 4.49% | — | hyper-connection up-read |
+| `sushi_exl3_k4_gemm_simdmat_32` | — | **~35%** | trellis-decode prefill GEMM |
+
+### 6.1 The defect: `#pragma clang loop unroll(full)` on a runtime-bounded row loop
+
+`HC_FUSED8_D_SOURCE` unrolled its row loop fully while the bound was a *compile-time* `ROWS` (1..8) but the body was guarded by `if (r >= ROWS) break;`. With `ROWS=7..8` the unrolled body's live 32-bit registers exceeded 96, and the PSO was capped at **384 threads/threadgroup** (M2 Max allows 1024). Two consequences, both measurable in one probe:
+
+```
+# metal-xray run_probe_local(mode="sweep") reports the PSO limit directly
+sushi_hc_read_d8  ROWS=7   maxTotalThreadsPerThreadgroup: 384 -> 640
+```
+
+### 6.2 The fix (one line, bit-exact)
+
+```zig
+// runs/sushi-qwen4-eval/.../src/qwen4/qwen4_hc.zig  (HC_FUSED8_D_SOURCE, ROWS >= 2 path)
+-    \\#pragma clang loop unroll(full)
+-    \\for (int r = 0; r < 8; ++r) {
+-    \\  if (r >= ROWS) break;
++    \\#pragma clang loop unroll(disable)
++    \\for (int r = 0; r < ROWS; ++r) {
+     \\  const int rr = (ROWS == 1) ? int(row0) : metal::min(int(row0) + r, NROWS - 1);
+```
+
+`ROWS` is `constant constexpr`, so the loop bound change is a no-op; the pragma is the whole optimization. Parity is **bit-exact** (`atol=0, rtol=0`, `max_abs_diff = 0.0`) at every shape because the reduction tree and accumulation order are untouched.
+
+### 6.3 Per-shape kernel evidence (live M2 Max, `repeats_per_cb=20`, ABBA × 5)
+
+| `ROWS` | baseline µs | patched µs | speedup | `maxTotalThreadsPerThreadgroup` |
+| ---: | ---: | ---: | ---: | :--- |
+| 2 | 34.12 | 38.45 | 0.888× | 640 → 640 |
+| 3 | 44.89 | 51.65 | 0.869× | 512 → 640 |
+| 4 | 28.47 | 28.88 | 0.986× | 448 → 640 |
+| 6 | 150.11 | 84.23 | **1.782×** | 384 → 640 |
+| 7 | 242.12 | 94.31 | **2.567×** | 384 → 640 |
+| 8 | 344.01 | 105.96 | **3.247×** | 384 → 640 |
+
+The win is a pure occupancy effect and scales with the unrolled body: at `ROWS ≤ 3` the original body already fits, so disabling unroll costs ~11% there (a few µs per step). Real MTP decode runs `ROWS = 7..8`, where the regression never appears.
+
+### 6.4 End-to-end uninstrumented result (`sushi bench`, identical args, interleaved A/B)
+
+| Rung | baseline decode tok/s (median) | patched (median) | delta |
+| :--- | ---: | ---: | ---: |
+| 4k | 88.75 (6 runs: 85.7–91.0) | **99.65** (6 runs: 99.2–100.9) | **+12.3%** |
+| 8k | 92.60 | 92.45 | −0.2% (noise) |
+| 16k | 90.90 | **99.90** | **+9.9%** |
+
+Every patched 4k sample exceeded every baseline sample; no overlap. Prefill tok/s and TTFT were unchanged (as expected — the kernel is decode-dominant).
+
+### 6.5 Method notes (what made this pass work, and what does not)
+
+- **`controlled_compare` is the wrong tool for a 50–300 µs dispatch on a laptop.** Its A/A and noise gates rejected *every* candidate here (`A/A control ratio outside [0.98,1.02]`, `GPU timestamp variability exceeds noise gate`) because AGX clocks drift between command buffers. What works: one `run_probe_local(mode="sweep")` process, `idempotent: true`, `repeats_per_cb: 20`, `abba_rounds: 5`, and a **ratio of paired samples**, with `pso_max_threads_per_tg` as the mechanism check.
+- **`abba_rounds` requires exactly two candidates**; for 3+ candidates drop it and use `repeats` (equal-work, interleaved) instead.
+- **The same recipe does not transfer blindly.** `sushi_hc_read_u8` (`HC_FUSED8_U_SOURCE`) got *slower* with `unroll(disable)` (**0.65×**) because its body is small and instruction-level parallelism, not occupancy, is its limiter. Every candidate needs its own A/B.
+- **`sushi_exl3_k4_gemm_simdmat_32` resisted five rewrites** (256-thread `simdgroup_matrix`, threadgroup-staged `half4` operands, 4-column reuse, shared B-fragment reuse): `0.87×`–`1.02×`, all bit-exact. Its bottleneck is trellis decode throughput, not the memory path the AIR digest suggested — a reminder to treat the digest as a hypothesis generator, not a verdict.
+- **A production `.metallib` cannot be censused for occupancy.** Every Sushi kernel is function-constant-specialized, so `newComputePipelineStateWithDescriptor:` fails with *"Use newFunctionWithName:constantValues:"*. `metal-xray` must compile the source with the concrete constants (which `run_probe_local` does) to read `pso_max_threads_per_tg` / `pso_static_tg_bytes`.
+- **Dead threadgroup arrays are not automatically eliminated** in the attention kernel (`KVs16[256*24]` and `KVs32[256*40]` both declared, one selected by `BK`); that is a candidate occupancy fix that still needs a constants-aware probe to confirm before touching it.

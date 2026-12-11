@@ -695,24 +695,26 @@ def _build_jobs(jobs=None):
 
 def cooler_recipe(*, source_root, tools, environment, version, archs,
                   generated_overlay=None, overlay=None, inputs=None, capabilities=None,
-                  model=None, invocation=None, runtime_dependencies=None, jobs=None):
-    """Reviewed Sushi 1.9.2 capture-sushi recipe; no shader provenance is inferred.
+                  model=None, invocation=None, runtime_dependencies=None, jobs=None,
+                  metallib=None):
+    """Reviewed Sushi Cooler capture-sushi recipe; no shader provenance is inferred.
 
     An uninstrumented build uses the normal default install target instead.
     The capture target is introduced by capture_cooler.instrumentation.
     """
     target = ["capture-sushi"] if generated_overlay else []
     job_flag = f"-j{_build_jobs(jobs)}"
+    metallib_path = (metallib if metallib is not None
+                     else ("lib/sushi.metallib" if generated_overlay else "zig-out/lib/sushi.metallib"))
     return {"version": 1, "engine": "cooler", "source_root": str(source_root),
             "tools": tools, "environment": environment,
             "commands": [{"argv": ["{tool:zig}", "build", *target, "-Doptimize=ReleaseFast",
                                     "-Darchs=" + archs, "-Dversion=" + version,
                                     "-Dgit-describe=v" + version + ("-metal-xray-capture" if generated_overlay else ""), job_flag]}],
-            "artifacts": {"executable": "zig-out/bin/sushi", "metallib": "lib/sushi.metallib" if generated_overlay else "zig-out/lib/sushi.metallib"},
+            "artifacts": {"executable": "zig-out/bin/sushi", "metallib": metallib_path},
             "generated_overlay": generated_overlay, "overlay": overlay or {}, "inputs": inputs or {},
             "runtime_dependencies": runtime_dependencies or {},
             "capabilities": capabilities or {}, "model": model, "invocation": invocation}
-
 
 def mlx_serve_recipe(*, source_root, tools, environment, fmt_directory,
                      generated_overlay=None, overlay=None, inputs=None, capabilities=None,

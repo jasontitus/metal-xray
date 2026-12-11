@@ -63,6 +63,17 @@ _COOLER_RELEASE = {
     "src/scheduler/inference_loop.zig": "18f71f7c246bc444514eec3798b1235d1bfef28930d6a090563aba9f83f72f54",
     "src/generate.zig": "c388218abc2b84b021f6887730fdf471990905eef205af4a340b127540bd3cf4",
 }
+_COOLER_MAIN_475C = {
+    "src/sampler.zig": "98438bce59a2a55da9fd2167ce8f4217f5112e29be1530e8c9995268d8f85a19",
+    "src/chat_completions.zig": "5d27a0d949dfbfdca7fe94207b4dfdaa114766614732c2bf430fda5c4bdccbe1",
+    "src/completions.zig": "a24846af4a4f452d4349900dafc17e16a96a3e64310bc5ec2e8c3c3a92de2e52",
+    "src/scheduler.zig": "bd7153ad37aa2d87a21eaf4437d806ddc250100d8ed0d1cb36303a7a8698cf8d",
+    "src/scheduler/slot.zig": "36c1ace38d06ea53fd2be33f2f0f6adc2685efdbbc797775edc8ff1e5e0a34bb",
+    "src/scheduler/decode_tick.zig": "0d44835346db26d7441ee39b7927714bbed04f4eba9b25716351817f7bf493ad",
+    "src/scheduler/inference_loop.zig": "9b08f119f5b13d30c6aca694ed81f19a0dd87015707018b74db336c57f6bd33e",
+    "src/request_fields.zig": "e158246f1adda422eadfaf0e69785dac6236d5b93b2e19244a18c218d60cc551",
+    "src/generate.zig": "ddd951ab82b2673fd673d6f1cd8ede661a4b61d1fb85a8868a332975262b7cf4",
+}
 
 
 def _replace(text: str, anchor: str, replacement: str) -> str:
@@ -72,11 +83,16 @@ def _replace(text: str, anchor: str, replacement: str) -> str:
 
 
 def instrumentation(root: Path, engine: str) -> dict[str, str]:
+    mode = "mlx" if engine == "mlx" else "cooler_legacy"
     fingerprints = _MLX if engine == "mlx" else _COOLER
-    release = engine == "cooler" and hashlib.sha256(
-        (root / "src/scheduler.zig").read_bytes()).hexdigest() == _COOLER_RELEASE["src/scheduler.zig"]
-    if release:
-        fingerprints = _COOLER_RELEASE
+    if engine == "cooler":
+        sched_hash = hashlib.sha256((root / "src/scheduler.zig").read_bytes()).hexdigest()
+        if sched_hash == _COOLER_RELEASE["src/scheduler.zig"]:
+            mode = "cooler_release"
+            fingerprints = _COOLER_RELEASE
+        elif sched_hash == _COOLER_MAIN_475C["src/scheduler.zig"]:
+            mode = "cooler_main_475c"
+            fingerprints = _COOLER_MAIN_475C
     files = {}
     for name, expected in fingerprints.items():
         data = (root / name).read_bytes()
@@ -121,19 +137,26 @@ def instrumentation(root: Path, engine: str) -> dict[str, str]:
         scope("src/engines/mlx/decode.zig", "../../metal_xray_request.zig",
               "pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {\n    if (active.len == 0) return;",
               '    mxray_request.begin(active[0], "decode", active.len);\n    defer mxray_request.end();')
-    elif release:
+    elif mode == "cooler_release":
         scope("src/scheduler/inference_loop.zig", "../metal_xray_request.zig",
               "            const sp = try SlotPrefill.of(&host, &sv);",
               '            mxray_request.begin(slot, "prefill", 1);\n            defer mxray_request.end();', before=True)
         scope("src/scheduler/decode_tick.zig", "../metal_xray_request.zig",
               "        pub fn runSideTick(sch: *Scheduler, all: []*Slot, own: bool) anyerror!void {",
-              '            mxray_request.begin(all[0], "decode", all.len);\n            defer mxray_request.end();')
+              '            if (all.len > 0) mxray_request.begin(all[0], "decode", all.len);\n            defer if (all.len > 0) mxray_request.end();')
+    elif mode == "cooler_main_475c":
+        scope("src/scheduler/inference_loop.zig", "../metal_xray_request.zig",
+              "    const sp = try SlotPrefill.of(&host, &sv);",
+              '    mxray_request.begin(slot, "prefill", 1);\n    defer mxray_request.end();', before=True)
+        scope("src/scheduler/decode_tick.zig", "../metal_xray_request.zig",
+              "pub fn runSideTick(sch: *Scheduler, all: []*Slot, own: bool) anyerror!void {",
+              '    if (all.len > 0) mxray_request.begin(all[0], "decode", all.len);\n    defer if (all.len > 0) mxray_request.end();')
     else:
         scope("src/scheduler.zig", "metal_xray_request.zig",
               "    const sp = try SlotPrefill.of(sch, slot);",
               '    mxray_request.begin(slot, "prefill", 1);\n    defer mxray_request.end();', before=True)
         scope("src/scheduler.zig", "metal_xray_request.zig",
               "fn runSideTick(sch: *Scheduler, all: []*Slot, own: bool) anyerror!void {",
-              '    mxray_request.begin(all[0], "decode", all.len);\n    defer mxray_request.end();')
+              '    if (all.len > 0) mxray_request.begin(all[0], "decode", all.len);\n    defer if (all.len > 0) mxray_request.end();')
     files["src/metal_xray_request.zig"] = _ZIG
     return files
