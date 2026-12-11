@@ -385,8 +385,15 @@ def _thermal_confirmation_only(result, rounds, coverage, *, expected_tolerance=N
 
 
 def _invoke(tools, request, deadline):
-    with api.acquire_local_gpu_lock_if_needed("capture-search", max_min=2, deadline=deadline):
-        process = api._owned([str(tools["replay"])], input=json.dumps(request), timeout=api._remaining(deadline))
+    try:
+        with api.acquire_local_gpu_lock_if_needed("capture-search", max_min=2, deadline=deadline):
+            process = api._owned([str(tools["replay"])], input=json.dumps(request), timeout=api._remaining(deadline))
+    except api._ProbeFailure as exc:
+        # GPU-lock acquire/release failures are operational: record them like
+        # runner failures so the run still publishes its receipt and history row.
+        if exc.result.get("error_kind") == "interrupt":
+            raise KeyboardInterrupt() from exc
+        raise ValueError("native replay failed: " + str(exc)) from exc
     raw = json.loads(process.stdout)
     _finite(raw)
     api._remaining(deadline)

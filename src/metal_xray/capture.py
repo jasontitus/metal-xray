@@ -42,7 +42,9 @@ def _owned(command, **kwargs):
 
 _DEFAULT_CAPTURE_OWNED = _owned
 _DEFAULT_CAPTURE_RUN_OWNED = _run_owned
-_CAPTURE_TOOLCHAIN_CACHE: dict[tuple[str | None, ...], tuple[tuple[int, int, int, int, int], str, str, str]] = {}
+# xcrun follows `xcode-select -s` through this link, which no environment variable reflects.
+XCODE_SELECT_LINK = Path("/var/db/xcode_select_link")
+_CAPTURE_TOOLCHAIN_CACHE: dict[tuple[str | None, ...], tuple[tuple, str, str, str]] = {}
 
 
 def clear_capture_caches() -> None:
@@ -78,6 +80,10 @@ def _json(path):
     path = Path(path)
     if path.stat().st_size > MAX_JSON_BYTES:
         raise ValueError("JSON exceeds capture metadata budget")
+    return _parse_json(path.read_text(encoding="utf-8"))
+
+
+def _parse_json(text):
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -85,8 +91,16 @@ def _json(path):
                 raise ValueError("duplicate JSON key: " + key)
             result[key] = value
         return result
-    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique,
-                      parse_constant=lambda value: (_ for _ in ()).throw(ValueError("nonfinite JSON: " + value)))
+
+    def nonfinite(value):
+        raise ValueError("nonfinite JSON: " + value)
+
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):  # e.g. 1e999 overflows to inf
+            nonfinite(value)
+        return number
+    return json.loads(text, object_pairs_hook=unique, parse_constant=nonfinite, parse_float=finite_float)
 
 
 def _save(path, value):
@@ -263,6 +277,11 @@ def merge_observed_error(records) -> dict:
 
 def validate_capture(bundle, *, max_bytes=MAX_BUNDLE_BYTES, deadline=None) -> dict:
     """Validate complete replay semantics and every immutable artifact before execution."""
+    return _validate_capture(bundle, max_bytes=max_bytes, deadline=deadline)[0]
+
+
+def _validate_capture(bundle, *, max_bytes=MAX_BUNDLE_BYTES, deadline=None) -> tuple[dict, Path, str]:
+    """Return the capture, its resolved manifest path and the SHA-256 of the exact bytes validated."""
     if deadline is not None:
         _remaining(deadline)
     _integer(max_bytes, "max_bytes", 1, MAX_BUNDLE_BYTES)
@@ -273,7 +292,12 @@ def validate_capture(bundle, *, max_bytes=MAX_BUNDLE_BYTES, deadline=None) -> di
         raise ValueError("capture manifest symlinks are unsupported")
     path = path.resolve(strict=True)
     root = path.parent
-    capture = _object(_json(path), "capture")
+    with path.open("rb") as stream:
+        data = stream.read(MAX_JSON_BYTES + 1)
+    if len(data) > MAX_JSON_BYTES:
+        raise ValueError("JSON exceeds capture metadata budget")
+    manifest_sha256 = hashlib.sha256(data).hexdigest()
+    capture = _object(_parse_json(data.decode("utf-8")), "capture")
     if type(capture.get("version")) is not int or capture["version"] != 1 or capture.get("kind") != "metal_dispatch_capture":
         raise ValueError("unsupported capture format")
     if capture.get("complete") is not True or capture.get("backend") not in BACKENDS:
@@ -414,6 +438,8 @@ def validate_capture(bundle, *, max_bytes=MAX_BUNDLE_BYTES, deadline=None) -> di
                 raise ValueError("duplicate threadgroup memory index")
             indices.add(index)
     checkpoints = capture.get("checkpoints", [])
+    if not isinstance(checkpoints, list):
+        raise ValueError("checkpoints must be an array")
     if oracle == "final-window":
         if checkpoints:
             raise ValueError("final-window oracle cannot declare checkpoints")
@@ -450,7 +476,7 @@ def validate_capture(bundle, *, max_bytes=MAX_BUNDLE_BYTES, deadline=None) -> di
             raise ValueError("final checkpoint must cover every declared allocation")
     for limitation in _array(capture.get("limitations"), "limitations", 1024):
         _text(limitation, "limitation")
-    return capture
+    return capture, path, manifest_sha256
 
 
 def _deadline(timeout):
@@ -466,6 +492,22 @@ def _remaining(deadline, limit=None):
     return remaining if limit is None else min(remaining, limit)
 
 
+def _stat_signature(path) -> tuple[int, int, int, int, int]:
+    st = Path(path).stat()
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _xcode_selection() -> str | None:
+    # Absent on Linux and on Macs that never ran `xcode-select -s`. realpath also
+    # follows a retargeted Xcode.app alias behind an unchanged selection link.
+    return os.path.realpath(XCODE_SELECT_LINK) if os.path.lexists(XCODE_SELECT_LINK) else None
+
+
+def _toolchain_signature(compiler, sdk):
+    """Raises OSError when the compiler or SDK no longer exists."""
+    return (_xcode_selection(), _stat_signature(compiler), _stat_signature(sdk))
+
+
 def _resolve_capture_toolchain(deadline) -> tuple[str, str, str]:
     can_cache = _owned is _DEFAULT_CAPTURE_OWNED and _run_owned is _DEFAULT_CAPTURE_RUN_OWNED
     env_key = (
@@ -477,18 +519,20 @@ def _resolve_capture_toolchain(deadline) -> tuple[str, str, str]:
     if can_cache and env_key in _CAPTURE_TOOLCHAIN_CACHE:
         expected_sig, cached_comp, cached_sdk, cached_ver = _CAPTURE_TOOLCHAIN_CACHE[env_key]
         try:
-            st = Path(cached_comp).stat()
-            if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) == expected_sig:
+            if _toolchain_signature(cached_comp, cached_sdk) == expected_sig:
                 return cached_comp, cached_sdk, cached_ver
         except OSError:
             pass
+        _CAPTURE_TOOLCHAIN_CACHE.pop(env_key, None)
+    # Sample the selection before xcrun runs so a concurrent switch can only
+    # cause a later miss, never pin a stale answer under the new selection.
+    selection = _xcode_selection()
     compiler = _owned(["xcrun", "--find", "clang++"], timeout=_remaining(deadline, 5)).stdout.strip()
     sdk = _owned(["xcrun", "--sdk", "macosx", "--show-sdk-path"], timeout=_remaining(deadline, 5)).stdout.strip()
     version = _owned([compiler, "--version"], timeout=_remaining(deadline, 5)).stdout
     if can_cache:
         try:
-            st = Path(compiler).stat()
-            sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            sig = (selection, _stat_signature(compiler), _stat_signature(sdk))
             _CAPTURE_TOOLCHAIN_CACHE[env_key] = (sig, compiler, sdk, version)
         except OSError:
             pass
@@ -675,14 +719,12 @@ def replay_capture(bundle, *, candidate_source=None, candidate_manifest=None, pi
     deadline = _deadline(timeout)
     validate_math_mode(math_mode)
     normalize_tolerance(tolerance)
-    capture = validate_capture(bundle)
+    capture, path, manifest_sha256 = _validate_capture(bundle)
     math_mode = validate_math_mode(math_mode, capture)
     normalized_tolerance = normalize_tolerance(tolerance, capture)
     _integer(repeats, "repeats", 1, 100)
-    path = Path(bundle)
-    if path.is_dir():
-        path = path / "capture.json"
-    request = {"bundle": str(path.resolve(strict=True)), "repeats": repeats}
+    # The native runner refuses any manifest other than the bytes validated here.
+    request = {"bundle": str(path), "bundle_sha256": manifest_sha256, "repeats": repeats}
     if math_mode is not None:
         request["compile_options"] = {"math_mode": math_mode}
     if normalized_tolerance is not None:
@@ -718,13 +760,13 @@ def replay_capture(bundle, *, candidate_source=None, candidate_manifest=None, pi
         with acquire_local_gpu_lock_if_needed("capture-replay", max_min=2, deadline=deadline):
             result = _owned([str(tools["replay"])], input=json.dumps(request), timeout=_remaining(deadline))
             _remaining(deadline)
+        report = json.loads(result.stdout)
+        if not isinstance(report, dict):
+            raise ValueError("invalid native replay report")
     except (ValueError, TimeoutError, _ProbeFailure) as exc:
         if isinstance(exc, _ProbeFailure) and exc.result.get("error_kind") == "interrupt":
             raise KeyboardInterrupt() from exc
         return {"ok": False, "correctness_eligible": False, "error": "native replay failed: " + str(exc)}
-    report = json.loads(result.stdout)
-    if not isinstance(report, dict):
-        raise ValueError("invalid native replay report")
     if report.get("ok") is True or report.get("correctness_eligible") is True:
         verify_tolerance_contract(report, normalized_tolerance)
         verify_effective_compile_options(report, math_mode)

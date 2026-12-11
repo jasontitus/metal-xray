@@ -919,6 +919,31 @@ class CaptureSearchTests(unittest.TestCase):
         self.assertNotIn("effective_compile_options", err)
         self.assertNotIn("observed_error", err)
 
+    def test_gpu_lock_failure_publishes_failed_receipt_and_interrupt_propagates(self):
+        from contextlib import contextmanager
+        from metal_xray.autotuner import _ProbeFailure
+        real_invoke = search._invoke
+
+        def lock_failing(kind):
+            @contextmanager
+            def lock(*args, **kwargs):
+                raise _ProbeFailure(kind, "Owned command " + kind, stage="lock_acquire")
+                yield
+            return lock
+
+        with patch.object(search.api, "acquire_local_gpu_lock_if_needed", lock_failing("timeout")), \
+                patch.object(search.api, "_owned", side_effect=AssertionError("runner must not start")):
+            report = self.run_search(native=real_invoke)
+        self.assertFalse(report["ok"])
+        self.assertIsNone(report["confirmed_kernel_candidate"])
+        self.assertIn("Owned command timeout", report["cases"][0]["errors"][0])
+        with closing(sqlite3.connect(report["database"])) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM capture_search_runs").fetchone()[0], 1)
+        with patch.object(search.api, "acquire_local_gpu_lock_if_needed", lock_failing("interrupt")), \
+                patch.object(search.api, "_owned", side_effect=AssertionError("runner must not start")):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_search(native=real_invoke)
+
 
 if __name__ == "__main__":
     unittest.main()
