@@ -16,7 +16,7 @@ Every Apple Silicon GPU core exposes **32,768 B (32 KiB)** of threadgroup memory
 | `16,385 .. 32,768 B` | **1 TG / core** | Severe serialization; starves register/L1 Dynamic Cache |
 
 ### Proven Levers
-1. **Alias mutually exclusive branch buffers (`threadgroup_alias_opportunity_bytes > 0`):**
+1. **Alias mutually exclusive branch buffers (`disjoint_tg_reclaimable_bytes > 0` / `DISJOINT_BRANCH_TG_ALIASING`):**
    - **Trap:** The Metal `air64` compiler allocates separate static threadgroup address ranges for `threadgroup` arrays declared in mutually exclusive runtime/function-constant branches (`if (HAS_GATE) { threadgroup half a[4096]; ... } else { threadgroup half b[4096]; ... }`), summing them (`24,064 B` -> **1 TG/core**).
    - **Fix:** Hoist **one** `alignas(16) threadgroup uchar raw_tg[MAX_BRANCH_BYTES];` at kernel scope and `reinterpret_cast<threadgroup T*>(raw_tg + offset)` inside each disjoint phase or branch (inserting a `threadgroup_barrier(mem_flags::mem_threadgroup)` when reusing across sequential phases). Real engine win: `24,064 B -> 8,192 B` (`1 -> 4 TGs/core`), **`1.28×–1.70×`** across M1 Ultra, M2 Max, and M4 Pro.
 2. **Replace `+8` bank-conflict row padding with zero-overhead XOR swizzling:**
@@ -50,9 +50,9 @@ On `Apple9` (M3/M4) and `Apple10` (M5), Dynamic Caching frequently grants `1024`
 
 ---
 
-## 3. Quantized Dequantization & Coalesced Vector Loaders (`vec_width < 4`)
+## 3. Quantized Dequantization & Coalesced Vector Loaders (`max_vec_load_bytes < 8`)
 
-AIR symptoms: `strided_or_gather_loads > 0`, `uncoalesced_loads`, byte-wise LUT lookups (`device const uint8_t*`), or 8-bit/16-bit scalar stores into `threadgroup` memory inside K-loops.
+AIR symptoms: `loop_strided_or_gather_loads > 0`, `loop_scalar_coalesced_loads > 0` with `loop_vec_coalesced_loads == 0`, byte-wise LUT lookups (`device const uint8_t*`), or 8-bit/16-bit scalar stores into `threadgroup` memory inside K-loops.
 
 ### Proven Levers
 1. **32-bit/64-bit packed device loads + SIMD bitwise nibble unpack + 128-bit `uint4` threadgroup stores:**

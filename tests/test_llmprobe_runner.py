@@ -1,13 +1,16 @@
 """Unit tests for engine-agnostic `metal-xray llmprobe` runner and aggregation."""
 from __future__ import annotations
 
-import unittest
-
-from unittest.mock import patch
+import contextlib
+import io
+import socket
 import subprocess
+import unittest
+from unittest.mock import patch
 
 from metal_xray import chip_profiles, cli
 from metal_xray.llmprobe_runner import (
+    _assert_port_free,
     build_abba_schedule,
     extract_llmprobe_metrics,
     summarize_abba_passes,
@@ -98,10 +101,41 @@ class LlmprobeRunnerTests(unittest.TestCase):
         self.assertGreater(s["context_scaling"]["4k"]["decode_tok_per_sec"]["pct_gain"], 24.0)
 
     def test_cli_validation_rejects_mixed_url_and_commands(self) -> None:
-        rc = cli.main(["llmprobe", "--url", "127.0.0.1:8080", "--baseline-cmd", "a", "--output", "/tmp/x"])
-        self.assertEqual(rc, 2)
-        rc_missing = cli.main(["llmprobe", "--baseline-cmd", "a", "--output", "/tmp/x"])
-        self.assertEqual(rc_missing, 2)
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc = cli.main(["llmprobe", "--url", "127.0.0.1:8080", "--baseline-cmd", "a", "--output", "/tmp/x"])
+            self.assertEqual(rc, 2)
+            rc_missing = cli.main(["llmprobe", "--baseline-cmd", "a", "--output", "/tmp/x"])
+            self.assertEqual(rc_missing, 2)
+
+    def test_assert_port_free_rejects_dual_stack_loopback_and_wildcard_listeners(self) -> None:
+        for fam, addr in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET, "0.0.0.0")):
+            with socket.socket(fam, socket.SOCK_STREAM) as srv:
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind((addr, 0))
+                srv.listen(1)
+                port = srv.getsockname()[1]
+                with patch("metal_xray.llmprobe_runner._run_lsof_listeners", return_value=[]):
+                    with self.assertRaisesRegex(ValueError, "already occupied"):
+                        _assert_port_free(port)
+        if socket.has_ipv6:
+            for addr6 in ("::1", "::"):
+                try:
+                    srv6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                except OSError:
+                    break
+                with srv6:
+                    srv6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    if addr6 == "::":
+                        try:
+                            srv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                        except OSError:
+                            pass
+                    srv6.bind((addr6, 0))
+                    srv6.listen(1)
+                    port6 = srv6.getsockname()[1]
+                    with patch("metal_xray.llmprobe_runner._run_lsof_listeners", return_value=[]):
+                        with self.assertRaisesRegex(ValueError, "already occupied"):
+                            _assert_port_free(port6)
 
     def test_chip_profile_core_count_overrides_and_local_detection(self) -> None:
         p32 = chip_profiles.resolve_chip_profile("m5_max:32c")
@@ -113,16 +147,56 @@ class LlmprobeRunnerTests(unittest.TestCase):
         self.assertEqual(p80.gpu_family, "apple9")
         self.assertEqual(p80.gpu_cores, 80)
 
-        fake_ioreg = '  |   "model" = "Apple M5 Max"\n  |   "gpu-core-count" = 32\n'
+        # M2 Ultra is dual-die Apple8 (24 simdgroups/core, not 32)
+        m2u = chip_profiles.resolve_chip_profile("m2_ultra_76c")
+        self.assertEqual(m2u.max_simdgroups_per_core, 24)
+
+        # M4 Ultra uses metal3.2 and M4 per-core TFLOPS, not M3 fallback
+        fake_m4u = '  |   "model" = "Apple M4 Ultra"\n  |   "gpu-core-count" = 80\n'
         with patch.object(
             chip_profiles.subprocess,
             "run",
-            return_value=subprocess.CompletedProcess(["ioreg"], 0, fake_ioreg, ""),
+            return_value=subprocess.CompletedProcess(["ioreg"], 0, fake_m4u, ""),
         ):
-            auto = chip_profiles.resolve_chip_profile("local")
-            self.assertEqual(auto.gpu_family, "apple10")
-            self.assertEqual(auto.gpu_cores, 32)
-            self.assertIn("32-core", auto.display_name)
+            m4u = chip_profiles.resolve_chip_profile("local")
+            self.assertEqual(m4u.metal_std, "metal3.2")
+            self.assertGreater(m4u.fp32_tflops, 50.0)
+
+        # Base Apple M2 (10c) preserves 100 GB/s DRAM bus (no 4x Max DRAM distortion)
+        fake_m2 = '  |   "model" = "Apple M2"\n  |   "gpu-core-count" = 8\n'
+        with patch.object(
+            chip_profiles.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["ioreg"], 0, fake_m2, ""),
+        ):
+            m2_8c = chip_profiles.resolve_chip_profile("local")
+            self.assertEqual(m2_8c.chip_id, "m2_8c")
+            self.assertEqual(m2_8c.dram_bw_gbs, 100.0)
+
+        # METAL_XRAY_HOST_CHIPS supports HOST_TO_CHIP aliases with :Nc overrides
+        with patch.dict("os.environ", {"METAL_XRAY_HOST_CHIPS": "laptop.local=m5_max:32c"}):
+            mapped = chip_profiles.resolve_chip_profile("laptop.local")
+            self.assertEqual(mapped.gpu_cores, 32)
+            self.assertEqual(mapped.gpu_family, "apple10")
+
+    def test_metric_guards_reject_bool_nan_and_missing_decode(self) -> None:
+        from metal_xray.llmprobe_runner import _expand_server_cmd
+        argv = _expand_server_cmd("mlx-serve --model ~/models/m1 --cache=~/c --port {port}", "127.0.0.1", 18250, real_home="/real/home")
+        self.assertIn("/real/home/models/m1", argv)
+        self.assertIn("--cache=/real/home/c", argv)
+
+        bad_rep = {
+            "bench": {
+                "decodeTokPerSec": {"median": True},
+                "contextScaling": [{"tokens": True, "decodeTokPerSec": float("nan")}],
+            }
+        }
+        m = extract_llmprobe_metrics(bad_rep, "[spec-stats] mode=none")
+        self.assertIsNone(m["decode_tok_per_sec"]["median"])
+        self.assertIsNone(m["engaged_spec_mode"])
+        self.assertIsNone(m["context_scaling"][0]["tokens"])
+        with self.assertRaisesRegex(ValueError, "missing valid decodeTokPerSec"):
+            summarize_abba_passes([{"arm": "baseline", "metrics": m}, {"arm": "candidate", "metrics": m}])
 
 
 if __name__ == "__main__":

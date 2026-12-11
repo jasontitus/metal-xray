@@ -61,11 +61,21 @@ def _shard(root: Path, name: str) -> Path:
 
 def _header(path: Path) -> tuple[int, dict[str, Any]]:
     _, _, safe_open = _require_export_deps()
-    with safe_open(path, framework="numpy"):
-        pass  # Validate offsets, dtype sizes, contiguity, and complete file length.
-    with path.open("rb") as f:
-        length = struct.unpack("<Q", f.read(8))[0]
-        header = json.loads(f.read(length))
+    try:
+        with safe_open(path, framework="numpy"):
+            pass  # Validate offsets, dtype sizes, contiguity, and complete file length.
+        with path.open("rb") as f:
+            raw_len = f.read(8)
+            if len(raw_len) != 8:
+                raise ValueError(f"Truncated safetensors header in {path.name}")
+            length = struct.unpack("<Q", raw_len)[0]
+            header = json.loads(f.read(length))
+    except (ValueError, OSError):
+        raise
+    except Exception as exc:
+        raise ValueError(f"Invalid safetensors file {path.name}: {exc}") from exc
+    if not isinstance(header, dict):
+        raise ValueError(f"Invalid safetensors JSON header in {path.name}")
     return 8 + length, header
 
 
@@ -79,10 +89,14 @@ class TensorStore:
 
     def __call__(self, key: str) -> Any:
         mx, np, _ = _require_export_deps()
+        if key not in self.index:
+            raise ValueError(f"Missing required tensor in base index: {key}")
         path = _shard(self.root, self.index[key])
         if path not in self.headers:
             self.headers[path] = _header(path)
         start, header = self.headers[path]
+        if key not in header or not isinstance(header[key], dict):
+            raise ValueError(f"Missing tensor {key} in physical shard {path.name}")
         spec = header[key]
         types = {
             "BF16": ("<u2", mx.bfloat16),
@@ -90,9 +104,22 @@ class TensorStore:
             "F16": ("<f2", mx.float16),
             "U32": ("<u4", mx.uint32),
         }
-        dtype, target = types[spec["dtype"]]
-        lo, hi = spec["data_offsets"]
-        expected = math.prod(spec["shape"]) * np.dtype(dtype).itemsize
+        raw_dtype = spec.get("dtype")
+        if raw_dtype not in types:
+            raise ValueError(f"Unsupported tensor dtype {raw_dtype!r} for {key}")
+        dtype, target = types[raw_dtype]
+        offsets = spec.get("data_offsets")
+        shape = spec.get("shape")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or not all(type(x) is int and x >= 0 for x in offsets)
+            or not isinstance(shape, list)
+            or not all(type(x) is int and x >= 0 for x in shape)
+        ):
+            raise ValueError(f"Invalid tensor shape or offsets metadata for {key}")
+        lo, hi = offsets
+        expected = math.prod(shape) * np.dtype(dtype).itemsize
         if hi - lo != expected:
             raise ValueError(f"Invalid tensor byte count: {key}")
         with path.open("rb") as f:
@@ -100,8 +127,8 @@ class TensorStore:
             data = f.read(expected)
         if len(data) != expected:
             raise ValueError(f"Truncated tensor: {key}")
-        value = mx.array(np.frombuffer(data, dtype=dtype).reshape(spec["shape"]))
-        return value.view(target) if spec["dtype"] == "BF16" else value
+        value = mx.array(np.frombuffer(data, dtype=dtype).reshape(shape))
+        return value.view(target) if raw_dtype == "BF16" else value
 
 
 def _inventory(meta: dict[str, Any]) -> dict[str, tuple[Any, ...]]:
@@ -374,7 +401,10 @@ def _snapshot(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     data = path.read_bytes()
     if before != _identity(path):
         raise ValueError(f"Metadata changed while reading: {path.name}")
-    return json.loads(data), {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+    parsed = json.loads(data)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected JSON object in {path.name}")
+    return parsed, {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
 
 
 def _json(path: Path, value: Any) -> None:
@@ -415,7 +445,8 @@ def verify_export(output: Path) -> dict[str, Any]:
     seal_path = resolved_out / (RECEIPT + ".sha256")
     bindings.update({p: _binding(p) for p in (receipt_path, seal_path)})
     digest = _digest(receipt_path)["sha256"]
-    seal_token = seal_path.read_text(encoding="utf-8").strip().split()[0]
+    seal_parts = seal_path.read_text(encoding="utf-8").strip().split()
+    seal_token = seal_parts[0] if seal_parts else ""
     if seal_token != digest:
         raise ValueError("Export receipt integrity mismatch")
     receipt, receipt_hash = _snapshot(receipt_path)
@@ -423,7 +454,15 @@ def verify_export(output: Path) -> dict[str, Any]:
         raise ValueError("Unsupported or changing export receipt")
     if receipt.get("quantized_base_revision") != "UNKNOWN" or receipt.get("cross_baseline_permission") is not True:
         raise ValueError("Missing explicit cross-baseline permission")
-    inputs, outputs = receipt["inputs"], receipt["outputs"]
+    inputs = receipt.get("inputs")
+    outputs = receipt.get("outputs")
+    if not isinstance(inputs, dict) or not isinstance(outputs, dict):
+        raise ValueError("Malformed inputs/outputs in export receipt")
+    if not isinstance(receipt.get("base"), str) or not isinstance(receipt.get("adapter"), str):
+        raise ValueError("Malformed base/adapter paths in export receipt")
+    overrides_raw = receipt.get("override_keys")
+    if not isinstance(overrides_raw, list) or any(not isinstance(k, str) for k in overrides_raw):
+        raise ValueError("Malformed override_keys in export receipt")
     required_inputs = {
         "adapter/adapter.json",
         "adapter/adapter.safetensors",
@@ -459,22 +498,35 @@ def verify_export(output: Path) -> dict[str, Any]:
         check(resolved_out / name, expected)
     base_index, _ = _snapshot(roots["base"] / "model.safetensors.index.json")
     index, _ = _snapshot(resolved_out / "model.safetensors.index.json")
+    base_wm = base_index.get("weight_map")
+    out_wm = index.get("weight_map")
+    if (
+        not isinstance(base_wm, dict)
+        or not isinstance(out_wm, dict)
+        or any(not isinstance(k, str) or not isinstance(v, str) for wm in (base_wm, out_wm) for k, v in wm.items())
+    ):
+        raise ValueError("Missing or malformed weight_map in safetensors index")
     assets = set(_assets(roots["base"]))
-    if set(inputs) != required_inputs | {"base/" + n for n in base_index["weight_map"].values()} | {
+    if set(inputs) != required_inputs | {"base/" + n for n in base_wm.values()} | {
         "base/" + n for n in assets
     }:
         raise ValueError("Incomplete base shard or asset provenance")
-    expected_shards = set(base_index["weight_map"].values()) | {OVERRIDE_SHARD}
+    expected_shards = set(base_wm.values()) | {OVERRIDE_SHARD}
     if set(outputs) != {"config.json", "model.safetensors.index.json"} | expected_shards | assets:
         raise ValueError("Incomplete output shard provenance")
     overrides = set(receipt["override_keys"])
-    if {k for k, v in index["weight_map"].items() if v == OVERRIDE_SHARD} != overrides:
+    if {k for k, v in out_wm.items() if v == OVERRIDE_SHARD} != overrides:
         raise ValueError("Override index differs from receipt")
-    _layout(resolved_out, index["weight_map"], overrides=overrides, shard_names=expected_shards)
+    _layout(resolved_out, out_wm, overrides=overrides, shard_names=expected_shards)
     physical = {p.name for p in resolved_out.glob("*.safetensors")}
     if physical != expected_shards:
         raise ValueError("Unindexed output shard")
-    if {p.name for p in resolved_out.iterdir()} != set(outputs) | {RECEIPT, RECEIPT + ".sha256"}:
+    present_entries = {p.name for p in resolved_out.iterdir() if p.name != ".DS_Store"}
+    if "model-settings.json" in present_entries and "model-settings.json" not in outputs:
+        raise ValueError(
+            "Unbound model-settings.json found in pack directory (pass --shutdown-persist-secs 0 to mlx-serve or remove model-settings.json)"
+        )
+    if present_entries != set(outputs) | {RECEIPT, RECEIPT + ".sha256"}:
         raise ValueError("Unbound output asset")
     for path, identity in identities.items():
         if _identity(path) != identity:
@@ -517,15 +569,28 @@ def export_pack(
     cfg, cfg_hash = _snapshot(bind(base / "config.json"))
     index, index_hash = _snapshot(bind(base / "model.safetensors.index.json"))
     meta, meta_hash = _snapshot(bind(adapter_dir / "adapter.json"))
-    loop = cfg["text_config"]["loop_config"]
-    if cfg["text_config"]["num_hidden_layers"] != 24 or (loop["core_start"], loop["core_end"]) != (6, 18):
+    text_cfg = cfg.get("text_config")
+    loop = text_cfg.get("loop_config") if isinstance(text_cfg, dict) else None
+    if not isinstance(text_cfg, dict) or not isinstance(loop, dict):
+        raise ValueError("Base config.json is missing Inkling text_config.loop_config")
+    if text_cfg.get("num_hidden_layers") != 24 or (loop.get("core_start"), loop.get("core_end")) != (6, 18):
         raise ValueError("Expected 24 physical layers and core 6..17")
+    quant_cfg = cfg.get("quantization")
+    if not isinstance(quant_cfg, dict):
+        raise ValueError("Base config.json is missing quantization object (requires affine 8-bit base)")
+    weight_map = index.get("weight_map")
+    if (
+        not isinstance(weight_map, dict)
+        or not weight_map
+        or any(not isinstance(k, str) or not isinstance(v, str) for k, v in weight_map.items())
+    ):
+        raise ValueError("Base model.safetensors.index.json has missing or malformed weight_map")
     inventory = _inventory(meta)
     affine_stems = {spec[1] for spec in inventory.values() if spec[0] == "a"}
-    shard_names = set(index["weight_map"].values())
+    shard_names = set(weight_map.values())
     for name in shard_names:
         bind(_shard(base, name))
-    headers = _layout(base, index["weight_map"], shard_names=shard_names, affine_stems=affine_stems)
+    headers = _layout(base, weight_map, shard_names=shard_names, affine_stems=affine_stems)
     if OVERRIDE_SHARD in headers:
         raise ValueError("Base already contains the reserved override shard")
     inputs: dict[str, Any] = {
@@ -539,12 +604,20 @@ def export_pack(
     assets = _assets(base)
     for name, path in assets.items():
         inputs["base/" + name] = _digest(bind(path))
-    adapter = mx.load(str(adapter_dir / "adapter.safetensors"))
-    over, report = fuse_adapter(adapter, meta, TensorStore(base, index["weight_map"]), cfg["quantization"])
+    try:
+        adapter = mx.load(str(adapter_dir / "adapter.safetensors"))
+    except Exception as exc:
+        raise ValueError(f"Failed to load adapter.safetensors: {exc}") from exc
+    if not isinstance(adapter, dict):
+        raise ValueError("adapter.safetensors did not load as a tensor dictionary")
+    over, report = fuse_adapter(adapter, meta, TensorStore(base, weight_map), quant_cfg)
     nonweights = {k for k in over if not k.endswith((".weight", ".scales", ".biases"))}
-    transformed = {index["weight_map"][k] for k in nonweights}
+    missing_nw = [k for k in sorted(nonweights) if k not in weight_map]
+    if missing_nw:
+        raise ValueError(f"Base weight_map missing override targets: {missing_nw}")
+    transformed = {weight_map[k] for k in nonweights}
     loop.update(num_passes=passes, is_varloop=False)
-    index["weight_map"].update({key: OVERRIDE_SHARD for key in over})
+    weight_map.update({key: OVERRIDE_SHARD for key in over})
     index.pop("metadata", None)
     output.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=".inkling-export-", dir=output.parent))

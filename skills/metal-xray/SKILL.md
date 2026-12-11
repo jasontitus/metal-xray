@@ -39,7 +39,7 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, and autonomous Inkling adapter 
    Inspect `runs/profile-01/shader-profile.json` (or `--format markdown` / `--report-md`) and target kernels with `>= 5–10%` decode or prefill GPU share. Stop optimizing a kernel once its share or remaining headroom cannot move end-to-end tok/s.
 
 3. **Run AIR compiler forensics + hardware PSO reflection.**
-   Works directly on `.metal` files (with `-I`/`-D`/`--fc` specialization), `.zig` files embedding Metal multiline strings or `@embedFile(...)`, and directly across a trace's top-N hotspots via `analyze-trace`:
+   Works directly on `.metal` files (with `-I`/`-D`/`--fc` specialization), `.zig` files embedding Metal multiline strings or `@embedFile(...)`, and directly across a trace's top-N hotspots via `analyze-trace` (use `--chip local` on a regular shell, or pass an explicit profile like `m2_max_38c` / `m5_max:32c` inside sandboxes that filter IOKit `IOAccelerator` properties):
    ```bash
    ./scripts/metal-xray analyze path/to/kernel.zig --zig-symbol MY_SOURCE \
      --function my_kernel --chip m2_max_38c --reflect-pso --format markdown
@@ -50,11 +50,11 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, and autonomous Inkling adapter 
    ./scripts/metal-xray dossier --phase turn2 --kernel path/to/kernel.zig \
      --zig-symbol MY_SOURCE --function my_kernel --chips m2_max_38c,m4_pro_14c
    ```
-   Check four mechanism numbers before writing any candidate:
+   Check four mechanism numbers in `air_profile` / `cost_estimate.bottleneck_flags` before writing any candidate:
    - `pso_max_threads_per_tg`: `< 1024` (`384`, `448`, `512`, `640`) on `Apple7/8` signals register-spill occupancy capping. (Note: function-constant-specialized kernels must be compiled with concrete constants via `pick` / `run_probe_local` to read their specialized PSO caps.)
-   - `pso_static_tg_bytes`: `<= 8,192 B` allows **4 TGs/core** (`<= 10,922 B` for 3, `<= 16,384 B` for 2, `> 16,384 B` serializes to **1 TG/core** out of the 32 KiB pool). Check `threadgroup_alias_opportunity_bytes` for non-overlapping branch allocations (`if (MODE_A) { threadgroup ... } else { ... }`) that Metal adds linearly unless explicitly aliased into one shared buffer!
-   - `threadgroup_bank_conflicts` & `strided_or_gather_loads`: stride-32 / stride-16 32-bit bank conflicts or scalar byte/nibble table lookups (`vec_width < 4`).
-   - `barrier_count` (`in_loop`): redundant `threadgroup_barrier` inside K-loops or single-simdgroup reductions.
+   - `pso_static_tg_bytes`: `<= 8,192 B` allows **4 TGs/core** (`<= 10,922 B` for 3, `<= 16,384 B` for 2, `> 16,384 B` serializes to **1 TG/core** out of the 32 KiB pool). Check `disjoint_tg_reclaimable_bytes` / `disjoint_tg_peak_bytes` (flag `DISJOINT_BRANCH_TG_ALIASING`) for non-overlapping branch allocations (`if (MODE_A) { threadgroup ... } else { ... }`) that Metal adds linearly unless explicitly aliased into one shared buffer!
+   - `bank_conflict_arrays` (flag `SMEM_POW2_BANK_CONFLICT`), `loop_strided_or_gather_loads`, `loop_scalar_coalesced_loads`, `loop_vec_coalesced_loads`, and `max_vec_load_bytes`: stride-32 / stride-16 32-bit bank conflicts or scalar byte/nibble table lookups (`max_vec_load_bytes < 8`).
+   - `barriers_total` (`barriers_in_loop`): redundant `threadgroup_barrier` inside K-loops or single-simdgroup reductions.
 
 4. **Verify bit-exactness / tight parity and benchmark with symmetric ABBA.**
    - ** Tiny + odd-tail canary parity:** `./scripts/metal-xray diff-test --baseline ref.metal --candidate cand.metal ...` checks poison guards, unwritten outputs, and read-only input mutation before timing.
@@ -71,8 +71,8 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, and autonomous Inkling adapter 
    - Rebuild the clean uninstrumented engine and probe it externally via **`npx -y llmprobe@latest ... --bench-only`** (`./scripts/metal-xray llmprobe`), which applies the exact same warmup-discarding decode, prefill, TTFT, speculative `tokensPerStep`, and context-ladder protocol to **any** OpenAI-compatible engine (`sushi`, `mlx-serve`, `omlx`, `llama-server`) under symmetric ABBA boots:
      ```bash
      ./scripts/metal-xray llmprobe \
-       --baseline-cmd '/path/to/base-engine --serve --model /path/to/model --port {port} --warmup-full' \
-       --candidate-cmd '/path/to/cand-engine --serve --model /path/to/model --port {port} --warmup-full' \
+       --baseline-cmd '/path/to/base-engine --serve --model /path/to/model --host 127.0.0.1 --port {port} --warmup-full' \
+       --candidate-cmd '/path/to/cand-engine --serve --model /path/to/model --host 127.0.0.1 --port {port} --warmup-full' \
        --rungs 4k,16k --rounds 1 --settle-seconds 10 --thermal-gate 50 --max-clock-drift-mhz 25 --output runs/llmprobe-abba
      ```
    - Verify `[spec-stats] mode=` engagement (`baseline_spec_modes` vs `candidate_spec_modes` in `summary.json`) so a speculative-decoding mode drop is never misread, and never diff numbers across different benchmark methodologies (`llmprobe --bench-only` vs internal `sushi bench`).

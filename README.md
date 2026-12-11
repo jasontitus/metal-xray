@@ -23,7 +23,7 @@ Core `metal-xray` (including `skills/metal-xray`) has **zero external Python pac
 
 | Mode | Required Tools & Packages | Not Required |
 |---|---|---|
-| **Core CLI & Coding-Agent Skill** (`analyze`, `dossier`, `diff-test`, `abba`, `pick`, `capture-*`, `shader-profile`) | macOS on Apple Silicon (`Apple7`–`Apple10`), Python 3.9+, Apple Command Line Tools (`/usr/bin/clang++` + `Metal.framework`), Apple Metal Toolchain (`xcrun metal` for AIR LLVM-IR; `xcrun xctrace` optional for `shader-profile`) | Zero pip deps, no `kbench`, no Inkling model, no `mlx-serve` |
+| **Core CLI & Coding-Agent Skill** (`analyze`, `dossier`, `diff-test`, `abba`, `pick`, `llmprobe`, `capture-*`, `shader-profile`) | macOS on Apple Silicon (`Apple7`–`Apple10`), Python 3.9+, Apple Command Line Tools (`/usr/bin/clang++` + `Metal.framework`), Apple Metal Toolchain (`xcrun metal` for AIR LLVM-IR; `xcrun xctrace` optional for `shader-profile`; Node.js 18+ / `npx` optional for `llmprobe`) | Zero pip deps, no `kbench`, no Inkling model, no `mlx-serve` |
 | **Optional Autonomous Local-LLM Search** (`export-adapter`, `optimize-engine`, `optimize-engines`) | Above + `mlx-serve`, `pip install --isolated -e '.[proposals,export]'` (`transformers`, `mlx`, `numpy`, `safetensors`), and the 140 MB [`sliderforthewin/inkling-2-mini-metal-loop-r6`](https://huggingface.co/sliderforthewin/inkling-2-mini-metal-loop-r6) adapter fused onto `ddalcu/Inkling-2-Mini-MLX-8bit` | No `kbench`, no separate training repo |
 
 ```bash
@@ -103,8 +103,8 @@ metal-xray pick spec.json [--host m1-mini.local] [--cache ~/.metal-xray/pick.jso
 
 # 7. Engine-agnostic external end-to-end ABBA benchmark via `npx llmprobe --bench-only`
 metal-xray llmprobe \
-  --baseline-cmd '/path/to/base-engine --serve --model /path/to/model --port {port} --warmup-full' \
-  --candidate-cmd '/path/to/cand-engine --serve --model /path/to/model --port {port} --warmup-full' \
+  --baseline-cmd '/path/to/base-engine --serve --model /path/to/model --host 127.0.0.1 --port {port} --warmup-full' \
+  --candidate-cmd '/path/to/cand-engine --serve --model /path/to/model --host 127.0.0.1 --port {port} --warmup-full' \
   --rungs 4k,16k --rounds 1 --settle-seconds 10 --output results/llmprobe-abba
 ```
 

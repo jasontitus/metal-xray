@@ -5,18 +5,19 @@ Probes any OpenAI-compatible engine (`sushi`, `mlx-serve`, `omlx`, `llama-server
 - Single live endpoint mode (`--url`): probes an already-running server without
   stopping or adopting it.
 - Owned A/B (`ABBA`) mode (`--baseline-cmd` + `--candidate-cmd`): boots one owned
-  server process group at a time under an isolated `HOME` (so saved per-user
-  `model-settings.json` files cannot override CLI flags), coordinates with
-  `gpu-lock.sh` and idle-GPU hygiene checks, waits for HTTP readiness, runs
-  `npx -y llmprobe@latest <host:port> --bench-only --no-save --save pass.json`,
-  terminates only its owned process group, settles between boots, and summarizes
-  symmetric ABBA/BAAB decode, prefill, TTFT, speculative `tokensPerStep`, and
-  context-scaling rungs.
+  server process group at a time under an isolated `HOME` (while preserving real
+  `~` path expansion, `METAL_XRAY_PICK_CACHE`, and `HF_HOME`), coordinates safely
+  with `gpu-lock.sh` and idle-GPU hygiene checks, verifies dual-stack port freedom
+  and listener ownership, runs `npx -y llmprobe@latest ... --bench-only --no-save`,
+  reaps the entire process group, settles between boots, and summarizes symmetric
+  ABBA/BAAB metrics.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager
+import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -28,14 +29,46 @@ import statistics
 import subprocess
 import time
 from typing import Any
-import urllib.error
-import urllib.request
+import uuid
 
 from .autotuner import _resolve_default_lock_sh, local_worker_hygiene
 from .thermal_guard import ClockThermalRecorder, evaluate_clock_drift, wait_thermal_gate
 
 
 _SPEC_MODE_RE = re.compile(r"\[spec-stats\]\s+mode=(\w+)")
+_DISABLED_SPEC_MODES = {"none", "off", "disabled", "false"}
+
+
+def _validate_finite_seconds(value: float | int, name: str, *, lo: float = 0.0, hi: float = 7200.0, allow_zero: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number")
+    fval = float(value)
+    if allow_zero:
+        if not (lo <= fval <= hi):
+            raise ValueError(f"{name} must be in [{lo}, {hi}], got {value}")
+    else:
+        if not (lo < fval <= hi):
+            raise ValueError(f"{name} must be in ({lo}, {hi}], got {value}")
+    return fval
+
+
+def _finite_pos_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    if not math.isfinite(fval) or fval <= 0.0:
+        return None
+    return fval
+
+
+def _parse_int_tokens(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if type(value) is int:
+        return value if value >= 0 else None
+    if isinstance(value, float) and math.isfinite(value) and value >= 0 and value.is_integer():
+        return int(value)
+    return None
 
 
 def _default_npx_env() -> dict[str, str]:
@@ -49,7 +82,7 @@ def _default_npx_env() -> dict[str, str]:
 
 
 def _resolve_npx_command(llmprobe_cmd: str | None = None) -> list[str]:
-    if llmprobe_cmd:
+    if llmprobe_cmd is not None:
         parts = shlex.split(llmprobe_cmd)
         if not parts:
             raise ValueError("llmprobe_cmd must not be empty")
@@ -61,46 +94,91 @@ def _resolve_npx_command(llmprobe_cmd: str | None = None) -> list[str]:
     return [npx, "-y", "llmprobe@latest"]
 
 
-def _assert_port_free(host: str, port: int) -> None:
-    if not (1 <= int(port) <= 65535):
-        raise ValueError(f"port must be in 1..65535, got {port}")
-    addr = "127.0.0.1" if host in ("localhost", "127.0.0.1") else host
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+def _run_lsof_listeners(port: int) -> list[int]:
+    try:
+        res = subprocess.run(
+            ["lsof", "-nP", "-a", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"Port listener check (lsof) failed on port {port}: {exc}") from exc
+    if res.returncode not in (0, 1):
+        raise ValueError(f"Port listener check (lsof) exited {res.returncode}: {res.stderr.strip()}")
+    pids: list[int] = []
+    for tok in res.stdout.split():
         try:
-            s.bind((addr, int(port)))
-        except OSError as exc:
-            raise ValueError(f"Port {addr}:{port} is already occupied; refusing to adopt or stop an existing server") from exc
+            pids.append(int(tok))
+        except ValueError as exc:
+            raise ValueError(f"Unexpected lsof PID output {tok!r}") from exc
+    return pids
+
+
+def _assert_port_free(port: int) -> None:
+    """Verify no IPv4 (loopback or wildcard) or IPv6 listener occupies `port` (ignoring dead TIME_WAIT PCBs)."""
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"port must be an integer in 1..65535, got {port!r}")
+    if _run_lsof_listeners(port):
+        raise ValueError(f"Port {port} is already occupied; refusing to adopt or stop an existing server")
+    for addr in ("127.0.0.1", "0.0.0.0"):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind((addr, port))
+            except OSError as exc:
+                raise ValueError(f"IPv4 {addr}:{port} is already occupied; refusing to adopt or stop an existing server") from exc
+    if socket.has_ipv6:
+        for addr6 in ("::1", "::"):
+            try:
+                s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            except OSError:
+                break
+            with s6:
+                s6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                except OSError:
+                    pass
+                try:
+                    s6.bind((addr6, port))
+                except OSError as exc:
+                    raise ValueError(f"IPv6 [{addr6}]:{port} is already occupied; refusing to adopt or stop an existing server") from exc
 
 
 def _wait_port_closed(port: int, timeout_s: float = 20.0) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        res = subprocess.run(
-            ["lsof", "-nP", "-a", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if not res.stdout.strip():
-            return
+        if not _run_lsof_listeners(port):
+            try:
+                _assert_port_free(port)
+                return
+            except ValueError:
+                pass
         time.sleep(0.25)
+    raise ValueError(f"Timed out after {timeout_s}s waiting for TCP port {port} to close")
 
 
 def _listener_owned_by_pgid(port: int, pgid: int) -> bool:
-    res = subprocess.run(
-        ["lsof", "-nP", "-a", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
-    pids = res.stdout.split()
+    pids = _run_lsof_listeners(port)
     if not pids:
         return False
     try:
-        return all(os.getpgid(int(pid)) == pgid for pid in pids)
-    except (ValueError, ProcessLookupError):
+        return all(os.getpgid(pid) == pgid for pid in pids)
+    except ProcessLookupError:
         return False
+
+
+def _http_get_loopback(host: str, port: int, path: str, timeout: float = 2.0) -> tuple[int, bytes]:
+    """Direct loopback HTTP GET bypassing `HTTP_PROXY` / `http_proxy` environment variables."""
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        body = resp.read(4 * 1024 * 1024)
+        return resp.status, body
+    finally:
+        conn.close()
 
 
 def _wait_http_ready(
@@ -110,12 +188,9 @@ def _wait_http_ready(
     log_path: Path,
     timeout_s: float,
 ) -> str | None:
-    """Wait until `/health` or `/v1/models` responds 200 and verify listener ownership.
-
-    Returns the first model ID from `/v1/models` when available.
-    """
+    """Wait until `/health` or `/v1/models` responds 200 and verify listener ownership."""
+    connect_host = "127.0.0.1" if host in ("127.0.0.1", "localhost") else host
     deadline = time.monotonic() + timeout_s
-    base = f"http://{host}:{port}"
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             tail = log_path.read_text(encoding="utf-8", errors="replace")[-2500:] if log_path.is_file() else ""
@@ -123,42 +198,68 @@ def _wait_http_ready(
         ready = False
         for route in ("/health", "/v1/models"):
             try:
-                with urllib.request.urlopen(base + route, timeout=2.0) as resp:
-                    if resp.status == 200:
-                        ready = True
-                        break
+                status, _ = _http_get_loopback(connect_host, port, route, timeout=2.0)
+                if status == 200:
+                    ready = True
+                    break
             except Exception:
                 pass
         if ready:
             if not _listener_owned_by_pgid(port, proc.pid):
                 raise ValueError(f"Port {port} listener does not belong to owned process group {proc.pid}")
             try:
-                with urllib.request.urlopen(base + "/v1/models", timeout=5.0) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                    rows = payload.get("data") or []
-                    if rows and isinstance(rows[0], dict) and rows[0].get("id"):
+                status, raw = _http_get_loopback(connect_host, port, "/v1/models", timeout=5.0)
+                if status == 200:
+                    payload = json.loads(raw.decode("utf-8"))
+                    rows = payload.get("data") if isinstance(payload, dict) else None
+                    if isinstance(rows, list) and rows and isinstance(rows[0], dict) and rows[0].get("id"):
                         return str(rows[0]["id"])
             except Exception:
                 pass
             return None
         time.sleep(0.5)
     tail = log_path.read_text(encoding="utf-8", errors="replace")[-2500:] if log_path.is_file() else ""
-    raise ValueError(f"Engine timed out after {timeout_s}s waiting for HTTP readiness on {base}:\n{tail}")
+    raise ValueError(f"Engine timed out after {timeout_s}s waiting for HTTP readiness on http://{connect_host}:{port}:\n{tail}")
+
+
+def _terminate_process_group(proc: subprocess.Popen[Any], grace_s: float = 5.0) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=grace_s)
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        # Always send final SIGKILL to the process group so orphaned grandchildren never survive,
+        # even if an asynchronous signal interrupts the SIGTERM grace wait.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
 
 
 @contextmanager
-def _gpu_lock_context(owner: str, lock_max_min: int = 15, enabled: bool = True):
-    """Acquire local `gpu-lock.sh` if present and `enabled` is True, releasing on exit."""
-    lock_path = _resolve_default_lock_sh() if enabled else None
+def _gpu_lock_context(base_owner: str, *, lock_max_min: int = 15, min_hold_seconds: float = 900.0, enabled: bool = True):
+    """Acquire local `gpu-lock.sh` safely (checking active holder line 1, never queued waiter lines)."""
+    if not enabled or os.environ.get("INKLING_GPU_LOCK_HELD"):
+        yield None
+        return
+    lock_path = _resolve_default_lock_sh()
     lock_sh = str(lock_path) if (lock_path and lock_path.is_file()) else None
     if not lock_sh:
         yield None
         return
+
+    owner = f"{base_owner}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     help_res = subprocess.run(["/bin/bash", lock_sh], capture_output=True, text=True, timeout=5)
     usage_txt = (help_res.stdout or "") + (help_res.stderr or "")
     env = dict(os.environ)
     env.setdefault("GPU_LOCK_SETTLE_MAX_S", "0")
     env.setdefault("GPU_LOCK_POLL_S", "1")
+
     if "acquire" in usage_txt and " run " not in usage_txt:
         acq = subprocess.run(["/bin/bash", lock_sh, "acquire", owner], capture_output=True, text=True, env=env, timeout=600)
         if acq.returncode != 0:
@@ -169,10 +270,11 @@ def _gpu_lock_context(owner: str, lock_max_min: int = 15, enabled: bool = True):
             subprocess.run(["/bin/bash", lock_sh, "release", owner], capture_output=True, text=True, env=env, timeout=15)
         return
 
-    # Modern `gpu-lock.sh` supports `acquire <owner> --max-min N` or `run <owner> --max-min N -- ...`.
-    # Check whether `acquire` accepts `--max-min`; otherwise hold a lightweight sleep child under `run`.
+    hold_secs = max(60, int(lock_max_min) * 60, int(math.ceil(min_hold_seconds)) + 120)
+    eff_max_min = max(1, int(lock_max_min), int(math.ceil(hold_secs / 60.0)))
     holder = subprocess.Popen(
-        ["/bin/bash", lock_sh, "run", owner, "--max-min", str(max(1, int(lock_max_min))), "--", "/bin/sleep", str(max(60, int(lock_max_min) * 60))],
+        ["/bin/bash", lock_sh, "run", owner, "--max-min", str(eff_max_min), "--", "/bin/sleep", str(hold_secs)],
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -180,7 +282,6 @@ def _gpu_lock_context(owner: str, lock_max_min: int = 15, enabled: bool = True):
         start_new_session=True,
     )
     try:
-        # Wait until `gpu-lock.sh status` shows our owner (or holder exits on error)
         deadline = time.monotonic() + 600.0
         acquired = False
         while time.monotonic() < deadline:
@@ -188,7 +289,10 @@ def _gpu_lock_context(owner: str, lock_max_min: int = 15, enabled: bool = True):
                 out, err = holder.communicate(timeout=2)
                 raise ValueError(f"gpu-lock.sh run failed ({holder.returncode}): {err or out}")
             st = subprocess.run(["/bin/bash", lock_sh, "status"], capture_output=True, text=True, timeout=5)
-            if owner in (st.stdout or ""):
+            lines = (st.stdout or "").splitlines()
+            first_tokens = lines[0].split() if lines else []
+            # Only line 1 token 0 names the active lock holder; lines 2..N list queued waiters!
+            if first_tokens and first_tokens[0] == owner:
                 acquired = True
                 break
             time.sleep(0.25)
@@ -196,78 +300,94 @@ def _gpu_lock_context(owner: str, lock_max_min: int = 15, enabled: bool = True):
             raise ValueError(f"Timed out waiting to acquire gpu-lock.sh for {owner}")
         yield lock_sh
     finally:
-        try:
-            os.killpg(holder.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            holder.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(holder.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            holder.wait()
+        _terminate_process_group(holder, grace_s=3.0)
+        if holder.stdout:
+            holder.stdout.close()
+        if holder.stderr:
+            holder.stderr.close()
 
 
 def extract_llmprobe_metrics(report: dict[str, Any], server_log_text: str = "") -> dict[str, Any]:
-    """Normalize `llmprobe --bench-only --save` JSON metrics into a flat dict."""
-    bench = report.get("bench") or {}
+    """Normalize `llmprobe --bench-only --save` JSON metrics with strict finite-number checks."""
+    if not isinstance(report, dict):
+        raise ValueError("llmprobe report must be a JSON object")
+    bench = report.get("bench")
     if not isinstance(bench, dict):
         bench = {}
-    rungs_raw = bench.get("contextScaling") or []
+    rungs_raw = bench.get("contextScaling")
     if not isinstance(rungs_raw, list):
         rungs_raw = []
 
     def _stat(key: str) -> dict[str, float | None]:
         blk = bench.get(key)
-        if isinstance(blk, dict) and blk.get("median") is not None:
-            return {
-                "median": float(blk["median"]),
-                "min": float(blk["min"]) if blk.get("min") is not None else float(blk["median"]),
-                "max": float(blk["max"]) if blk.get("max") is not None else float(blk["median"]),
-            }
+        if isinstance(blk, dict):
+            med = _finite_pos_float(blk.get("median"))
+            if med is not None:
+                mn = _finite_pos_float(blk.get("min"))
+                mx = _finite_pos_float(blk.get("max"))
+                return {
+                    "median": med,
+                    "min": mn if mn is not None else med,
+                    "max": mx if mx is not None else med,
+                }
         return {"median": None, "min": None, "max": None}
+
+    def _scalar_or_stat_median(val: Any) -> float | None:
+        if isinstance(val, dict):
+            return _finite_pos_float(val.get("median"))
+        return _finite_pos_float(val)
 
     decode = _stat("decodeTokPerSec")
     prefill = _stat("prefillTokPerSec")
     prefill_unseen = _stat("prefillUnseenTokPerSec")
     ttft = _stat("ttftMs")
 
-    # Match mlx-serve `bench.sh` fallback when top-level prefill/decode block is null
-    if decode["median"] is None and rungs_raw and isinstance(rungs_raw[0], dict) and rungs_raw[0].get("decodeTokPerSec") is not None:
-        v = float(rungs_raw[0]["decodeTokPerSec"])
-        decode = {"median": v, "min": v, "max": v}
-    if prefill["median"] is None and rungs_raw and isinstance(rungs_raw[0], dict) and rungs_raw[0].get("prefillTokPerSec") is not None:
-        v = float(rungs_raw[0]["prefillTokPerSec"])
-        prefill = {"median": v, "min": v, "max": v}
-    if ttft["median"] is None and rungs_raw and isinstance(rungs_raw[0], dict) and rungs_raw[0].get("ttftMs") is not None:
-        v = float(rungs_raw[0]["ttftMs"])
-        ttft = {"median": v, "min": v, "max": v}
+    if rungs_raw and isinstance(rungs_raw[0], dict):
+        r0 = rungs_raw[0]
+        if decode["median"] is None:
+            v = _scalar_or_stat_median(r0.get("decodeTokPerSec"))
+            if v is not None:
+                decode = {"median": v, "min": v, "max": v}
+        if prefill["median"] is None:
+            v = _scalar_or_stat_median(r0.get("prefillTokPerSec"))
+            if v is not None:
+                prefill = {"median": v, "min": v, "max": v}
+        if ttft["median"] is None:
+            v = _scalar_or_stat_median(r0.get("ttftMs"))
+            if v is not None:
+                ttft = {"median": v, "min": v, "max": v}
 
     spec = bench.get("speculative") if isinstance(bench.get("speculative"), dict) else {}
-    r0_spec = (rungs_raw[0].get("speculative") if rungs_raw and isinstance(rungs_raw[0], dict) and isinstance(rungs_raw[0].get("speculative"), dict) else {})
+    r0_spec = (
+        rungs_raw[0].get("speculative")
+        if rungs_raw and isinstance(rungs_raw[0], dict) and isinstance(rungs_raw[0].get("speculative"), dict)
+        else {}
+    )
     tps_raw = spec.get("tokensPerStep") if spec.get("tokensPerStep") is not None else r0_spec.get("tokensPerStep")
-    tokens_per_step = float(tps_raw) if tps_raw is not None else None
+    tokens_per_step = _finite_pos_float(tps_raw)
 
-    modes = _SPEC_MODE_RE.findall(server_log_text) if server_log_text else []
+    raw_modes = [
+        m for m in (_SPEC_MODE_RE.findall(server_log_text) if server_log_text else [])
+        if m.lower() not in _DISABLED_SPEC_MODES
+    ]
     engaged_mode: str | None = None
-    if modes and (tokens_per_step is None or tokens_per_step > 1.05):
-        engaged_mode = max(set(modes), key=modes.count)
+    if raw_modes and (tokens_per_step is None or tokens_per_step > 1.05):
+        engaged_mode = max(sorted(set(raw_modes)), key=lambda m: (raw_modes.count(m), m))
 
     rungs: list[dict[str, Any]] = []
     for pt in rungs_raw:
         if not isinstance(pt, dict):
             continue
         pt_spec = pt.get("speculative") if isinstance(pt.get("speculative"), dict) else {}
-        label = pt.get("label") or pt.get("sizeLabel") or (str(pt.get("tokens")) if pt.get("tokens") is not None else "unknown")
+        tok_int = _parse_int_tokens(pt.get("tokens"))
+        label = pt.get("label") or pt.get("sizeLabel") or (str(tok_int) if tok_int is not None else "unknown")
         rungs.append({
             "label": str(label),
-            "tokens": int(pt["tokens"]) if isinstance(pt.get("tokens"), int) else None,
-            "decode_tok_per_sec": float(pt["decodeTokPerSec"]) if pt.get("decodeTokPerSec") is not None else None,
-            "prefill_tok_per_sec": float(pt["prefillTokPerSec"]) if pt.get("prefillTokPerSec") is not None else None,
-            "ttft_ms": float(pt["ttftMs"]) if pt.get("ttftMs") is not None else None,
-            "tokens_per_step": float(pt_spec["tokensPerStep"]) if pt_spec.get("tokensPerStep") is not None else None,
+            "tokens": tok_int,
+            "decode_tok_per_sec": _scalar_or_stat_median(pt.get("decodeTokPerSec")),
+            "prefill_tok_per_sec": _scalar_or_stat_median(pt.get("prefillTokPerSec")),
+            "ttft_ms": _scalar_or_stat_median(pt.get("ttftMs")),
+            "tokens_per_step": _finite_pos_float(pt_spec.get("tokensPerStep")),
         })
 
     return {
@@ -301,27 +421,62 @@ def _run_llmprobe_cli(
     if rungs:
         cmd.extend(["--rungs", rungs])
     if runs is not None:
-        if int(runs) < 1:
-            raise ValueError("--runs must be >= 1")
-        cmd.extend(["--runs", str(int(runs))])
+        cmd.extend(["--runs", str(runs)])
     if label:
         cmd.extend(["--label", label])
 
     t0 = time.monotonic()
-    proc = subprocess.run(cmd, env=_default_npx_env(), capture_output=True, text=True, timeout=timeout_s)
+    proc = subprocess.Popen(
+        cmd,
+        env=_default_npx_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+        _terminate_process_group(proc, grace_s=2.0)
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        raise ValueError(f"llmprobe timed out after {timeout_s}s against {url}") from exc
     elapsed = time.monotonic() - t0
     if proc.returncode != 0 or not save_path.is_file():
         raise ValueError(
-            f"llmprobe failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout[-2000:]}\nSTDERR:\n{proc.stderr[-2000:]}"
+            f"llmprobe failed (rc={proc.returncode}):\nSTDOUT:\n{(stdout or '')[-2000:]}\nSTDERR:\n{(stderr or '')[-2000:]}"
         )
     report = json.loads(save_path.read_text(encoding="utf-8"))
     return {
         "command": cmd,
         "elapsed_seconds": round(elapsed, 3),
         "report_path": str(save_path),
-        "stdout_tail": proc.stdout[-1500:],
+        "stdout_tail": (stdout or "")[-1500:],
         "report": report,
     }
+
+
+def _validate_probe_inputs(
+    *,
+    runs: int | None,
+    timeout_s: float,
+    llmprobe_cmd: str | None,
+    url: str | None = None,
+) -> None:
+    _validate_finite_seconds(timeout_s, "timeout_s", lo=0.0, hi=7200.0)
+    if runs is not None:
+        if isinstance(runs, bool) or not isinstance(runs, int) or runs < 1 or runs > 100:
+            raise ValueError("--runs must be an integer in 1..100")
+    if url is not None:
+        u = url.strip()
+        if not u or u.startswith("-"):
+            raise ValueError(f"Invalid endpoint URL {url!r}")
+    _ = _resolve_npx_command(llmprobe_cmd)
 
 
 def probe_live_endpoint(
@@ -340,6 +495,7 @@ def probe_live_endpoint(
     out = Path(output_dir).expanduser().absolute()
     if out.exists():
         raise FileExistsError(f"Output directory already exists: {out}")
+    _validate_probe_inputs(runs=runs, timeout_s=timeout_s, llmprobe_cmd=llmprobe_cmd, url=url)
     out.mkdir(parents=True, exist_ok=False)
     save_path = out / "llmprobe.json"
     gate_info = wait_thermal_gate(thermal_gate_c) if thermal_gate_c is not None else None
@@ -348,7 +504,7 @@ def probe_live_endpoint(
         recorder.start()
     try:
         res = _run_llmprobe_cli(
-            url,
+            url.strip(),
             save_path,
             model=model,
             rungs=rungs,
@@ -361,10 +517,12 @@ def probe_live_endpoint(
     finally:
         telemetry = recorder.stop() if recorder is not None else None
     metrics = extract_llmprobe_metrics(res["report"])
+    if metrics["decode_tok_per_sec"]["median"] is None:
+        raise ValueError("llmprobe completed without any valid decodeTokPerSec benchmark measurement")
     summary: dict[str, Any] = {
         "ok": True,
         "mode": "endpoint",
-        "url": url,
+        "url": url.strip(),
         "model": model,
         "elapsed_seconds": res["elapsed_seconds"],
         "report_path": res["report_path"],
@@ -374,7 +532,7 @@ def probe_live_endpoint(
         summary["thermal_gate"] = gate_info
     if telemetry is not None:
         summary["telemetry"] = telemetry
-    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    (out / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return summary
 
 
@@ -414,10 +572,12 @@ def _summarize_metric_pair(
         }
     b_med = statistics.median(b_vals)
     c_med = statistics.median(c_vals)
-    if lower_is_better:
-        ratio = (b_med / c_med) if c_med > 0 else None
+    if not (math.isfinite(b_med) and math.isfinite(c_med) and b_med > 0.0 and c_med > 0.0):
+        ratio = None
+    elif lower_is_better:
+        ratio = b_med / c_med
     else:
-        ratio = (c_med / b_med) if b_med > 0 else None
+        ratio = c_med / b_med
     return {
         "baseline_samples": [round(v, 3) for v in b_vals],
         "candidate_samples": [round(v, 3) for v in c_vals],
@@ -432,7 +592,7 @@ def _summarize_metric_pair(
     }
 
 
-def summarize_abba_passes(passes: list[dict[str, Any]]) -> dict[str, Any]:
+def summarize_abba_passes(passes: list[dict[str, Any]], *, expected_per_arm: int | None = None) -> dict[str, Any]:
     by_arm: dict[str, list[dict[str, Any]]] = {"baseline": [], "candidate": []}
     for p in passes:
         by_arm[p["arm"]].append(p["metrics"])
@@ -442,10 +602,17 @@ def summarize_abba_passes(passes: list[dict[str, Any]]) -> dict[str, Any]:
         cv = [m[key]["median"] for m in by_arm["candidate"] if m.get(key, {}).get("median") is not None]
         return bv, cv
 
+    b_dec, c_dec = _collect("decode_tok_per_sec")
+    if not b_dec or not c_dec:
+        raise ValueError("ABBA run is missing valid decodeTokPerSec measurements")
+    if expected_per_arm is not None and (len(b_dec) != expected_per_arm or len(c_dec) != expected_per_arm):
+        raise ValueError(
+            f"Incomplete ABBA decode measurements: expected {expected_per_arm} per arm, got baseline={len(b_dec)}, candidate={len(c_dec)}"
+        )
+
     b_tps = [m["tokens_per_step"] for m in by_arm["baseline"] if m.get("tokens_per_step") is not None]
     c_tps = [m["tokens_per_step"] for m in by_arm["candidate"] if m.get("tokens_per_step") is not None]
 
-    # Per-rung aggregation across passes
     rung_order: list[str] = []
     rung_vals: dict[str, dict[str, dict[str, list[float]]]] = {}
     for arm in ("baseline", "candidate"):
@@ -482,7 +649,7 @@ def summarize_abba_passes(passes: list[dict[str, Any]]) -> dict[str, Any]:
         }
 
     return {
-        "decode_tok_per_sec": _summarize_metric_pair(*_collect("decode_tok_per_sec")),
+        "decode_tok_per_sec": _summarize_metric_pair(b_dec, c_dec),
         "prefill_tok_per_sec": _summarize_metric_pair(*_collect("prefill_tok_per_sec")),
         "prefill_unseen_tok_per_sec": _summarize_metric_pair(*_collect("prefill_unseen_tok_per_sec")),
         "ttft_ms": _summarize_metric_pair(*_collect("ttft_ms"), lower_is_better=True),
@@ -493,12 +660,37 @@ def summarize_abba_passes(passes: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _expand_server_cmd(cmd_template: str, host: str, port: int) -> list[str]:
+def _expand_user_token(tok: str, real_home: str) -> str:
+    if tok == "~":
+        return real_home
+    if tok.startswith("~/"):
+        return real_home + tok[1:]
+    if "=" in tok:
+        k, v = tok.split("=", 1)
+        if v == "~":
+            return f"{k}={real_home}"
+        if v.startswith("~/"):
+            return f"{k}={real_home}{v[1:]}"
+    return tok
+
+
+def _expand_server_cmd(cmd_template: str, host: str, port: int, *, real_home: str | None = None) -> list[str]:
     expanded = cmd_template.replace("{port}", str(port)).replace("{host}", host)
     argv = shlex.split(expanded)
     if not argv:
         raise ValueError("Server launch command must not be empty")
-    return argv
+    home_str = real_home if real_home is not None else str(Path.home())
+    return [_expand_user_token(tok, home_str) for tok in argv]
+
+
+def _check_uncontended_local_gpu() -> None:
+    hyg = local_worker_hygiene()
+    if hyg.get("quiet_marker"):
+        raise ValueError(f"Refusing benchmark while QUIET marker is present: {hyg['quiet_marker']}")
+    if hyg.get("active_workloads"):
+        raise ValueError(f"Refusing benchmark while competing GPU workload is active: {hyg['active_workloads']}")
+    if hyg.get("gpu_busy"):
+        raise ValueError(f"Refusing benchmark while local GPU utilization is busy ({hyg.get('gpu_utilization_pct')}%)")
 
 
 def run_llmprobe_abba(
@@ -519,32 +711,43 @@ def run_llmprobe_abba(
     llmprobe_cmd: str | None = None,
     allow_contended: bool = False,
     lock_max_min: int = 15,
+    isolate_home: bool = True,
     thermal_gate_c: float | None = None,
     max_clock_drift_mhz: float = 25.0,
 ) -> dict[str, Any]:
     if host not in ("127.0.0.1", "localhost"):
         raise ValueError("Owned ABBA server launches must bind loopback (127.0.0.1 or localhost)")
-    if settle_seconds < 0 or settle_seconds > 120:
-        raise ValueError("settle_seconds must be in [0, 120]")
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"port must be an integer in 1..65535, got {port!r}")
+    if isinstance(lock_max_min, bool) or not isinstance(lock_max_min, int) or not (1 <= lock_max_min <= 240):
+        raise ValueError("lock_max_min must be an integer in 1..240")
+    _validate_finite_seconds(settle_seconds, "settle_seconds", lo=0.0, hi=120.0, allow_zero=True)
+    _validate_finite_seconds(ready_timeout_s, "ready_timeout_s", lo=0.0, hi=1800.0)
+    _validate_probe_inputs(runs=runs, timeout_s=probe_timeout_s, llmprobe_cmd=llmprobe_cmd)
+    # Validate command syntax before touching filesystem
+    real_home = str(Path.home())
+    probe_host = "127.0.0.1"  # Always connect via explicit IPv4 loopback to avoid Node IPv6 ::1 hijacking
+    _ = _expand_server_cmd(baseline_cmd, probe_host, port, real_home=real_home)
+    _ = _expand_server_cmd(candidate_cmd, probe_host, port, real_home=real_home)
+    schedule = build_abba_schedule(rounds)
+
     out = Path(output_dir).expanduser().absolute()
     if out.exists():
         raise FileExistsError(f"Output directory already exists: {out}")
-    _ = _resolve_npx_command(llmprobe_cmd)
-    schedule = build_abba_schedule(rounds)
     out.mkdir(parents=True, exist_ok=False)
     passes_root = out / "passes"
     passes_root.mkdir()
 
     arm_cmds = {"baseline": baseline_cmd, "candidate": candidate_cmd}
     recorded_passes: list[dict[str, Any]] = []
+    min_hold = float(ready_timeout_s) + float(probe_timeout_s)
 
     for step_idx, (arm, arm_pass) in enumerate(schedule):
         if not allow_contended:
-            hyg = local_worker_hygiene()
-            if hyg.get("quiet_marker"):
-                raise ValueError(f"Refusing benchmark while QUIET marker is present: {hyg['quiet_marker']}")
-            if hyg.get("active_workloads"):
-                raise ValueError(f"Refusing benchmark while competing GPU workload is active: {hyg['active_workloads']}")
+            # Fast-fail on an explicit QUIET marker before waiting on the queue
+            pre_hyg = local_worker_hygiene()
+            if pre_hyg.get("quiet_marker"):
+                raise ValueError(f"Refusing benchmark while QUIET marker is present: {pre_hyg['quiet_marker']}")
 
         pass_id = f"{step_idx:02d}_{arm}_p{arm_pass}"
         pass_dir = passes_root / pass_id
@@ -554,14 +757,25 @@ def run_llmprobe_abba(
         server_log = pass_dir / "server.log"
         report_json = pass_dir / "llmprobe.json"
 
-        argv = _expand_server_cmd(arm_cmds[arm], host, port)
+        argv = _expand_server_cmd(arm_cmds[arm], probe_host, port, real_home=real_home)
         srv_env = _default_npx_env()
-        srv_env["HOME"] = str(scratch_home)
+        srv_env.setdefault("METAL_XRAY_PICK_CACHE", str(Path(real_home) / ".metal-xray" / "pick.json"))
+        srv_env.setdefault("HF_HOME", str(Path(real_home) / ".cache" / "huggingface"))
+        if isolate_home:
+            srv_env["HOME"] = str(scratch_home)
 
         gate_info = wait_thermal_gate(thermal_gate_c) if thermal_gate_c is not None else None
         telemetry: dict[str, Any] | None = None
-        with _gpu_lock_context(f"metal-xray-llmprobe-{arm}-p{arm_pass}", lock_max_min=lock_max_min, enabled=True):
-            _assert_port_free(host, port)
+        with _gpu_lock_context(
+            f"metal-xray-llmprobe-{arm}-p{arm_pass}",
+            lock_max_min=lock_max_min,
+            min_hold_seconds=min_hold,
+            enabled=True,
+        ):
+            if not allow_contended:
+                _check_uncontended_local_gpu()
+            _assert_port_free(port)
+            primary_exc: BaseException | None = None
             with server_log.open("wb") as log_stream:
                 proc = subprocess.Popen(
                     argv,
@@ -573,12 +787,12 @@ def run_llmprobe_abba(
                 )
                 recorder = ClockThermalRecorder() if thermal_gate_c is not None else None
                 try:
-                    discovered_model = _wait_http_ready(host, port, proc, server_log, ready_timeout_s)
+                    discovered_model = _wait_http_ready(probe_host, port, proc, server_log, ready_timeout_s)
                     target_model = model or discovered_model
                     if recorder is not None:
                         recorder.start()
                     probe_res = _run_llmprobe_cli(
-                        f"{host}:{port}",
+                        f"{probe_host}:{port}",
                         report_json,
                         model=target_model,
                         rungs=rungs,
@@ -588,25 +802,23 @@ def run_llmprobe_abba(
                         llmprobe_cmd=llmprobe_cmd,
                         timeout_s=probe_timeout_s,
                     )
+                except BaseException as exc:
+                    primary_exc = exc
+                    raise
                 finally:
                     if recorder is not None:
                         telemetry = recorder.stop()
+                    _terminate_process_group(proc, grace_s=5.0)
                     try:
-                        os.killpg(proc.pid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
-                    try:
-                        proc.wait(timeout=8)
-                    except subprocess.TimeoutExpired:
-                        try:
-                            os.killpg(proc.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                        proc.wait()
-            _wait_port_closed(port, timeout_s=20.0)
+                        _wait_port_closed(port, timeout_s=20.0)
+                    except ValueError:
+                        if primary_exc is None:
+                            raise
 
         log_txt = server_log.read_text(encoding="utf-8", errors="replace")
         metrics = extract_llmprobe_metrics(probe_res["report"], server_log_text=log_txt)
+        if metrics["decode_tok_per_sec"]["median"] is None:
+            raise ValueError(f"Pass {pass_id} completed without a valid decodeTokPerSec measurement")
         pass_entry: dict[str, Any] = {
             "step": step_idx,
             "pass_id": pass_id,
@@ -626,7 +838,7 @@ def run_llmprobe_abba(
         if step_idx + 1 < len(schedule) and settle_seconds > 0:
             time.sleep(settle_seconds)
 
-    comparison = summarize_abba_passes(recorded_passes)
+    comparison = summarize_abba_passes(recorded_passes, expected_per_arm=2 * rounds)
     summary: dict[str, Any] = {
         "ok": True,
         "mode": "abba",
@@ -651,5 +863,5 @@ def run_llmprobe_abba(
             if p["arm"] == "candidate" and p.get("telemetry", {}).get("gpu_mhz_median") is not None
         ]
         summary["clock_check"] = evaluate_clock_drift(base_mhz, cand_mhz, max_drift_mhz=max_clock_drift_mhz)
-    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    (out / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return summary

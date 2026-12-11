@@ -1,17 +1,49 @@
 #!/bin/sh
-# Self-contained launcher for `metal-xray` (resolves symlinks from `~/.claude/skills/metal-xray` or `~/.agents/skills/metal-xray`).
+# Self-contained launcher for `metal-xray` (resolves symlinks from `~/.claude/skills/metal-xray` or `~/.agents/skills/metal-xray`,
+# respects active virtualenvs, and avoids self-recursive PATH execution when installed by copy).
 set -e
-REPO_ROOT="$(/usr/bin/python3 -c 'import os, pathlib, sys; print(pathlib.Path(os.path.realpath(sys.argv[1])).parents[3])' "$0")"
-if [ -d "$REPO_ROOT/src/metal_xray" ]; then
+
+FIND_PY=""
+for cand in "${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}" "$(command -v python3 2>/dev/null || true)" "/usr/bin/python3"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+        FIND_PY="$cand"
+        break
+    fi
+done
+
+if [ -z "$FIND_PY" ]; then
+    echo "Error: python3 not found on PATH" >&2
+    exit 1
+fi
+
+SELF_REAL="$("$FIND_PY" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$0" 2>/dev/null || true)"
+REPO_ROOT="$("$FIND_PY" -c 'import os, pathlib, sys; print(pathlib.Path(os.path.realpath(sys.argv[1])).parents[3])' "$0" 2>/dev/null || true)"
+
+if [ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT/src/metal_xray" ]; then
     if [ -x "$REPO_ROOT/.venv/bin/python" ]; then
         PY_BIN="$REPO_ROOT/.venv/bin/python"
     else
-        PY_BIN="/usr/bin/python3"
+        PY_BIN="$FIND_PY"
     fi
     PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" exec "$PY_BIN" -m metal_xray.cli "$@"
 fi
-if command -v metal-xray >/dev/null 2>&1; then
-    exec metal-xray "$@"
+
+# Fallback to an installed `metal-xray` binary on PATH, skipping our own directory/realpath to prevent recursion.
+SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+CLEAN_PATH="$("$FIND_PY" -c '
+import os, sys
+self_dir = os.path.realpath(sys.argv[1])
+parts = [p for p in os.environ.get("PATH", "").split(":") if p and os.path.realpath(p) != self_dir]
+print(":".join(parts))
+' "$SELF_DIR" 2>/dev/null || printf '%s' "${PATH:-}")"
+
+FOUND="$(PATH="$CLEAN_PATH" command -v metal-xray 2>/dev/null || true)"
+if [ -n "$FOUND" ]; then
+    FOUND_REAL="$("$FIND_PY" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$FOUND" 2>/dev/null || printf '%s' "$FOUND")"
+    if [ "$FOUND_REAL" != "$SELF_REAL" ]; then
+        exec "$FOUND" "$@"
+    fi
 fi
-echo "Error: could not locate metal_xray package from $0" >&2
+
+echo "Error: could not locate metal_xray package from $0 (install with 'pip install -e .' or symlink skills/metal-xray from the repo checkout)" >&2
 exit 1

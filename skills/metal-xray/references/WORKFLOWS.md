@@ -1,6 +1,6 @@
 # Metal X-Ray Workflows (Sushi / Zig Cooler, MLX / `mlx-serve`, and Autonomous Inkling Search)
 
-All commands below use [`../scripts/metal-xray`](../scripts/metal-xray) so they work straight from a git clone or skill symlink without global installation.
+Invoke the skill's launcher via `<skill-dir>/scripts/metal-xray` (shown below as `./scripts/metal-xray` from inside `skills/metal-xray/`, or `metal-xray` after `pip install -e .`) so commands work straight from a git clone or skill symlink without global installation.
 
 ---
 
@@ -18,7 +18,7 @@ All commands below use [`../scripts/metal-xray`](../scripts/metal-xray) so they 
 ```
 
 ### 1.2 Probe function-constant-specialized kernels & cache per-device picks (`pick`)
-Production `.metallib` kernels in Sushi specialize on Metal `function_constant`s (`ROWS`, `BK`, `DK`, `BITS`, `NSG`, `HAS_GATE`). Build a variant JSON spec (`spec.json`) with concrete `"function_constants"` and `"check_buffers"` (checking **every** written output buffer for `atol: 0, rtol: 0` when bit-exact):
+Production `.metallib` kernels in Sushi specialize on Metal `function_constant`s (`ROWS`, `BK`, `DK`, `BITS`, `NSG`, `HAS_GATE`). Build a variant JSON spec (`spec.json`) with concrete `"constants"` arrays, `"size_bytes"` + `"binding_index"` buffers, and `"checks"` (or single `"check_buffer_index"`, checking **every** written output buffer for `atol: 0, rtol: 0` when bit-exact):
 
 ```json
 {
@@ -30,29 +30,29 @@ Production `.metallib` kernels in Sushi specialize on Metal `function_constant`s
       "function_name": "sushi_hc_read_d8",
       "threads": [256, 1, 1],
       "grid": [10, 1, 1],
-      "function_constants": {
-        "0": {"type": "int", "value": 7},
-        "1": {"type": "int", "value": 2560}
-      }
+      "constants": [
+        {"index": 0, "type": "int", "value": 7},
+        {"index": 1, "type": "int", "value": 2560}
+      ]
     },
     {
       "label": "unroll-disable",
       "function_name": "sushi_hc_read_d8_nu",
       "threads": [256, 1, 1],
       "grid": [10, 1, 1],
-      "function_constants": {
-        "0": {"type": "int", "value": 7},
-        "1": {"type": "int", "value": 2560}
-      }
+      "constants": [
+        {"index": 0, "type": "int", "value": 7},
+        {"index": 1, "type": "int", "value": 2560}
+      ]
     }
   ],
   "buffers": [
-    {"index": 0, "elements": 71680, "dtype": "bfloat16", "init": "deterministic_normal"},
-    {"index": 1, "elements": 17920, "dtype": "float32", "init": "zeros"}
+    {"binding_index": 0, "size_bytes": 143360, "init": "bf16_rand"},
+    {"binding_index": 1, "size_bytes": 71680, "init": "zeros", "writable": true}
   ],
-  "check_buffer_index": 1,
-  "check_elements": 17920,
-  "check_dtype": "float32",
+  "checks": [
+    {"buffer_index": 1, "elements": 17920, "dtype": "f32"}
+  ],
   "atol": 0.0,
   "rtol": 0.0,
   "idempotent": true
@@ -88,8 +88,8 @@ Probe any OpenAI-compatible engine (`sushi`, `mlx-serve`, `omlx`, `llama-server`
 
 ```bash
 ./scripts/metal-xray llmprobe \
-  --baseline-cmd '/path/to/base/zig-out/bin/sushi --serve --model /path/to/model --port {port}' \
-  --candidate-cmd '/path/to/cand/zig-out/bin/sushi --serve --model /path/to/model --port {port}' \
+  --baseline-cmd '/path/to/base/zig-out/bin/sushi --serve --model /path/to/model --host 127.0.0.1 --port {port}' \
+  --candidate-cmd '/path/to/cand/zig-out/bin/sushi --serve --model /path/to/model --host 127.0.0.1 --port {port}' \
   --rungs 4k,16k --runs 3 --rounds 1 --settle-seconds 10 \
   --output runs/sushi-llmprobe-abba
 ```
@@ -125,8 +125,8 @@ Or probe an already-running server without stopping it:
 4. **Confirm externally with engine-agnostic `npx llmprobe --bench-only` ABBA (or `engine-benchmark`):**
    ```bash
    ./scripts/metal-xray llmprobe \
-     --baseline-cmd '/path/to/base/zig-out/bin/mlx-serve --serve --model /path/to/model --port {port} --mtp --warmup-full' \
-     --candidate-cmd '/path/to/cand/zig-out/bin/mlx-serve --serve --model /path/to/model --port {port} --mtp --warmup-full' \
+     --baseline-cmd '/path/to/base/zig-out/bin/mlx-serve --serve --model /path/to/model --host 127.0.0.1 --port {port} --mtp --warmup-full' \
+     --candidate-cmd '/path/to/cand/zig-out/bin/mlx-serve --serve --model /path/to/model --host 127.0.0.1 --port {port} --mtp --warmup-full' \
      --rungs 4k,16k --rounds 1 --settle-seconds 10 \
      --output runs/mlx-serve-llmprobe-abba
    ```
@@ -161,6 +161,6 @@ Requires `pip install --isolated -e '.[export,proposals]'` inside `metal-xray/.v
    # Summarize & export a clean PR patch + Markdown dossier:
    ./scripts/metal-xray optimize-report runs/opt-01 --export-pr runs/opt-01-pr
    ```
-   Key manifest rules (see [`../../docs/adapter-workflow.md`](../../docs/adapter-workflow.md)):
+   Key manifest rules (see [`../../../docs/adapter-workflow.md`](../../../docs/adapter-workflow.md)):
    - Keep `request` at trained defaults: `"reasoning_effort": "low"`, `"temperature": 0.45`, `"top_p": 0.95`, `"max_tokens": 9216`.
    - Put exact member types / template guards / alignment invariants on **line 1 of `"context"`** so they appear alongside the 9 compiler-derived `diagnostics` AIR lines.

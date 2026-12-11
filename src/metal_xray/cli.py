@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import subprocess
 import sys
 from typing import Any
 
@@ -532,6 +533,7 @@ def cmd_llmprobe(args: argparse.Namespace) -> int:
             llmprobe_cmd=args.llmprobe_cmd,
             allow_contended=args.allow_contended,
             lock_max_min=args.lock_max_min,
+            isolate_home=not args.no_isolate_home,
             **abba_kwargs,
         )
     print(json.dumps(report, indent=2, allow_nan=False))
@@ -838,6 +840,7 @@ def build_parser() -> argparse.ArgumentParser:
     lp.add_argument("--label", default=None, help="Optional label passed to llmprobe --label")
     lp.add_argument("--llmprobe-cmd", default=None, help="Override launcher (default: `npx -y llmprobe@latest`)")
     lp.add_argument("--lock-max-min", type=int, default=15, help="GPU lock reservation minutes per pass")
+    lp.add_argument("--no-isolate-home", action="store_true", help="Keep caller HOME instead of isolating per-pass HOME")
     lp.add_argument("--allow-contended", action="store_true", help="Allow running even when QUIET or competing GPU processes exist")
     lp.add_argument("--thermal-gate", type=float, default=None, help="Wait for GPU & CPU < TEMP_C via macmon before each pass and record clock/thermal telemetry")
     lp.add_argument("--max-clock-drift-mhz", type=float, default=25.0, help="Flag ABBA clock_valid=false if baseline vs candidate median GPU MHz differs by more than this (default: 25)")
@@ -861,7 +864,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 2
     except KeyboardInterrupt:

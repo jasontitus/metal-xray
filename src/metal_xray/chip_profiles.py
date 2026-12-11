@@ -57,6 +57,29 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         launch_gap_us=3.2,
         safe_bench_ram_mb=512,
     ),
+    "m1_pro_16c": ChipProfile(
+        chip_id="m1_pro_16c",
+        display_name="Apple M1 Pro (16-core GPU, 32 GB)",
+        gpu_family="apple7",
+        metal_std="metal3.1",
+        gpu_cores=16,
+        dram_bw_gbs=200.0,
+        slc_mb=24.0,
+        slc_bw_gbs=400.0,
+        fp32_tflops=5.2,
+        fp16_tflops=10.4,
+        mma_tflops=10.4,
+        native_bf16=False,
+        has_simdgroup_mma=True,
+        has_dynamic_caching=False,
+        has_metal4_tensor=False,
+        max_threads_per_tg=1024,
+        max_tg_mem_kb=32.0,
+        sram_pool_per_core_kb=32.0,
+        max_simdgroups_per_core=24,
+        launch_gap_us=3.2,
+        safe_bench_ram_mb=2048,
+    ),
     "m1_max_32c": ChipProfile(
         chip_id="m1_max_32c",
         display_name="Apple M1 Max (32-core GPU, 64 GB)",
@@ -103,6 +126,52 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         launch_gap_us=3.6,
         safe_bench_ram_mb=4096,
     ),
+    "m2_10c": ChipProfile(
+        chip_id="m2_10c",
+        display_name="Apple M2 (10-core GPU, 16 GB)",
+        gpu_family="apple8",
+        metal_std="metal3.1",
+        gpu_cores=10,
+        dram_bw_gbs=100.0,
+        slc_mb=8.0,
+        slc_bw_gbs=220.0,
+        fp32_tflops=3.6,
+        fp16_tflops=7.2,
+        mma_tflops=7.2,
+        native_bf16=True,
+        has_simdgroup_mma=True,
+        has_dynamic_caching=False,
+        has_metal4_tensor=False,
+        max_threads_per_tg=1024,
+        max_tg_mem_kb=32.0,
+        sram_pool_per_core_kb=32.0,
+        max_simdgroups_per_core=24,
+        launch_gap_us=2.8,
+        safe_bench_ram_mb=1024,
+    ),
+    "m2_pro_19c": ChipProfile(
+        chip_id="m2_pro_19c",
+        display_name="Apple M2 Pro (19-core GPU, 32 GB)",
+        gpu_family="apple8",
+        metal_std="metal3.1",
+        gpu_cores=19,
+        dram_bw_gbs=200.0,
+        slc_mb=24.0,
+        slc_bw_gbs=450.0,
+        fp32_tflops=6.8,
+        fp16_tflops=13.6,
+        mma_tflops=13.6,
+        native_bf16=True,
+        has_simdgroup_mma=True,
+        has_dynamic_caching=False,
+        has_metal4_tensor=False,
+        max_threads_per_tg=1024,
+        max_tg_mem_kb=32.0,
+        sram_pool_per_core_kb=32.0,
+        max_simdgroups_per_core=24,
+        launch_gap_us=2.8,
+        safe_bench_ram_mb=2048,
+    ),
     "m2_max_38c": ChipProfile(
         chip_id="m2_max_38c",
         display_name="Apple M2 Max (38-core GPU, 64 GB)",
@@ -145,9 +214,55 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         max_threads_per_tg=1024,
         max_tg_mem_kb=32.0,
         sram_pool_per_core_kb=32.0,
-        max_simdgroups_per_core=32,
+        max_simdgroups_per_core=24,
         launch_gap_us=3.0,
         safe_bench_ram_mb=4096,
+    ),
+    "m3_10c": ChipProfile(
+        chip_id="m3_10c",
+        display_name="Apple M3 (10-core GPU, 16 GB)",
+        gpu_family="apple9",
+        metal_std="metal3.1",
+        gpu_cores=10,
+        dram_bw_gbs=100.0,
+        slc_mb=8.0,
+        slc_bw_gbs=250.0,
+        fp32_tflops=3.55,
+        fp16_tflops=7.1,
+        mma_tflops=14.2,
+        native_bf16=True,
+        has_simdgroup_mma=True,
+        has_dynamic_caching=True,
+        has_metal4_tensor=False,
+        max_threads_per_tg=1024,
+        max_tg_mem_kb=32.0,
+        sram_pool_per_core_kb=64.0,
+        max_simdgroups_per_core=32,
+        launch_gap_us=2.3,
+        safe_bench_ram_mb=1024,
+    ),
+    "m3_pro_18c": ChipProfile(
+        chip_id="m3_pro_18c",
+        display_name="Apple M3 Pro (18-core GPU, 36 GB)",
+        gpu_family="apple9",
+        metal_std="metal3.1",
+        gpu_cores=18,
+        dram_bw_gbs=150.0,
+        slc_mb=12.0,
+        slc_bw_gbs=400.0,
+        fp32_tflops=6.4,
+        fp16_tflops=12.8,
+        mma_tflops=25.6,
+        native_bf16=True,
+        has_simdgroup_mma=True,
+        has_dynamic_caching=True,
+        has_metal4_tensor=False,
+        max_threads_per_tg=1024,
+        max_tg_mem_kb=32.0,
+        sram_pool_per_core_kb=64.0,
+        max_simdgroups_per_core=32,
+        launch_gap_us=2.3,
+        safe_bench_ram_mb=2048,
     ),
     "m3_max_40c": ChipProfile(
         chip_id="m3_max_40c",
@@ -194,6 +309,29 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         max_simdgroups_per_core=32,
         launch_gap_us=2.5,
         safe_bench_ram_mb=4096,
+    ),
+    "m4_10c": ChipProfile(
+        chip_id="m4_10c",
+        display_name="Apple M4 (10-core GPU, 16 GB)",
+        gpu_family="apple9",
+        metal_std="metal3.2",
+        gpu_cores=10,
+        dram_bw_gbs=120.0,
+        slc_mb=8.0,
+        slc_bw_gbs=300.0,
+        fp32_tflops=6.55,
+        fp16_tflops=13.1,
+        mma_tflops=26.3,
+        native_bf16=True,
+        has_simdgroup_mma=True,
+        has_dynamic_caching=True,
+        has_metal4_tensor=False,
+        max_threads_per_tg=1024,
+        max_tg_mem_kb=32.0,
+        sram_pool_per_core_kb=64.0,
+        max_simdgroups_per_core=32,
+        launch_gap_us=2.1,
+        safe_bench_ram_mb=1024,
     ),
     "m4_pro_14c": ChipProfile(
         chip_id="m4_pro_14c",
@@ -264,6 +402,75 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
         launch_gap_us=2.0,
         safe_bench_ram_mb=4096,
     ),
+    "m4_ultra_80c": ChipProfile(
+        chip_id="m4_ultra_80c",
+        display_name="Apple M4 Ultra (80-core GPU, 256 GB)",
+        gpu_family="apple9",
+        metal_std="metal3.2",
+        gpu_cores=80,
+        dram_bw_gbs=1092.0,
+        slc_mb=96.0,
+        slc_bw_gbs=2600.0,
+        fp32_tflops=52.6,
+        fp16_tflops=105.2,
+        mma_tflops=210.4,
+        native_bf16=True,
+        has_simdgroup_mma=True,
+        has_dynamic_caching=True,
+        has_metal4_tensor=False,
+        max_threads_per_tg=1024,
+        max_tg_mem_kb=32.0,
+        sram_pool_per_core_kb=64.0,
+        max_simdgroups_per_core=32,
+        launch_gap_us=2.2,
+        safe_bench_ram_mb=4096,
+    ),
+    "m5_10c": ChipProfile(
+        chip_id="m5_10c",
+        display_name="Apple M5 (10-core GPU, 16 GB)",
+        gpu_family="apple10",
+        metal_std="metal4.0",
+        gpu_cores=10,
+        dram_bw_gbs=153.6,
+        slc_mb=12.0,
+        slc_bw_gbs=380.0,
+        fp32_tflops=6.5,
+        fp16_tflops=13.0,
+        mma_tflops=35.0,
+        native_bf16=True,
+        has_simdgroup_mma=True,
+        has_dynamic_caching=True,
+        has_metal4_tensor=True,
+        max_threads_per_tg=1024,
+        max_tg_mem_kb=32.0,
+        sram_pool_per_core_kb=96.0,
+        max_simdgroups_per_core=32,
+        launch_gap_us=1.9,
+        safe_bench_ram_mb=1024,
+    ),
+    "m5_pro_20c": ChipProfile(
+        chip_id="m5_pro_20c",
+        display_name="Apple M5 Pro (20-core GPU, 48 GB)",
+        gpu_family="apple10",
+        metal_std="metal4.0",
+        gpu_cores=20,
+        dram_bw_gbs=307.0,
+        slc_mb=32.0,
+        slc_bw_gbs=760.0,
+        fp32_tflops=13.0,
+        fp16_tflops=26.0,
+        mma_tflops=70.0,
+        native_bf16=True,
+        has_simdgroup_mma=True,
+        has_dynamic_caching=True,
+        has_metal4_tensor=True,
+        max_threads_per_tg=1024,
+        max_tg_mem_kb=32.0,
+        sram_pool_per_core_kb=96.0,
+        max_simdgroups_per_core=32,
+        launch_gap_us=1.9,
+        safe_bench_ram_mb=2048,
+    ),
     "m5_max_40c": ChipProfile(
         chip_id="m5_max_40c",
         display_name="Apple M5 Max (40-core GPU G16S, 128 GB)",
@@ -314,21 +521,26 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
 
 APPLE_SILICON_PROFILES = CHIP_PROFILES
 
-# Generic aliases only. Map your own host names with METAL_XRAY_HOST_CHIPS
-# (`host=chip_profile,...`, see `metal_xray.hosts`).
+# Generic aliases only (note: bare "m3" is deliberately omitted as an ambiguous test guard).
+# Map your own host names with METAL_XRAY_HOST_CHIPS (`host=chip_profile,...`, see `metal_xray.hosts`).
 HOST_TO_CHIP: dict[str, str] = {
     "m1": "m1_mini_8c",
     "apple7": "m1_mini_8c",
+    "m1_pro": "m1_pro_16c",
     "m1_max": "m1_max_32c",
     "m1_ultra": "m1_ultra_64c",
+    "m2_pro": "m2_pro_19c",
     "m2_max": "m2_max_38c",
     "m2_ultra": "m2_ultra_76c",
     "apple8": "m2_max_38c",
+    "m3_pro": "m3_pro_18c",
     "m3_max": "m3_max_40c",
     "m3_ultra": "m3_ultra_80c",
     "m4_pro": "m4_pro_14c",
     "m4_max": "m4_max_40c",
+    "m4_ultra": "m4_ultra_80c",
     "apple9": "m4_pro_14c",
+    "m5_pro": "m5_pro_20c",
     "m5_max": "m5_max_40c",
     "m5_ultra": "m5_ultra_80c",
     "apple10": "m5_max_40c",
@@ -336,36 +548,40 @@ HOST_TO_CHIP: dict[str, str] = {
 
 _MODEL_TO_BASE_PROFILE: dict[str, str] = {
     "apple m1": "m1_mini_8c",
-    "apple m1 pro": "m1_max_32c",
+    "apple m1 pro": "m1_pro_16c",
     "apple m1 max": "m1_max_32c",
     "apple m1 ultra": "m1_ultra_64c",
-    "apple m2": "m2_max_38c",
-    "apple m2 pro": "m2_max_38c",
+    "apple m2": "m2_10c",
+    "apple m2 pro": "m2_pro_19c",
     "apple m2 max": "m2_max_38c",
     "apple m2 ultra": "m2_ultra_76c",
-    "apple m3": "m3_max_40c",
-    "apple m3 pro": "m3_max_40c",
+    "apple m3": "m3_10c",
+    "apple m3 pro": "m3_pro_18c",
     "apple m3 max": "m3_max_40c",
     "apple m3 ultra": "m3_ultra_80c",
-    "apple m4": "m4_pro_14c",
+    "apple m4": "m4_10c",
     "apple m4 pro": "m4_pro_20c",
     "apple m4 max": "m4_max_40c",
-    "apple m4 ultra": "m3_ultra_80c",
-    "apple m5": "m5_max_40c",
-    "apple m5 pro": "m5_max_40c",
+    "apple m4 ultra": "m4_ultra_80c",
+    "apple m5": "m5_10c",
+    "apple m5 pro": "m5_pro_20c",
     "apple m5 max": "m5_max_40c",
     "apple m5 ultra": "m5_ultra_80c",
 }
 
 
 def scale_chip_profile_cores(base: ChipProfile, gpu_cores: int, *, display_model: str | None = None) -> ChipProfile:
-    """Scale a base ChipProfile cleanly to a binned or detected GPU core count."""
+    """Scale a tier-matched ChipProfile cleanly to a binned or detected GPU core count."""
     if isinstance(gpu_cores, bool) or not isinstance(gpu_cores, int) or not (1 <= gpu_cores <= 512):
         raise ValueError(f"gpu_cores must be an integer in 1..512, got {gpu_cores!r}")
     if gpu_cores == base.gpu_cores and display_model is None:
         return base
     ratio = gpu_cores / float(base.gpu_cores)
-    stem = re.sub(r"_\d+c$", "", base.chip_id)
+    if display_model:
+        norm = re.sub(r"^apple\s+", "", display_model.strip().lower())
+        stem = re.sub(r"[^a-z0-9]+", "_", norm).strip("_") or re.sub(r"_\d+c$", "", base.chip_id)
+    else:
+        stem = re.sub(r"_\d+c$", "", base.chip_id)
     new_id = f"{stem}_{gpu_cores}c"
     title = display_model or re.sub(r"\s*\(.*\)$", "", base.display_name)
     return replace(
@@ -383,13 +599,15 @@ def detect_local_chip_profile() -> ChipProfile:
     """Auto-detect this Mac's exact Apple Silicon GPU model and `gpu-core-count` via IOKit."""
     try:
         proc = subprocess.run(
-            ["/usr/sbin/ioreg", "-r", "-c", "IOAccelerator", "-d", "2"],
+            ["/usr/sbin/ioreg", "-r", "-w", "0", "-c", "IOAccelerator", "-d", "2"],
             capture_output=True,
             text=True,
             timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError(f"Local GPU auto-detection unavailable: {exc}") from exc
+    if proc.returncode != 0:
+        raise ValueError(f"ioreg exited with code {proc.returncode} during local GPU detection")
     out = proc.stdout or ""
     m_model = re.search(r'"model"\s*=\s*"([^"]+)"', out)
     m_cores = re.search(r'"gpu-core-count"\s*=\s*(\d+)', out)
@@ -403,31 +621,51 @@ def detect_local_chip_profile() -> ChipProfile:
     return scale_chip_profile_cores(CHIP_PROFILES[base_key], cores, display_model=model_str)
 
 
+def _resolve_known_token(token: str) -> ChipProfile | None:
+    if token in CHIP_PROFILES:
+        return CHIP_PROFILES[token]
+    if token in HOST_TO_CHIP:
+        return CHIP_PROFILES[HOST_TO_CHIP[token]]
+    if token in ("local", "auto"):
+        return detect_local_chip_profile()
+    return None
+
+
 def resolve_chip_profile(name_or_host: str | None) -> ChipProfile:
     if name_or_host is None:
         return CHIP_PROFILES["m5_max_40c"]
     key = name_or_host.strip().lower()
     if not key:
         raise ValueError(f"Unknown chip or host {name_or_host!r}; choose one of {', '.join(CHIP_PROFILES)}")
-    m_override = re.fullmatch(r"([a-z0-9_.-]+):(\d+)c?", key)
-    if m_override:
+
+    # Support `<chip_or_host>:<N>c` single-level core-count override (disallow chained `:a:b`)
+    if ":" in key:
+        m_override = re.fullmatch(r"([a-z0-9_.-]+):(\d+)c?", key)
+        if not m_override:
+            raise ValueError(f"Invalid chip core-count override syntax {name_or_host!r}; expected <chip>:<cores>c")
         base_prof = resolve_chip_profile(m_override.group(1))
         return scale_chip_profile_cores(base_prof, int(m_override.group(2)))
+
     if key in CHIP_PROFILES:
         return CHIP_PROFILES[key]
+
     configured = host_chip_map()
     if key in configured:
-        target = configured[key]
-        if target in CHIP_PROFILES:
-            return CHIP_PROFILES[target]
+        target = configured[key].strip().lower()
         m_cfg = re.fullmatch(r"([a-z0-9_.-]+):(\d+)c?", target)
-        if m_cfg and m_cfg.group(1) in CHIP_PROFILES:
-            return scale_chip_profile_cores(CHIP_PROFILES[m_cfg.group(1)], int(m_cfg.group(2)))
-        raise ValueError(f"METAL_XRAY_HOST_CHIPS maps {name_or_host!r} to unknown chip {target!r}")
-    if key in ("local", "auto"):
-        return detect_local_chip_profile()
-    if key in HOST_TO_CHIP:
-        return CHIP_PROFILES[HOST_TO_CHIP[key]]
+        if m_cfg:
+            base = _resolve_known_token(m_cfg.group(1))
+            if base is None:
+                raise ValueError(f"METAL_XRAY_HOST_CHIPS maps {name_or_host!r} to unknown chip {configured[key]!r}")
+            return scale_chip_profile_cores(base, int(m_cfg.group(2)))
+        base = _resolve_known_token(target)
+        if base is None:
+            raise ValueError(f"METAL_XRAY_HOST_CHIPS maps {name_or_host!r} to unknown chip {configured[key]!r}")
+        return base
+
+    direct = _resolve_known_token(key)
+    if direct is not None:
+        return direct
     raise ValueError(f"Unknown chip or host {name_or_host!r}; choose one of {', '.join(CHIP_PROFILES)}")
 
 

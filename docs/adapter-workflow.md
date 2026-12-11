@@ -100,15 +100,16 @@ hf download sliderforthewin/inkling-2-mini-metal-loop-r6 --local-dir ./r6-adapte
 /path/to/.venv/bin/metal-xray export-adapter --verify ./packs/inkling-r6-3p
 ```
 
-> **Note:** Pass `--passes 6`, `9`, or `12` to export other recurrent loop depths from the exact same 140 MB adapter (`r4`/`r5` adapters work identically). If you prefer downloading a pre-merged standalone directory without running `export-adapter`, [`sliderforthewin/Inkling-2-Mini-Metal-Loop-R6-MLX-8bit`](https://huggingface.co/sliderforthewin/Inkling-2-Mini-Metal-Loop-R6-MLX-8bit) is also available directly via `hf download`.
+> **Note:** Pass `--passes 6`, `9`, or `12` to export other recurrent loop depths from the exact same 140 MB adapter (`r4`/`r5` adapters work identically). Note that `<out>/adapter-export.json` records local `--base` and `--adapter` paths for `export-adapter --verify` integrity checks, so treat it as a local receipt (scrub or omit local paths before publishing a merged folder). If you prefer downloading a pre-merged standalone directory without running `export-adapter`, [`sliderforthewin/Inkling-2-Mini-Metal-Loop-R6-MLX-8bit`](https://huggingface.co/sliderforthewin/Inkling-2-Mini-Metal-Loop-R6-MLX-8bit) is also available directly via `hf download`.
 
-Smoke-test serving the exported pack manually (the coordinator will later launch and stop its own owned instance on a free port):
+Smoke-test serving the exported pack manually (pass `--shutdown-persist-secs 0` so `mlx-serve` does not write `model-settings.json` into the pack directory; the coordinator will later launch and stop its own owned instance on a free port):
 ```bash
 mlx-serve \
   --model ./packs/inkling-r6-3p \
   --host 127.0.0.1 --port 11234 \
   --ctx-size 32768 --max-concurrent 8 \
-  --warmup-full --no-plugins --no-vision
+  --warmup-full --no-plugins --no-vision \
+  --shutdown-persist-secs 0
 curl -sf http://127.0.0.1:11234/health
 ```
 
@@ -165,13 +166,13 @@ Example JIT manifest (`optimizer.json`):
   "proposer": {
     "base_url": "http://127.0.0.1:18481/v1",
     "model": "inkling-2-mini",
-    "tokenizer": "/path/to/packs/inkling-r6-3p/inkling-2-mini",
+    "tokenizer": "/path/to/packs/inkling-r6-3p",
     "max_prompt_tokens": 3500,
     "concurrency": 8,
     "launch": {
       "argv": [
         "/Applications/MLX-Serve.app/Contents/MacOS/mlx-serve",
-        "--model", "/path/to/packs/inkling-r6-3p/inkling-2-mini",
+        "--model", "/path/to/packs/inkling-r6-3p",
         "--host", "127.0.0.1", "--port", "18481",
         "--ctx-size", "32768", "--max-concurrent", "8",
         "--warmup-full", "--no-plugins", "--no-vision",
