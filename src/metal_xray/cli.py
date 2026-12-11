@@ -9,7 +9,15 @@ from typing import Any
 
 from . import __version__
 from .hosts import worker_hosts
-from .air_analyzer import analyze_msl_source_fallback, compile_msl_to_air, parse_air_llvm_ir
+from .air_analyzer import (
+    analyze_msl_source_fallback,
+    compile_msl_to_air,
+    normalize_defines,
+    normalize_include_dirs,
+    parse_air_llvm_ir,
+    parse_function_constants,
+    prepare_msl_for_analysis,
+)
 from .autotuner import check_remote_worker_status, local_gpu_lock_is_free, local_worker_hygiene, reflect_pso_local, run_probe_local, run_probe_on_remote_mac
 from .chip_profiles import APPLE_SILICON_PROFILES, resolve_chip_profile
 from .cost_model import (
@@ -48,14 +56,49 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     chip = resolve_chip_profile(args.chip)
     dispatch = _load_json_arg(args.dispatch, {"threads": [128, 1, 1], "grid": [64, 1, 1]})
     workloads = _load_json_arg(args.workloads, [{"M": 64, "N": 1024, "K": 1024}])
+    include_dirs = normalize_include_dirs(getattr(args, "include_dirs", None))
+    defines = normalize_defines(getattr(args, "defines", None))
+    fc_json = _load_optional_json_arg(getattr(args, "fc_json", None), "--fc-json")
+    fc_values = parse_function_constants(getattr(args, "fc_items", None), fc_json)
 
-    ir_txt, backend, err = compile_msl_to_air(code, metal_std=chip.metal_std, allow_remote=not args.offline)
+    prep_info: dict[str, Any] = {}
+    effective_code = code
+    if include_dirs or defines or fc_values:
+        prepared, prep_info, prep_err = prepare_msl_for_analysis(
+            code,
+            metal_std=chip.metal_std,
+            include_dirs=include_dirs,
+            defines=defines,
+            function_constants=fc_values,
+        )
+        if prepared is None:
+            air = analyze_msl_source_fallback(
+                code,
+                args.function or "kernel_fn",
+                backend_tag="compile_failed",
+                metal_std=chip.metal_std,
+                compile_error=prep_err,
+            )
+            est = evaluate_kernel_cost(air, dispatch, workloads, chip, family=args.family)
+            out = {
+                "backend": "compile_failed",
+                "compile_error": prep_err,
+                "air_profile": air.to_dict(),
+                "cost_estimate": est.to_dict(),
+            }
+            if prep_info:
+                out["preprocessing"] = prep_info
+            print(json.dumps(out, indent=2))
+            return 2
+        effective_code = prepared
+
+    ir_txt, backend, err = compile_msl_to_air(effective_code, metal_std=chip.metal_std, allow_remote=not args.offline)
     air = (
-        parse_air_llvm_ir(ir_txt, function_name=args.function, backend_tag=backend, metal_std=chip.metal_std, original_msl=code)
-        if ir_txt else analyze_msl_source_fallback(code, args.function or "kernel_fn", backend_tag=backend, metal_std=chip.metal_std, compile_error=err)
+        parse_air_llvm_ir(ir_txt, function_name=args.function, backend_tag=backend, metal_std=chip.metal_std, original_msl=effective_code)
+        if ir_txt else analyze_msl_source_fallback(effective_code, args.function or "kernel_fn", backend_tag=backend, metal_std=chip.metal_std, compile_error=err)
     )
     if args.reflect_pso:
-        pso = reflect_pso_local(code, [{"label": "default", "threads": dispatch.get("threads", [128, 1, 1])}], function_name=air.function_name)
+        pso = reflect_pso_local(effective_code, [{"label": "default", "threads": dispatch.get("threads", [128, 1, 1])}], function_name=air.function_name)
         rows = pso.get("results") or []
         if pso.get("ok") and rows and rows[0].get("ok"):
             air.pso_max_threads_per_tg = int(rows[0]["pso_max_threads_per_tg"])
@@ -68,6 +111,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         "air_profile": air.to_dict(),
         "cost_estimate": est.to_dict(),
     }
+    if prep_info:
+        out["preprocessing"] = prep_info
     print(json.dumps(out, indent=2))
     return 0 if air.available and est.eligible_for_ranking else 2
 
@@ -306,8 +351,16 @@ def cmd_engine_workflow(args: argparse.Namespace) -> int:
                                 ProfileConfig(seconds=args.seconds, native_metal=args.native_metal))
     elif args.cmd == "shader-profile":
         from .engine_profile import shader_profile
-        report = shader_profile(args.manifest, args.output, args.prompt, args.seconds,
-                                max_tokens=args.max_tokens)
+        sp_kwargs: dict[str, Any] = {"max_tokens": args.max_tokens}
+        if args.start_after is not None:
+            sp_kwargs["start_after"] = args.start_after
+        if args.end_before is not None:
+            sp_kwargs["end_before"] = args.end_before
+        if args.bucket_seconds is not None:
+            sp_kwargs["bucket_seconds"] = args.bucket_seconds
+        if args.metal3_counters:
+            sp_kwargs["metal3_counters"] = True
+        report = shader_profile(args.manifest, args.output, args.prompt, args.seconds, **sp_kwargs)
     elif args.cmd == "capture-corpus":
         from .capture_corpus import run_corpus
         report = run_corpus(args.manifest, args.output)
@@ -422,6 +475,10 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--dispatch", default=None, help="Dispatch JSON string or file (`{\"threads\":[128,1,1],\"grid\":[64,1,1]}`)")
     pa.add_argument("--workloads", default=None, help="Workloads JSON list or file")
     pa.add_argument("--reflect-pso", action="store_true", help="Query local Metal PSO thread/threadgroup limits (not measured registers or occupancy)")
+    pa.add_argument("-I", "--include-dir", action="append", default=[], dest="include_dirs", help="Include directory passed to `xcrun metal` (repeatable)")
+    pa.add_argument("-D", "--define", action="append", default=[], dest="defines", help="Preprocessor macro definition NAME or NAME=VALUE (repeatable)")
+    pa.add_argument("--fc", action="append", default=[], dest="fc_items", help="Materialize Metal function_constant INDEX=VALUE before AIR/PSO analysis (repeatable, e.g. --fc 0=64 --fc 1=8)")
+    pa.add_argument("--fc-json", default=None, help="JSON object or file of function_constant index -> value pairs")
     pa.add_argument("--offline", action="store_true", help="Disable remote SSH `xcrun metal` compiler fallback")
     pa.set_defaults(func=cmd_analyze)
 
@@ -566,9 +623,13 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--seconds", type=int, default=2)
             command.add_argument("--native-metal", action="store_true")
         if name == "shader-profile":
-            command.add_argument("--prompt", required=True)
+            command.add_argument("--prompt", default=None, help="Prompt text (required for mlx-serve; optional for sushi bench mode)")
             command.add_argument("--seconds", type=int, default=10)
             command.add_argument("--max-tokens", type=int, default=128)
+            command.add_argument("--start-after", type=float, default=None, help="Exclude shader samples before this trace timestamp in seconds (e.g. skip model load/prefill)")
+            command.add_argument("--end-before", type=float, default=None, help="Exclude shader samples at or after this trace timestamp in seconds")
+            command.add_argument("--bucket-seconds", type=float, default=None, help="Emit wall-time phase buckets of this width in seconds")
+            command.add_argument("--metal3-counters", action="store_true", help="Force SUSHI_METAL4=0 so xctrace emits Metal GPU shader-profiler intervals")
         command.add_argument("--output", required=True, help="New private evidence directory")
         command.set_defaults(func=cmd_engine_workflow)
 

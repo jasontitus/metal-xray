@@ -233,5 +233,84 @@ class EvidenceCommandTests(unittest.TestCase):
                     self.assertEqual(out, "")
                     self.assertFalse(json.loads(err)["ok"])
 
+    def test_analyze_include_define_and_function_constant_specialization(self):
+        from metal_xray.air_analyzer import (
+            normalize_defines,
+            normalize_include_dirs,
+            parse_function_constants,
+            specialize_function_constants,
+        )
+
+        # Unit validation checks
+        self.assertEqual(normalize_defines(["FOO", "BAR=42"]), ("FOO", "BAR=42"))
+        for bad_def in ("", "-I/tmp", "1BAD", "FOO\x00BAR"):
+            with self.subTest(bad_def=bad_def), self.assertRaises(ValueError):
+                normalize_defines([bad_def])
+        with self.assertRaises(ValueError):
+            normalize_include_dirs(["/definitely/does/not/exist/metal-xray"])
+
+        fc = parse_function_constants(["0=64", "2=true", "3=0.5"], {"1": 8})
+        self.assertEqual(fc, {0: 64, 1: 8, 2: True, 3: 0.5})
+        with self.assertRaises(ValueError):
+            parse_function_constants(["0=64", "0=32"])
+        with self.assertRaises(ValueError):
+            parse_function_constants(["notanint=1"])
+
+        src = (
+            "constant int FC_GS [[function_constant(0)]];\n"
+            "constant bool FC_FAST [[function_constant(1)]];\n"
+            "constant bool HAS_FAST = is_function_constant_defined(FC_FAST);\n"
+        )
+        spec, meta = specialize_function_constants(src, {0: 64, 1: True, 9: 1})
+        self.assertIn("constant constexpr int FC_GS = 64;", spec)
+        self.assertIn("constant constexpr bool FC_FAST = true;", spec)
+        self.assertIn("constant bool HAS_FAST = true;", spec)
+        self.assertEqual(meta["unmatched_indices"], [9])
+
+        # End-to-end local compile with -I, -D, and --fc eliminating dead branch & resolving FCs
+        with tempfile.TemporaryDirectory() as directory:
+            inc = Path(directory) / "inc"
+            inc.mkdir()
+            (inc / "my_fc.h").write_text(
+                "constant int FC_BITS [[function_constant(0)]];\n"
+                "constant bool FC_FAST [[function_constant(1)]];\n",
+                encoding="utf-8",
+            )
+            kernel = Path(directory) / "k.metal"
+            kernel.write_text(
+                '#include <metal_stdlib>\n'
+                '#include "my_fc.h"\n'
+                'using namespace metal;\n'
+                'kernel void fc_test(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], uint tid [[thread_position_in_grid]]) {\n'
+                '  float v = x[tid] * float(MY_SCALE);\n'
+                '  if (FC_BITS == 8 && FC_FAST) {\n'
+                '    y[tid] = v + 1.0f;\n'
+                '  } else {\n'
+                '    y[tid] = metal::precise::sin(v);\n'
+                '  }\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            code, out, err = self.invoke([
+                "analyze", str(kernel), "--offline",
+                "-I", str(inc),
+                "-D", "MY_SCALE=2",
+                "--fc", "0=8",
+                "--fc", "1=true",
+                "--function", "fc_test",
+            ])
+            self.assertEqual(code, 0, err or out)
+            parsed = json.loads(out)
+            self.assertIsNone(parsed["compile_error"])
+            ap = parsed["air_profile"]
+            self.assertTrue(ap["eligible_for_ranking"])
+            self.assertEqual(
+                ap["compile_provenance"]["specialization_evidence"]["status"],
+                "materialized_or_absent",
+            )
+            self.assertEqual(parsed["preprocessing"]["defines"], ["MY_SCALE=2"])
+            self.assertEqual(parsed["preprocessing"]["function_constants"]["applied"]["FC_BITS"]["value"], 8)
+            self.assertEqual(parsed["preprocessing"]["function_constants"]["applied"]["FC_FAST"]["value"], True)
+
 if __name__ == "__main__":
     unittest.main()

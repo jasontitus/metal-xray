@@ -692,8 +692,28 @@ def _process_pid(node, resolve):
     return int(digits) if digits.isascii() and digits.isdigit() and int(digits) > 0 else None
 
 
-def parse_shader_intervals(text, pid=None):
-    """Aggregate sampled kernels filtered to the exact launched process pid."""
+def _parse_nonneg_seconds(value, label, *, allow_zero=True):
+    if value is None:
+        return None
+    if type(value) is bool or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a finite number")
+    val = float(value)
+    if not math.isfinite(val) or (val < 0.0 if allow_zero else val <= 0.0):
+        bound = ">= 0" if allow_zero else "> 0"
+        raise ValueError(f"{label} must be finite and {bound}")
+    return val
+
+
+def parse_shader_intervals(text, pid=None, *, start_after=None, end_before=None, bucket_seconds=None):
+    """Aggregate sampled kernels filtered to the exact launched process pid and optional time window."""
+    start_after_s = _parse_nonneg_seconds(start_after, "start_after", allow_zero=True)
+    end_before_s = _parse_nonneg_seconds(end_before, "end_before", allow_zero=False)
+    bucket_s = _parse_nonneg_seconds(bucket_seconds, "bucket_seconds", allow_zero=False)
+    if start_after_s is not None and end_before_s is not None and end_before_s <= start_after_s:
+        raise ValueError("end_before must be greater than start_after")
+    start_after_ns = None if start_after_s is None else int(round(start_after_s * 1e9))
+    end_before_ns = None if end_before_s is None else int(round(end_before_s * 1e9))
+    bucket_ns = None if bucket_s is None else max(1, int(round(bucket_s * 1e9)))
     try:
         root = ET.fromstring(text)
     except ET.ParseError as exc:
@@ -719,7 +739,9 @@ def parse_shader_intervals(text, pid=None):
         raise ValueError("shader interval table lacks required columns")
     expected_pid = None if pid is None else _parse_positive_pid(pid)
     aggregate = {}
-    matched = excluded = 0
+    bucket_totals = {}
+    bucket_samples = {}
+    matched = excluded = window_excluded = 0
     for row in root.iter("row"):
         cells = list(row)
         if len(cells) != len(columns):
@@ -743,23 +765,128 @@ def parse_shader_intervals(text, pid=None):
             raise ValueError("shader interval lacks numeric start or duration") from None
         if start < 0 or duration < 0:
             raise ValueError("shader interval has negative start or duration")
+        if ((start_after_ns is not None and start < start_after_ns)
+                or (end_before_ns is not None and start >= end_before_ns)):
+            window_excluded += 1
+            continue
         aggregate.setdefault(name, [0, 0])
         aggregate[name][0] += 1
         aggregate[name][1] += duration
+        if bucket_ns is not None:
+            bidx = start // bucket_ns
+            bmap = bucket_totals.setdefault(bidx, {})
+            bmap[name] = bmap.get(name, 0) + duration
+            bucket_samples[bidx] = bucket_samples.get(bidx, 0) + 1
         matched += 1
     total = sum(value[1] for value in aggregate.values())
-    kernels = [{"name": name, "samples": samples, "seconds": duration / 1e9,
-                "share": duration / total if total else 0.0}
-               for name, (samples, duration) in aggregate.items()]
+    kernels = [{
+        "name": name,
+        "samples": samples,
+        "seconds": duration / 1e9,
+        "avg_us": (duration / samples) / 1e3 if samples else 0.0,
+        "share": duration / total if total else 0.0,
+    } for name, (samples, duration) in aggregate.items()]
     kernels.sort(key=lambda item: (-item["seconds"], item["name"]))
-    return {"total_seconds": total / 1e9, "kernels": kernels,
-            "matched_rows": matched, "excluded_rows": excluded}
+    result = {
+        "total_seconds": total / 1e9,
+        "kernels": kernels,
+        "matched_rows": matched,
+        "excluded_rows": excluded,
+        "window_excluded_rows": window_excluded,
+    }
+    if bucket_ns is not None:
+        buckets = []
+        for bidx in sorted(bucket_totals):
+            bmap = bucket_totals[bidx]
+            btot = sum(bmap.values())
+            top = sorted(bmap.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+            buckets.append({
+                "start_s": round(bidx * bucket_s, 3),
+                "end_s": round((bidx + 1) * bucket_s, 3),
+                "total_ms": round(btot / 1e6, 3),
+                "samples": bucket_samples[bidx],
+                "top_kernels": [
+                    {"name": kname, "share": round(kdur / btot, 4) if btot else 0.0}
+                    for kname, kdur in top
+                ],
+            })
+        result["buckets"] = buckets
+    return result
 
 
-def _prompt_argv(command, prompt, max_tokens=128, *, engine_name="mlx-serve"):
-    """Turn an mlx-serve adapter launch into a one-shot prompt command for shader tracing."""
+def _xctrace_env_args(launch_env):
+    """Build explicit `--env KEY=VALUE` flags so `xctrace record --launch` forwards child env vars."""
+    if not launch_env:
+        return []
+    args = []
+    for key in sorted(launch_env):
+        value = launch_env[key]
+        if (not isinstance(key, str) or not key or "=" in key or "\x00" in key
+                or not isinstance(value, str) or "\x00" in value):
+            raise ValueError(f"invalid xctrace launch env entry for {key!r}")
+        args.extend(("--env", f"{key}={value}"))
+    return args
+
+
+def _sushi_bench_argv(command, max_tokens=128, *, bench_output=None):
+    """Turn a sushi `serve` or `bench` adapter launch into an in-process `sushi bench` command."""
+    if type(max_tokens) is not int or not 1 <= max_tokens <= 4096:
+        raise ValueError("shader profile max_tokens must be an integer in [1, 4096]")
+    if not command:
+        raise ValueError("shader profile requires a launch command")
+    strip_value_flags = (
+        "--host", "--port", "--max-concurrent", "--shutdown-persist-secs",
+        "--log-file", "--api-key", "--api-key-env", "--admin-key", "--admin-key-env",
+        "--mcp-port", "--parent-pid", "--prompt", "--max-tokens",
+        "--tokens", "--out", "--rungs",
+    )
+    strip_bool_flags = (
+        "--serve", "--api-key-strict", "--no-update-check",
+        "--code-only", "--prose-only",
+    )
+    argv = [command[0], "bench"]
+    index = 1
+    if index < len(command) and command[index] in ("serve", "bench"):
+        index += 1
+    has_model = False
+    while index < len(command):
+        argument = command[index]
+        if argument in strip_bool_flags:
+            index += 1
+            continue
+        if argument in strip_value_flags:
+            if index + 1 >= len(command) or command[index + 1].startswith("-"):
+                raise ValueError("missing value for " + argument)
+            index += 2
+            continue
+        if any(argument.startswith(flag + "=") for flag in strip_value_flags):
+            index += 1
+            continue
+        if argument == "--model":
+            if index + 1 >= len(command) or command[index + 1].startswith("-"):
+                raise ValueError("missing value for --model")
+            has_model = True
+            argv.extend((argument, command[index + 1]))
+            index += 2
+            continue
+        if argument.startswith("--model=") and len(argument) > len("--model="):
+            has_model = True
+        argv.append(argument)
+        index += 1
+    if not has_model:
+        raise ValueError("sushi shader profile requires --model <pack> in launch command")
+    argv.extend(("--rungs", "4k", "--tokens", str(max_tokens), "--code-only"))
+    if bench_output is not None:
+        argv.extend(("--out", str(bench_output)))
+    return argv
+
+
+def _prompt_argv(command, prompt=None, max_tokens=128, *, engine_name="mlx-serve", bench_output=None):
+    """Turn an mlx-serve or sushi adapter launch into a one-shot offline command for shader tracing."""
+    if engine_name == "sushi":
+        return _sushi_bench_argv(command, max_tokens=max_tokens, bench_output=bench_output)
     if engine_name != "mlx-serve":
-        raise ValueError("shader profile prompt mode currently supports only mlx-serve")
+        raise ValueError("shader profile prompt mode currently supports only mlx-serve and sushi")
     if not isinstance(prompt, str) or not prompt or "\x00" in prompt:
         raise ValueError("shader profile requires a nonempty prompt without NUL")
     if type(max_tokens) is not int or not 1 <= max_tokens <= 4096:
@@ -829,27 +956,50 @@ def _launched_process(trace, output=None):
             "end_reason": end_reason}
 
 
-def shader_profile(manifest_path, output, prompt, seconds=10, max_tokens=128):
-    """Rank Metal kernels by sampled GPU time from a prompt-mode trace."""
+def shader_profile(
+    manifest_path,
+    output,
+    prompt=None,
+    seconds=10,
+    max_tokens=128,
+    *,
+    start_after=None,
+    end_before=None,
+    bucket_seconds=None,
+    metal3_counters=False,
+):
+    """Rank Metal kernels by sampled GPU time from a prompt-mode or sushi bench trace."""
     if sys.platform != "darwin" or not shutil.which("xcrun"):
         raise ValueError("shader profiling requires macOS and Xcode xctrace")
     if type(seconds) is not int or not 1 <= seconds <= 120:
         raise ValueError("shader profile seconds must be an integer in [1, 120]")
     if type(max_tokens) is not int or not 1 <= max_tokens <= 4096:
         raise ValueError("shader profile max_tokens must be an integer in [1, 4096]")
+    start_after_s = _parse_nonneg_seconds(start_after, "start_after", allow_zero=True)
+    end_before_s = _parse_nonneg_seconds(end_before, "end_before", allow_zero=False)
+    bucket_s = _parse_nonneg_seconds(bucket_seconds, "bucket_seconds", allow_zero=False)
+    if start_after_s is not None and end_before_s is not None and end_before_s <= start_after_s:
+        raise ValueError("end_before must be greater than start_after")
     manifest, command, cwd, executable_hash, endpoint, frozen = engine._manifest(Path(manifest_path))
     if manifest.get("capture"):
         raise ValueError("shader profile cannot use capture options")
-    environment = {**os.environ, **manifest["launch"].get("env", {})}
+    launch_env = dict(manifest["launch"].get("env", {}))
+    if metal3_counters:
+        launch_env["SUSHI_METAL4"] = "0"
+    environment = {**os.environ, **launch_env}
     _check_clean_environment(environment, "shader profile")
-    argv = _prompt_argv(command, prompt, max_tokens=max_tokens, engine_name=manifest.get("engine"))
+    xctrace_env = _xctrace_env_args(launch_env)
     output = Path(output).absolute()
+    engine_name = manifest.get("engine")
+    bench_output = (output / "sushi-bench") if engine_name == "sushi" else None
+    argv = _prompt_argv(command, prompt, max_tokens=max_tokens, engine_name=engine_name,
+                        bench_output=bench_output)
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     _save(output / "manifest.json", manifest)
     trace = output / "metal.trace"
     record = ["xcrun", "xctrace", "record", "--template", "Metal System Trace",
               "--instrument", "Metal GPU Counters", "--time-limit", str(seconds) + "s",
-              "--no-prompt", "--output", str(trace), "--launch", "--", *argv]
+              "--no-prompt", *xctrace_env, "--output", str(trace), "--launch", "--", *argv]
     _save(output / "record-command.json", {"argv": record, "cwd": str(cwd),
                                            "executable_sha256": executable_hash})
     record_log = output / "record.log"
@@ -881,12 +1031,16 @@ def shader_profile(manifest_path, output, prompt, seconds=10, max_tokens=128):
                   and (target["termination_reason"] or "").strip() == "exit(0)")
     time_limited = (target["exit_status"] in (None, "0")
                     and bool(target.get("end_reason") and "time limit" in target["end_reason"].lower()))
-    scope = "sampled Metal shader profiler intervals from one prompt-mode run; not an acceptance benchmark"
+    scope = "sampled Metal shader profiler intervals from one offline run; not an acceptance benchmark"
     limitations = [
         "Shader profiler intervals are statistical GPU samples, not exact total kernel runtime or served throughput.",
         "Prompt-mode offline execution omits HTTP serving, scheduling, and concurrency overhead.",
         "Native traces may contain environment metadata and must remain private.",
     ]
+    if metal3_counters:
+        limitations.append("Forced SUSHI_METAL4=0 (--metal3-counters) so xctrace emits Metal GPU shader-profiler intervals.")
+    if start_after_s is not None or end_before_s is not None:
+        limitations.append(f"Filtered shader samples to trace window [{start_after_s or 0.0}s, {end_before_s if end_before_s is not None else 'end'}s).")
     if time_limited:
         limitations.append("Recording stopped at --time-limit before prompt completion; kernel shares reflect the sampled window only.")
     if not (clean_exit or time_limited):
@@ -894,7 +1048,8 @@ def shader_profile(manifest_path, output, prompt, seconds=10, max_tokens=128):
                   "max_tokens": max_tokens, "executable_sha256": executable_hash,
                   "process": target, "reason": "launched target did not exit cleanly",
                   "record": record, "scope": scope, "limitations": limitations,
-                  "total_seconds": 0.0, "kernels": [], "matched_rows": 0, "excluded_rows": 0}
+                  "total_seconds": 0.0, "kernels": [], "matched_rows": 0, "excluded_rows": 0,
+                  "window_excluded_rows": 0}
         _save(output / "shader-profile.json", report)
         return report
     xpath = '/trace-toc/run[1]/data/table[@schema="metal-shader-profiler-intervals"]'
@@ -908,13 +1063,27 @@ def shader_profile(manifest_path, output, prompt, seconds=10, max_tokens=128):
     _write_private(output / "export.log", export.stderr or "")
     if export.returncode:
         raise ValueError("shader interval export failed; see export.log")
-    intervals = parse_shader_intervals(export.stdout, target["pid"])
+    intervals = parse_shader_intervals(
+        export.stdout,
+        target["pid"],
+        start_after=start_after_s,
+        end_before=end_before_s,
+        bucket_seconds=bucket_s,
+    )
     report = {"version": 1, "kind": "shader_profile", "prompt": prompt,
               "max_tokens": max_tokens, "executable_sha256": executable_hash,
               "process": target, "record": record, "scope": scope, "limitations": limitations,
               **intervals}
     if not intervals["kernels"] or not intervals["matched_rows"]:
-        report.update(ok=False, reason="no shader samples matched the launched process")
+        if intervals.get("window_excluded_rows", 0) > 0:
+            reason = "no shader samples fell inside the requested time window"
+        elif engine_name == "sushi" and launch_env.get("SUSHI_METAL4") != "0":
+            reason = ("no shader samples matched the launched process "
+                      "(Metal 4 command buffers do not emit xctrace shader-profiler intervals; "
+                      "retry with --metal3-counters or SUSHI_METAL4=0 in launch.env)")
+        else:
+            reason = "no shader samples matched the launched process"
+        report.update(ok=False, reason=reason)
     else:
         report["ok"] = True
     _save(output / "shader-profile.json", report)
