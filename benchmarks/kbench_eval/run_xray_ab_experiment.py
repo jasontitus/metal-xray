@@ -61,7 +61,8 @@ from metal_xray import (  # noqa: E402
     resolve_chip_profile,
 )
 
-MINI_HOST = "m4-mini.local"
+# Placeholder; point it at your own scoring Mac.
+MINI_HOST = os.environ.get("METAL_XRAY_SCORING_HOST", "m4-mini.local")
 MINI_EXT_ROOT = "/Volumes/FastExt/inkling-adaptive-loop"
 M4_CALIBRATED_FAST_MARGIN = 1.1093
 

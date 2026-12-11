@@ -9,6 +9,7 @@ from typing import Any
 
 from .autotuner import _strict_dispatch, check_remote_worker_status, local_worker_hygiene, run_probe_local, run_probe_on_remote_mac
 from .cost_model import eval_grid_dim_strict
+from .hosts import worker_hosts
 
 _BUFFER_PARAM_RE = re.compile(
     r"(device|constant)\s+(?:const\s+)?([A-Za-z0-9_]+)\s*(\*|\&)\s*([A-Za-z_]\w*)\s*\[\[\s*buffer\s*\(\s*(\d+)\s*\)\s*\]\]"
@@ -282,7 +283,7 @@ def run_differential_micro_fuzz(
     params_abi: list[dict[str, str]] | None = None,
     dims: list[str] | None = None,
     sample_workload: dict[str, Any] | None = None,
-    preferred_hosts: tuple[str, ...] = ("m1-mini.local", "m4-mini.local", "local"),
+    preferred_hosts: tuple[str, ...] | None = None,
     atol: float = 1e-2,
     rtol: float = 1e-2,
     output_elements: int | str | None = None,
@@ -296,6 +297,9 @@ def run_differential_micro_fuzz(
     ``buffer_elements`` counts declared pointer elements at each input binding.
     Synthetic boundary cases are diagnostics, never representative timing inputs.
     """
+    if preferred_hosts is None:
+        preferred_hosts = worker_hosts()
+
     def unavailable(message: str) -> DiffTestVerdict:
         return DiffTestVerdict(False, False, "UNAVAILABLE", message)
 

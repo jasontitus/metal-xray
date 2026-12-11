@@ -6,9 +6,8 @@ Supports:
      `staticThreadgroupMemoryLength`, and `MTLCounterSet` names.
   2. Lock-aware live ABBA GPU benchmarking across ALL Apple Silicon hosts:
        - `local` (acquiring `gpu-lock.sh` when free)
-       - `m4-mini.local` (M4 Pro 24 GB, acquiring remote `gpu-lock.sh` when free)
-       - `mac-studio.local` (M1 Ultra 128 GB, acquiring remote `gpu-lock.sh` when free)
-       - `m1-mini.local` (M1 Mini 8 GB contention-free `Apple7` worker)
+       - any SSH-reachable Mac (acquiring its remote `gpu-lock.sh` when free); configure
+         worker hosts with `METAL_XRAY_WORKER_HOSTS` (see `metal_xray.hosts`)
   3. Analytical per-chip specialization ranking with proper `[[function_constant]]` +
      `is_function_constant_defined` folding and hardware thread/SMEM legality checks.
 """

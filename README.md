@@ -30,6 +30,24 @@ Run the unit and native regression tests. Native tests require an available Meta
 PYTHONPATH=src /usr/bin/python3 -m unittest discover -s tests -p "test_*.py" -v
 ```
 
+### Worker and compiler hosts
+
+Host names are machine-specific, so they come from the environment rather than the source. Host names
+in this README and in `docs/` and `benchmarks/` (`m1-mini.local`, `m4-mini.local`, `mac-studio.local`,
+`m5-macbook`) are placeholders.
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `METAL_XRAY_WORKER_HOSTS` | Ordered, comma-separated GPU workers for `diff-test` and `worker-status` (`local` = this Mac) | `local` |
+| `METAL_XRAY_REMOTE_COMPILER_HOSTS` | SSH hosts that may run `xcrun metal` when it is unavailable locally | none (local only) |
+| `METAL_XRAY_COMPILER_HOST` | Pin a single remote compiler host | unset |
+| `METAL_XRAY_HOST_CHIPS` | `host=chip_profile` pairs so a host name resolves to a chip profile, e.g. `m4-mini.local=m4_pro_14c` | unset |
+
+```bash
+export METAL_XRAY_WORKER_HOSTS="m1-mini.local,m4-mini.local,local"
+export METAL_XRAY_HOST_CHIPS="m1-mini.local=m1_mini_8c,m4-mini.local=m4_pro_14c"
+```
+
 ---
 
 ## CLI Quickstart (`metal-xray`)

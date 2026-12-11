@@ -28,7 +28,10 @@ import subprocess
 import threading
 from typing import Any
 
-DEFAULT_REMOTE_COMPILER_HOSTS = ("m4-mini.local", "mac-studio.local")
+from . import hosts as _hosts
+
+# Remote `xcrun metal` hosts are machine-specific: configured via METAL_XRAY_REMOTE_COMPILER_HOSTS.
+DEFAULT_REMOTE_COMPILER_HOSTS = _hosts.remote_compiler_hosts()
 
 
 def _get_air_cache_dir() -> Path:

@@ -37,7 +37,8 @@ from metal_xray import (  # noqa: E402
     run_probe_on_remote_mac,
 )
 
-MINI_HOST = "m4-mini.local"
+# Placeholder; point it at your own scoring Mac.
+MINI_HOST = os.environ.get("METAL_XRAY_SCORING_HOST", "m4-mini.local")
 
 
 def build_fusion_tasks() -> list[dict[str, Any]]:

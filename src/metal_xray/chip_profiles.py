@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .hosts import host_chip_map
+
 
 @dataclass(frozen=True)
 class ChipProfile:
@@ -149,23 +151,16 @@ CHIP_PROFILES: dict[str, ChipProfile] = {
 
 APPLE_SILICON_PROFILES = CHIP_PROFILES
 
+# Generic aliases only. Map your own host names with METAL_XRAY_HOST_CHIPS
+# (`host=chip_profile,...`, see `metal_xray.hosts`).
 HOST_TO_CHIP: dict[str, str] = {
-    "m1-mini.local": "m1_mini_8c",
     "m1": "m1_mini_8c",
     "apple7": "m1_mini_8c",
-    "mac-studio": "m1_ultra_64c",
-    "mac-studio.local": "m1_ultra_64c",
     "m1_ultra": "m1_ultra_64c",
-    "m2-macbook": "m2_max_38c",
-    "m2-macbook": "m2_max_38c",
-    "m2-macbook": "m2_max_38c",
     "m2_max": "m2_max_38c",
     "apple8": "m2_max_38c",
-    "m4-mini": "m4_pro_14c",
-    "m4-mini.local": "m4_pro_14c",
     "m4_pro": "m4_pro_14c",
     "apple9": "m4_pro_14c",
-    "m5-macbook": "m5_max_40c",
     "m5_max": "m5_max_40c",
     "apple10": "m5_max_40c",
 }
@@ -177,6 +172,11 @@ def resolve_chip_profile(name_or_host: str | None) -> ChipProfile:
     key = name_or_host.strip().lower()
     if key in CHIP_PROFILES:
         return CHIP_PROFILES[key]
+    configured = host_chip_map()
+    if key in configured:
+        if configured[key] not in CHIP_PROFILES:
+            raise ValueError(f"METAL_XRAY_HOST_CHIPS maps {name_or_host!r} to unknown chip {configured[key]!r}")
+        return CHIP_PROFILES[configured[key]]
     if key in HOST_TO_CHIP:
         return CHIP_PROFILES[HOST_TO_CHIP[key]]
     raise ValueError(f"Unknown chip or host {name_or_host!r}; choose one of {', '.join(CHIP_PROFILES)}")

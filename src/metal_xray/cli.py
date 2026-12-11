@@ -8,6 +8,7 @@ import sys
 from typing import Any
 
 from . import __version__
+from .hosts import worker_hosts
 from .air_analyzer import analyze_msl_source_fallback, compile_msl_to_air, parse_air_llvm_ir
 from .autotuner import check_remote_worker_status, local_gpu_lock_is_free, local_worker_hygiene, reflect_pso_local, run_probe_local, run_probe_on_remote_mac
 from .chip_profiles import APPLE_SILICON_PROFILES, resolve_chip_profile
@@ -99,7 +100,7 @@ def cmd_diff_test(args: argparse.Namespace) -> int:
     cand_disp = _load_json_arg(args.cand_dispatch, base_disp)
     params_abi = _load_json_arg(args.params_abi, None)
     dims = [d.strip() for d in args.dims.split(",") if d.strip()] if args.dims else []
-    hosts = tuple(h.strip() for h in args.hosts.split(",") if h.strip())
+    hosts = _host_list(args.hosts)
 
     verdict = run_differential_micro_fuzz(
         base_code,
@@ -147,8 +148,15 @@ def cmd_plan_fusion(args: argparse.Namespace) -> int:
     return 0
 
 
+def _host_list(raw: str | None) -> tuple[str, ...]:
+    """An explicit --hosts list, or the configured worker hosts."""
+    if raw is None:
+        return worker_hosts()
+    return tuple(h.strip() for h in raw.split(",") if h.strip())
+
+
 def cmd_worker_status(args: argparse.Namespace) -> int:
-    hosts = [h.strip() for h in args.hosts.split(",") if h.strip()]
+    hosts = list(_host_list(args.hosts))
     report: dict[str, Any] = {}
     local_hygiene = local_worker_hygiene()
     local_dev: dict[str, Any] = {}
@@ -376,7 +384,7 @@ def build_parser() -> argparse.ArgumentParser:
     pt.add_argument("--cand-dispatch", default=None, help="Candidate dispatch JSON")
     pt.add_argument("--params-abi", default=None, help="Params struct ABI JSON list (`[{\"name\":\"N\",\"metal_type\":\"uint\"}]`)")
     pt.add_argument("--dims", default="M,N,K", help="Comma-separated symbolic dimension names")
-    pt.add_argument("--hosts", default="m1-mini.local,m4-mini.local,local", help="Ordered worker hosts")
+    pt.add_argument("--hosts", default=None, help="Ordered worker hosts (default: $METAL_XRAY_WORKER_HOSTS or local)")
     pt.add_argument("--atol", type=float, default=1e-2)
     pt.add_argument("--rtol", type=float, default=1e-2)
     pt.add_argument("--output-elements", required=True, help="Exact output element count or shape expression, e.g. M*N")
@@ -393,7 +401,7 @@ def build_parser() -> argparse.ArgumentParser:
     pf.set_defaults(func=cmd_plan_fusion)
 
     pw = sub.add_parser("worker-status", help="Inspect local and remote Apple Silicon workers, locks, QUIET markers, and workloads")
-    pw.add_argument("--hosts", default="m1-mini.local,m4-mini.local,m5-macbook,mac-studio.local", help="Comma-separated SSH hosts")
+    pw.add_argument("--hosts", default=None, help="Comma-separated SSH hosts (default: $METAL_XRAY_WORKER_HOSTS or local)")
     pw.add_argument("--deep-device-info", action="store_true", help="Query `MTLDevice` families and `MTLCounterSet` names on reachable workers")
     pw.set_defaults(func=cmd_worker_status)
 
