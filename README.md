@@ -22,7 +22,16 @@ Requires macOS with Apple Command Line Tools (`/usr/bin/clang++` + `Metal.framew
 
 ```bash
 pip install -e .
+
+# Optional: install the coding-agent skill (Claude Code, Codex, Antigravity; works without pip install)
+mkdir -p ~/.claude/skills ~/.agents/skills
+ln -sfn "$(pwd)/skills/metal-xray" ~/.claude/skills/metal-xray     # Claude Code
+ln -sfn "$(pwd)/skills/metal-xray" ~/.agents/skills/metal-xray     # other agents
 ```
+
+With the skill installed, ask the agent to speed up a Metal kernel ("make `my_kernel` in `kernels.zig` faster on this Mac").
+It follows [`skills/metal-xray/SKILL.md`](skills/metal-xray/SKILL.md): check the GPU, read the compiled kernel and its real
+pipeline limits, write one candidate, prove it bit-exact and time it with `pick`, then check other GPU families.
 
 Run the unit and native regression tests. Native tests require an available Metal device:
 
