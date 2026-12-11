@@ -343,13 +343,13 @@ The fix only helps when the unrolled body caps the threadgroup below 1024. That 
 | Apple M1 | `apple7` | 384 | 640 | **3.19×** | **3.24×** |
 | Apple M2 Max | `apple8` | 384 | 640 | **2.67×** | **3.19×** |
 | Apple M4 Pro | `apple9` | 1024 | 1024 | **0.85×** | 1.00× |
-| Apple M5 Max | `apple10` | 1024 | 1024 | **0.75×** | **0.71×** |
+| Apple M5 Max | `apple10` | 1024 | 1024 | **0.75×** | **0.37×** (pick) |
 
 All bit-exact. **The cliff is `apple7`/`apple8`-only.** From `apple9` on, the unrolled body already permits 1024 threads a threadgroup, so disabling unroll buys no occupancy and only costs instruction-level parallelism: a clear 15% regression at `ROWS=7` on M4 Pro, and 25–30% on M5 Max. Treat `apple10`/`apple11` as "no cliff" until measured otherwise.
 
 **Read that table as cap-first, not time-first.** The `max_threads_per_tg` column comes from compiling the kernel and building a pipeline state, which never dispatches to the GPU, so it is exact on a busy machine. The timing columns are only trustworthy on an idle one: the M4 Pro row was measured on a confirmed-idle host (interval `0.77–0.94` at `ROWS=7`), while the M5 Max and M1 rows were measured while those hosts may have been running unrelated work, and their paired intervals are wide (M5 `ROWS=8` spanned `0.38–1.55`). The conclusion does not depend on the times: a kernel that already permits 1024 threads a threadgroup has no occupancy left to win, so the pragma can only remove ILP. Re-time on an idle host before quoting a number.
 
-**Upstream shape:** probe and pick, mirroring the engine's own `grantedNsgt` ladder — build both variants, dispatch each once at warmup, keep the faster, cache the choice. A static family check is not enough: the cliff depends on the compiled register count for each `ROWS`, and a wrong guess costs 30%.
+**Upstream shape (implemented):** `metal-xray pick` does exactly this — bit-exactness gate, paired ABBA, device-scoped cache, and `read_pick` for the engine half; see [`docs/handoff-probe-and-pick.md`](handoff-probe-and-pick.md). It also mirrors the engine's own `grantedNsgt` ladder — build both variants, dispatch each once at warmup, keep the faster, cache the choice. A static family check is not enough: the cliff depends on the compiled register count for each `ROWS`, and a wrong guess costs 30%.
 
 ### 6.6 Rejected: the `sushi_attn_qsa256_qsplit` "dead threadgroup memory" fix
 

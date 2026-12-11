@@ -365,8 +365,16 @@ def run_probe_on_remote_mac(
     *,
     require_free_lock: bool = True,
     remote_dir: str = "/tmp/metal_xray_worker",
+    lock_max_min: int = 2,
+    timeout_s: int = 75,
 ) -> dict[str, Any]:
-    """Use private staging, atomic cache publication, and a remote deadline."""
+    """Use private staging, atomic cache publication, and a remote deadline.
+
+    A GPU probe runs under the box's own `gpu-lock.sh run`, so a training or eval job
+    queues ahead of it (FIFO), the lock is released on any exit, and the holder is
+    recorded for the coordinator. Compile-only modes never take the lock: builds,
+    conversions and tests are explicitly allowed beside it.
+    """
     try:
         _validate_ssh_target(ssh_target)
     except _ProbeFailure as exc:
@@ -383,6 +391,12 @@ def run_probe_on_remote_mac(
         source_bytes = RUNNER_SRC.read_bytes()
         source = base64.b64encode(source_bytes).decode("ascii")
         owner = "metal-xray-" + uuid.uuid4().hex
+        watchdog = max(10, int(timeout_s) - 5)
+        run_lock = (
+            '/usr/bin/perl -MPOSIX -e \'setsid() >= 0 or die $!; exec @ARGV\' /bin/bash "$LOCK_SH" run "$owner"'
+            + (f" --max-min {int(lock_max_min)}" if lock_max_min else "")
+            + ' -- "$binary" <&3'
+        )
         script = f"""
 set -eu
 umask 077
@@ -395,7 +409,7 @@ LOCK_SH="$HOME/experiments/sushi/scripts/gpu-lock.sh"
 {_REMOTE_CLEANUP}
 trap cleanup EXIT
 trap 'exit 124' HUP INT TERM
-/usr/bin/perl -MPOSIX -e 'setsid() >= 0 or die $!; exec @ARGV' /bin/bash -c 'sleep 65; kill -TERM "$1"' watchdog $$ &
+/usr/bin/perl -MPOSIX -e 'setsid() >= 0 or die $!; exec @ARGV' /bin/bash -c 'sleep {watchdog}; kill -TERM "$1"' watchdog $$ &
 watchdog=$!
 mkdir -p {shlex.quote(remote_dir)}
 stage=$(mktemp -d {shlex.quote(remote_dir + '/.stage.XXXXXXXX')})
@@ -427,6 +441,11 @@ printf 'XRAY_COMPILER_SHA256=%s\\n' "$compiler_hash" >&2
 printf 'XRAY_SDK=%s\\n' "$sdk" >&2
 printf 'XRAY_SDK_BUILD=%s\\n' "$sdk_build" >&2
 /usr/bin/xcrun --show-sdk-version | /usr/bin/sed 's/^/XRAY_SDK_VERSION=/' >&2
+if [ {1 if gpu else 0} = 1 ] && [ -f "$LOCK_SH" ] && grep -q -- '--max-min' "$LOCK_SH" && grep -q 'run)' "$LOCK_SH"; then
+    exec 3<&0
+    {run_lock} &
+    child=$!; wait "$child"; child=''
+else
 if [ {1 if gpu else 0} = 1 ] && [ -f "$LOCK_SH" ]; then
     if grep -q -- '--max-min' "$LOCK_SH" && grep -q -- '--pid' "$LOCK_SH"; then
         /usr/bin/perl -MPOSIX -e 'setsid() >= 0 or die $!; exec @ARGV' /bin/bash "$LOCK_SH" acquire "$owner" --pid $$ --max-min 2 >&2 &
@@ -439,10 +458,11 @@ fi
 exec 3<&0
 /usr/bin/perl -MPOSIX -e 'setsid() >= 0 or die $!; exec @ARGV' "$binary" <&3 &
 child=$!; wait "$child"; child=''
+fi
 """
         command = ["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
                    ssh_target, "/bin/bash -c " + shlex.quote(script)]
-        proc = _run_owned(command, input=json.dumps(payload), timeout=75)
+        proc = _run_owned(command, input=json.dumps(payload), timeout=timeout_s)
         result = _decode_probe(proc)
         fields = {}
         for line in proc.stderr.splitlines():

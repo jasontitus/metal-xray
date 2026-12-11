@@ -336,6 +336,21 @@ class AcquisitionSafetyTests(unittest.TestCase):
             self.assertEqual(second.read_bytes(), b"compiler B")
             self.assertIn("runner_sha256", json.loads(second.with_suffix(".json").read_text()))
 
+    def test_remote_watchdog_tracks_the_requested_timeout(self):
+        captured = {}
+
+        def fake(command, **kwargs):
+            captured["argv"] = command
+            captured["timeout"] = kwargs.get("timeout")
+            raise autotuner._ProbeFailure("interrupt", "stop after staging")
+
+        with patch.object(autotuner, "_run_owned", side_effect=fake):
+            autotuner.run_probe_on_remote_mac("host", {"mode": "device_info"},
+                                              require_free_lock=False, timeout_s=600)
+        remote = captured["argv"][-1]
+        self.assertIn("sleep 595;", remote)
+        self.assertEqual(captured["timeout"], 600)
+
     def test_remote_status_probe_runs_under_bash_and_avoids_zsh_reserved_names(self):
         class Done:
             stdout = "CHIP=Apple M5 Max\nMEM=137438953472\nLOCK=free\n"

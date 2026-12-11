@@ -255,6 +255,12 @@ def cmd_engine_workflow(args: argparse.Namespace) -> int:
 
         report = run_campaign(args.manifest, args.output, resume=args.resume, on_progress=progress)
         return 0 if report["ok"] else 2
+    if args.cmd == "pick":
+        from .pick import pick
+        report = pick(args.manifest, cache_path=args.cache, force=args.force, host=args.host,
+                      rounds=args.rounds, repeats=args.repeats, warmup=args.warmup)
+        print(json.dumps(report, indent=2, allow_nan=False))
+        return 0 if report.get("ok") else 2
     if args.cmd == "optimize-engine":
         from .optimization_coordinator import run_optimization
         report = run_optimization(args.manifest, args.output, resume=args.resume)
@@ -481,6 +487,16 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--max-tokens", type=int, default=128)
         command.add_argument("--output", required=True, help="New private evidence directory")
         command.set_defaults(func=cmd_engine_workflow)
+
+    pk = sub.add_parser("pick", help="Time bit-identical kernel variants on this GPU and cache the winner")
+    pk.add_argument("manifest", help="Variant spec JSON: id, source/source_file, variants, buffers, check_*")
+    pk.add_argument("--cache", default=None, help="Pick cache path (default: $METAL_XRAY_PICK_CACHE or ~/.metal-xray/pick.json)")
+    pk.add_argument("--force", action="store_true", help="Re-time even when this device has a cached pick")
+    pk.add_argument("--host", default=None, help="Run the probe on this SSH host instead of locally")
+    pk.add_argument("--rounds", type=int, default=5, help="Paired ABBA rounds (two variants)")
+    pk.add_argument("--repeats", type=int, default=20, help="Dispatches per sample")
+    pk.add_argument("--warmup", type=int, default=6)
+    pk.set_defaults(func=cmd_engine_workflow)
 
     report = sub.add_parser("optimize-report", help="Summarize retained optimization/campaign evidence")
     report.add_argument("path", help="Engine output directory or serial campaign directory")
