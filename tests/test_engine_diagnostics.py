@@ -88,6 +88,31 @@ class DigestTests(unittest.TestCase):
         self.assertTrue(with_helpers[-2].startswith("Bottleneck: DTYPE_CONVERSION_OVERHEAD"))
         self.assertTrue(with_helpers[-1].startswith("Directive:"))
 
+    def test_disjoint_branch_tg_aliasing_is_reported_within_line_budget(self):
+        aliased_air = air(
+            static_tg_bytes=24064,
+            disjoint_tg_peak_bytes=15872,
+            disjoint_tg_reclaimable_bytes=8192,
+        )
+        facts = engine_diagnostics.air_facts({"ok": True, "air": aliased_air})
+        self.assertEqual(facts["disjoint_tg_reclaimable_bytes"], 8192)
+        self.assertEqual(facts["disjoint_tg_peak_bytes"], 15872)
+        lines = engine_diagnostics.digest_lines({"ok": True, "air": aliased_air})
+        self.assertEqual(len(lines), 9)
+        self.assertIn("Disjoint TG reclaimable: 8192B (24064B->15872B)", lines[3])
+        self.assertTrue(lines[-2].startswith("Bottleneck: DISJOINT_BRANCH_TG_ALIASING"))
+        self.assertIn("1->2 TGs/core", lines[-1])
+        # If PSO reflection proves Metal already folded the dead branch, suppress disjoint-TG claims.
+        folded_air = air(
+            static_tg_bytes=24064,
+            pso_static_tg_bytes=15872,
+            disjoint_tg_peak_bytes=15872,
+            disjoint_tg_reclaimable_bytes=8192,
+        )
+        self.assertNotIn("disjoint_tg_reclaimable_bytes", engine_diagnostics.air_facts({"ok": True, "air": folded_air}))
+        folded_lines = engine_diagnostics.digest_lines({"ok": True, "air": folded_air})
+        self.assertFalse(any("Disjoint TG" in ln or "DISJOINT_BRANCH_TG_ALIASING" in ln for ln in folded_lines))
+
 
 class CompileTests(unittest.TestCase):
     def test_compiler_failure_surfaces_first_error(self):

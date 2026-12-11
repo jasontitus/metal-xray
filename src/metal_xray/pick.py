@@ -30,6 +30,7 @@ from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
+import math
 import os
 import statistics
 import tempfile
@@ -369,36 +370,52 @@ def _payload(spec: dict, source: str, variants: list[dict], rounds: int, repeats
         _check_contract(spec)
         payload["check_dtype"] = spec.get("check_dtype") or "f32"
     payload["repeats_per_cb"] = max(1, int(repeats))
-    if len(candidates) == 2:
-        # Two variants: paired ABBA rounds give the tighter statistic.
+    if 2 <= len(candidates) <= 4:
+        # Two to four variants: rotated palindromic ABBA rounds cancel position and clock-ramp bias.
         payload["abba_rounds"] = max(1, int(rounds))
     else:
-        # The runner alternates the candidate order every round; two rounds per requested
-        # round give each variant as many samples as an ABBA pair would.
+        # Five or more variants: rotated alternating passes give two samples per round.
         payload["iters"] = 2 * max(1, int(rounds))
     return payload
 
 
-def _paired_abba_summary(ordered_samples: Any, rounds: int, winner_idx: int) -> dict[str, Any] | None:
-    if not isinstance(ordered_samples, list):
+def _paired_abba_summary(
+    ordered_samples: Any,
+    rounds: int,
+    winner_idx: int,
+    other_idx: int | None = None,
+    num_candidates: int = 2,
+) -> dict[str, Any] | None:
+    if not isinstance(ordered_samples, list) or num_candidates < 2 or rounds < 1:
         return None
+    per_round = 2 * num_candidates
     meas = [row for row in ordered_samples if isinstance(row, dict) and row.get("phase") == "measurement"]
-    if len(meas) != 4 * rounds:
+    if len(meas) != per_round * rounds:
         return None
-    other_idx = 1 - winner_idx
+    eff_other = (1 - winner_idx) if other_idx is None else other_idx
+    if winner_idx == eff_other or not (0 <= winner_idx < num_candidates) or not (0 <= eff_other < num_candidates):
+        return None
     ratios: list[float] = []
     for r in range(rounds):
-        bucket: dict[int, list[float]] = {0: [], 1: []}
-        for p in range(4):
-            row = meas[4 * r + p]
+        bucket: dict[int, list[float]] = {ci: [] for ci in range(num_candidates)}
+        for p in range(per_round):
+            row = meas[per_round * r + p]
             ci = row.get("candidate_index")
             us = row.get("gpu_us")
-            if ci not in (0, 1) or not isinstance(us, (int, float)) or us <= 0:
+            if (
+                row.get("ok") is False
+                or type(ci) is not int
+                or ci not in bucket
+                or type(us) is bool
+                or not isinstance(us, (int, float))
+                or not math.isfinite(us)
+                or us <= 0
+            ):
                 return None
             bucket[ci].append(float(us))
-        if len(bucket[0]) != 2 or len(bucket[1]) != 2:
+        if any(len(samples) != 2 for samples in bucket.values()):
             return None
-        ratios.append(round(statistics.mean(bucket[other_idx]) / statistics.mean(bucket[winner_idx]), 6))
+        ratios.append(round(statistics.mean(bucket[eff_other]) / statistics.mean(bucket[winner_idx]), 6))
     return {
         "winner_vs_other_round_ratios": ratios,
         "min_round_ratio": min(ratios),
@@ -549,7 +566,7 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
     empty = [row.get("label") for row in rows if not row.get("samples_us")]
     if empty:
         raise ValueError("no samples for: " + ", ".join(map(str, empty)))
-    if len(variants) == 2 and isinstance(result.get("ordered_samples"), list):
+    if 2 <= len(variants) <= 4 and isinstance(result.get("ordered_samples"), list):
         expected_n = 2 * max(1, int(rounds))
         short = [row.get("label") for row in rows if len(row["samples_us"]) < expected_n]
         if short:
@@ -569,9 +586,15 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
     probe_meta: dict[str, Any] = {
         "rounds": rounds, "repeats": repeats, "warmup": warmup, "host": host or "local",
     }
-    if len(variants) == 2:
-        winner_idx = 0 if rows[0]["label"] == winner else 1
-        abba = _paired_abba_summary(result.get("ordered_samples"), max(1, int(rounds)), winner_idx)
+    if 2 <= len(variants) <= 4:
+        label_to_idx = {row["label"]: idx for idx, row in enumerate(rows)}
+        abba = _paired_abba_summary(
+            result.get("ordered_samples"),
+            max(1, int(rounds)),
+            label_to_idx[winner],
+            other_idx=label_to_idx[runner_up],
+            num_candidates=len(variants),
+        )
         if abba is not None:
             probe_meta["abba"] = abba
     dev = result.get("device")

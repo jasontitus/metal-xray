@@ -61,6 +61,9 @@ class AIRKernelProfile:
     private_alloca_bytes: int = 0
     tg_arrays: list[dict[str, Any]] = field(default_factory=list)
     bank_conflict_arrays: list[str] = field(default_factory=list)
+    disjoint_tg_peak_bytes: int = 0
+    disjoint_tg_reclaimable_bytes: int = 0
+    disjoint_tg_alias_groups: list[list[str]] = field(default_factory=list)
 
     # Loop & CFG metrics (Dominator-verified natural loops)
     num_basic_blocks: int = 0
@@ -1024,7 +1027,7 @@ _TYPE_BYTE_MAP = {
     "i32": 4, "float": 4, "i64": 8, "double": 8,
 }
 
-_TG_GLOBAL_RE = re.compile(r"^@(\S+)\s*=.*?addrspace\(3\)\s+global\s+(.+?)(?:,\s*align\s+\d+)?\s*$")
+_TG_GLOBAL_RE = re.compile(r"^@(\S+)\s*=.*?addrspace\(3\)\s+global\s+(.+?)(?:,\s*align\s+(\d+))?\s*$")
 _DEFINE_RE = re.compile(r'^define\s+[^@]+@("[^"]+"|[A-Za-z0-9_$.]+)\s*\(')
 _CALL_RE = re.compile(r'^(?:(?:tail|musttail|notail)\s+)?call\s+[^@]+@("[^"]+"|[A-Za-z0-9_$.]+)\s*\(')
 _LOAD_ADDRSPACE_RE = re.compile(
@@ -1256,6 +1259,7 @@ class _AnalyzedIRFunction:
     est_live_regs_32b: int
     uses_bf16: bool
     type_names: frozenset[str] = frozenset()
+    succs: dict[str, list[str]] = field(default_factory=dict)
 
 
 # Named types only: `%0 = type {...}` shares its spelling with the first unnamed SSA value.
@@ -1416,6 +1420,7 @@ def _analyze_ir_function(
         est_live_regs_32b=peak_regs + (private_alloca_bytes // 4),
         uses_bf16=uses_bf16,
         type_names=type_names,
+        succs=succs,
     )
 
 
@@ -1534,6 +1539,528 @@ def _compute_stride_state(
     return stride_state, ptr_origin
 
 
+_IR_GLOBAL_REF_RE = re.compile(r'@("[^"]+"|[A-Za-z0-9_$.]+)')
+_PURE_PTR_PREFIXES = ("getelementptr ", "getelementptr\t", "getelementptr(", "bitcast ", "addrspacecast ", "select ", "phi ")
+_VARYING_INTR_TOKENS = (
+    "@air.get_thread_position_in_threadgroup",
+    "@air.get_thread_index_in_threadgroup",
+    "@air.get_thread_index_in_simdgroup",
+    "@air.get_simdgroup_index_in_threadgroup",
+    "@air.get_thread_index_in_quadgroup",
+    "@air.get_quadgroup_index_in_threadgroup",
+    "@air.get_thread_position_in_grid",
+    "@air.simd_",
+    "@air.quad_",
+    "atomicrmw ",
+    "cmpxchg ",
+    "@air.atomic.",
+)
+
+
+def _extract_ir_globals(text: str, target_syms: set[str] | None = None) -> set[str]:
+    found: set[str] = set()
+    for gm in _IR_GLOBAL_REF_RE.finditer(text):
+        sym = _unquote_ir_sym(gm.group(1))
+        if target_syms is None or sym in target_syms:
+            found.add(sym)
+    return found
+
+
+def _demangle_tg_display_name(sym: str, fallback: str) -> str:
+    if sym.startswith("_ZZ"):
+        for m in re.finditer(r"E(\d+)([A-Za-z_$][A-Za-z0-9_$.]*)$", sym):
+            n = int(m.group(1))
+            tail = m.group(2)
+            if len(tail) >= n:
+                rem = tail[n:]
+                if rem == "" or re.match(r"^[._]\d+$", rem):
+                    return tail[:n]
+    return fallback
+
+
+def _guards_contradict(g1: frozenset[tuple[int, bool]], g2: frozenset[tuple[int, bool]]) -> bool:
+    if not g1 or not g2:
+        return False
+    for sid, arm in g1:
+        if (sid, not arm) in g2:
+            return True
+    return False
+
+
+def _callee_is_pure_uniform(callee: str) -> bool:
+    if any(tok in ("@" + callee) for tok in _VARYING_INTR_TOKENS):
+        return False
+    if callee.startswith("llvm."):
+        return True
+    if callee.startswith("air."):
+        return not any(
+            callee.startswith(p)
+            for p in (
+                "air.get_thread_",
+                "air.get_simdgroup_",
+                "air.get_quadgroup_",
+                "air.simd_",
+                "air.quad_",
+                "air.atomic.",
+            )
+        )
+    return False
+
+
+def _analyze_disjoint_tg_aliasing(
+    chosen_fn: str,
+    kernel_info: _AnalyzedIRFunction,
+    func_blocks: dict[str, tuple[str, list[str]]],
+    tg_globals: list[dict[str, Any]],
+    thread_attrs: dict[str, str],
+    *,
+    has_kernel_arg_md: bool = True,
+    module_escaped_syms: set[str] | None = None,
+) -> tuple[int, int, list[list[str]]]:
+    """Detect mutually-exclusive threadgroup-uniform branch `@addrspace(3)` globals."""
+    total_static = sum(int(g["bytes"]) for g in tg_globals)
+    if total_static <= 0:
+        return 0, 0, []
+    if len(tg_globals) < 2 or not kernel_info.blocks:
+        return total_static, 0, []
+
+    tg_syms = {str(g["sym"]) for g in tg_globals}
+    escaped_syms: set[str] = set(module_escaped_syms or ()) & tg_syms
+    label_set = kernel_info.label_set
+    type_names = kernel_info.type_names
+    succs = kernel_info.succs
+
+    # 1. Forward single-thread CFG reachability + reverse-CFG post-dominators (for loop-safe control dependence).
+    reachable: dict[str, set[str]] = {}
+    for start in kernel_info.block_labels:
+        seen = {start}
+        stack = [start]
+        while stack:
+            cur = stack.pop()
+            for nxt in succs.get(cur, ()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        reachable[start] = seen
+
+    exit_node = "__EXIT__"
+    rev_preds: dict[str, set[str]] = {lbl: set() for lbl in kernel_info.block_labels}
+    rev_preds[exit_node] = set()
+    exit_blocks = [lbl for lbl in kernel_info.block_labels if not succs.get(lbl)]
+    for eb in exit_blocks:
+        rev_preds[exit_node].add(eb)
+        rev_preds[eb].add(exit_node)
+    for u in kernel_info.block_labels:
+        for v in succs.get(u, ()):
+            rev_preds[u].add(v)
+        if not any(eb in reachable[u] for eb in exit_blocks):
+            rev_preds[u].add(exit_node)
+    pdom = _compute_dominators(exit_node, [exit_node, *reversed(kernel_info.block_labels)], rev_preds)
+
+    # 2. Pre-scan helpers for `@addrspace(3)` mentions and thread/warp-varying intrinsics.
+    helper_syms: dict[str, set[str]] = {}
+    helper_calls: dict[str, set[str]] = {}
+    helper_varying: dict[str, bool] = {}
+    for fn_name, (_, h_lines) in func_blocks.items():
+        if fn_name == chosen_fn:
+            continue
+        body_txt = "\n".join(h_lines)
+        helper_syms[fn_name] = _extract_ir_globals(body_txt, tg_syms)
+        callees: set[str] = set()
+        h_var = any(tok in body_txt for tok in _VARYING_INTR_TOKENS)
+        for hl in h_lines:
+            s_hl = hl.strip()
+            lm = re.match(r"^%[A-Za-z0-9_$.]+\s*=\s*(.+)$", s_hl)
+            rhs_hl = lm.group(1) if lm else s_hl
+            if "call " in rhs_hl:
+                refs = _extract_ir_globals(rhs_hl)
+                if not refs:
+                    h_var = True
+                for c_name in refs:
+                    if c_name in func_blocks and c_name != chosen_fn:
+                        callees.add(c_name)
+                    elif c_name not in tg_syms and not _callee_is_pure_uniform(c_name):
+                        h_var = True
+        helper_calls[fn_name] = callees
+        helper_varying[fn_name] = h_var
+    h_changed = True
+    while h_changed:
+        h_changed = False
+        for fn_name, callees in helper_calls.items():
+            cur_s = helper_syms[fn_name]
+            before = len(cur_s)
+            for c_name in callees:
+                cur_s |= helper_syms.get(c_name, set())
+                if helper_varying.get(c_name) and not helper_varying[fn_name]:
+                    helper_varying[fn_name] = True
+                    h_changed = True
+            if len(cur_s) > before:
+                h_changed = True
+
+    # 3. Threadgroup-varying taint analysis (values that can differ across threads/warps/quads in one TG).
+    tg_varying: set[str] = {
+        reg for reg, attr in thread_attrs.items()
+        if attr in (
+            "thread_index_in_threadgroup",
+            "thread_position_in_threadgroup",
+            "thread_index_in_simdgroup",
+            "simdgroup_index_in_threadgroup",
+            "thread_index_in_quadgroup",
+            "quadgroup_index_in_threadgroup",
+            "thread_position_in_grid",
+        )
+    }
+    if not has_kernel_arg_md:
+        # Stripped AIR without `!air.kernel` metadata: fail closed on unannotated scalar params.
+        raw_params = _split_top_level_commas(kernel_info.sig_str)
+        for i, p_str in enumerate(raw_params):
+            if i >= len(kernel_info.ir_param_names):
+                break
+            pm = re.match(r"^(.+?)\s+%[A-Za-z0-9_$.]+\s*$", p_str)
+            p_ty = pm.group(1) if pm else p_str
+            if not _is_ir_pointer_type(p_ty):
+                tg_varying.add(kernel_info.ir_param_names[i])
+
+    alloca_origin: dict[str, str] = {}
+    for _, insns in kernel_info.blocks:
+        for ins in insns:
+            lm = re.match(r"^(%[A-Za-z0-9_$.]+)\s*=\s*(.+)$", ins)
+            if lm and lm.group(2).startswith("alloca "):
+                alloca_origin[lm.group(1)] = lm.group(1)
+    for _ in range(3):
+        for _, insns in kernel_info.blocks:
+            for ins in insns:
+                lm = re.match(r"^(%[A-Za-z0-9_$.]+)\s*=\s*(.+)$", ins)
+                if not lm:
+                    continue
+                lhs, rhs = lm.group(1), lm.group(2)
+                if rhs.startswith(("getelementptr", "bitcast", "addrspacecast")):
+                    for r in _SSA_REG_RE.findall(rhs):
+                        if r != lhs and r in alloca_origin:
+                            alloca_origin[lhs] = alloca_origin[r]
+                            break
+
+    def _call_is_varying(rhs_text: str) -> bool:
+        refs = [s for s in _extract_ir_globals(rhs_text) if s not in tg_syms]
+        if not refs:
+            return True
+        for c_name in refs:
+            if c_name in helper_varying:
+                if helper_varying[c_name]:
+                    return True
+            elif not _callee_is_pure_uniform(c_name):
+                return True
+        return False
+
+    tainted_allocas: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        divergent_merge_blocks: set[str] = set()
+        divergent_arm_blocks: set[str] = set()
+        for lbl, insns in kernel_info.blocks:
+            out_succs = succs.get(lbl, ())
+            if not insns or len(out_succs) < 2:
+                continue
+            term = insns[-1]
+            term_regs = [r for r in _SSA_REG_RE.findall(term) if r[1:] not in label_set and r not in type_names]
+            if any(r in tg_varying for r in term_regs):
+                pdom_lbl = pdom.get(lbl, set())
+                ctrl_dep = {b for b in (reachable[lbl] - {lbl}) if b not in pdom_lbl}
+                divergent_arm_blocks |= ctrl_dep
+                arms = [reachable[s] for s in out_succs]
+                for i in range(len(arms)):
+                    for j in range(i + 1, len(arms)):
+                        divergent_merge_blocks |= (arms[i] & arms[j])
+                for b in ctrl_dep:
+                    for s_nxt in succs.get(b, ()):
+                        if s_nxt in pdom_lbl:
+                            divergent_merge_blocks.add(s_nxt)
+
+        for lbl, insns in kernel_info.blocks:
+            for ins in insns:
+                if ins.startswith("store "):
+                    ops = [r for r in _SSA_REG_RE.findall(ins) if r[1:] not in label_set and r not in type_names]
+                    if ops:
+                        ptr_reg = ops[-1]
+                        base_a = alloca_origin.get(ptr_reg)
+                        if base_a and base_a not in tainted_allocas:
+                            if lbl in divergent_arm_blocks or any(r in tg_varying for r in ops):
+                                tainted_allocas.add(base_a)
+                                changed = True
+                    continue
+                lm = re.match(r"^(%[A-Za-z0-9_$.]+)\s*=\s*(.+)$", ins)
+                lhs = lm.group(1) if lm else None
+                rhs = lm.group(2) if lm else ins
+                ops = [r for r in _SSA_REG_RE.findall(rhs) if r != lhs and r[1:] not in label_set and r not in type_names]
+                if "call " in rhs:
+                    c_var = _call_is_varying(rhs)
+                    arg_tainted = any(r in tg_varying or alloca_origin.get(r) in tainted_allocas for r in ops)
+                    for r in ops:
+                        base_a = alloca_origin.get(r)
+                        if base_a and base_a not in tainted_allocas and (lbl in divergent_arm_blocks or c_var or arg_tainted):
+                            tainted_allocas.add(base_a)
+                            changed = True
+                    if lhs and lhs not in tg_varying and (c_var or arg_tainted):
+                        tg_varying.add(lhs)
+                        changed = True
+                    continue
+                if lhs is None or lhs in tg_varying:
+                    continue
+                if rhs.startswith("phi "):
+                    inc_regs = re.findall(r"\[\s*(%[A-Za-z0-9_$.]+)\s*,", rhs)
+                    if lbl in divergent_merge_blocks or any(r in tg_varying for r in inc_regs):
+                        tg_varying.add(lhs)
+                        changed = True
+                    continue
+                is_tainted_load = rhs.startswith("load ") and any(alloca_origin.get(r) in tainted_allocas for r in ops)
+                is_varying_intr = any(intr in rhs for intr in _VARYING_INTR_TOKENS)
+                if any(r in tg_varying for r in ops) or is_tainted_load or is_varying_intr:
+                    tg_varying.add(lhs)
+                    changed = True
+
+    # 4. Co-executability within one TG run: path reachability + concurrent divergent branch arms.
+    coexec: dict[str, set[str]] = {lbl: set(reachable[lbl]) for lbl in kernel_info.block_labels}
+    for u, rset in reachable.items():
+        for v in rset:
+            coexec[v].add(u)
+    for lbl, insns in kernel_info.blocks:
+        out_succs = succs.get(lbl, ())
+        if not insns or len(out_succs) < 2:
+            continue
+        term_regs = [r for r in _SSA_REG_RE.findall(insns[-1]) if r[1:] not in label_set and r not in type_names]
+        if any(r in tg_varying for r in term_regs):
+            arms = [reachable[s] for s in out_succs]
+            for i in range(len(arms)):
+                for j in range(i + 1, len(arms)):
+                    for u in arms[i]:
+                        coexec[u].update(arms[j])
+                    for v in arms[j]:
+                        coexec[v].update(arms[i])
+
+    # 5. Dispatch-invocation invariance for `select` conditions (must not vary across threads OR loop steps).
+    cycle_blocks = {b for b in kernel_info.block_labels if any(b in reachable[nxt] for nxt in succs.get(b, ()))}
+    invocation_varying: set[str] = set(tg_varying)
+    loop_allocas: set[str] = set(tainted_allocas)
+    for lbl, insns in kernel_info.blocks:
+        if lbl not in cycle_blocks:
+            continue
+        for ins in insns:
+            if ins.startswith("store ") or "call " in ins:
+                for r in _SSA_REG_RE.findall(ins):
+                    base_a = alloca_origin.get(r)
+                    if base_a:
+                        loop_allocas.add(base_a)
+    inv_changed = True
+    while inv_changed:
+        inv_changed = False
+        for lbl, insns in kernel_info.blocks:
+            for ins in insns:
+                if ins.startswith("store "):
+                    ops = [r for r in _SSA_REG_RE.findall(ins) if r[1:] not in label_set and r not in type_names]
+                    if ops and any(r in invocation_varying for r in ops):
+                        base_a = alloca_origin.get(ops[-1])
+                        if base_a and base_a not in loop_allocas:
+                            loop_allocas.add(base_a)
+                            inv_changed = True
+                    continue
+                lm = re.match(r"^(%[A-Za-z0-9_$.]+)\s*=\s*(.+)$", ins)
+                if not lm:
+                    continue
+                lhs, rhs = lm.group(1), lm.group(2)
+                if lhs in invocation_varying:
+                    continue
+                ops = [r for r in _SSA_REG_RE.findall(rhs) if r != lhs and r[1:] not in label_set and r not in type_names]
+                if (
+                    (rhs.startswith("phi ") and lbl in cycle_blocks)
+                    or ("call " in rhs and _call_is_varying(rhs))
+                    or (rhs.startswith("load ") and lbl in cycle_blocks and "addrspace(2)" not in rhs)
+                    or (rhs.startswith("load ") and any(alloca_origin.get(r) in loop_allocas for r in ops))
+                    or any(r in invocation_varying for r in ops)
+                ):
+                    invocation_varying.add(lhs)
+                    inv_changed = True
+
+    # 6. Pointer provenance (with dispatch-invariant scalar `select` guard tags) -> actual memory/effect use events.
+    ProvEntry = tuple[str, frozenset[tuple[int, bool]]]
+    ptr_prov: dict[str, set[ProvEntry]] = {}
+    uniform_select_ids: dict[tuple[str, int], int] = {}
+    next_sel_id = 0
+    for lbl, insns in kernel_info.blocks:
+        for ins_idx, ins in enumerate(insns):
+            lm = re.match(r"^(%[A-Za-z0-9_$.]+)\s*=\s*(.+)$", ins)
+            if not lm or not lm.group(2).startswith("select "):
+                continue
+            parts = _split_top_level_commas(lm.group(2)[len("select "):])
+            cond_part = parts[0].lstrip() if len(parts) == 3 else ""
+            if len(parts) == 3 and cond_part.startswith("i1 ") and "<" not in cond_part:
+                cond_regs = [r for r in _SSA_REG_RE.findall(cond_part) if r[1:] not in label_set and r not in type_names]
+                if not any(r in invocation_varying for r in cond_regs):
+                    uniform_select_ids[(lbl, ins_idx)] = next_sel_id
+                    next_sel_id += 1
+
+    def _expr_prov(expr: str, exclude_reg: str | None = None) -> set[ProvEntry]:
+        out: set[ProvEntry] = {(s, frozenset()) for s in _extract_ir_globals(expr, tg_syms)}
+        for r in _SSA_REG_RE.findall(expr):
+            if r == exclude_reg or r[1:] in label_set or r in type_names:
+                continue
+            out |= ptr_prov.get(r, set())
+        return out
+
+    p_changed = True
+    while p_changed:
+        p_changed = False
+        for lbl, insns in kernel_info.blocks:
+            for ins_idx, ins in enumerate(insns):
+                lm = re.match(r"^(%[A-Za-z0-9_$.]+)\s*=\s*(.+)$", ins)
+                if not lm:
+                    continue
+                lhs, rhs = lm.group(1), lm.group(2)
+                if not rhs.startswith(_PURE_PTR_PREFIXES):
+                    continue
+                if rhs.startswith("select "):
+                    parts = _split_top_level_commas(rhs[len("select "):])
+                    if len(parts) == 3 and (lbl, ins_idx) in uniform_select_ids:
+                        sid = uniform_select_ids[(lbl, ins_idx)]
+                        p_t = {(s, g | {(sid, True)}) for s, g in _expr_prov(parts[1], lhs)}
+                        p_f = {(s, g | {(sid, False)}) for s, g in _expr_prov(parts[2], lhs)}
+                        new_p = p_t | p_f
+                    else:
+                        new_p = _expr_prov(rhs, lhs)
+                elif rhs.startswith("phi "):
+                    inc_regs = re.findall(r"\[\s*(%[A-Za-z0-9_$.]+)\s*,", rhs)
+                    new_p = {(s, frozenset()) for s in _extract_ir_globals(rhs, tg_syms)}
+                    for r in inc_regs:
+                        new_p |= ptr_prov.get(r, set())
+                else:
+                    new_p = _expr_prov(rhs, lhs)
+                cur_p = ptr_prov.setdefault(lhs, set())
+                if not new_p.issubset(cur_p):
+                    cur_p |= new_p
+                    p_changed = True
+
+    use_events: dict[str, set[tuple[str, frozenset[tuple[int, bool]]]]] = {s: set() for s in tg_syms}
+    for lbl, insns in kernel_info.blocks:
+        for ins in insns:
+            lm = re.match(r"^(%[A-Za-z0-9_$.]+)\s*=\s*(.+)$", ins)
+            lhs = lm.group(1) if lm else None
+            rhs = lm.group(2) if lm else ins
+            if lhs is not None and rhs.startswith(_PURE_PTR_PREFIXES):
+                continue
+            if rhs.startswith("store "):
+                st_parts = _split_top_level_commas(rhs[len("store ") :])
+                if len(st_parts) >= 2:
+                    for sym_esc, _ in _expr_prov(st_parts[0], lhs):
+                        escaped_syms.add(sym_esc)
+            for sym, guards in _expr_prov(rhs, lhs):
+                use_events[sym].add((lbl, guards))
+            if "call " in rhs:
+                for callee in _extract_ir_globals(rhs):
+                    for sym in helper_syms.get(callee, ()):
+                        use_events[sym].add((lbl, frozenset()))
+
+    # 7. Conflict graph & constructive aligned byte-interval packing.
+    active_indices = [
+        i for i, g in enumerate(tg_globals)
+        if (use_events[str(g["sym"])] or str(g["sym"]) in escaped_syms) and int(g["bytes"]) > 0
+    ]
+    unaccounted_indices = [
+        i for i, g in enumerate(tg_globals)
+        if not use_events[str(g["sym"])] and str(g["sym"]) not in escaped_syms and int(g["bytes"]) > 0
+    ]
+    if len(active_indices) < 2:
+        return total_static, 0, []
+
+    conflicts: dict[int, set[int]] = {i: set() for i in active_indices}
+    for idx_a, i in enumerate(active_indices):
+        sym_i = str(tg_globals[i]["sym"])
+        ev_i = use_events[sym_i]
+        for j in active_indices[idx_a + 1 :]:
+            sym_j = str(tg_globals[j]["sym"])
+            if sym_i in escaped_syms or sym_j in escaped_syms:
+                conflicts[i].add(j)
+                conflicts[j].add(i)
+                continue
+            ev_j = use_events[sym_j]
+            is_conf = False
+            for b1, g1 in ev_i:
+                co_b1 = coexec.get(b1, set())
+                for b2, g2 in ev_j:
+                    if b2 in co_b1 and not _guards_contradict(g1, g2):
+                        is_conf = True
+                        break
+                if is_conf:
+                    break
+            if is_conf:
+                conflicts[i].add(j)
+                conflicts[j].add(i)
+
+    def _pack_order(order: list[int]) -> tuple[int, dict[int, tuple[int, int]]]:
+        placed: dict[int, tuple[int, int]] = {}
+        peak = 0
+        for i in order:
+            w_i = int(tg_globals[i]["bytes"])
+            align_i = min(16, max(1, int(tg_globals[i].get("align", 16))))
+            forb = sorted(placed[j] for j in conflicts[i] if j in placed)
+            pos = 0
+            while True:
+                if pos > 0 and align_i > 1:
+                    pos = (pos + align_i - 1) & ~(align_i - 1)
+                bumped = False
+                for lo, hi in forb:
+                    if pos + w_i <= lo:
+                        break
+                    if hi > pos:
+                        pos = hi
+                        bumped = True
+                        break
+                if not bumped:
+                    break
+            placed[i] = (pos, pos + w_i)
+            if pos + w_i > peak:
+                peak = pos + w_i
+        return peak, placed
+
+    ord_by_size = sorted(active_indices, key=lambda i: (-int(tg_globals[i]["bytes"]), -len(conflicts[i]), i))
+    ord_by_deg = sorted(active_indices, key=lambda i: (-len(conflicts[i]), -int(tg_globals[i]["bytes"]), i))
+    peak1, placed1 = _pack_order(ord_by_size)
+    peak2, placed2 = _pack_order(ord_by_deg)
+    packed_peak, placed = (peak1, placed1) if peak1 <= peak2 else (peak2, placed2)
+
+    unaccounted_bytes = sum(int(tg_globals[i]["bytes"]) for i in unaccounted_indices)
+    effective_peak = packed_peak + unaccounted_bytes
+    if effective_peak >= total_static:
+        return total_static, 0, []
+
+    # Connected components of overlapping placed intervals identify constructive alias groups.
+    visited: set[int] = set()
+    alias_groups: list[list[str]] = []
+    for i in active_indices:
+        if i in visited:
+            continue
+        comp = [i]
+        visited.add(i)
+        stack = [i]
+        while stack:
+            u = stack.pop()
+            u_lo, u_hi = placed[u]
+            for v in active_indices:
+                if v in visited:
+                    continue
+                v_lo, v_hi = placed[v]
+                if u_lo < v_hi and v_lo < u_hi:
+                    visited.add(v)
+                    comp.append(v)
+                    stack.append(v)
+        if len(comp) >= 2:
+            comp.sort()
+            alias_groups.append([str(tg_globals[k]["name"]) for k in comp])
+    if not alias_groups:
+        return total_static, 0, []
+
+    return effective_peak, total_static - effective_peak, alias_groups
+
+
 def parse_air_llvm_ir(
     ir_text: str,
     *,
@@ -1566,6 +2093,7 @@ def parse_air_llvm_ir(
             kernel_arg_mds[fn] = [md_nodes.get(aid, "") for aid in arg_ids]
 
     func_blocks: dict[str, tuple[str, list[str]]] = {}
+    non_func_lines: list[str] = []
     idx = 0
     while idx < len(lines):
         dm = _DEFINE_RE.match(lines[idx])
@@ -1578,6 +2106,8 @@ def parse_air_llvm_ir(
                 body_lines.append(lines[idx])
                 idx += 1
             func_blocks[fn_name] = (sig_args, body_lines)
+        else:
+            non_func_lines.append(lines[idx])
         idx += 1
 
     requested_fn = _unquote_ir_sym(function_name) if function_name is not None else None
@@ -1625,6 +2155,9 @@ def parse_air_llvm_ir(
         "pso_max_threads_per_tg": "reflection_if_supplied_not_occupancy",
         "pso_static_tg_bytes": "reflection_if_supplied_not_runtime_usage",
         "uses_bf16": "selected_function_air_type_hint",
+        "disjoint_tg_peak_bytes": "modeled_from_static_air_cfg_branch_exclusivity",
+        "disjoint_tg_reclaimable_bytes": "modeled_from_static_air_cfg_branch_exclusivity",
+        "disjoint_tg_alias_groups": "modeled_from_static_air_cfg_branch_exclusivity",
     })
     for name in prof.field_evidence:
         if "coalesced" in name or "gather" in name or "uniform" in name:
@@ -1654,17 +2187,70 @@ def parse_air_llvm_ir(
         else:
             prof.limitations.append("Specialization evidence unavailable: " + str(specialization.get("error") or "successful compiler preprocessing is required"))
 
+    # Collect globals reachable from `chosen_fn` (covers `[[host_name]]` template manglings
+    # and transitively called helpers) plus module-level constant-initializer escapes.
+    chosen_reachable_globals: set[str] = set()
+    visit_fns = [chosen_fn]
+    visited_fns = {chosen_fn}
+    while visit_fns:
+        cur_fn = visit_fns.pop()
+        _, cur_body = func_blocks[cur_fn]
+        refs = _extract_ir_globals("\n".join(cur_body))
+        chosen_reachable_globals |= refs
+        for r_sym in refs:
+            if r_sym in func_blocks and r_sym not in visited_fns:
+                visited_fns.add(r_sym)
+                visit_fns.append(r_sym)
+
+    module_const_refs: dict[str, set[str]] = {}
+    module_escaped_syms: set[str] = set()
+    for nf_line in non_func_lines:
+        s_nf = nf_line.strip()
+        if not s_nf or s_nf.startswith((";", "!", "target ", "source_filename", "attributes ", "declare ")):
+            continue
+        if _TG_GLOBAL_RE.match(s_nf):
+            continue
+        gm_other = re.match(r'^@("[^"]+"|[A-Za-z0-9_$.]+)\s*=\s*(.+)$', s_nf)
+        if gm_other:
+            lhs_sym = _unquote_ir_sym(gm_other.group(1))
+            rhs_refs = _extract_ir_globals(gm_other.group(2)) - {lhs_sym}
+            module_const_refs[lhs_sym] = rhs_refs
+            module_escaped_syms |= rhs_refs
+    # Transitively pull globals referenced through module-level constant tables used by `chosen_fn`.
+    const_work = [s for s in chosen_reachable_globals if s in module_const_refs]
+    seen_consts = set(const_work)
+    while const_work:
+        csym = const_work.pop()
+        for t_ref in module_const_refs.get(csym, ()):
+            chosen_reachable_globals.add(t_ref)
+            if t_ref in module_const_refs and t_ref not in seen_consts:
+                seen_consts.add(t_ref)
+                const_work.append(t_ref)
+
+    tg_globals_owned: list[dict[str, Any]] = []
+    seen_tg_clean_names: dict[str, int] = {}
     for line in lines:
         gm = _TG_GLOBAL_RE.match(line.strip())
         if gm:
             sym, ty_part = _unquote_ir_sym(gm.group(1)), gm.group(2)
-            if chosen_fn and len(func_blocks) > 1 and not _tg_global_belongs_to(sym, chosen_fn):
-                continue
+            align_val = int(gm.group(3)) if gm.group(3) else 16
+            if chosen_fn and len(func_blocks) > 1:
+                belongs = (
+                    sym in chosen_reachable_globals
+                    or (sym.startswith("_ZZ") and _tg_global_belongs_to(sym, chosen_fn))
+                )
+                if not belongs:
+                    continue
             ty_clean = re.sub(r"\s+(?:undef|zeroinitializer|poison)\s*$", "", ty_part.strip())
             dims, elem_ty, nbytes = _parse_tg_array_shape(ty_clean)
             clean_name = sym.split("E")[-1] if "E" in sym else sym
+            base_disp = _demangle_tg_display_name(sym, clean_name)
+            dup_idx = seen_tg_clean_names.get(base_disp, 0)
+            seen_tg_clean_names[base_disp] = dup_idx + 1
+            disp_name = base_disp if dup_idx == 0 else f"{base_disp}#{dup_idx + 1}"
             prof.static_tg_bytes += nbytes
             prof.tg_arrays.append({"name": clean_name, "dims": dims, "elem_type": elem_ty, "bytes": nbytes})
+            tg_globals_owned.append({"sym": sym, "name": disp_name, "bytes": nbytes, "align": align_val})
             inner = dims[-1] if len(dims) >= 2 else (dims[0] if dims else 0)
             eb, _ = _ir_type_bytes(elem_ty)
             if nbytes >= 512 and inner >= 32 and (inner & (inner - 1)) == 0 and eb in (2, 4):
@@ -1714,6 +2300,8 @@ def parse_air_llvm_ir(
                 "thread_position_in_threadgroup",
                 "thread_index_in_simdgroup",
                 "simdgroup_index_in_threadgroup",
+                "thread_index_in_quadgroup",
+                "quadgroup_index_in_threadgroup",
                 "thread_position_in_grid",
                 "threadgroup_position_in_grid",
             ):
@@ -1729,7 +2317,22 @@ def parse_air_llvm_ir(
 
     prof.num_basic_blocks = len(kernel_info.blocks)
     if not kernel_info.blocks:
+        prof.disjoint_tg_peak_bytes = prof.static_tg_bytes
         return prof
+
+    (
+        prof.disjoint_tg_peak_bytes,
+        prof.disjoint_tg_reclaimable_bytes,
+        prof.disjoint_tg_alias_groups,
+    ) = _analyze_disjoint_tg_aliasing(
+        chosen_fn,
+        kernel_info,
+        func_blocks,
+        tg_globals_owned,
+        prof.thread_attrs,
+        has_kernel_arg_md=(chosen_fn in kernel_arg_mds),
+        module_escaped_syms=module_escaped_syms,
+    )
 
     prof.num_loops = len(kernel_info.natural_loops)
     prof.max_loop_depth = kernel_info.max_loop_depth

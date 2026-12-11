@@ -365,6 +365,54 @@ class TestNativeRunner(unittest.TestCase):
             self.assertIsNone(row["median_gpu_us"])
         self.assertTrue(all(row["gpu_us"] is None for row in result["ordered_samples"]))
 
+    def test_multi_candidate_abba_palindromes_and_default_sweep_interleaving(self) -> None:
+        for k in (3, 4):
+            with self.subTest(candidates=k):
+                req = self.request()
+                req["candidates"] = [
+                    {"label": f"c{i}", "function_name": "base" if i % 2 == 0 else "candidate",
+                     "grid": [1], "threads": [1]}
+                    for i in range(k)
+                ]
+                # Explicit `abba_rounds` rotates the palindromic order across all `k` candidates.
+                explicit = copy.deepcopy(req)
+                explicit.update(mode="sweep", warmup=1, abba_rounds=k)
+                res = self.run_request(explicit)
+                self.assertTrue(res["ok"], res)
+                meas = [row for row in res["ordered_samples"] if row["phase"] == "measurement"]
+                expected_order = [
+                    ci
+                    for r in range(k)
+                    for ci in ([(r + p) % k for p in range(k)] + [(r + k - 1 - p) % k for p in range(k)])
+                ]
+                self.assertEqual([row["candidate_index"] for row in meas], expected_order)
+                self.assertEqual([row["samples_count"] for row in res["results"]], [2 * k] * k)
+
+                # Omitted `abba_rounds` in default `sweep` mode (`iters=4`) automatically interleaves as 2 ABBA rounds.
+                default_sweep = copy.deepcopy(req)
+                default_sweep.update(mode="sweep", warmup=0, iters=4)
+                dres = self.run_request(default_sweep)
+                self.assertTrue(dres["ok"], dres)
+                dmeas = [row for row in dres["ordered_samples"] if row["phase"] == "measurement"]
+                want_default = [
+                    ci
+                    for r in range(2)
+                    for ci in ([(r + p) % k for p in range(k)] + [(r + k - 1 - p) % k for p in range(k)])
+                ]
+                self.assertEqual([row["candidate_index"] for row in dmeas], want_default)
+                self.assertEqual([row["samples_count"] for row in dres["results"]], [4] * k)
+
+        # Explicit `abba_rounds` still rejects <2 or >4 candidates and zero rounds.
+        for bad_k in (1, 5):
+            bad = self.request()
+            bad["candidates"] = [{"label": f"c{i}", "function_name": "base", "grid": [1], "threads": [1]}
+                                 for i in range(bad_k)]
+            bad.update(mode="sweep", abba_rounds=2)
+            self.assertFalse(self.run_request(bad)["ok"])
+        zero_abba = self.request()
+        zero_abba.update(mode="sweep", abba_rounds=0)
+        self.assertFalse(self.run_request(zero_abba)["ok"])
+
     def test_repetitions_require_explicit_reset_or_idempotence(self) -> None:
         req = self.request()
         req.update(mode="sweep", repeats_per_cb=2)

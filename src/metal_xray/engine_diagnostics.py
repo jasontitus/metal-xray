@@ -298,17 +298,31 @@ def air_evidence(source_path: Any, *, include_dirs: list, function: str, metal_s
         result["sibling_helpers"] = discover_sibling_helpers(path, target_function_name=function)
     return result
 
+def _effective_disjoint_tg(air) -> tuple[int, int, int]:
+    raw_reclaim = getattr(air, "disjoint_tg_reclaimable_bytes", 0) or 0
+    peak_tg = getattr(air, "disjoint_tg_peak_bytes", 0) or 0
+    pso_tg = getattr(air, "pso_static_tg_bytes", None)
+    static_tg = pso_tg if pso_tg is not None else (getattr(air, "static_tg_bytes", 0) or 0)
+    eff_reclaim = max(0, static_tg - peak_tg) if (raw_reclaim > 0 and peak_tg > 0) else 0
+    return static_tg, peak_tg, eff_reclaim
+
+
 def air_facts(evidence: dict) -> dict | None:
     """Concrete facts that decide whether a hypothesis direction applies."""
     if not evidence.get("ok"):
         return None
     air = evidence["air"]
     device = getattr(air, "device_barriers", 0) or 0
-    return {"bank_conflicts": len(getattr(air, "bank_conflict_arrays", None) or []),
-            "barriers_total": air.barriers_total,
-            "barriers_in_loop": air.barriers_in_loop,
-            "device_barriers": device,
-            "threadgroup_barriers": max(0, air.barriers_total - device)}
+    facts = {"bank_conflicts": len(getattr(air, "bank_conflict_arrays", None) or []),
+             "barriers_total": air.barriers_total,
+             "barriers_in_loop": air.barriers_in_loop,
+             "device_barriers": device,
+             "threadgroup_barriers": max(0, air.barriers_total - device)}
+    _, peak_tg, reclaim = _effective_disjoint_tg(air)
+    if reclaim > 0:
+        facts["disjoint_tg_reclaimable_bytes"] = reclaim
+        facts["disjoint_tg_peak_bytes"] = peak_tg
+    return facts
 
 
 def _bottleneck(air):
@@ -319,8 +333,16 @@ def _bottleneck(air):
     barriers = air.barriers_total
     device = getattr(air, "device_barriers", 0) or 0
     convs = getattr(air, "loop_dtype_conversions", 0) or 0
+    static_tg, peak_tg, reclaim = _effective_disjoint_tg(air)
+    tgs_before = (32768 // static_tg) if 0 < static_tg <= 32768 else 0
+    tgs_after = (32768 // peak_tg) if 0 < peak_tg <= 32768 else 0
     threadgroup = max(0, barriers - device)
-    if not vectorized and (scalar or gather) and threadgroup:
+    if reclaim >= 1024 and (static_tg > 16384 or tgs_after > tgs_before):
+        tag = "DISJOINT_BRANCH_TG_ALIASING"
+        directive = ("Alias mutually-exclusive branch threadgroup arrays onto one shared "
+                     "alignas(16) threadgroup byte slab to cut static TG SRAM from %dB to %dB "
+                     "(%d->%d TGs/core)." % (static_tg, peak_tg, tgs_before, tgs_after))
+    elif not vectorized and (scalar or gather) and threadgroup:
         tag = "MEMORY_COALESCING_AND_SYNC"
         directive = ("Vectorize hot-loop loads/stores to the natural per-thread width (bfloat4 = 8B for "
                      "4 bfloat16; float4 = 16B for 4 float) with unrolling and reduce threadgroup "
@@ -355,6 +377,8 @@ def _bottleneck(air):
         air.est_live_regs_32b)
     if convs > 0:
         facts += ", convs=%d" % convs
+    if reclaim > 0:
+        facts += ", disjoint_tg=%dB->%dB" % (static_tg, peak_tg)
     return ["Bottleneck: %s (%s)" % (tag, facts), "Directive: " + directive]
 
 
@@ -365,6 +389,9 @@ def digest_lines(evidence: dict, *, limit: int = 9, sibling_helpers: list[str] |
     air = evidence["air"]
     conflicts = getattr(air, "bank_conflict_arrays", None) or []
     convs = getattr(air, "loop_dtype_conversions", 0) or 0
+    static_tg, peak_tg, reclaim = _effective_disjoint_tg(air)
+    tg_alias_note = (" | Disjoint TG reclaimable: %dB (%dB->%dB)" % (reclaim, static_tg, peak_tg)
+                     if reclaim > 0 else "")
     raw_helpers = evidence.get("sibling_helpers") if sibling_helpers is None else sibling_helpers
     helpers = [" ".join(str(item).split()) for item in (raw_helpers or []) if str(item).strip()]
     lines = [
@@ -373,11 +400,11 @@ def digest_lines(evidence: dict, *, limit: int = 9, sibling_helpers: list[str] |
             air.barriers_total, air.barriers_in_loop, air.device_barriers),
     ]
     if helpers:
-        lines.append("Live registers: est_32b=%s | Bank conflict arrays: %d" % (
-            air.est_live_regs_32b, len(conflicts)))
+        lines.append("Live registers: est_32b=%s | Bank conflict arrays: %d%s" % (
+            air.est_live_regs_32b, len(conflicts), tg_alias_note))
     else:
         lines.append("Live registers: est_32b=%s" % air.est_live_regs_32b)
-        lines.append("Threadgroup bank conflicts: arrays=%d" % len(conflicts))
+        lines.append("Threadgroup bank conflicts: arrays=%d%s" % (len(conflicts), tg_alias_note))
     lines.extend([
         "Loops: max_depth=%s vec_coalesced=%s scalar_coalesced=%s strided_or_gather=%s" % (
             air.max_loop_depth, air.loop_vec_coalesced_loads,

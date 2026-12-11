@@ -778,9 +778,14 @@ int main(int argc, const char* argv[]) {
             !unsigned_number(nonnull_json(req[@"repeats_per_cb"]) ?: @1, repeats) || repeats == 0 ||
             warmup > INT_MAX || rounds > INT_MAX || repeats > INT_MAX)
             fail(@"invalid warmup, iters, or repeats_per_cb");
-        if (nonnull_json(req[@"abba_rounds"]) && (!unsigned_number(req[@"abba_rounds"], abba_rounds) ||
-            abba_rounds == 0 || abba_rounds > INT_MAX || plans.size() != 2))
-            fail(@"abba_rounds requires a positive integer and exactly two candidates");
+        bool explicit_abba = nonnull_json(req[@"abba_rounds"]) != nil;
+        if (explicit_abba && (!unsigned_number(req[@"abba_rounds"], abba_rounds) ||
+            abba_rounds == 0 || abba_rounds > INT_MAX || plans.size() < 2 || plans.size() > 4))
+            fail(@"abba_rounds requires a positive integer and two to four candidates");
+        if (!explicit_abba && [mode isEqual:@"sweep"] &&
+            plans.size() >= 2 && plans.size() <= 4 && (rounds % 2 == 0)) {
+            abba_rounds = rounds / 2;
+        }
         bool reset_repetitions = false, idempotent = false;
         if (!json_bool(req[@"reset_between_repetitions"], false, reset_repetitions) ||
             !json_bool(req[@"idempotent"], false, idempotent))
@@ -1268,18 +1273,25 @@ int main(int argc, const char* argv[]) {
             if (ex.ok && [phase isEqual:@"measurement"]) pl.samples_us.push_back(ex.gpu_us);
         };
         if (!skip_timing) {
+            const size_t nplans = plans.size();
             for (NSUInteger w = 0; w < warmup; ++w)
-                for (size_t ci = 0; ci < plans.size(); ++ci) sample_plan(ci, w, ci, @"warmup");
+                for (size_t p = 0; p < nplans; ++p)
+                    sample_plan((w + p) % nplans, w, p, @"warmup");
             if (abba_rounds) {
                 for (NSUInteger r = 0; r < abba_rounds; ++r) {
-                    size_t a = r % 2, b = 1 - a;
-                    size_t order[4] = {a, b, b, a};
-                    for (NSUInteger p = 0; p < 4; ++p) sample_plan(order[p], r, p, @"measurement");
+                    for (size_t p = 0; p < nplans; ++p)
+                        sample_plan((r + p) % nplans, r, p, @"measurement");
+                    for (size_t p = 0; p < nplans; ++p)
+                        sample_plan((r + nplans - 1 - p) % nplans, r, nplans + p, @"measurement");
                 }
             } else {
-                for (NSUInteger r = 0; r < rounds; ++r)
-                    for (size_t p = 0; p < plans.size(); ++p)
-                        sample_plan(r % 2 ? plans.size() - 1 - p : p, r, p, @"measurement");
+                for (NSUInteger r = 0; r < rounds; ++r) {
+                    size_t rot = nplans ? (r / 2) % nplans : 0;
+                    for (size_t p = 0; p < nplans; ++p) {
+                        size_t idx = (r % 2) ? (rot + nplans - 1 - p) % nplans : (rot + p) % nplans;
+                        sample_plan(idx, r, p, @"measurement");
+                    }
+                }
             }
         }
         dev_info[@"thermal_state_after"] = thermal_state();

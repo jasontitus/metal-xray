@@ -112,19 +112,59 @@ class PickTests(unittest.TestCase):
         def probe(payload):
             payloads.append(payload)
             result = rows()
+            for r_row, us_val in zip(result["results"], (100.0, 40.0)):
+                r_row["samples_us"] = [us_val] * 10
             result["results"].append({"label": "third", "ok": True, "timing_ok": True,
-                                      "samples_us": [30.0] * 3, "parity_ok": True,
+                                      "samples_us": [30.0] * 10, "parity_ok": True,
                                       "max_abs_diff": 0.0, "pso_max_threads_per_tg": 1024,
                                       "pso_static_tg_bytes": 256})
+            result["ordered_samples"] = [
+                {"phase": "measurement", "round": r, "position": p, "candidate_index": ci,
+                 "gpu_us": (100.0, 40.0, 30.0)[ci]}
+                for r in range(5)
+                for p, ci in enumerate([(r + j) % 3 for j in range(3)] + [(r + 2 - j) % 3 for j in range(3)])
+            ]
             return result
 
         result = pick_mod.pick(document, cache_path=self.cache, probe=probe)
         self.assertEqual(result["winner"], "third")
-        # The runner reads `iters` and `repeats_per_cb`; an unknown `repeats` key was silently ignored.
-        self.assertEqual(payloads[0]["iters"], 10)
+        self.assertEqual(payloads[0]["abba_rounds"], 5)
         self.assertEqual(payloads[0]["repeats_per_cb"], 20)
         self.assertNotIn("repeats", payloads[0])
-        self.assertNotIn("abba_rounds", payloads[0])
+        self.assertNotIn("iters", payloads[0])
+        self.assertEqual(result["probe"]["abba"]["winner_vs_other_round_ratios"], [round(40.0 / 30.0, 6)] * 5)
+
+        # Five variants exceed the 4-candidate ABBA cap and fall back to 2*rounds alternating passes.
+        five_doc = spec()
+        for extra in ("v3", "v4", "v5"):
+            five_doc["variants"].append({"label": extra, "function_name": extra})
+        five_payloads = []
+
+        def probe_five(payload):
+            five_payloads.append(payload)
+            res = rows()
+            for idx, extra in enumerate(("v3", "v4", "v5"), start=2):
+                res["results"].append({"label": extra, "ok": True, "timing_ok": True,
+                                       "samples_us": [20.0 + idx] * 10, "parity_ok": True,
+                                       "max_abs_diff": 0.0, "pso_max_threads_per_tg": 1024,
+                                       "pso_static_tg_bytes": 256})
+            return res
+
+        five_res = pick_mod.pick(five_doc, cache_path=self.cache, force=True, probe=probe_five)
+        self.assertEqual(five_res["winner"], "v3")
+        self.assertEqual(five_payloads[0]["iters"], 10)
+        self.assertNotIn("abba_rounds", five_payloads[0])
+
+        # Malformed `_paired_abba_summary` inputs fail closed to `None` instead of raising.
+        self.assertIsNone(pick_mod._paired_abba_summary([], 0, 0))
+        self.assertIsNone(pick_mod._paired_abba_summary([
+            {"phase": "measurement", "candidate_index": ci, "gpu_us": bad_us}
+            for ci, bad_us in ((0, True), (1, 1.0), (1, 1.0), (0, 1.0))
+        ], 1, 1))
+        self.assertIsNone(pick_mod._paired_abba_summary([
+            {"phase": "measurement", "candidate_index": ci, "gpu_us": bad_us}
+            for ci, bad_us in ((0, float("nan")), (1, 1.0), (1, 1.0), (0, 1.0))
+        ], 1, 1))
 
     def test_spec_validation(self):
         with self.assertRaises(ValueError):

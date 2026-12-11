@@ -455,6 +455,16 @@ def evaluate_kernel_cost(
     eff_static_tg_bytes = air.pso_static_tg_bytes if air.pso_static_tg_bytes is not None else air.static_tg_bytes
     if eff_static_tg_bytes > chip_prof.max_tg_mem_kb * 1024:
         flags.add("EXCEEDS_THREADGROUP_MEMORY")
+    if air.disjoint_tg_reclaimable_bytes > 0 and air.disjoint_tg_peak_bytes > 0:
+        eff_reclaim = max(0, eff_static_tg_bytes - air.disjoint_tg_peak_bytes)
+        max_tg_b = int(chip_prof.max_tg_mem_kb * 1024)
+        tgs_before = (max_tg_b // eff_static_tg_bytes) if 0 < eff_static_tg_bytes <= max_tg_b else 0
+        tgs_after = (max_tg_b // air.disjoint_tg_peak_bytes) if air.disjoint_tg_peak_bytes <= max_tg_b else 0
+        if eff_reclaim > 0 and (eff_reclaim >= 512 or tgs_after > tgs_before):
+            flags.add(
+                f"DISJOINT_BRANCH_TG_ALIASING(static={eff_static_tg_bytes}B->peak={air.disjoint_tg_peak_bytes}B,"
+                f"reclaim={eff_reclaim}B,tgs_per_core={tgs_before}->{tgs_after})"
+            )
     if air.metal4_tensor_ops and not chip_prof.has_metal4_tensor:
         flags.add("UNSUPPORTED_METAL4_TENSOR")
     if air.mma_ops and not chip_prof.has_simdgroup_mma:
@@ -768,11 +778,20 @@ def render_compact_turn2_digest(
     pso_note = f", pso_max_threads={air.pso_max_threads_per_tg}" if air.pso_max_threads_per_tg is not None else ""
     if air.pso_static_tg_bytes is not None:
         pso_note += f", pso_static_tg={air.pso_static_tg_bytes}B"
+    eff_smem_for_note = air.pso_static_tg_bytes if air.pso_static_tg_bytes is not None else air.static_tg_bytes
+    eff_reclaim_note = (
+        max(0, eff_smem_for_note - air.disjoint_tg_peak_bytes)
+        if air.disjoint_tg_reclaimable_bytes > 0 and air.disjoint_tg_peak_bytes > 0
+        else 0
+    )
+    smem_note = f"smem={air.static_tg_bytes}B"
+    if eff_reclaim_note > 0:
+        smem_note += f"(peak_branch={air.disjoint_tg_peak_bytes}B,reclaim={eff_reclaim_note}B)"
     lines.append(
         f"AIR & AGX Regime: {est.primary_bottleneck} | loops={air.num_loops}, vec_loads={air.loop_vec_coalesced_loads}, "
         f"scalar_loads={air.loop_scalar_coalesced_loads}, strided_gather={air.loop_strided_or_gather_loads}, "
         f"simd_ops={air.simd_collectives}, mma_ops={air.mma_ops}, barriers_in_loop={air.barriers_in_loop}, "
-        f"smem={air.static_tg_bytes}B, live_regs=~{air.est_live_regs_32b}x32b{pso_note}"
+        f"{smem_note}, live_regs=~{air.est_live_regs_32b}x32b{pso_note}"
     )
     lines.append(
         f"Wave & Reuse Model: min_grid={min_wc.num_tgs} TGs ({min_wc.waves_per_core:.2f} waves/core), "
@@ -832,13 +851,22 @@ def render_synthesis_dossier(
             f"{'AVAILABLE' if ch_est.eligible_for_ranking else 'UNAVAILABLE for ranking'}; "
             f"standard={air.metal_std}, backend={air.compile_backend}"
         )
+        eff_smem_d = air.pso_static_tg_bytes if air.pso_static_tg_bytes is not None else air.static_tg_bytes
+        eff_reclaim_d = (
+            max(0, eff_smem_d - air.disjoint_tg_peak_bytes)
+            if air.disjoint_tg_reclaimable_bytes > 0 and air.disjoint_tg_peak_bytes > 0
+            else 0
+        )
+        smem_s = f"static_smem={air.static_tg_bytes}B"
+        if eff_reclaim_d > 0:
+            smem_s += f" (peak_branch={air.disjoint_tg_peak_bytes}B, reclaim={eff_reclaim_d}B)"
         lines.append(
             f"AIR Static Forensics: loops={air.num_loops} (depth={air.max_loop_depth}), "
             f"loop_loads=[vec_coal={air.loop_vec_coalesced_loads}, scalar_coal={air.loop_scalar_coalesced_loads}, "
             f"strided_gather={air.loop_strided_or_gather_loads}, uniform={air.loop_uniform_loads}], "
             f"max_vec={air.max_vec_load_bytes}B, simd_ops={air.simd_collectives}, mma_ops={air.mma_ops}, "
             f"barriers={air.barriers_total} (in_loop={air.barriers_in_loop}), "
-            f"static_smem={air.static_tg_bytes}B, est_live_regs={air.est_live_regs_32b}x32b"
+            f"{smem_s}, est_live_regs={air.est_live_regs_32b}x32b"
         )
         min_wave_wc = min(ch_est.workload_costs, key=lambda w: w.waves_per_core)
         lines.append(
