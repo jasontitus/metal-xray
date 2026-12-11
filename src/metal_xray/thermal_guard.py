@@ -1,0 +1,275 @@
+"""Opt-in macOS thermal gating and GPU clock-drift telemetry via `macmon`.
+
+Designed for laptop Apple Silicon chassis (e.g. M5 Max) where back-to-back
+benchmark arms or shader traces can thermally soak and droop GPU clock unless
+gated below a target die temperature and checked for median MHz drift.
+"""
+from __future__ import annotations
+
+import json
+import math
+import shutil
+import statistics
+import subprocess
+import threading
+import time
+from typing import Any
+
+
+def _find_macmon(macmon_bin: str | None = None) -> str | None:
+    if macmon_bin:
+        return macmon_bin
+    for candidate in ("macmon", "/opt/homebrew/bin/macmon", "/usr/local/bin/macmon"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    return None
+
+
+def parse_macmon_json_line(line: str) -> dict[str, float] | None:
+    """Parse one JSON object emitted by `macmon pipe` into normalized telemetry."""
+    text = line.strip()
+    if not text.startswith("{"):
+        return None
+    try:
+        raw = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    temp = raw.get("temp") or {}
+    gpu_usage = raw.get("gpu_usage") or []
+    memory = raw.get("memory") or {}
+    gpu_mhz = None
+    if isinstance(gpu_usage, list) and gpu_usage:
+        try:
+            gpu_mhz = float(gpu_usage[0])
+        except (TypeError, ValueError):
+            gpu_mhz = None
+    elif raw.get("gpu_freq_mhz") is not None:
+        try:
+            gpu_mhz = float(raw["gpu_freq_mhz"])
+        except (TypeError, ValueError):
+            gpu_mhz = None
+
+    def _flt(value: Any) -> float | None:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            v = float(value)
+            return v if math.isfinite(v) else None
+        except (TypeError, ValueError):
+            return None
+
+    swap_bytes = _flt(memory.get("swap_usage"))
+    return {
+        k: v for k, v in (
+            ("gpu_temp_c", _flt(temp.get("gpu_temp_avg"))),
+            ("cpu_temp_c", _flt(temp.get("cpu_temp_avg"))),
+            ("gpu_mhz", gpu_mhz if gpu_mhz is not None and math.isfinite(gpu_mhz) else None),
+            ("gpu_power_w", _flt(raw.get("gpu_power"))),
+            ("cpu_power_w", _flt(raw.get("cpu_power"))),
+            ("swap_gb", (swap_bytes / (1024.0 ** 3)) if swap_bytes is not None else None),
+        ) if v is not None
+    }
+
+
+def read_macmon_sample(
+    macmon_bin: str | None = None,
+    *,
+    interval_ms: int = 250,
+    timeout_s: float = 5.0,
+) -> dict[str, float] | None:
+    """Capture a single telemetry sample via `macmon pipe -s 1`, or None if unavailable."""
+    exe = _find_macmon(macmon_bin)
+    if not exe:
+        return None
+    try:
+        proc = subprocess.run(
+            [exe, "pipe", "-s", "1", "-i", str(int(interval_ms))],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        parsed = parse_macmon_json_line(line)
+        if parsed:
+            return parsed
+    return None
+
+
+def wait_thermal_gate(
+    max_temp_c: float,
+    *,
+    timeout_s: float = 180.0,
+    poll_s: float = 2.0,
+    macmon_bin: str | None = None,
+) -> dict[str, Any]:
+    """Wait until both GPU and CPU die temps drop below `max_temp_c`."""
+    if isinstance(max_temp_c, bool) or not isinstance(max_temp_c, (int, float)) or not math.isfinite(float(max_temp_c)) or float(max_temp_c) <= 0:
+        raise ValueError("thermal_gate_c must be a finite positive number")
+    target = float(max_temp_c)
+    t0 = time.monotonic()
+    last_sample: dict[str, float] | None = None
+    while True:
+        sample = read_macmon_sample(macmon_bin=macmon_bin)
+        if sample is None:
+            return {
+                "available": False,
+                "passed": False,
+                "target_c": target,
+                "reason": "macmon unavailable",
+                "waited_s": round(time.monotonic() - t0, 2),
+            }
+        last_sample = sample
+        gt = sample.get("gpu_temp_c")
+        ct = sample.get("cpu_temp_c")
+        if gt is not None and ct is not None and gt < target and ct < target:
+            return {
+                "available": True,
+                "passed": True,
+                "timed_out": False,
+                "target_c": target,
+                "gpu_temp_c": round(gt, 1),
+                "cpu_temp_c": round(ct, 1),
+                "waited_s": round(time.monotonic() - t0, 2),
+            }
+        if time.monotonic() - t0 >= timeout_s:
+            return {
+                "available": True,
+                "passed": False,
+                "timed_out": True,
+                "target_c": target,
+                "gpu_temp_c": round(gt, 1) if gt is not None else None,
+                "cpu_temp_c": round(ct, 1) if ct is not None else None,
+                "waited_s": round(time.monotonic() - t0, 2),
+            }
+        time.sleep(poll_s)
+
+
+def summarize_telemetry_samples(samples: list[dict[str, float]]) -> dict[str, Any]:
+    """Reduce raw `macmon` telemetry samples into summary clock/thermal/power statistics."""
+    if not samples:
+        return {"available": False, "samples": 0}
+    mhz = [s["gpu_mhz"] for s in samples if "gpu_mhz" in s]
+    gt = [s["gpu_temp_c"] for s in samples if "gpu_temp_c" in s]
+    ct = [s["cpu_temp_c"] for s in samples if "cpu_temp_c" in s]
+    gw = [s["gpu_power_w"] for s in samples if "gpu_power_w" in s]
+    cw = [s["cpu_power_w"] for s in samples if "cpu_power_w" in s]
+    swap = [s["swap_gb"] for s in samples if "swap_gb" in s]
+    return {
+        "available": True,
+        "samples": len(samples),
+        "gpu_mhz_median": round(statistics.median(mhz), 1) if mhz else None,
+        "gpu_mhz_min": round(min(mhz), 1) if mhz else None,
+        "gpu_mhz_max": round(max(mhz), 1) if mhz else None,
+        "gpu_temp_start_c": round(gt[0], 1) if gt else None,
+        "gpu_temp_peak_c": round(max(gt), 1) if gt else None,
+        "cpu_temp_peak_c": round(max(ct), 1) if ct else None,
+        "gpu_power_mean_w": round(statistics.mean(gw), 1) if gw else None,
+        "cpu_power_mean_w": round(statistics.mean(cw), 1) if cw else None,
+        "swap_peak_gb": round(max(swap), 2) if swap else None,
+    }
+
+
+class ClockThermalRecorder:
+    """Background `macmon pipe` sampler capturing GPU clock and die temperatures during a run."""
+
+    def __init__(self, *, macmon_bin: str | None = None, interval_ms: int = 250) -> None:
+        self._exe = _find_macmon(macmon_bin)
+        self._interval_ms = int(interval_ms)
+        self._samples: list[dict[str, float]] = []
+        self._stop = threading.Event()
+        self._proc: subprocess.Popen[str] | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def available(self) -> bool:
+        return self._exe is not None
+
+    def start(self) -> bool:
+        if not self._exe:
+            return False
+        try:
+            self._proc = subprocess.Popen(
+                [self._exe, "pipe", "-i", str(self._interval_ms)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+        except OSError:
+            self._proc = None
+            return False
+        self._thread = threading.Thread(target=self._reader, daemon=True)
+        self._thread.start()
+        return True
+
+    def _reader(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        for line in self._proc.stdout:
+            if self._stop.is_set():
+                break
+            parsed = parse_macmon_json_line(line)
+            if parsed:
+                self._samples.append(parsed)
+
+    def stop(self) -> dict[str, Any]:
+        self._stop.set()
+        if self._proc is not None:
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    self._proc.kill()
+                    self._proc.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            self._proc = None
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            self._thread = None
+        return summarize_telemetry_samples(self._samples)
+
+
+def evaluate_clock_drift(
+    baseline_medians: list[float],
+    candidate_medians: list[float],
+    *,
+    max_drift_mhz: float = 25.0,
+) -> dict[str, Any]:
+    """Compare baseline vs candidate median GPU MHz and flag clock-droop invalidation."""
+    if isinstance(max_drift_mhz, bool) or not isinstance(max_drift_mhz, (int, float)) or not math.isfinite(float(max_drift_mhz)) or float(max_drift_mhz) <= 0:
+        raise ValueError("max_drift_mhz must be a finite positive number")
+    if not baseline_medians or not candidate_medians:
+        return {
+            "available": False,
+            "clock_valid": None,
+            "max_drift_mhz": float(max_drift_mhz),
+            "baseline_median_mhz": None,
+            "candidate_median_mhz": None,
+            "delta_mhz": None,
+        }
+    b_med = statistics.median(baseline_medians)
+    c_med = statistics.median(candidate_medians)
+    delta = abs(c_med - b_med)
+    valid = delta <= float(max_drift_mhz)
+    out: dict[str, Any] = {
+        "available": True,
+        "clock_valid": valid,
+        "max_drift_mhz": float(max_drift_mhz),
+        "baseline_median_mhz": round(b_med, 1),
+        "candidate_median_mhz": round(c_med, 1),
+        "delta_mhz": round(delta, 1),
+    }
+    if not valid:
+        out["warning"] = (
+            f"Median GPU clock drifted by {delta:.1f} MHz "
+            f"(baseline {b_med:.1f} MHz vs candidate {c_med:.1f} MHz, limit {float(max_drift_mhz):.1f} MHz); "
+            "re-run after cooling."
+        )
+    return out

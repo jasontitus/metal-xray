@@ -1,0 +1,205 @@
+"""Unit & integration tests for P1 features: trace-to-AIR hotspot joining, actionable AIR details, and thermal/clock guards."""
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
+
+from metal_xray import air_analyzer, cli, thermal_guard, trace_analyzer
+
+
+class AirDiagnosticsAndMatchingTests(unittest.TestCase):
+    def test_mangled_prefix_and_glob_matching_and_clean_kernel_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            src = (
+                "#include <metal_stdlib>\n"
+                "using namespace metal;\n"
+                "static inline float helper_add(float a, float b) { return a + b; }\n"
+                "kernel void sushi_k_demo_16_1_2__u8_f16(device const uchar* w [[buffer(0)]], "
+                "device const bfloat* x [[buffer(1)]], device bfloat* y [[buffer(2)]], "
+                "constant uint& n [[buffer(3)]], uint tid [[thread_position_in_grid]]) {\n"
+                "  threadgroup float tgm[2048];\n"
+                "  tgm[tid & 2047u] = float(x[tid]);\n"
+                "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+                "  float acc = 0.0f;\n"
+                "  for (uint i = 0; i < n; ++i) {\n"
+                "    acc = helper_add(acc, float(w[tid + i]) * float(x[tid + i]));\n"
+                "  }\n"
+                "  y[tid] = bfloat(acc + tgm[tid & 2047u]);\n"
+                "}\n"
+            )
+            ir, backend, err = air_analyzer.compile_msl_to_air(src, metal_std="metal3.1", allow_remote=False)
+            self.assertIsNotNone(ir, err)
+
+            # Prefix match on __-mangled kernel name
+            prof = air_analyzer.parse_air_llvm_ir(
+                ir, function_name="sushi_k_demo_16_1_2", backend_tag=backend, metal_std="metal3.1", original_msl=src,
+            )
+            self.assertEqual(prof.function_name, "sushi_k_demo_16_1_2__u8_f16")
+            self.assertTrue(prof.bank_conflict_details)
+            self.assertEqual(prof.bank_conflict_details[0]["inner_dim"], 2048)
+            self.assertEqual(prof.bank_conflict_details[0]["bank_stride_bytes"], 8192)
+            self.assertIn("pad inner dim", prof.bank_conflict_details[0]["suggestion"])
+            self.assertTrue(prof.loop_load_details)
+            bufs = {row["buffer"] for row in prof.loop_load_details}
+            self.assertTrue(bufs & {"w", "x"})
+
+            # Glob match
+            prof_glob = air_analyzer.parse_air_llvm_ir(
+                ir, function_name="sushi_k_demo_*__u8_*", backend_tag=backend, metal_std="metal3.1", original_msl=src,
+            )
+            self.assertEqual(prof_glob.function_name, "sushi_k_demo_16_1_2__u8_f16")
+
+            # Missing function lists entry kernels cleanly without _GLOBAL__ / _Z noise
+            with self.assertRaises(ValueError) as ctx:
+                air_analyzer.parse_air_llvm_ir(
+                    ir, function_name="does_not_exist", backend_tag=backend, metal_std="metal3.1", original_msl=src,
+                )
+            msg = str(ctx.exception)
+            self.assertIn("sushi_k_demo_16_1_2__u8_f16", msg)
+            self.assertNotIn("_GLOBAL__", msg)
+
+
+class AnalyzeTraceAndSummaryTests(unittest.TestCase):
+    def invoke(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_analyze_trace_joins_xml_and_json_with_metal_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            src_dir = root / "shaders"
+            src_dir.mkdir()
+            kernel_file = src_dir / "hot.metal"
+            kernel_file.write_text(
+                "#include <metal_stdlib>\n"
+                "using namespace metal;\n"
+                "kernel void hot_demo__bf16(device const bfloat* x [[buffer(0)]], "
+                "device bfloat* y [[buffer(1)]], constant uint& n [[buffer(2)]], "
+                "uint tid [[thread_position_in_grid]]) {\n"
+                "  float acc = 0.0f;\n"
+                "  for (uint i = 0; i < n; ++i) acc += float(x[tid + i]);\n"
+                "  y[tid] = bfloat(acc);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            xml_path = root / "shader-intervals.xml"
+            xml_path.write_text(
+                '<trace-query-result><node><schema name="metal-shader-profiler-intervals">'
+                '<col><mnemonic>start</mnemonic></col><col><mnemonic>duration</mnemonic></col>'
+                '<col><mnemonic>name</mnemonic></col><col><mnemonic>process</mnemonic></col></schema>'
+                '<row><start>100000000</start><duration>9000000</duration><name fmt="load_only (1)"/>'
+                '<process id="p1" fmt="sushi (42)"><pid id="pid42">42</pid></process></row>'
+                '<row><start>3000000000</start><duration>500000</duration><name fmt="hot_demo__bf16 (2)"/><process ref="p1"/></row>'
+                '<row><start>3100000000</start><duration>100000</duration><name fmt="missing_kernel (3)"/><process ref="p1"/></row>'
+                '</node></trace-query-result>',
+                encoding="utf-8",
+            )
+            code, out, err = self.invoke([
+                "analyze-trace", str(xml_path),
+                "--start-after", "2.0",
+                "--source-dir", str(src_dir),
+                "--top", "5",
+                "--summary",
+                "--offline",
+            ])
+            self.assertEqual(code, 0, err or out)
+            report = json.loads(out)
+            self.assertEqual(report["analyzed_count"], 1)
+            self.assertEqual(report["unmatched_count"], 1)
+            self.assertEqual(report["hotspots"][0]["name"], "hot_demo__bf16")
+            self.assertEqual(report["hotspots"][0]["status"], "ok")
+            self.assertEqual(report["hotspots"][0]["air"]["max_vec_load_bytes"], 2)
+            self.assertEqual(report["hotspots"][1]["status"], "source_not_found")
+
+            # Also verify analyze --summary returns exit 0 on clean compile
+            code2, out2, err2 = self.invoke([
+                "analyze", str(kernel_file), "--function", "hot_demo", "--summary", "--offline",
+            ])
+            self.assertEqual(code2, 0, err2 or out2)
+            parsed2 = json.loads(out2)
+            self.assertEqual(parsed2["summary"]["function_name"], "hot_demo__bf16")
+            self.assertIn("loop_load_details", parsed2["summary"])
+
+
+class ThermalGuardTests(unittest.TestCase):
+    def test_parse_macmon_and_clock_drift_and_thermal_gate(self):
+        sample_line = json.dumps({
+            "gpu_usage": [1619, 0.95],
+            "gpu_power": 54.2,
+            "cpu_power": 11.4,
+            "temp": {"gpu_temp_avg": 46.5, "cpu_temp_avg": 44.2},
+            "memory": {"swap_usage": 1073741824},
+        })
+        parsed = thermal_guard.parse_macmon_json_line(sample_line)
+        self.assertIsNotNone(parsed)
+        self.assertAlmostEqual(parsed["gpu_mhz"], 1619.0)
+        self.assertAlmostEqual(parsed["gpu_temp_c"], 46.5)
+        self.assertAlmostEqual(parsed["swap_gb"], 1.0)
+
+        summary = thermal_guard.summarize_telemetry_samples([
+            {"gpu_mhz": 1619.0, "gpu_temp_c": 46.0, "cpu_temp_c": 44.0, "gpu_power_w": 50.0, "cpu_power_w": 10.0, "swap_gb": 0.5},
+            {"gpu_mhz": 1615.0, "gpu_temp_c": 58.0, "cpu_temp_c": 55.0, "gpu_power_w": 60.0, "cpu_power_w": 12.0, "swap_gb": 0.75},
+        ])
+        self.assertTrue(summary["available"])
+        self.assertEqual(summary["gpu_mhz_median"], 1617.0)
+        self.assertEqual(summary["gpu_temp_peak_c"], 58.0)
+
+        ok_drift = thermal_guard.evaluate_clock_drift([1619.0, 1618.0], [1615.0, 1619.0], max_drift_mhz=25.0)
+        self.assertTrue(ok_drift["clock_valid"])
+        self.assertNotIn("warning", ok_drift)
+
+        bad_drift = thermal_guard.evaluate_clock_drift([1619.0], [1560.0], max_drift_mhz=25.0)
+        self.assertFalse(bad_drift["clock_valid"])
+        self.assertIn("warning", bad_drift)
+
+        # wait_thermal_gate retries until cool
+        samples = iter([
+            {"gpu_temp_c": 55.0, "cpu_temp_c": 48.0},
+            {"gpu_temp_c": 47.0, "cpu_temp_c": 45.0},
+        ])
+        with patch.object(thermal_guard, "read_macmon_sample", side_effect=lambda **kw: next(samples)), \
+             patch.object(thermal_guard.time, "sleep", return_value=None):
+            gate = thermal_guard.wait_thermal_gate(50.0, timeout_s=30.0, poll_s=0.1)
+        self.assertTrue(gate["passed"])
+        self.assertEqual(gate["gpu_temp_c"], 47.0)
+
+        # Unavailable macmon degrades cleanly
+        with patch.object(thermal_guard, "read_macmon_sample", return_value=None):
+            unavail = thermal_guard.wait_thermal_gate(50.0)
+        self.assertFalse(unavail["available"])
+        self.assertFalse(unavail["passed"])
+
+    def test_cli_llmprobe_forwards_thermal_gate_flags(self):
+        seen = {}
+
+        def fake_abba(*args, **kwargs):
+            seen["args"] = args
+            seen["kwargs"] = kwargs
+            return {"ok": True, "mode": "abba"}
+
+        with patch("metal_xray.llmprobe_runner.run_llmprobe_abba", side_effect=fake_abba):
+            out = io.StringIO()
+            with tempfile.TemporaryDirectory() as directory, redirect_stdout(out):
+                code = cli.main([
+                    "llmprobe",
+                    "--baseline-cmd", "base --port {port}",
+                    "--candidate-cmd", "cand --port {port}",
+                    "--thermal-gate", "50",
+                    "--max-clock-drift-mhz", "20",
+                    "--output", str(Path(directory) / "run"),
+                ])
+        self.assertEqual(code, 0)
+        self.assertEqual(seen["kwargs"]["thermal_gate_c"], 50.0)
+        self.assertEqual(seen["kwargs"]["max_clock_drift_mhz"], 20.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -32,6 +32,7 @@ import urllib.error
 import urllib.request
 
 from .autotuner import _resolve_default_lock_sh, local_worker_hygiene
+from .thermal_guard import ClockThermalRecorder, evaluate_clock_drift, wait_thermal_gate
 
 
 _SPEC_MODE_RE = re.compile(r"\[spec-stats\]\s+mode=(\w+)")
@@ -334,25 +335,33 @@ def probe_live_endpoint(
     label: str | None = None,
     llmprobe_cmd: str | None = None,
     timeout_s: float = 1800.0,
+    thermal_gate_c: float | None = None,
 ) -> dict[str, Any]:
     out = Path(output_dir).expanduser().absolute()
     if out.exists():
         raise FileExistsError(f"Output directory already exists: {out}")
     out.mkdir(parents=True, exist_ok=False)
     save_path = out / "llmprobe.json"
-    res = _run_llmprobe_cli(
-        url,
-        save_path,
-        model=model,
-        rungs=rungs,
-        runs=runs,
-        full=full,
-        label=label,
-        llmprobe_cmd=llmprobe_cmd,
-        timeout_s=timeout_s,
-    )
+    gate_info = wait_thermal_gate(thermal_gate_c) if thermal_gate_c is not None else None
+    recorder = ClockThermalRecorder() if thermal_gate_c is not None else None
+    if recorder is not None:
+        recorder.start()
+    try:
+        res = _run_llmprobe_cli(
+            url,
+            save_path,
+            model=model,
+            rungs=rungs,
+            runs=runs,
+            full=full,
+            label=label,
+            llmprobe_cmd=llmprobe_cmd,
+            timeout_s=timeout_s,
+        )
+    finally:
+        telemetry = recorder.stop() if recorder is not None else None
     metrics = extract_llmprobe_metrics(res["report"])
-    summary = {
+    summary: dict[str, Any] = {
         "ok": True,
         "mode": "endpoint",
         "url": url,
@@ -361,6 +370,10 @@ def probe_live_endpoint(
         "report_path": res["report_path"],
         "metrics": metrics,
     }
+    if gate_info is not None:
+        summary["thermal_gate"] = gate_info
+    if telemetry is not None:
+        summary["telemetry"] = telemetry
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
 
@@ -506,6 +519,8 @@ def run_llmprobe_abba(
     llmprobe_cmd: str | None = None,
     allow_contended: bool = False,
     lock_max_min: int = 15,
+    thermal_gate_c: float | None = None,
+    max_clock_drift_mhz: float = 25.0,
 ) -> dict[str, Any]:
     if host not in ("127.0.0.1", "localhost"):
         raise ValueError("Owned ABBA server launches must bind loopback (127.0.0.1 or localhost)")
@@ -543,6 +558,8 @@ def run_llmprobe_abba(
         srv_env = _default_npx_env()
         srv_env["HOME"] = str(scratch_home)
 
+        gate_info = wait_thermal_gate(thermal_gate_c) if thermal_gate_c is not None else None
+        telemetry: dict[str, Any] | None = None
         with _gpu_lock_context(f"metal-xray-llmprobe-{arm}-p{arm_pass}", lock_max_min=lock_max_min, enabled=True):
             _assert_port_free(host, port)
             with server_log.open("wb") as log_stream:
@@ -554,9 +571,12 @@ def run_llmprobe_abba(
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
                 )
+                recorder = ClockThermalRecorder() if thermal_gate_c is not None else None
                 try:
                     discovered_model = _wait_http_ready(host, port, proc, server_log, ready_timeout_s)
                     target_model = model or discovered_model
+                    if recorder is not None:
+                        recorder.start()
                     probe_res = _run_llmprobe_cli(
                         f"{host}:{port}",
                         report_json,
@@ -569,6 +589,8 @@ def run_llmprobe_abba(
                         timeout_s=probe_timeout_s,
                     )
                 finally:
+                    if recorder is not None:
+                        telemetry = recorder.stop()
                     try:
                         os.killpg(proc.pid, signal.SIGTERM)
                     except ProcessLookupError:
@@ -585,7 +607,7 @@ def run_llmprobe_abba(
 
         log_txt = server_log.read_text(encoding="utf-8", errors="replace")
         metrics = extract_llmprobe_metrics(probe_res["report"], server_log_text=log_txt)
-        recorded_passes.append({
+        pass_entry: dict[str, Any] = {
             "step": step_idx,
             "pass_id": pass_id,
             "arm": arm,
@@ -595,12 +617,17 @@ def run_llmprobe_abba(
             "report_path": str(report_json),
             "server_log": str(server_log),
             "metrics": metrics,
-        })
+        }
+        if gate_info is not None:
+            pass_entry["thermal_gate"] = gate_info
+        if telemetry is not None:
+            pass_entry["telemetry"] = telemetry
+        recorded_passes.append(pass_entry)
         if step_idx + 1 < len(schedule) and settle_seconds > 0:
             time.sleep(settle_seconds)
 
     comparison = summarize_abba_passes(recorded_passes)
-    summary = {
+    summary: dict[str, Any] = {
         "ok": True,
         "mode": "abba",
         "rounds": rounds,
@@ -612,5 +639,17 @@ def run_llmprobe_abba(
         "comparison": comparison,
         "passes": recorded_passes,
     }
+    if thermal_gate_c is not None:
+        base_mhz = [
+            p["telemetry"]["gpu_mhz_median"]
+            for p in recorded_passes
+            if p["arm"] == "baseline" and p.get("telemetry", {}).get("gpu_mhz_median") is not None
+        ]
+        cand_mhz = [
+            p["telemetry"]["gpu_mhz_median"]
+            for p in recorded_passes
+            if p["arm"] == "candidate" and p.get("telemetry", {}).get("gpu_mhz_median") is not None
+        ]
+        summary["clock_check"] = evaluate_clock_drift(base_mhz, cand_mhz, max_drift_mhz=max_clock_drift_mhz)
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary

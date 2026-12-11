@@ -967,6 +967,7 @@ def shader_profile(
     end_before=None,
     bucket_seconds=None,
     metal3_counters=False,
+    thermal_gate_c=None,
 ):
     """Rank Metal kernels by sampled GPU time from a prompt-mode or sushi bench trace."""
     if sys.platform != "darwin" or not shutil.which("xcrun"):
@@ -1009,6 +1010,14 @@ def shader_profile(
     except BaseException:
         os.close(fd)
         raise
+    gate_info = None
+    recorder = None
+    telemetry = None
+    if thermal_gate_c is not None:
+        from .thermal_guard import ClockThermalRecorder, wait_thermal_gate
+        gate_info = wait_thermal_gate(thermal_gate_c)
+        recorder = ClockThermalRecorder()
+        recorder.start()
     with os.fdopen(fd, "wb") as log_stream:
         process = subprocess.Popen(record, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
                                    stdout=log_stream, stderr=subprocess.STDOUT, start_new_session=True)
@@ -1019,6 +1028,9 @@ def shader_profile(
             if isinstance(exc, subprocess.TimeoutExpired):
                 raise ValueError("xctrace record timed out; see record.log") from None
             raise
+        finally:
+            if recorder is not None:
+                telemetry = recorder.stop()
     if process.returncode:
         raise ValueError("xctrace record failed; see record.log")
     if _sha(command[0]) != executable_hash:
@@ -1074,6 +1086,10 @@ def shader_profile(
               "max_tokens": max_tokens, "executable_sha256": executable_hash,
               "process": target, "record": record, "scope": scope, "limitations": limitations,
               **intervals}
+    if gate_info is not None:
+        report["thermal_gate"] = gate_info
+    if telemetry is not None:
+        report["telemetry"] = telemetry
     if not intervals["kernels"] or not intervals["matched_rows"]:
         if intervals.get("window_excluded_rows", 0) > 0:
             reason = "no shader samples fell inside the requested time window"
