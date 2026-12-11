@@ -105,7 +105,9 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             air.pso_static_tg_bytes = int(rows[0]["pso_static_tg_bytes"])
 
     est = evaluate_kernel_cost(air, dispatch, workloads, chip, family=args.family)
-    if getattr(args, "summary", False):
+    out_fmt = getattr(args, "output_format", "json")
+    if getattr(args, "summary", False) or out_fmt != "json":
+        from .reporting import format_analyze_report
         from .trace_analyzer import compact_air_summary
         out: dict[str, Any] = {
             "backend": backend,
@@ -114,7 +116,10 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         }
         if prep_info:
             out["preprocessing"] = prep_info
-        print(json.dumps(out, indent=2))
+        if out_fmt == "json":
+            print(json.dumps(out, indent=2))
+        else:
+            print(format_analyze_report(out, fmt=out_fmt))
         return 0 if air.available else 2
     out = {
         "backend": backend,
@@ -129,9 +134,11 @@ def cmd_analyze(args: argparse.Namespace) -> int:
 
 
 def cmd_analyze_trace(args: argparse.Namespace) -> int:
+    from .reporting import format_trace_analysis_report
     from .trace_analyzer import analyze_trace_hotspots
     fc_json = _load_optional_json_arg(getattr(args, "fc_json", None), "--fc-json")
     fc_values = parse_function_constants(getattr(args, "fc_items", None), fc_json)
+    out_fmt = getattr(args, "output_format", "json")
     report = analyze_trace_hotspots(
         args.trace,
         args.source_dirs,
@@ -146,9 +153,16 @@ def cmd_analyze_trace(args: argparse.Namespace) -> int:
         pid=args.pid,
         start_after=args.start_after,
         end_before=args.end_before,
-        summary_only=args.summary,
+        summary_only=args.summary or out_fmt != "json",
     )
-    print(json.dumps(report, indent=2, allow_nan=False))
+    if getattr(args, "report_md", None):
+        md_path = Path(args.report_md).expanduser()
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(format_trace_analysis_report(report, fmt="markdown") + "\n", encoding="utf-8")
+    if out_fmt == "json":
+        print(json.dumps(report, indent=2, allow_nan=False))
+    else:
+        print(format_trace_analysis_report(report, fmt=out_fmt))
     return 0 if report.get("analyzed_count", 0) > 0 else 2
 
 
@@ -414,6 +428,16 @@ def cmd_engine_workflow(args: argparse.Namespace) -> int:
         from .capture_provenance import prepare_candidate
         report = prepare_candidate(args.manifest, args.source, args.output)
     report = {"ok": True, **report}
+    if args.cmd == "shader-profile":
+        from .reporting import format_shader_profile_report
+        if getattr(args, "report_md", None):
+            md_path = Path(args.report_md).expanduser()
+            md_path.parent.mkdir(parents=True, exist_ok=True)
+            md_path.write_text(format_shader_profile_report(report, fmt="markdown") + "\n", encoding="utf-8")
+        out_fmt = getattr(args, "output_format", "json")
+        if out_fmt != "json":
+            print(format_shader_profile_report(report, fmt=out_fmt))
+            return 0 if report["ok"] is True else 2
     print(json.dumps(report, indent=2, allow_nan=False))
     return 0 if report["ok"] is True else 2
 
@@ -526,12 +550,13 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--fc", action="append", default=[], dest="fc_items", help="Materialize Metal function_constant INDEX=VALUE before AIR/PSO analysis (repeatable, e.g. --fc 0=64 --fc 1=8)")
     pa.add_argument("--fc-json", default=None, help="JSON object or file of function_constant index -> value pairs")
     pa.add_argument("--summary", action="store_true", help="Emit compact high-signal AIR summary JSON and exit 0 on clean compile")
+    pa.add_argument("--format", choices=["json", "table", "markdown"], default="json", dest="output_format", help="Output format (default: json)")
     pa.add_argument("--offline", action="store_true", help="Disable remote SSH `xcrun metal` compiler fallback")
     pa.set_defaults(func=cmd_analyze)
 
     pat = sub.add_parser("analyze-trace", help="Resolve top-N hottest kernels from shader-profile.json or shader-intervals.xml to .metal sources and run AIR forensics")
     pat.add_argument("trace", help="Path to shader-profile.json or shader-intervals.xml")
-    pat.add_argument("--source-dir", action="append", required=True, dest="source_dirs", help="Directory containing .metal shader sources (repeatable)")
+    pat.add_argument("--source-dir", action="append", required=True, dest="source_dirs", help="Directory or .metal file containing shader sources (repeatable)")
     pat.add_argument("--top", type=int, default=8, help="Maximum number of hottest kernels to analyze (default: 8)")
     pat.add_argument("--min-share", type=float, default=0.0, help="Minimum GPU share [0..1] to include")
     pat.add_argument("--chip", default="m5_max_40c", help=f"Chip profile ({', '.join(APPLE_SILICON_PROFILES)})")
@@ -544,6 +569,8 @@ def build_parser() -> argparse.ArgumentParser:
     pat.add_argument("--end-before", type=float, default=None, help="Trace window end in seconds (for shader-intervals.xml)")
     pat.add_argument("--reflect-pso", action="store_true", help="Query local Metal PSO thread/threadgroup limits")
     pat.add_argument("--summary", action="store_true", help="Emit compact high-signal AIR summaries per hotspot")
+    pat.add_argument("--format", choices=["json", "table", "markdown"], default="json", dest="output_format", help="Output format (default: json)")
+    pat.add_argument("--report-md", default=None, help="Also write a PR-ready Markdown report to this path")
     pat.add_argument("--offline", action="store_true", help="Disable remote SSH `xcrun metal` compiler fallback")
     pat.set_defaults(func=cmd_analyze_trace)
 
@@ -696,6 +723,8 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--bucket-seconds", type=float, default=None, help="Emit wall-time phase buckets of this width in seconds")
             command.add_argument("--metal3-counters", action="store_true", help="Force SUSHI_METAL4=0 so xctrace emits Metal GPU shader-profiler intervals")
             command.add_argument("--thermal-gate", type=float, default=None, help="Wait for GPU & CPU < TEMP_C via macmon before tracing and record clock/thermal telemetry")
+            command.add_argument("--format", choices=["json", "table", "markdown"], default="json", dest="output_format", help="Output format (default: json)")
+            command.add_argument("--report-md", default=None, help="Also write a PR-ready Markdown report to this path")
         command.add_argument("--output", required=True, help="New private evidence directory")
         command.set_defaults(func=cmd_engine_workflow)
 

@@ -58,13 +58,17 @@ def compact_air_summary(profile: AIRKernelProfile | dict[str, Any]) -> dict[str,
 
 
 def index_metal_sources(source_dirs: Sequence[str | Path]) -> dict[str, Path]:
-    """Scan `.metal` files under `source_dirs` and map kernel names/host_names to their source file."""
+    """Scan `.metal` files under `source_dirs` (directories or individual `.metal` files)."""
     index: dict[str, Path] = {}
-    for raw_dir in source_dirs:
-        root = Path(raw_dir).expanduser().resolve(strict=True)
-        if not root.is_dir():
-            raise ValueError(f"source_dir is not a directory: {raw_dir}")
-        for path in sorted(root.rglob("*.metal")):
+    for raw_entry in source_dirs:
+        root = Path(raw_entry).expanduser().resolve(strict=True)
+        if root.is_file():
+            paths = [root]
+        elif root.is_dir():
+            paths = sorted(root.rglob("*.metal"))
+        else:
+            raise ValueError(f"source path is neither a file nor directory: {raw_entry}")
+        for path in paths:
             try:
                 text = path.read_text(encoding="utf-8", errors="ignore")
             except OSError:

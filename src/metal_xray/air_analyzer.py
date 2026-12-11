@@ -1681,7 +1681,7 @@ def _compute_stride_state(
                         if r != lhs and r[1:] not in label_set and r not in fn_info.type_names
                     ]
 
-                if rhs.startswith(("getelementptr", "bitcast", "addrspacecast")):
+                if rhs.startswith(("getelementptr", "bitcast", "addrspacecast", "phi ", "select ")):
                     for r in ops_used:
                         if r in ptr_origin:
                             ptr_origin[lhs] = ptr_origin[r]
@@ -1960,7 +1960,7 @@ def _analyze_disjoint_tg_aliasing(
                 if not lm:
                     continue
                 lhs, rhs = lm.group(1), lm.group(2)
-                if rhs.startswith(("getelementptr", "bitcast", "addrspacecast")):
+                if rhs.startswith(("getelementptr", "bitcast", "addrspacecast", "phi ", "select ")):
                     for r in _SSA_REG_RE.findall(rhs):
                         if r != lhs and r in alloca_origin:
                             alloca_origin[lhs] = alloca_origin[r]

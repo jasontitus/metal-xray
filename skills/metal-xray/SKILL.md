@@ -31,14 +31,22 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, and autonomous Inkling adapter 
    ./scripts/metal-xray shader-profile engine.json \
      --prompt "Explain Apple Silicon threadgroup memory." \
      --seconds 10 --max-tokens 128 --output runs/profile-01
+   # For Sushi Metal 4 engines: force Metal 3 counters, inspect 2s phase buckets, and slice past load/prefill:
+   ./scripts/metal-xray shader-profile sushi.json --metal3-counters \
+     --bucket-seconds 2 --start-after 4.0 --seconds 35 --max-tokens 512 \
+     --format markdown --output runs/profile-sushi
    ```
-   Inspect `runs/profile-01/shader-profile.json` and target kernels with `>= 5–10%` decode or prefill GPU share. Stop optimizing a kernel once its share or remaining headroom cannot move end-to-end tok/s.
+   Inspect `runs/profile-01/shader-profile.json` (or `--format markdown` / `--report-md`) and target kernels with `>= 5–10%` decode or prefill GPU share. Stop optimizing a kernel once its share or remaining headroom cannot move end-to-end tok/s.
 
 3. **Run AIR compiler forensics + hardware PSO reflection.**
-   Works directly on `.metal` files **and** `.zig` files embedding Metal multiline strings or `@embedFile(...)`:
+   Works directly on `.metal` files (with `-I`/`-D`/`--fc` specialization), `.zig` files embedding Metal multiline strings or `@embedFile(...)`, and directly across a trace's top-N hotspots via `analyze-trace`:
    ```bash
    ./scripts/metal-xray analyze path/to/kernel.zig --zig-symbol MY_SOURCE \
-     --function my_kernel --chip m2_max_38c --reflect-pso
+     --function my_kernel --chip m2_max_38c --reflect-pso --format markdown
+   ./scripts/metal-xray analyze path/to/quantized.metal -I path/to/include \
+     --fc 0=64 --fc 1=8 --function affine_qmv_fast_fc_bfloat16_t --format table
+   ./scripts/metal-xray analyze-trace runs/profile-sushi/shader-intervals.xml \
+     --start-after 4.0 --source-dir path/to/generated-metal --top 8 --format markdown
    ./scripts/metal-xray dossier --phase turn2 --kernel path/to/kernel.zig \
      --zig-symbol MY_SOURCE --function my_kernel --chips m2_max_38c,m4_pro_14c
    ```
@@ -65,7 +73,7 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, and autonomous Inkling adapter 
      ./scripts/metal-xray llmprobe \
        --baseline-cmd '/path/to/base-engine --serve --model /path/to/model --port {port} --warmup-full' \
        --candidate-cmd '/path/to/cand-engine --serve --model /path/to/model --port {port} --warmup-full' \
-       --rungs 4k,16k --rounds 1 --settle-seconds 10 --output runs/llmprobe-abba
+       --rungs 4k,16k --rounds 1 --settle-seconds 10 --thermal-gate 50 --max-clock-drift-mhz 25 --output runs/llmprobe-abba
      ```
    - Verify `[spec-stats] mode=` engagement (`baseline_spec_modes` vs `candidate_spec_modes` in `summary.json`) so a speculative-decoding mode drop is never misread, and never diff numbers across different benchmark methodologies (`llmprobe --bench-only` vs internal `sushi bench`).
 
