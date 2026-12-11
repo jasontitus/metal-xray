@@ -335,6 +335,12 @@ int main(int argc, const char* argv[]) {
                 }
                 NSString* fn_name = st[@"function_name"] ?: req[@"function_name"] ?: @"kernel_main";
                 id<MTLFunction> base_fn = [lib newFunctionWithName:fn_name];
+                if (!base_fn) {
+                    // Report the missing entry point before any constant validation can mask it.
+                    plan.error_msg = [NSString stringWithFormat:@"missing function %@", fn_name];
+                    ok = false;
+                    break;
+                }
                 MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
                 NSArray* consts = st[@"constants"] ?: @[];
                 std::set<NSUInteger> supplied_constants;
@@ -527,6 +533,33 @@ int main(int argc, const char* argv[]) {
                             plan.error_msg = [NSString stringWithFormat:@"missing used buffer binding %lu", arg.index];
                             ok = false; break;
                         }
+                        if (arg.type == MTLArgumentTypeBuffer) {
+                            // A nonempty binding must hold at least one reflected data element
+                            // (the pointee for pointers, the whole struct for references), or the
+                            // kernel reads deterministic guard bytes that every candidate agrees on.
+                            // Zero-byte bindings stay legal: they are the empty-extent diagnostics.
+                            size_t ordinal = bindings.at(arg.index);
+                            NSDictionary* bound_spec = buf_specs[ordinal];
+                            uint64_t bound_bytes = 0;
+                            if (unsigned_number(bound_spec[@"size_bytes"], bound_bytes) && bound_bytes > 0 &&
+                                bound_bytes < (uint64_t)arg.bufferDataSize) {
+                                plan.error_msg = [NSString stringWithFormat:
+                                    @"buffer binding %lu has %llu bytes, shorter than its reflected %lu-byte argument",
+                                    (unsigned long)arg.index, (unsigned long long)bound_bytes,
+                                    (unsigned long)arg.bufferDataSize];
+                                ok = false; break;
+                            }
+                        }
+                        if (arg.type == MTLArgumentTypeThreadgroupMemory) {
+                            // Dynamic threadgroup memory is only ever set at index 0.
+                            NSUInteger required_tg = std::max<NSUInteger>(arg.threadgroupMemoryDataSize, 1);
+                            if (arg.index != 0 || dyn_tg < required_tg) {
+                                plan.error_msg = [NSString stringWithFormat:
+                                    @"threadgroup memory argument %lu requires index 0 and dynamic_tg_bytes >= %lu (got %u)",
+                                    (unsigned long)arg.index, (unsigned long)required_tg, dyn_tg];
+                                ok = false; break;
+                            }
+                        }
                         if (arg.type == MTLArgumentTypeTexture || arg.type == MTLArgumentTypeSampler) {
                             plan.error_msg = @"texture and sampler arguments are not supported"; ok = false; break;
                         }
@@ -574,8 +607,17 @@ int main(int argc, const char* argv[]) {
             ? std::min(hard_cap_bytes, (uint64_t)[req[@"max_alloc_mb"] unsignedLongLongValue] * 1024ULL * 1024ULL)
             : default_cap_bytes;
 
-        double atol = [req[@"atol"] ?: @1e-2 doubleValue];
-        double rtol = [req[@"rtol"] ?: @1e-2 doubleValue];
+        // Absent tolerances take the default; JSON null, strings and booleans are rejected
+        // rather than silently coerced by -doubleValue (or crashing on NSNull).
+        auto tolerance_value = [&](id value, double fallback, NSString* name) -> double {
+            if (value == nil) return fallback;
+            if (![value isKindOfClass:[NSNumber class]] ||
+                CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID())
+                fail([NSString stringWithFormat:@"%@ must be a number", name]);
+            return [(NSNumber*)value doubleValue];
+        };
+        double atol = tolerance_value(req[@"atol"], 1e-2, @"atol");
+        double rtol = tolerance_value(req[@"rtol"], 1e-2, @"rtol");
         if (!std::isfinite(atol) || !std::isfinite(rtol) || atol < 0 || rtol < 0)
             fail(@"tolerances must be finite and nonnegative");
         bool bit_exact = [req[@"bit_exact"] boolValue];
@@ -591,7 +633,10 @@ int main(int argc, const char* argv[]) {
         };
         std::vector<CheckTarget> check_targets;
         std::map<size_t, size_t> checked_ordinals;
-        NSString* check_dtype = req[@"check_dtype"] ?: @"f32";
+        // JSON null means absent, exactly like an omitted key.
+        id raw_check_dtype = req[@"check_dtype"];
+        NSString* check_dtype = (raw_check_dtype == nil || raw_check_dtype == [NSNull null])
+            ? @"f32" : (NSString*)raw_check_dtype;
         uint64_t ref_idx = 0;
         if (req[@"checks"] != nil) {
             if (req[@"check_buffer_index"] != nil)
@@ -608,14 +653,15 @@ int main(int argc, const char* argv[]) {
                 if (!unsigned_number(cdict[@"buffer_index"], slot) || !buffer_slots.count(slot) ||
                     !seen_slots.insert(slot).second)
                     fail(@"checks buffer_index must name a unique allocated binding");
-                NSString* dt_name = cdict[@"dtype"] ?: check_dtype;
+                id raw_dt = cdict[@"dtype"];
+                NSString* dt_name = (raw_dt == nil || raw_dt == [NSNull null]) ? check_dtype : (NSString*)raw_dt;
                 if (![dt_name isKindOfClass:[NSString class]]) fail(@"unsupported check dtype");
                 OutputType dt = output_type(dt_name);
                 if (!dt.bytes) fail(@"unsupported check dtype");
                 if (!unsigned_number(cdict[@"elements"], elems))
                     fail(@"correctness requires explicit nonnegative elements");
-                double catol = cdict[@"atol"] ? [cdict[@"atol"] doubleValue] : atol;
-                double crtol = cdict[@"rtol"] ? [cdict[@"rtol"] doubleValue] : rtol;
+                double catol = tolerance_value(cdict[@"atol"], atol, @"checks atol");
+                double crtol = tolerance_value(cdict[@"rtol"], rtol, @"checks rtol");
                 if (!std::isfinite(catol) || !std::isfinite(crtol) || catol < 0 || crtol < 0)
                     fail(@"tolerances must be finite and nonnegative");
                 size_t ord = buffer_slots.at(slot);

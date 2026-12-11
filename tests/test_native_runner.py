@@ -545,6 +545,111 @@ class TestNativeRunner(unittest.TestCase):
         self.assertIn("declared index", res["results"][0]["error"])
         self.assertNotIn("missing required function constant 13", res["results"][0]["error"])
 
+    def test_missing_function_is_reported_before_constant_validation(self) -> None:
+        req = self.request()
+        req["candidates"][1]["function_name"] = "does_not_exist"
+        req["candidates"][1]["constants"] = [{"index": 3, "type": "bool", "value": True}]
+        row = self.run_request(req)["results"][1]
+        self.assertFalse(row["ok"])
+        self.assertIn("missing function does_not_exist", row["error"])
+
+    def test_short_reference_binding_is_rejected_but_empty_pointer_extent_is_not(self) -> None:
+        prefix = "#include <metal_stdlib>\nusing namespace metal;\nstruct P { uint a; uint b; uint c; uint d; };\n"
+        body = "(device uint* out [[buffer(0)]], constant P& p [[buffer(1)]]) { out[0] = p.d; }\n"
+        req = self.request()
+        req["source"] = prefix + "kernel void base" + body + "kernel void candidate" + body
+        req["buffers"] = [{"binding_index": 0, "size_bytes": 4, "writable": True},
+                          {"binding_index": 1, "size_bytes": 4, "init": "scalar_u32", "value": 9}]
+        result = self.run_request(req)
+        self.assertFalse(result["ok"])
+        self.assertIn("shorter than its reflected 16-byte argument", result["results"][0]["error"])
+        req["buffers"][1] = {"binding_index": 1, "size_bytes": 16}
+        result = self.run_request(req)
+        self.assertTrue(all(row["parity_ok"] for row in result["results"]), result)
+        # Zero-byte pointer bindings remain the empty-extent diagnostic case.
+        req = self.request(dtype="u8", metal_type="uchar", elements=0)
+        for candidate in req["candidates"]:
+            candidate["grid"] = [0]
+        result = self.run_request(req)
+        self.assertTrue(all(row["parity_ok"] for row in result["results"]), result)
+
+    def test_threadgroup_memory_arguments_require_index_zero_dynamic_bytes(self) -> None:
+        def source(index: int) -> str:
+            body = (f"(device uint* out [[buffer(0)]], threadgroup uint* scratch [[threadgroup({index})]], "
+                    "uint gid [[thread_position_in_grid]]) { scratch[0] = 1; "
+                    "threadgroup_barrier(mem_flags::mem_threadgroup); if (gid < 1u) out[gid] = scratch[0]; }\n")
+            return ("#include <metal_stdlib>\nusing namespace metal;\n"
+                    "kernel void base" + body + "kernel void candidate" + body)
+        req = self.request()
+        req["source"] = source(0)
+        result = self.run_request(req)
+        self.assertFalse(result["ok"])
+        self.assertIn("threadgroup memory argument 0", result["results"][0]["error"])
+        for candidate in req["candidates"]:
+            candidate["dynamic_tg_bytes"] = 16
+        result = self.run_request(req)
+        self.assertTrue(all(row["parity_ok"] for row in result["results"]), result)
+        req["source"] = source(1)
+        result = self.run_request(req)
+        self.assertFalse(result["ok"])
+        self.assertIn("threadgroup memory argument 1", result["results"][0]["error"])
+
+    def test_null_check_dtype_is_absent_and_tolerances_must_be_numbers(self) -> None:
+        req = self.request("out[gid] = 1.0f;", dtype="f32", metal_type="float")
+        req["check_dtype"] = None
+        result = self.run_request(req)
+        self.assertTrue(all(row["parity_ok"] for row in result["results"]), result)
+        for value in (None, "0.1", True):
+            with self.subTest(atol=value):
+                bad = copy.deepcopy(req)
+                bad["atol"] = value
+                result = self.run_request(bad)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"], "atol must be a number")
+        checks = copy.deepcopy(req)
+        del checks["check_buffer_index"], checks["check_elements"], checks["check_dtype"]
+        checks["checks"] = [{"buffer_index": 0, "elements": 1, "dtype": None}]
+        result = self.run_request(checks)
+        self.assertTrue(all(row["parity_ok"] for row in result["results"]), result)
+        checks["checks"][0]["rtol"] = None
+        result = self.run_request(checks)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "checks rtol must be a number")
+
+
+class TestNativeRunnerSourceContracts(unittest.TestCase):
+    """Platform-independent guards for runner contracts that only real Metal can execute."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = Path(__file__).resolve().parents[1]
+        cls.source = (root / "src" / "metal_xray" / "native" / "metal_runner.mm").read_text(encoding="utf-8")
+
+    def test_missing_function_checked_before_constants(self) -> None:
+        lookup = self.source.index("id<MTLFunction> base_fn = [lib newFunctionWithName:fn_name];")
+        missing = self.source.index('@"missing function %@", fn_name]', lookup)
+        constants = self.source.index("MTLFunctionConstantValues* fcv", lookup)
+        self.assertLess(missing, constants)
+
+    def test_reflected_buffer_and_threadgroup_sizes_are_enforced(self) -> None:
+        self.assertIn("bound_bytes > 0 &&\n                                bound_bytes < (uint64_t)arg.bufferDataSize",
+                      self.source)
+        self.assertIn("arg.type == MTLArgumentTypeThreadgroupMemory", self.source)
+        self.assertIn("std::max<NSUInteger>(arg.threadgroupMemoryDataSize, 1)", self.source)
+        self.assertIn("arg.index != 0 || dyn_tg < required_tg", self.source)
+
+    def test_null_dtype_is_absent_and_tolerances_are_type_checked(self) -> None:
+        self.assertIn("raw_check_dtype == [NSNull null]", self.source)
+        self.assertIn("raw_dt == [NSNull null]", self.source)
+        self.assertNotIn('[req[@"atol"] ?: @1e-2 doubleValue]', self.source)
+        self.assertNotIn('[cdict[@"atol"] doubleValue]', self.source)
+        for call in ('tolerance_value(req[@"atol"], 1e-2, @"atol")',
+                     'tolerance_value(req[@"rtol"], 1e-2, @"rtol")',
+                     'tolerance_value(cdict[@"atol"], atol, @"checks atol")',
+                     'tolerance_value(cdict[@"rtol"], rtol, @"checks rtol")'):
+            self.assertIn(call, self.source)
+        self.assertIn("CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()", self.source)
+
 
 class TestDifferentialResponseValidation(unittest.TestCase):
     def test_malformed_and_global_failures_remain_fatal_with_healthy_rows(self) -> None:
