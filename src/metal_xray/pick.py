@@ -43,6 +43,7 @@ from .autotuner import check_remote_worker_status, local_worker_hygiene, run_pro
 CACHE_ENV = "METAL_XRAY_PICK_CACHE"
 DEFAULT_CACHE = "~/.metal-xray/pick.json"
 FAMILIES = ("apple7", "apple8", "apple9", "apple10")
+DEFAULT_METAL_STD = "metal3.2"
 
 _DEFAULT_RUN_PROBE_LOCAL = run_probe_local
 _DEFAULT_RUN_PROBE_REMOTE = run_probe_on_remote_mac
@@ -204,11 +205,20 @@ def cache_key(spec: dict, source: str, identity: dict, variants: list[dict]) -> 
         "identity": identity,
     }
     # The Metal language standard changes the compiled kernel, so a pick made under one
-    # standard is not evidence for another. Specs that leave it at the default keep the
-    # keys they have always had.
-    if "metal_std" in spec:
-        document["metal_std"] = spec["metal_std"]
+    # standard is not evidence for another. The default standard (however it is spelled)
+    # keeps the keys picks have always had.
+    standard = _metal_std(spec)
+    if standard != DEFAULT_METAL_STD:
+        document["metal_std"] = standard
     return _digest(document)
+
+
+def _metal_std(spec: dict) -> str:
+    standard = spec.get("metal_std", DEFAULT_METAL_STD)
+    if not isinstance(standard, str) or not standard.strip():
+        raise ValueError("spec `metal_std` must be a nonempty string")
+    # The runner lower-cases the standard; so must the key.
+    return standard.strip().lower()
 
 
 @contextmanager
@@ -336,6 +346,9 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
     document, base = load_spec(spec)
     variants = _variants(document)
     source = _source(document, base)
+    # Validate the whole contract first: an invalid spec has no valid pick, cached or not.
+    payload = _payload(document, source, variants, rounds, repeats, warmup)
+    payload["metal_std"] = _metal_std(document)
     identity = device_identity(host)
     key = cache_key(document, source, identity, variants)
     path = Path(cache_path or os.environ.get(CACHE_ENV, DEFAULT_CACHE)).expanduser()
@@ -345,8 +358,6 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
         entry.update(ok=True, cached=True, cache_key=key, identity=identity)
         return entry
 
-    payload = _payload(document, source, variants, rounds, repeats, warmup)
-    payload["metal_std"] = document.get("metal_std", "metal3.2")
     hygiene: dict[str, Any] | None = None
     if host is None and (probe is run_probe_local or probe is _DEFAULT_RUN_PROBE_LOCAL):
         hygiene = local_worker_hygiene()
@@ -584,6 +595,12 @@ def read_pick(spec: Any, *, cache_path: Any = None, host: str | None = None) -> 
     document, base = load_spec(spec)
     variants = _variants(document)
     source = _source(document, base)
+    try:
+        # A spec whose check contract `pick` would refuse has no valid pick: no guess, no crash.
+        _payload(document, source, variants, 5, 20, 6)
+        _metal_std(document)
+    except ValueError:
+        return None
     identity = device_identity(host)
     key = cache_key(document, source, identity, variants)
     path = Path(cache_path or os.environ.get(CACHE_ENV, DEFAULT_CACHE)).expanduser()

@@ -996,7 +996,8 @@ def rank_specializations_analytical(
             errors = []
             try:
                 if _needs_specialization_preprocessing(source_template):
-                    toolchain = air_analyzer._toolchain_identity()
+                    # Preprocessing below runs the live compiler; compare against the live identity.
+                    toolchain = air_analyzer._toolchain_identity(refresh=True)
                 active_source = _prepare_specialization_source(source_template, chip.metal_std)
             except ValueError as exc:
                 sources = [""] * len(candidates)

@@ -31,6 +31,8 @@ _FAKE_XCRUN = textwrap.dedent(
             and args[:1] in (["metal"], ["--find"])):
         sys.stderr.write("error: cannot execute tool 'metal' due to missing Metal Toolchain\\n")
         sys.exit(1)
+    if os.path.exists(os.path.join(root, "no_metal")) and args[:1] in (["metal"], ["--find"]):
+        sys.stderr.write("xcrun: error: unable to find utility metal\\n"); sys.exit(1)
     if args == ["--find", "metal"]:
         print(os.path.join(root, "metal_" + state)); sys.exit(0)
     if args == ["metal", "-v"]:
@@ -166,6 +168,22 @@ class ToolchainMemoRegressionTests(_FakeToolchainCase):
         self.assertIn("MDT=15.0", ir, "compiler must see the environment the provenance records")
         self.assertEqual(air.local_xcrun_env().get("MACOSX_DEPLOYMENT_TARGET"), "15.0")
 
+    def test_mixed_batch_after_switch_never_serves_hits_under_the_stale_identity(self) -> None:
+        cached = "kernel void k_cached() {}"
+        ir, _, _ = self.compile(cached)
+        self.assertIn("compiled_by=A", ir)
+        self.activate("B")
+        outcomes = air.compile_msl_batch_to_air(
+            [(cached, "metal3.1"), ("kernel void k_new() {}", "metal3.1")], allow_remote=False,
+        )
+        for ir, backend, err in outcomes:
+            self.assertIsNone(err)
+            self.assertIn("compiled_by=B", ir)
+            self.assertTrue(backend.provenance["toolchain"]["compiler_path"].endswith("metal_B"))
+        # The autotuner compares against the live identity, which now matches every item.
+        live = air._toolchain_identity(refresh=True)
+        self.assertTrue(all(backend.provenance["toolchain"] == live for _, backend, _ in outcomes))
+
     def test_duplicate_batch_items_do_not_share_backend_or_provenance(self) -> None:
         outcomes = air.compile_msl_batch_to_air(
             [("kernel void k() {}", "metal3.1"), ("kernel void k() {}", "metal3.1")], allow_remote=False,
@@ -207,6 +225,7 @@ class RemoteCompileRegressionTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.hosts: dict[str, Path] = {}
+        self.contacted: list[str] = []
         for host in ("h1", "h2"):
             root = Path(self._tmp.name) / host
             self.hosts[host] = _make_fake_toolchain(root)
@@ -216,6 +235,7 @@ class RemoteCompileRegressionTests(unittest.TestCase):
             if argv[0] != "ssh":
                 return real_run(argv, **kwargs)
             host = argv[5]
+            self.contacted.append(host)
             script = shlex.split(argv[-1])[2]
             env = {k: v for k, v in os.environ.items() if k != "TOOLCHAINS"}
             env.update(PATH=f"{self.hosts[host]}{os.pathsep}{os.environ.get('PATH', '')}", XRAY_REMOTE_SCRIPT=script)
@@ -232,7 +252,8 @@ class RemoteCompileRegressionTests(unittest.TestCase):
             return air.compile_msl_batch_to_air(items, allow_remote=True)
 
     def test_falls_through_broken_host_and_retries_with_toolchains_metal(self) -> None:
-        (self.hosts["h1"].parent / "fail_compile").write_text("1", encoding="utf-8")
+        # h1 has no usable compiler at all (incomplete toolchain identity).
+        (self.hosts["h1"].parent / "no_metal").write_text("1", encoding="utf-8")
         (self.hosts["h2"].parent / "need_toolchains").write_text("1", encoding="utf-8")
         outcomes = self._compile([("kernel void k() {}", "metal3.1"), ("kernel void k() { SLOW }", "metal3.1")])
         (ir, backend, err), (slow_ir, slow_backend, slow_err) = outcomes
@@ -245,13 +266,23 @@ class RemoteCompileRegressionTests(unittest.TestCase):
         self.assertEqual(str(slow_backend), "compile_failed")
         self.assertIn("timed out", slow_err)
 
-    def test_all_hosts_failing_reports_compiler_verdict_not_unavailable(self) -> None:
-        for bin_dir in self.hosts.values():
-            (bin_dir.parent / "fail_compile").write_text("1", encoding="utf-8")
+    def test_genuine_compile_error_is_not_retried_on_the_next_host(self) -> None:
+        # A working compiler's verdict stands; the next host may be a busy timing node.
+        (self.hosts["h1"].parent / "fail_compile").write_text("1", encoding="utf-8")
         (ir, backend, err), = self._compile([("kernel void k() {}", "metal3.1")])
         self.assertIsNone(ir)
         self.assertEqual(str(backend), "compile_failed")
         self.assertIn("broken host toolchain", err)
+        self.assertEqual(self.contacted, ["h1"])
+
+    def test_all_hosts_failing_reports_compiler_verdict_not_unavailable(self) -> None:
+        for bin_dir in self.hosts.values():
+            (bin_dir.parent / "no_metal").write_text("1", encoding="utf-8")
+        (ir, backend, err), = self._compile([("kernel void k() {}", "metal3.1")])
+        self.assertIsNone(ir)
+        self.assertEqual(str(backend), "compile_failed")
+        self.assertIn("unable to find utility metal", err)
+        self.assertEqual(self.contacted, ["h1", "h2"])
 
 
 class ParserRegressionTests(unittest.TestCase):
@@ -323,6 +354,25 @@ class ParserRegressionTests(unittest.TestCase):
             """
         )
         self.assertEqual(air.parse_air_llvm_ir(ir, function_name="k").est_live_regs_32b, 3)
+
+    def test_numbered_type_does_not_hide_the_matching_numbered_ssa_value(self) -> None:
+        # LLVM types and values live in separate namespaces: `%0 = type` is not the value %0.
+        body = textwrap.dedent(
+            """            define void @k(<4 x float> addrspace(1)* %out) {
+            entry:
+              %0 = load <4 x float>, <4 x float> addrspace(1)* %out, align 16
+              %1 = load <4 x float>, <4 x float> addrspace(1)* %out, align 16
+              br label %body
+            body:
+              %2 = fadd <4 x float> %0, %1
+              store <4 x float> %2, <4 x float> addrspace(1)* %out, align 16
+              ret void
+            }
+            """
+        )
+        plain = air.parse_air_llvm_ir(body, function_name="k").est_live_regs_32b
+        typed = air.parse_air_llvm_ir("%0 = type { float }\n" + body, function_name="k").est_live_regs_32b
+        self.assertEqual(typed, plain)
 
 
 class DispatchAndReportRegressionTests(unittest.TestCase):

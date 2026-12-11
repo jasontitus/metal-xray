@@ -548,6 +548,7 @@ def compile_msl_batch_to_air(
     remote_hosts: tuple[str, ...] = DEFAULT_REMOTE_COMPILER_HOSTS,
     allow_remote: bool = True,
     fast_math: bool = True,
+    _identity_retry: bool = True,
 ) -> list[tuple[str | None, str, str | None]]:
     """Compile exact standards; the backend string also exposes `.provenance`.
 
@@ -612,7 +613,13 @@ def compile_msl_batch_to_air(
         if miss_order and identity_from_memo:
             # Misses spawn the compiler anyway: re-derive the identity without the memo so the
             # IR is never labelled (and cached) under a toolchain `xcrun` no longer resolves to.
-            toolchain = _toolchain_identity(refresh=True)
+            refreshed = _toolchain_identity(refresh=True)
+            if refreshed != toolchain and _identity_retry:
+                # The memo was stale, so the cache hits above were keyed by the wrong compiler.
+                # Redo the whole lookup under the live identity (now memoized).
+                return compile_msl_batch_to_air(items, remote_hosts=remote_hosts, allow_remote=allow_remote,
+                                                fast_math=fast_math, _identity_retry=False)
+            toolchain = refreshed
 
         def _compile_miss(code: str, requested: str | None) -> tuple[str | None, _CompileBackend, str | None]:
             provenance = _compile_provenance(code, requested, toolchain, "local", fast_math=fast_math)
@@ -760,10 +767,16 @@ def compile_msl_batch_to_air(
                     backend = _CompileBackend(f"remote_xcrun_air:{host}" if ir else "compile_failed", provenance)
                     results.append((_with_provenance(ir, provenance) if ir else None, backend, err))
                     any_success = any_success or ir is not None
-                if any_success:
+                toolchain_complete = all(
+                    isinstance(res.get("toolchain"), dict) and res["toolchain"].get("compiler_path")
+                    and res["toolchain"].get("compiler_version") for res in batch_outs
+                )
+                if any_success or toolchain_complete:
+                    # A working compiler's errors are the verdict; recompiling them on the next
+                    # (possibly busy) host would only repeat them.
                     return results
-                # Zero successes may be a broken host toolchain: try the next host, but keep these
-                # genuine compiler verdicts rather than reporting the compiler as unavailable.
+                # No usable compiler on this host: try the next one, but keep these verdicts
+                # rather than reporting the compiler as unavailable if every host is broken.
                 remote_failures = results
             except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
                 continue
@@ -870,6 +883,16 @@ _DEFAULT_LOCAL_XCRUN = _run_single_local_xcrun
 
 _UMASK_LOCK = threading.Lock()
 _UMASK_VALUE: list[int] = []
+
+
+def _read_umask_at_import() -> None:
+    # Import runs before any compile worker exists, so the set-and-restore probe cannot race.
+    current = os.umask(0o077)
+    os.umask(current)
+    _UMASK_VALUE.append(current)
+
+
+_read_umask_at_import()
 
 
 def _process_umask() -> int:
@@ -1165,7 +1188,8 @@ class _AnalyzedIRFunction:
     type_names: frozenset[str] = frozenset()
 
 
-_TYPE_DEF_RE = re.compile(r"^(%[A-Za-z0-9_$.]+)\s*=\s*type\b")
+# Named types only: `%0 = type {...}` shares its spelling with the first unnamed SSA value.
+_TYPE_DEF_RE = re.compile(r"^(%(?![0-9]+\s*=)[A-Za-z0-9_$.]+)\s*=\s*type\b")
 
 
 def _analyze_ir_function(

@@ -364,6 +364,10 @@ class PickTests(unittest.TestCase):
         older_key = pick_mod.cache_key(older, older["source"], identity, older["variants"])
         newer_key = pick_mod.cache_key(newer, newer["source"], identity, newer["variants"])
         self.assertNotEqual(older_key, newer_key, "a pick under one Metal standard must not serve another")
+        # The default standard, however spelled, keeps existing picks reachable.
+        self.assertEqual(newer_key, default_key)
+        loud = spec(metal_std=" Metal3.1 ")
+        self.assertEqual(pick_mod.cache_key(loud, loud["source"], identity, loud["variants"]), older_key)
         # Specs without metal_std keep their previously recorded keys.
         self.assertEqual(default_key, pick_mod._digest({
             "id": base.get("id"), "source": base["source"],
@@ -455,6 +459,18 @@ class PickTests(unittest.TestCase):
         pick_mod.pick(document, cache_path=self.cache,
                       probe=lambda payload: captured.update(payload) or rows())
         self.assertNotIn("check_dtype", captured, "a null check_dtype is not the runner's f32 default")
+
+    def test_invalid_contract_never_serves_a_cached_pick(self):
+        # An entry recorded before zero-element contracts were refused must not be served.
+        broken = spec(check_elements=0)
+        key = pick_mod.cache_key(broken, broken["source"], self.identity.return_value, broken["variants"])
+        self.cache.write_text(json.dumps({"version": 1, "picks": {key: {"winner": "no-unroll"}}}))
+        with self.assertRaises(ValueError):
+            pick_mod.pick(broken, cache_path=self.cache, probe=lambda payload: rows())
+        self.assertIsNone(pick_mod.read_pick(broken, cache_path=self.cache))
+        checks = spec(checks=[{"buffer_index": 0, "elements": 0}])
+        del checks["check_buffer_index"]
+        self.assertIsNone(pick_mod.read_pick(checks, cache_path=self.cache), "read_pick must not raise")
 
 
 if __name__ == "__main__":
