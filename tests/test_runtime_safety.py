@@ -336,6 +336,25 @@ class AcquisitionSafetyTests(unittest.TestCase):
             self.assertEqual(second.read_bytes(), b"compiler B")
             self.assertIn("runner_sha256", json.loads(second.with_suffix(".json").read_text()))
 
+    def test_remote_status_probe_runs_under_bash_and_avoids_zsh_reserved_names(self):
+        class Done:
+            stdout = "CHIP=Apple M5 Max\nMEM=137438953472\nLOCK=free\n"
+
+        seen = {}
+
+        def fake(command, **kwargs):
+            seen["argv"] = command
+            return Done()
+
+        with patch.object(autotuner, "_run_owned", side_effect=fake):
+            status = autotuner.check_remote_worker_status("host")
+        self.assertTrue(status["lock_free"])
+        self.assertEqual(status["chip"], "Apple M5 Max")
+        remote = seen["argv"][-1]
+        self.assertTrue(remote.startswith("/bin/bash -c "), remote)
+        self.assertNotIn("status=$(", remote)
+        self.assertIn("lock_state=$(", remote)
+
     def test_ssh_options_are_never_interpreted_as_hosts(self):
         for target in ("", "-oProxyCommand=anything", " worker", "host\nother"):
             with self.subTest(target=target), patch.object(autotuner, "_run_owned") as run:

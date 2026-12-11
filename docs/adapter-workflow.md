@@ -332,11 +332,50 @@ The win is a pure occupancy effect and scales with the unrolled body: at `ROWS �
 
 Every patched 4k sample exceeded every baseline sample; no overlap. Prefill tok/s and TTFT were unchanged (as expected — the kernel is decode-dominant).
 
-### 6.5 Method notes (what made this pass work, and what does not)
+**This is an `apple7`/`apple8` result. It must not be shipped unconditionally — see 6.5.**
+
+### 6.5 Cross-generation check: the same pragma is a 30% *loss* on `apple10`
+
+The fix only helps when the unrolled body caps the threadgroup below 1024. That cap is a property of the compiled register count, not of the source, so it has to be measured per generation. Same source, same probe, three machines (`run_probe_on_remote_mac`, `repeats_per_cb=40`, ABBA × 11):
+
+| Chip | Family | baseline cap | patched cap | `ROWS=7` | `ROWS=8` |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| Apple M1 | `apple7` | 384 | 640 | **3.19×** | **3.24×** |
+| Apple M2 Max | `apple8` | 384 | 640 | **2.67×** | **3.19×** |
+| Apple M5 Max | `apple10` | 1024 | 1024 | **0.75×** | **0.71×** |
+
+All bit-exact. On `apple10` the unrolled body already reaches the 1024-thread cap, so disabling unroll buys no occupancy and costs instruction-level parallelism: a ~30% regression. `apple9` (M3/M4) shares `apple10`'s Dynamic Caching pool, so it cannot be assumed safe either.
+
+**Read that table as cap-first, not time-first.** The `max_threads_per_tg` column comes from compiling the kernel and building a pipeline state, which never dispatches to the GPU, so it is exact on a busy machine. The timing columns are only trustworthy on an idle one: the M5 Max and M1 rows above were measured while those hosts may have been running unrelated work, and their paired intervals are wide (M5 `ROWS=8` spanned `0.38–1.55`). The conclusion does not depend on the times: a kernel that already permits 1024 threads a threadgroup has no occupancy left to win, so the pragma can only remove ILP. Re-time on an idle host before quoting a number.
+
+**Upstream shape:** probe and pick, mirroring the engine's own `grantedNsgt` ladder — build both variants, dispatch each once at warmup, keep the faster, cache the choice. A static family check is not enough: the cliff depends on the compiled register count for each `ROWS`, and a wrong guess costs 30%.
+
+### 6.6 Rejected: the `sushi_attn_qsa256_qsplit` "dead threadgroup memory" fix
+
+The plan was to collapse `KVs16[256*24]` + `KVs32[256*40]` (32,768 B if both are allocated) into one buffer. Measured PSO reflection on the real source with production constants (`BK=16`, `DK=DV=256`, `BITS=4`, `NSG=8`, `NSGT=8`):
+
+| Variant | `static_tg_bytes` | `max_threads_per_tg` |
+| :--- | ---: | ---: |
+| as written, `BK=16` | **12,288** | 384 |
+| as written, `BK=32` | 20,480 | 384 |
+| single max-sized buffer | 20,480 | 384 |
+| exact `max(DK*(BK+8), BK*(DV+8))` | 12,288 | 384 |
+
+Metal already eliminates the array the `BK` ternary does not select, so **the premise was false** and there was nothing to reclaim. The real limiter is registers: `max_threads_per_tg = 384`, which is why the engine's ladder steps `asked 16 → runs 8` (`[engine] split-K attention (BK 16) runs 8 simdgroups a group on this GPU (asked 16)`).
+
+Staging the query fragment in threadgroup memory instead of registers does raise the cap (`384 → 512`, `static_tg_bytes 12,288 → 20,480`), but it is not shippable:
+
+- It needs `gqa ≤ 16`; the engine's own `nsgt` probe builds a synthetic shape with `hq = nsg*8 = 64`, i.e. `gqa = 64`, so the ladder still refuses `nsgt=16` and the occupancy never materialises.
+- Measured end to end (`sushi bench` 4k, 6 interleaved pairs): **0.967×** (median 84.15 vs 87.05 tok/s) with the granted `nsgt` unchanged at 8.
+- On `apple9`/`apple10` registers, L1 and threadgroup memory share one dynamic SRAM pool, so adding 8 KiB of staging is a further loss by construction.
+
+### 6.7 Method notes (what made this pass work, and what does not)
 
 - **`controlled_compare` is the wrong tool for a 50–300 µs dispatch on a laptop.** Its A/A and noise gates rejected *every* candidate here (`A/A control ratio outside [0.98,1.02]`, `GPU timestamp variability exceeds noise gate`) because AGX clocks drift between command buffers. What works: one `run_probe_local(mode="sweep")` process, `idempotent: true`, `repeats_per_cb: 20`, `abba_rounds: 5`, and a **ratio of paired samples**, with `pso_max_threads_per_tg` as the mechanism check.
 - **`abba_rounds` requires exactly two candidates**; for 3+ candidates drop it and use `repeats` (equal-work, interleaved) instead.
+- **`run_probe_on_remote_mac` was broken on every current Mac** (`zsh:1: read-only variable: status`): the reachability preflight ran through the remote *login* shell, and `status` is a read-only special parameter in zsh. It now runs under `/bin/bash -c` with a non-reserved name, which is what makes the cross-generation table above a single command.
 - **The same recipe does not transfer blindly.** `sushi_hc_read_u8` (`HC_FUSED8_U_SOURCE`) got *slower* with `unroll(disable)` (**0.65×**) because its body is small and instruction-level parallelism, not occupancy, is its limiter. Every candidate needs its own A/B.
 - **`sushi_exl3_k4_gemm_simdmat_32` resisted five rewrites** (256-thread `simdgroup_matrix`, threadgroup-staged `half4` operands, 4-column reuse, shared B-fragment reuse): `0.87×`–`1.02×`, all bit-exact. Its bottleneck is trellis decode throughput, not the memory path the AIR digest suggested — a reminder to treat the digest as a hypothesis generator, not a verdict.
 - **A production `.metallib` cannot be censused for occupancy.** Every Sushi kernel is function-constant-specialized, so `newComputePipelineStateWithDescriptor:` fails with *"Use newFunctionWithName:constantValues:"*. `metal-xray` must compile the source with the concrete constants (which `run_probe_local` does) to read `pso_max_threads_per_tg` / `pso_static_tg_bytes`.
-- **Dead threadgroup arrays are not automatically eliminated** in the attention kernel (`KVs16[256*24]` and `KVs32[256*40]` both declared, one selected by `BK`); that is a candidate occupancy fix that still needs a constants-aware probe to confirm before touching it.
+- **A 230 s Sushi rebuild is one `zig build-exe`, not a parallelism problem.** `zig build` already schedules the metallib fan-out across all cores (`user 122 s` vs `real 30 s` on a 12-core M2 Max) and defaults to `nproc` jobs, so `-j10` would *reduce* parallelism. `-Darchs=qwen4` alone does not build (`dsv41_*_fold.zig` needs its arch). A cached no-op rebuild is 0.32 s, so the cost is entirely the single-module recompile a kernel-source edit triggers: screen candidates in the standalone runner, and keep engine rebuilds for the one finalist.
+- **On a shared Mac, only compile-time evidence is safe to take.** The GPU lock script protects against other `metal-xray` probes, not against a training run that never takes it, so `lock_free` is not evidence the machine is idle. `reflect`/PSO reflection (`pso_max_threads_per_tg`, `pso_static_tg_bytes`, register estimates) is CPU-only and stays exact; any timing needs the host confirmed idle, otherwise report the interval and mark the number provisional.

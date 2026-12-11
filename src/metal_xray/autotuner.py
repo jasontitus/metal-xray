@@ -298,11 +298,14 @@ def run_probe_local(
 
 def check_remote_worker_status(ssh_target: str, timeout_s: int = 4) -> dict[str, Any]:
     """Report reachability and lock failures without interpreting silence as free."""
-    command = (
+    # The remote login shell is zsh on current macOS, where `status` is a read-only
+    # special parameter: `status=$(...)` aborts the whole probe with
+    # "zsh:1: read-only variable: status". Run under bash and use a name no shell reserves.
+    command = "/bin/bash -c " + shlex.quote(
         'echo CHIP=$(sysctl -n machdep.cpu.brand_string); echo MEM=$(sysctl -n hw.memsize); '
         'LOCK_SH="$HOME/experiments/sushi/scripts/gpu-lock.sh"; '
-        'if [ -f "$LOCK_SH" ]; then status=$(/bin/bash "$LOCK_SH" status) || exit $?; '
-        'echo "LOCK=$status"; else echo LOCK=no_lock_script; fi'
+        'if [ -f "$LOCK_SH" ]; then lock_state=$(/bin/bash "$LOCK_SH" status) || exit $?; '
+        'echo "LOCK=$lock_state"; else echo LOCK=no_lock_script; fi'
     )
     try:
         _validate_ssh_target(ssh_target)
