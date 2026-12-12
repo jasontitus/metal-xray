@@ -122,6 +122,10 @@ class AIRKernelProfile:
     pso_max_threads_per_tg: int | None = None
     pso_static_tg_bytes: int | None = None
 
+    # Unspecialized [[function_constant(...)]] detection (prevents union-summed TG / switch-spill false alarms)
+    unspecialized_fc: bool = False
+    unresolved_function_constants: list[dict[str, Any]] = field(default_factory=list)
+
     available: bool = False
     eligible_for_ranking: bool = False
     evidence_kind: str = "unavailable"
@@ -491,6 +495,27 @@ _FC_DECL_RE = re.compile(
     r"\[\[\s*function_constant\s*\(\s*(?P<index>\d+)\s*\)\s*\]\]\s*"
     r"(?:=\s*(?P<default>[^;]+?)\s*)?;"
 )
+
+
+def extract_function_constants(source: str) -> list[dict[str, Any]]:
+    """Extract sorted `[[function_constant(N)]]` declarations from MSL source."""
+    if not source or "function_constant" not in source:
+        return []
+    stripped = re.sub(
+        r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/',
+        " ",
+        re.sub(r"\\\r?\n", "", source),
+        flags=re.S,
+    )
+    found: dict[int, dict[str, Any]] = {}
+    for m in _FC_DECL_RE.finditer(stripped):
+        idx = int(m.group("index"))
+        found.setdefault(idx, {
+            "index": idx,
+            "name": m.group("name"),
+            "type": " ".join(m.group("type").split()),
+        })
+    return [found[idx] for idx in sorted(found)]
 
 
 def normalize_include_dirs(include_dirs: Sequence[str] | None) -> tuple[str, ...]:
@@ -2443,6 +2468,110 @@ def _analyze_disjoint_tg_aliasing(
     return effective_peak, total_static - effective_peak, alias_groups
 
 
+def _extract_air_unresolved_function_constants(
+    lines: list[str],
+    md_nodes: dict[str, str],
+    kernel_arg_mds: dict[str, list[str]],
+    func_blocks: dict[str, tuple[str, list[str]]],
+    chosen_fn: str,
+    chosen_reachable_globals: set[str],
+    original_msl: str = "",
+) -> list[dict[str, Any]]:
+    """Return sorted unresolved `[[function_constant(N)]]` descriptors actually used by `chosen_fn`."""
+    fc_md_ids: list[str] = []
+    for line in lines:
+        if line.startswith("!air.function_constants"):
+            fc_md_ids.extend(re.findall(r"!(\d+)", line))
+
+    fc_by_idx: dict[int, dict[str, Any]] = {}
+    fc_by_init: dict[str, int] = {}
+    fc_by_name: dict[str, int] = {}
+    for mid in fc_md_ids:
+        body = md_nodes.get(mid, "")
+        sym_m = re.search(r'@("[^"]+"|[A-Za-z0-9_$.]+)', body)
+        strs = re.findall(r'!"([^"]+)"', body)
+        idx_m = re.search(r"\bi32\s+(\d+)\s*$", body.strip())
+        if sym_m and len(strs) >= 2 and idx_m:
+            init_sym = _unquote_ir_sym(sym_m.group(1))
+            msl_type, fc_name = strs[0], strs[1]
+            fc_idx = int(idx_m.group(1))
+            fc_by_idx[fc_idx] = {"index": fc_idx, "name": fc_name, "type": msl_type}
+            fc_by_init[init_sym] = fc_idx
+            fc_by_name[fc_name] = fc_idx
+
+    if fc_by_idx:
+        global_taint: dict[str, set[int]] = {sym: {idx} for sym, idx in fc_by_init.items()}
+        for fn_name, (_, body_lines) in func_blocks.items():
+            if not (fn_name.startswith("_GLOBAL__sub_I") or "air.static_init" in fn_name):
+                continue
+            reg_taint: dict[str, set[int]] = {}
+            for bline in body_lines:
+                s = bline.strip()
+                if not s or s.startswith(";"):
+                    continue
+                tainted: set[int] = set()
+                # Check rhs globals and rhs SSA registers.
+                if s.startswith("store "):
+                    # store <ty> <val>, <ptrty> @dst_global ...
+                    parts = s.split(",", 1)
+                    val_part = parts[0]
+                    dst_part = parts[1] if len(parts) > 1 else ""
+                    for g in _extract_ir_globals(val_part):
+                        tainted |= global_taint.get(g, set())
+                    for reg in re.findall(r"%([A-Za-z0-9_$.]+)", val_part):
+                        tainted |= reg_taint.get(reg, set())
+                    if tainted:
+                        for dst_g in _extract_ir_globals(dst_part):
+                            global_taint.setdefault(dst_g, set()).update(tainted)
+                    continue
+                def_m = re.match(r"^%([A-Za-z0-9_$.]+)\s*=\s*(.+)$", s)
+                if def_m:
+                    lhs_reg, rhs = def_m.group(1), def_m.group(2)
+                    for g in _extract_ir_globals(rhs):
+                        tainted |= global_taint.get(g, set())
+                    for reg in re.findall(r"%([A-Za-z0-9_$.]+)", rhs):
+                        tainted |= reg_taint.get(reg, set())
+                    if tainted:
+                        reg_taint[lhs_reg] = tainted
+
+        used_indices: set[int] = set()
+        for gsym in chosen_reachable_globals:
+            if gsym in global_taint:
+                used_indices |= global_taint[gsym]
+            elif ".MTL_FC_INIT_" in gsym and gsym in fc_by_init:
+                used_indices.add(fc_by_init[gsym])
+
+        # Conditional buffer/argument bindings: `[[buffer(N), function_constant(flag)]]`
+        for arg_md in kernel_arg_mds.get(chosen_fn, ()):
+            for pred_id in re.findall(r'!"air\.function_constant"\s*,\s*!(\d+)', arg_md):
+                pred_body = md_nodes.get(pred_id, "")
+                for s_tok in re.findall(r'!"([^"]+)"', pred_body):
+                    if s_tok in fc_by_name:
+                        used_indices.add(fc_by_name[s_tok])
+        return [fc_by_idx[i] for i in sorted(used_indices)]
+
+    # Fallback when synthetic/stripped IR omits `!air.function_constants`: inspect original MSL.
+    if original_msl:
+        decls = extract_function_constants(original_msl)
+        if decls:
+            _, chosen_body = func_blocks[chosen_fn]
+            chosen_ir_text = "\n".join(chosen_body)
+            ir_globals_joined = " ".join(chosen_reachable_globals) + " " + chosen_ir_text
+            matched = [
+                d for d in decls
+                if re.search(rf"\b{re.escape(d['name'])}\b", ir_globals_joined)
+                or any(d["name"] in g for g in chosen_reachable_globals)
+            ]
+            if matched:
+                return matched
+            # If only one kernel is defined in the source, attribute declared FCs if referenced in body.
+            k_defs = re.findall(r"\b(?:kernel|__kernel)\s+void\s+([A-Za-z_]\w*)\s*\(", original_msl)
+            if len(k_defs) <= 1:
+                body_only = _FC_DECL_RE.sub(" ", original_msl)
+                return [d for d in decls if re.search(rf"\b{re.escape(d['name'])}\b", body_only)]
+    return []
+
+
 def parse_air_llvm_ir(
     ir_text: str,
     *,
@@ -2631,6 +2760,22 @@ def parse_air_llvm_ir(
             if t_ref in module_const_refs and t_ref not in seen_consts:
                 seen_consts.add(t_ref)
                 const_work.append(t_ref)
+
+    unresolved_fcs = _extract_air_unresolved_function_constants(
+        lines, md_nodes, kernel_arg_mds, func_blocks, chosen_fn, chosen_reachable_globals, original_msl,
+    )
+    if unresolved_fcs:
+        prof.unspecialized_fc = True
+        prof.unresolved_function_constants = unresolved_fcs
+        prof.eligible_for_ranking = False
+        prof.specialization_identity["function_constants"] = "unresolved"
+        fc_labels = ", ".join(f"fc{fc['index']}:{fc['name']}" for fc in unresolved_fcs[:8])
+        fc_hint = " ".join(f"--fc {fc['index']}=<val>" for fc in unresolved_fcs[:8])
+        prof.limitations.append(
+            f"UNSPECIALIZED_FC: kernel references {len(unresolved_fcs)} unresolved [[function_constant]](s) "
+            f"({fc_labels}); static_tg_bytes may union-sum mutually exclusive FC tiers and live_regs/alloca "
+            f"may reflect unspecialized FC switches. Re-run with {fc_hint}."
+        )
 
     tg_globals_owned: list[dict[str, Any]] = []
     seen_tg_clean_names: dict[str, int] = {}
@@ -3092,6 +3237,15 @@ def analyze_msl_source_fallback(
         prof.limitations.append("Multi-function source cannot be isolated reliably without compilation.")
         return prof
     clean = re.sub(r"//[^\n]*|/\*.*?\*/", " ", code, flags=re.S)
+    fallback_fcs = extract_function_constants(code)
+    if fallback_fcs:
+        prof.unspecialized_fc = True
+        prof.unresolved_function_constants = fallback_fcs
+        prof.specialization_identity["function_constants"] = "unresolved"
+        fc_labels = ", ".join(f"fc{fc['index']}:{fc['name']}" for fc in fallback_fcs[:8])
+        prof.limitations.append(
+            f"UNSPECIALIZED_FC: source declares unresolved [[function_constant]](s) ({fc_labels}); re-run with --fc."
+        )
     prof.num_loops = len(re.findall(r"\b(?:for|while)\s*\(", clean))
     prof.max_loop_depth = min(2, prof.num_loops)
     vec_hits = len(re.findall(r"\b(?:float|half|bfloat|uint|int)[48]\b|\b(?:uchar16|ushort8|ulong2|ulong4)\b", clean))

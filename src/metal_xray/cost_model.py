@@ -485,7 +485,9 @@ def evaluate_kernel_cost(
         flags.add("GLOBAL_ATOMIC_CONTENTION")
     if air.barriers_in_loop > 0:
         flags.add(f"INNER_LOOP_BARRIERS({air.barriers_in_loop})")
-    if air.est_live_regs_32b > 64:
+    if air.unspecialized_fc:
+        flags.add("UNSPECIALIZED_FC")
+    elif air.est_live_regs_32b > 64:
         flags.add(f"HIGH_LIVE_REGISTERS(~{air.est_live_regs_32b}x32b)")
 
     fam_low = family.lower()
@@ -526,7 +528,7 @@ def evaluate_kernel_cost(
             reg_tgs = max(1, eff_reg_ceiling // max(1, threads_per_tg))
             sram_active_threads = min(core_max_threads, sram_tgs * threads_per_tg)
             reg_active_threads = min(core_max_threads, reg_tgs * threads_per_tg)
-            if sram_tgs < reg_tgs and (
+            if not air.unspecialized_fc and sram_tgs < reg_tgs and (
                 sram_active_threads <= 256
                 or (sram_tgs == 1 and sram_active_threads * 2 <= reg_active_threads)
             ):
@@ -649,13 +651,18 @@ def evaluate_kernel_cost(
         workload_costs=wl_costs,
         air_profile=air,
         eligible_for_ranking=air.eligible_for_ranking and not any(
-            flag.startswith(("UNAVAILABLE", "UNRESOLVED", "UNSUPPORTED", "EXCEEDS")) for flag in flags
+            flag.startswith(("UNAVAILABLE", "UNRESOLVED", "UNSUPPORTED", "EXCEEDS", "UNSPECIALIZED_FC")) for flag in flags
         ),
         limitations=[
             "All latency, occupancy, traffic, cache, coalescing and bottleneck outputs are static hypotheses, not measurements.",
             "PSO reflection reports limits; it does not measure allocated registers, resident waves or runtime occupancy.",
             "Chip throughput and bandwidth parameters are assumptions, not calibration of this device.",
             "A chip's default Metal language version is not a hardware capability ceiling; target SDK/runtime support must be verified separately.",
+            *(
+                ["Suppressed TG_SRAM_OCCUPANCY_CLIFF and HIGH_LIVE_REGISTERS alarms because kernel has UNSPECIALIZED_FC; re-run with --fc."]
+                if air.unspecialized_fc
+                else []
+            ),
             *air.limitations,
         ],
     )
