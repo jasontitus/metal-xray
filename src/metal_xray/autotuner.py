@@ -701,7 +701,8 @@ def apply_verified_pso_reflection(
     if (
         type(ret_fast) is not bool
         or ret_fast != bool(expected_fast_math)
-        or (exp_std is not None and ret_std_norm != exp_std)
+        or exp_std is None
+        or ret_std_norm != exp_std
         or not has_defines
         or ret_defs != list(expected_defines)
     ):
@@ -1015,6 +1016,7 @@ fi
 chmod 700 "$WORK_DIR"
 stage=$(mktemp -d "$WORK_DIR/.stage.XXXXXXXX")
 printf %s {shlex.quote(source)} | /usr/bin/base64 -D > "$stage/metal_runner.mm"
+runner_src_hash=$(/usr/bin/shasum -a 256 "$stage/metal_runner.mm"); runner_src_hash=${{runner_src_hash%% *}}
 compiler=$(/usr/bin/xcrun --find clang++)
 sdk=$(/usr/bin/xcrun --show-sdk-path)
 compiler_stat=$(/usr/bin/stat -f '%d:%i:%z:%m:%c' "$compiler" 2>/dev/null || true)
@@ -1053,6 +1055,7 @@ fi
 {_REMOTE_VERIFY_CACHE}
 printf 'XRAY_FINGERPRINT=%s\\n' "$fingerprint" >&2
 printf 'XRAY_RUNNER=%s\\n' "$runner_hash" >&2
+printf 'XRAY_RUNNER_SOURCE_SHA256=%s\\n' "$runner_src_hash" >&2
 printf 'XRAY_COMPILER=%s\\n' "$compiler" >&2
 printf 'XRAY_COMPILER_SHA256=%s\\n' "$compiler_hash" >&2
 printf '%s\\n' "$compiler_ver" | /usr/bin/sed 's/^/XRAY_COMPILER_VERSION=/' >&2
@@ -1087,9 +1090,11 @@ fi
             if line.startswith("XRAY_") and "=" in line:
                 key, value = line.split("=", 1)
                 fields[key] = fields.get(key, "") + value + "\n"
+        remote_runner_sha = fields.get("XRAY_RUNNER", "").split(" ", 1)[0].strip()
+        remote_src_sha = fields.get("XRAY_RUNNER_SOURCE_SHA256", "").strip()
         result["provenance"] = {
-            "runner_sha256": fields.get("XRAY_RUNNER", "").split(" ", 1)[0].strip(),
-            "runner_source_sha256": hashlib.sha256(source_bytes).hexdigest(),
+            "runner_sha256": remote_runner_sha,
+            "runner_source_sha256": remote_src_sha,
             "compiler": fields.get("XRAY_COMPILER", "") + fields.get("XRAY_COMPILER_VERSION", ""),
             "sdk": fields.get("XRAY_SDK", "") + fields.get("XRAY_SDK_VERSION", ""),
             "compiler_sha256": fields.get("XRAY_COMPILER_SHA256", "").strip(),
@@ -1141,40 +1146,49 @@ def specialize_msl_function_constants(
 
 
 def _specialize_active_constants(source: str, constants: list[dict[str, Any]]) -> str:
-    pattern = re.compile(r"\bconstant\s+(\w+)\s+(\w+)\s*\[\[\s*function_constant\s*\(\s*(\d+)\s*\)\s*\]\]\s*(?:=[^;]*)?;")
+    pattern = re.compile(
+        r"\b(?:static\s+)?constant\s+(?:const\s+)?"
+        r"((?:(?:unsigned|signed|short|long)\s+)*[A-Za-z_][A-Za-z0-9_:<>]*)\s+"
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*"
+        r"\[\[\s*function_constant\s*\(\s*\(*\s*(0[xX][0-9a-fA-F]+|\d+)[uUlL]*\s*\)*\s*\)\s*\]\]\s*(?:=[^;]*)?;"
+    )
     tokens = mask_noncode(source)
     declarations = {}
     for match in pattern.finditer(tokens):
-        dtype, name, index = match.groups()
-        if int(index) in declarations or any(m.group(2) == name for m in declarations.values()):
+        dtype, name, raw_index = match.groups()
+        idx_val = air_analyzer._parse_fc_index_literal(raw_index)
+        if idx_val in declarations or any(m.group(2) == name for m in declarations.values()):
             raise ValueError("Duplicate function constant declaration")
-        declarations[int(index)] = match
+        declarations[idx_val] = match
     replacements = {}
     names = set()
-    limits = {"char": (-128, 127), "uchar": (0, 255), "short": (-32768, 32767),
-              "ushort": (0, 65535), "int": (-(2**31), 2**31-1), "uint": (0, 2**32-1),
-              "long": (-(2**63), 2**63-1), "ulong": (0, 2**64-1)}
     for constant in constants:
         index = constant.get("index")
         if type(index) is not int or index not in declarations or index in replacements:
             raise ValueError("Unknown or duplicate function constant index")
         declaration = declarations[index]
-        dtype, name = declaration.group(1, 2)
-        if constant.get("name") != name or constant.get("type") != dtype or "value" not in constant:
+        raw_dtype, name = declaration.group(1, 2)
+        dtype = " ".join(raw_dtype.split())
+        if dtype.startswith("metal::"):
+            dtype_lookup = dtype[len("metal::"):]
+        else:
+            dtype_lookup = dtype
+        req_type = constant.get("type")
+        req_type_norm = " ".join(req_type.split()) if isinstance(req_type, str) else None
+        if constant.get("name") != name or req_type_norm != dtype or "value" not in constant:
             raise ValueError(f"Function constant {index} name/type/value does not match declaration")
         value = constant["value"]
-        if dtype == "bool":
+        if dtype_lookup == "bool":
             if type(value) is not bool:
                 raise ValueError(f"{name} requires a boolean")
             literal = "true" if value else "false"
-        elif dtype in limits:
-            lo, hi = limits[dtype]
+        elif dtype_lookup in air_analyzer._FC_INT_LIMITS:
+            lo, hi, suffix = air_analyzer._FC_INT_LIMITS[dtype_lookup]
             if type(value) is not int or not lo <= value <= hi:
                 raise ValueError(f"{name} is outside {dtype} range")
-            suffix = {"uint": "u", "ulong": "ul", "long": "l"}.get(dtype, "")
             literal = str(value) + suffix
-        elif dtype in ("float", "half"):
-            if type(value) not in (int, float) or not math.isfinite(value) or abs(value) > (65504 if dtype == "half" else 3.4028234663852886e38):
+        elif dtype_lookup in ("float", "half", "bfloat"):
+            if type(value) not in (int, float) or not math.isfinite(value) or abs(value) > (65504 if dtype_lookup == "half" else 3.4028234663852886e38):
                 raise ValueError(f"{name} requires a finite representable {dtype}")
             literal = repr(float(value)) + "f"
         else:

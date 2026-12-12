@@ -2,11 +2,11 @@
 
 December 11, 2026 · [Reviewed commit d2a2cda](https://github.com/jasontitus/metal-xray/commit/d2a2cdae1cf32d9fd0eac6caed0147f67c0034e2)
 
-**Recommendation**  Fix CPU confirmation, export integrity and input protection first. A green suite currently permits a wrong held-out answer and an untested patch to receive a shipping verdict. Treat the Metal reflection and llmprobe findings as blockers for conclusions drawn from those reports.
+**Recommendation (at reviewed commit `d2a2cda`; all 16 items resolved on `main`)**  Fix CPU confirmation, export integrity and input protection first. At snapshot `d2a2cda`, a green suite permitted a wrong held-out answer and an untested patch to receive a shipping verdict, and the Metal reflection and llmprobe findings were blockers for conclusions drawn from those reports.
 
 ## Fix checklist
 
-The source links point to the reviewed commit. As each fix lands, link its commit or PR here and move the relevant [standalone checks](review_probes.py) into the regular test suite. See [verification and reproduction](#verification-and-reproduction) for commands.
+The source links point to the reviewed commit (`d2a2cda`). All 16 fixes are landed and covered both by the [standalone checks](review_probes.py) and by the permanent CI suite [`tests/test_review_2026_12_11.py`](../../../tests/test_review_2026_12_11.py). See [verification and reproduction](#verification-and-reproduction) for commands.
 
 **High priority**
 
@@ -173,17 +173,17 @@ The local run used Python 3.13 on Apple Silicon with native CPU and Metal access
 
 The follow-up runs overlap discovery. Thirty-six local skips remain, including Linux, x86, Valgrind and engine-specific integration fixtures. No cross-generation timings, live model serving comparison, or performance gains are claimed. The review focused on correctness decisions, reproducibility, data protection, and trace interpretation. It does not establish complete path coverage.
 
-Run the probes from the repository root. They assert the desired behavior and are expected to fail on the reviewed commit. They run separately from CI. The CPU confirmation probes use the project's test helper, temporary directories, a C compiler, Git and Make.
+Run the probes from the repository root (`PYTHONDONTWRITEBYTECODE=1` avoids leaving `__pycache__` in this directory). They failed on the reviewed commit `d2a2cda` and now pass on `HEAD` alongside [`tests/test_review_2026_12_11.py`](../../../tests/test_review_2026_12_11.py) in `.github/workflows/tests.yml`. The CPU confirmation probes use the project's test helper, temporary directories, a C compiler, Git and Make.
 
-The first two commands run all Python probes and then a single example. The Metal commands reproduce findings 6 and 8 on Apple Silicon with the Apple Metal toolchain.
+The first two commands run all Python probes and then a single example. The Metal commands reproduce findings 6 and 8 on Apple Silicon with the Apple Metal toolchain (pass `--chip local` with `--reflect-pso` on non-M2 Macs, since cross-family `--chip m2_pro --reflect-pso` intentionally withholds PSO limits and exits `2` with `DEVICE_MISMATCH`):
 
 ```sh
 REVIEW=docs/reviews/2026-12-11
-PYTHONPATH=src:tests python3.13 "$REVIEW/review_probes.py" -v
-PYTHONPATH=src:tests python3.13 "$REVIEW/review_probes.py" ConfirmationChecks.test_tolerance_rejects_wrong_held_out_answer
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src:tests python3.13 "$REVIEW/review_probes.py" -v
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src:tests python3.13 "$REVIEW/review_probes.py" ConfirmationChecks.test_tolerance_rejects_wrong_held_out_answer
 
 PYTHONPATH=src python3.13 -m metal_xray.cli analyze "$REVIEW/version.metal" \
-  --offline --function k --chip m2_pro --reflect-pso --summary
+  --offline --function k --chip local --reflect-pso --summary
 
 PYTHONPATH=src python3.13 -m metal_xray.cli analyze "$REVIEW/k.metal" \
   --offline --function k --chip m2_pro --fc 0=true

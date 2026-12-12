@@ -24,17 +24,58 @@ from .air_analyzer import AIRKernelProfile, analyze_msl_source_fallback, compile
 from .chip_profiles import ChipProfile, render_chip_idiom_sheet, resolve_chip_profile
 
 _C_FLOAT_CAST_RE = re.compile(r"\(\s*(?:const\s+)?(?:float|double|half|bfloat)\s*\)")
-_C_INT_CAST_TYPES = {
-    "int", "uint", "unsigned", "signed", "long", "ulong", "short", "ushort",
-    "char", "uchar", "size_t", "ssize_t", "ptrdiff_t",
-    "int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t",
+_C_CAST_SPECS: dict[tuple[str, ...], tuple[int, bool]] = {
+    ("char",): (8, False),
+    ("signed", "char"): (8, False),
+    ("int8_t",): (8, False),
+    ("uchar",): (8, True),
+    ("unsigned", "char"): (8, True),
+    ("uint8_t",): (8, True),
+    ("short",): (16, False),
+    ("short", "int"): (16, False),
+    ("signed", "short"): (16, False),
+    ("signed", "short", "int"): (16, False),
+    ("int16_t",): (16, False),
+    ("ushort",): (16, True),
+    ("unsigned", "short"): (16, True),
+    ("unsigned", "short", "int"): (16, True),
+    ("uint16_t",): (16, True),
+    ("int",): (32, False),
+    ("signed",): (32, False),
+    ("signed", "int"): (32, False),
+    ("int32_t",): (32, False),
+    ("uint",): (32, True),
+    ("unsigned",): (32, True),
+    ("unsigned", "int"): (32, True),
+    ("uint32_t",): (32, True),
+    ("long",): (64, False),
+    ("long", "int"): (64, False),
+    ("long", "long"): (64, False),
+    ("long", "long", "int"): (64, False),
+    ("signed", "long"): (64, False),
+    ("signed", "long", "int"): (64, False),
+    ("signed", "long", "long"): (64, False),
+    ("signed", "long", "long", "int"): (64, False),
+    ("int64_t",): (64, False),
+    ("ssize_t",): (64, False),
+    ("ptrdiff_t",): (64, False),
+    ("ulong",): (64, True),
+    ("unsigned", "long"): (64, True),
+    ("unsigned", "long", "int"): (64, True),
+    ("unsigned", "long", "long"): (64, True),
+    ("unsigned", "long", "long", "int"): (64, True),
+    ("uint64_t",): (64, True),
+    ("size_t",): (64, True),
 }
+_VALID_INT_SUFFIXES = frozenset({
+    "", "u", "l", "ll", "ul", "lu", "ull", "llu",
+})
 _DISPATCH_TOKEN_RE = re.compile(
     r"""
     \s*(?:
-        (?P<hex>0[xX][0-9a-fA-F]+[uUlL]*)
+        (?P<hex>0[xX][0-9a-fA-F]+[A-Za-z0-9_]*)
       | (?P<float>\d+\.\d*|\.\d+)
-      | (?P<int>\d+[uUlL]*)
+      | (?P<int>\d+[A-Za-z0-9_]*)
       | (?P<op><<|>>|<=|>=|==|!=|&&|\|\||[+\-*/%&|^~!<>?:(),])
       | (?P<ident>(?:std|metal)::[A-Za-z_]\w*|[A-Za-z_]\w*)
       | (?P<bad>.)
@@ -51,38 +92,133 @@ class _UnresolvedDispatch(ValueError):
 
 
 def eval_grid_dim_strict(expr: Any, env: dict[str, int], *, allow_zero: bool = False) -> int:
-    """Evaluate C/MSL integer dispatch syntax with exact C precedence and truncated `/` and `%`."""
-    def integer(value: Any) -> int:
+    """Evaluate C/MSL integer dispatch syntax with exact C precedence, integer promotions, and truncated `/` and `%`."""
+    def checked_s64(value: Any) -> int:
         if isinstance(value, bool) or not isinstance(value, int):
             raise ValueError("Dispatch values must be integers")
-        if value.bit_length() > 64:
-            raise ValueError("Dispatch intermediate exceeds the 64-bit integer range")
+        if value < -(1 << 63) or value > (1 << 63) - 1:
+            raise ValueError("Dispatch intermediate exceeds the signed 64-bit integer range")
         return value
 
-    def c_trunc_div(a: int, b: int) -> int:
+    def apply_c_cast(val: int, width: int, is_unsigned: bool) -> tuple[int, int, bool]:
+        masked = val & ((1 << width) - 1)
+        if not is_unsigned and masked >= (1 << (width - 1)):
+            masked -= (1 << width)
+        # C integer promotion: types narrower than 32-bit `int` promote to signed 32-bit `int`.
+        if width < 32:
+            return (masked, 32, False)
+        return (masked, width, is_unsigned)
+
+    def wrap_typed(val: int, bits: int, is_unsigned: bool) -> tuple[int, int, bool]:
+        if is_unsigned:
+            return (val & ((1 << bits) - 1), bits, True)
+        lo = -(1 << (bits - 1))
+        hi = (1 << (bits - 1)) - 1
+        if not (lo <= val <= hi):
+            if bits == 32 and -(1 << 63) <= val <= (1 << 63) - 1:
+                # Smoothly widen 32-bit signed shape arithmetic (e.g. `65536 * 65536`) to signed 64-bit.
+                return (val, 64, False)
+            raise ValueError("Dispatch intermediate exceeds the signed 64-bit integer range")
+        return (val, bits, False)
+
+    def usual_arith_conv(a: tuple[int, int, bool], b: tuple[int, int, bool]) -> tuple[int, int, int, bool]:
+        va, ba, ua = a
+        vb, bb, ub = b
+        bits = max(ba, bb)
+        if ba == bb:
+            is_u = ua or ub
+        elif (ba > bb and ua) or (bb > ba and ub):
+            is_u = True
+        else:
+            is_u = False
+        if is_u:
+            # Explicit unsigned operand/cast (e.g. `uint32_t`, `64u`), not an overflowed unsuffixed 64-bit decimal.
+            mask = (1 << bits) - 1
+            return (va & mask, vb & mask, bits, True)
+        return (va, vb, bits, False)
+
+    def parse_c_int_literal(token_text: str, is_hex: bool) -> tuple[int, int, bool]:
+        m_suf = re.match(r"^(0[xX][0-9a-fA-F]+|\d+)([A-Za-z0-9_]*)$", token_text)
+        if not m_suf:
+            raise ValueError(f"Invalid integer literal {token_text!r}")
+        digits, raw_suf = m_suf.group(1), m_suf.group(2)
+        norm_suf = raw_suf.lower()
+        if norm_suf not in _VALID_INT_SUFFIXES or ("LL" in raw_suf and "ll" in raw_suf) or ("lL" in raw_suf or "Ll" in raw_suf):
+            raise ValueError(f"Invalid integer literal suffix {token_text!r}")
+        is_oct = (not is_hex) and len(digits) > 1 and digits.startswith("0")
+        if is_oct:
+            if any(ch not in "01234567" for ch in digits):
+                raise ValueError(f"Invalid octal integer literal {token_text!r}")
+            val = int(digits, 8)
+        elif is_hex:
+            val = int(digits, 16)
+        else:
+            val = int(digits, 10)
+        if val > 0xFFFFFFFFFFFFFFFF:
+            raise ValueError("Integer literal exceeds 64-bit range")
+        has_u = "u" in norm_suf
+        has_l = "l" in norm_suf
+        if has_u:
+            bits = 64 if (has_l or val > 0xFFFFFFFF) else 32
+            return (val, bits, True)
+        if is_hex or is_oct:
+            if not has_l and val <= 0x7FFFFFFF:
+                return (val, 32, False)
+            if not has_l and val <= 0xFFFFFFFF:
+                return (val, 32, True)
+            if val <= 0x7FFFFFFFFFFFFFFF:
+                return (val, 64, False)
+            return (val, 64, True)
+        if not has_l and val <= 0x7FFFFFFF:
+            return (val, 32, False)
+        # Large unsuffixed decimals > INT64_MAX stay signed-checked (`is_u=False`) so `(18446744073709551615 + 1)` rejects overflow.
+        return (val, 64, False)
+
+    def c_trunc_div_val(a: int, b: int) -> int:
         if b == 0:
             raise ZeroDivisionError("integer division by zero")
         q = abs(a) // abs(b)
-        return integer(-q if (a < 0) != (b < 0) else q)
+        return -q if (a < 0) != (b < 0) else q
 
-    def c_trunc_mod(a: int, b: int) -> int:
+    def c_trunc_mod_val(a: int, b: int) -> int:
         if b == 0:
             raise ZeroDivisionError("integer modulo by zero")
         r = abs(a) % abs(b)
-        return integer(-r if a < 0 else r)
+        return -r if a < 0 else r
 
-    def ceil_div(a: int, b: int) -> int:
-        if b <= 0:
+    def ceil_div_typed(*targs: tuple[int, int, bool]) -> tuple[int, int, bool]:
+        if len(targs) != 2:
+            raise ValueError("ceil_div expects exactly 2 arguments")
+        a_v, b_v = targs[0][0], targs[1][0]
+        if b_v <= 0:
             raise ValueError("ceil_div requires a positive divisor")
-        return integer(a // b + int(a % b != 0))
+        res = a_v // b_v + int(a_v % b_v != 0)
+        bits = 64 if (max(targs[0][1], targs[1][1]) == 64 or not (-0x80000000 <= res <= 0x7FFFFFFF)) else 32
+        return wrap_typed(res, bits, False)
 
-    functions = {
-        "ceil_div": ceil_div, "div_up": ceil_div, "cdiv": ceil_div,
-        "min": lambda *args: min(args), "max": lambda *args: max(args),
-        "abs": lambda x: integer(abs(x)), "int": integer, "uint": integer, "ceil": integer,
+    def min_max_typed(is_max: bool, *targs: tuple[int, int, bool]) -> tuple[int, int, bool]:
+        if not targs:
+            raise ValueError("min/max requires arguments")
+        cur = targs[0]
+        for nxt in targs[1:]:
+            va, vb, bits, is_u = usual_arith_conv(cur, nxt)
+            pick = max(va, vb) if is_max else min(va, vb)
+            cur = (pick, bits, is_u)
+        return cur
+
+    functions: dict[str, Any] = {
+        "ceil_div": ceil_div_typed,
+        "div_up": ceil_div_typed,
+        "cdiv": ceil_div_typed,
+        "min": lambda *a: min_max_typed(False, *a),
+        "max": lambda *a: min_max_typed(True, *a),
+        "abs": lambda x: wrap_typed(abs(x[0]), x[1], False),
+        "int": lambda x: apply_c_cast(x[0], 32, False),
+        "uint": lambda x: apply_c_cast(x[0], 32, True),
+        "ceil": lambda x: x,
     }
     if isinstance(expr, int) and not isinstance(expr, bool):
-        value = integer(expr)
+        value = checked_s64(expr)
     else:
         if not isinstance(expr, str) or not expr.strip() or len(expr) > 4096:
             raise ValueError("Dispatch expression must be a nonempty integer expression")
@@ -98,11 +234,9 @@ def eval_grid_dim_strict(expr: Any, env: dict[str, int], *, allow_zero: bool = F
                 raise ValueError(f"Invalid dispatch expression: {expr!r}")
             pos = m.end()
             if m.group("hex") is not None:
-                raw_n = m.group("hex").rstrip("uUlL")
-                tokens.append(("int", int(raw_n, 16)))
+                tokens.append(("int", parse_c_int_literal(m.group("hex"), True)))
             elif m.group("int") is not None:
-                raw_n = m.group("int").rstrip("uUlL")
-                tokens.append(("int", int(raw_n, 10)))
+                tokens.append(("int", parse_c_int_literal(m.group("int"), False)))
             elif m.group("op") is not None:
                 tokens.append(("op", m.group("op")))
             elif m.group("ident") is not None:
@@ -143,10 +277,10 @@ def eval_grid_dim_strict(expr: Any, env: dict[str, int], *, allow_zero: bool = F
             idx += 1
             return tok
 
-        def try_consume_cast() -> bool:
+        def try_consume_cast() -> tuple[int, bool] | None:
             nonlocal idx
             if peek() != ("op", "("):
-                return False
+                return None
             j = idx + 1
             words: list[str] = []
             while j < len(tokens) and tokens[j][0] == "ident":
@@ -157,10 +291,11 @@ def eval_grid_dim_strict(expr: Any, env: dict[str, int], *, allow_zero: bool = F
                 words.append(w)
                 j += 1
             if words and j < len(tokens) and tokens[j] == ("op", ")"):
-                if all(w in _C_INT_CAST_TYPES for w in words):
+                spec = _C_CAST_SPECS.get(tuple(words))
+                if spec is not None:
                     idx = j + 1
-                    return True
-            return False
+                    return spec
+            return None
 
         def parse_ternary() -> tuple:
             node = parse_logical_or()
@@ -254,9 +389,10 @@ def eval_grid_dim_strict(expr: Any, env: dict[str, int], *, allow_zero: bool = F
             return node
 
         def parse_unary() -> tuple:
-            if try_consume_cast():
+            cast_spec = try_consume_cast()
+            if cast_spec is not None:
                 bump()
-                return ("unary", "+", parse_unary())
+                return ("cast", cast_spec[0], cast_spec[1], parse_unary())
             if peek() in (("op", "+"), ("op", "-"), ("op", "!"), ("op", "~")):
                 bump()
                 op = consume()[1]
@@ -306,70 +442,165 @@ def eval_grid_dim_strict(expr: Any, env: dict[str, int], *, allow_zero: bool = F
         if unresolved:
             raise _UnresolvedDispatch(sorted(unresolved))
 
-        def eval_node(node: tuple) -> int:
+        def infer_type(node: tuple) -> tuple[int, bool]:
             kind = node[0]
             if kind == "const":
-                return integer(node[1])
+                cw, cu = int(node[1][1]), bool(node[1][2])
+                return (32, False) if cw < 32 else (cw, cu)
             if kind == "var":
-                return integer(env[node[1]])
+                v_raw = checked_s64(env[node[1]])
+                return (64 if not (-0x80000000 <= v_raw <= 0x7FFFFFFF) else 32, False)
+            if kind == "cast":
+                cw, cu = int(node[1]), bool(node[2])
+                return (32, False) if cw < 32 else (cw, cu)
             if kind == "unary":
-                op, val = node[1], eval_node(node[2])
-                if op == "+":
-                    return val
-                if op == "-":
-                    return integer(-val)
-                if op == "!":
-                    return int(not val)
-                if op == "~":
-                    return integer(~val)
-            if kind == "&&":
-                return 1 if (eval_node(node[1]) != 0 and eval_node(node[2]) != 0) else 0
-            if kind == "||":
-                return 1 if (eval_node(node[1]) != 0 or eval_node(node[2]) != 0) else 0
+                return (32, False) if node[1] == "!" else infer_type(node[2])
+            if kind in ("&&", "||"):
+                return (32, False)
             if kind == "ternary":
-                return eval_node(node[2]) if eval_node(node[1]) != 0 else eval_node(node[3])
+                tb, tu = infer_type(node[2])
+                fb, fu = infer_type(node[3])
+                _, _, b, u = usual_arith_conv((0, tb, tu), (0, fb, fu))
+                return (b, u)
+            if kind == "call":
+                fname, cargs = node[1], node[2]
+                if fname in ("ceil_div", "div_up", "cdiv"):
+                    if len(cargs) != 2:
+                        raise ValueError("ceil_div expects exactly 2 arguments")
+                    return (max([32, *(infer_type(a)[0] for a in cargs)]), False)
+                if fname in ("int", "uint", "abs", "ceil"):
+                    if len(cargs) != 1:
+                        raise ValueError(f"Dispatch function {fname} expects 1 argument")
+                    if fname == "int":
+                        return (32, False)
+                    if fname == "uint":
+                        return (32, True)
+                    if fname == "abs":
+                        return (infer_type(cargs[0])[0], False)
+                    return infer_type(cargs[0])
+                if not cargs:
+                    raise ValueError("min/max requires arguments")
+                cur_t = (0, *infer_type(cargs[0]))
+                for nxt_a in cargs[1:]:
+                    nb, nu = infer_type(nxt_a)
+                    _, _, cb, cu = usual_arith_conv(cur_t, (0, nb, nu))
+                    cur_t = (0, cb, cu)
+                return (cur_t[1], cur_t[2])
+            if kind == "bin":
+                bop = node[1]
+                if bop in ("==", "!=", "<", "<=", ">", ">="):
+                    return (32, False)
+                if bop in ("<<", ">>"):
+                    return infer_type(node[2])
+                lb, lu = infer_type(node[2])
+                rb, ru = infer_type(node[3])
+                _, _, b, u = usual_arith_conv((0, lb, lu), (0, rb, ru))
+                return (b, u)
+            return (32, False)
+
+        def eval_node(node: tuple) -> tuple[int, int, bool]:
+            kind = node[0]
+            if kind == "const":
+                return node[1]
+            if kind == "var":
+                v_raw = checked_s64(env[node[1]])
+                v_bits = 64 if not (-0x80000000 <= v_raw <= 0x7FFFFFFF) else 32
+                return (v_raw, v_bits, False)
+            if kind == "cast":
+                c_width, c_u, inner = node[1], node[2], eval_node(node[3])
+                return apply_c_cast(inner[0], c_width, c_u)
+            if kind == "unary":
+                op, (val, bits, is_u) = node[1], eval_node(node[2])
+                if op == "+":
+                    return (val, bits, is_u)
+                if op == "-":
+                    return wrap_typed(-val, bits, is_u)
+                if op == "!":
+                    return (int(val == 0), 32, False)
+                if op == "~":
+                    return wrap_typed(~val, bits, is_u)
+            if kind == "&&":
+                return (1 if (eval_node(node[1])[0] != 0 and eval_node(node[2])[0] != 0) else 0, 32, False)
+            if kind == "||":
+                return (1 if (eval_node(node[1])[0] != 0 or eval_node(node[2])[0] != 0) else 0, 32, False)
+            if kind == "ternary":
+                cond = eval_node(node[1])[0]
+                if cond != 0:
+                    t_val = eval_node(node[2])
+                    fb, fu = infer_type(node[3])
+                    va, _, bits, is_u = usual_arith_conv(t_val, (0, fb, fu))
+                    return (va, bits, is_u)
+                f_val = eval_node(node[3])
+                tb, tu = infer_type(node[2])
+                _, vb, bits, is_u = usual_arith_conv((0, tb, tu), f_val)
+                return (vb, bits, is_u)
             if kind == "call":
                 fn_args = [eval_node(a) for a in node[2]]
-                return integer(functions[node[1]](*fn_args))
+                if node[1] in ("int", "uint", "abs", "ceil") and len(fn_args) != 1:
+                    raise ValueError(f"Dispatch function {node[1]} expects 1 argument")
+                return functions[node[1]](*fn_args)
             if kind == "bin":
                 op = node[1]
-                left, right = eval_node(node[2]), eval_node(node[3])
-                if op == "+":
-                    return integer(left + right)
-                if op == "-":
-                    return integer(left - right)
-                if op == "*":
-                    return integer(left * right)
-                if op == "/":
-                    return c_trunc_div(left, right)
-                if op == "%":
-                    return c_trunc_mod(left, right)
+                l_raw, r_raw = eval_node(node[2]), eval_node(node[3])
                 if op in ("<<", ">>"):
-                    if not 0 <= right < 64:
-                        raise ValueError("Dispatch shift count must be between 0 and 63")
-                    return integer(left << right if op == "<<" else left >> right)
+                    lv, lbits, lu = l_raw
+                    rv = r_raw[0]
+                    eff_bits = 64 if (not lu and lbits == 32 and lv >= 0 and 0 <= rv < 64) else lbits
+                    if not (0 <= rv < eff_bits):
+                        raise ValueError(f"Dispatch shift count {rv} out of range for {eff_bits}-bit integer")
+                    if op == "<<":
+                        if not lu and lv < 0:
+                            raise ValueError("Signed left shift of negative integer is undefined in C")
+                        shifted = lv << rv
+                        if not lu and eff_bits == 64 and 0 <= shifted <= 0xFFFFFFFFFFFFFFFF:
+                            return (shifted, 64, False)
+                        return wrap_typed(shifted, eff_bits, lu)
+                    return wrap_typed(lv >> rv, eff_bits, lu)
+                left, right, bits, is_u = usual_arith_conv(l_raw, r_raw)
+                if op == "+":
+                    return wrap_typed(left + right, bits, is_u)
+                if op == "-":
+                    return wrap_typed(left - right, bits, is_u)
+                if op == "*":
+                    return wrap_typed(left * right, bits, is_u)
+                if op == "/":
+                    if is_u:
+                        if right == 0:
+                            raise ZeroDivisionError("integer division by zero")
+                        return wrap_typed(left // right, bits, True)
+                    if left == -(1 << (bits - 1)) and right == -1:
+                        raise ValueError("Signed division overflow in dispatch expression")
+                    return wrap_typed(c_trunc_div_val(left, right), bits, False)
+                if op == "%":
+                    if is_u:
+                        if right == 0:
+                            raise ZeroDivisionError("integer modulo by zero")
+                        return wrap_typed(left % right, bits, True)
+                    if left == -(1 << (bits - 1)) and right == -1:
+                        raise ValueError("Signed modulo overflow in dispatch expression")
+                    return wrap_typed(c_trunc_mod_val(left, right), bits, False)
                 if op == "&":
-                    return integer(left & right)
+                    return wrap_typed(left & right, bits, is_u)
                 if op == "^":
-                    return integer(left ^ right)
+                    return wrap_typed(left ^ right, bits, is_u)
                 if op == "|":
-                    return integer(left | right)
+                    return wrap_typed(left | right, bits, is_u)
                 if op == "==":
-                    return int(left == right)
+                    return (int(left == right), 32, False)
                 if op == "!=":
-                    return int(left != right)
+                    return (int(left != right), 32, False)
                 if op == "<":
-                    return int(left < right)
+                    return (int(left < right), 32, False)
                 if op == "<=":
-                    return int(left <= right)
+                    return (int(left <= right), 32, False)
                 if op == ">":
-                    return int(left > right)
+                    return (int(left > right), 32, False)
                 if op == ">=":
-                    return int(left >= right)
+                    return (int(left >= right), 32, False)
             raise ValueError("Unsupported dispatch expression syntax")
 
         try:
-            value = eval_node(root)
+            value, _, _ = eval_node(root)
         except (ArithmeticError, TypeError, RecursionError) as exc:
             raise ValueError(f"Invalid dispatch expression: {expr!r}: {exc}") from exc
     if value < (0 if allow_zero else 1) or value > (1 << 63) - 1:
@@ -631,9 +862,14 @@ def evaluate_kernel_cost(
         tgs_before = (max_tg_b // eff_static_tg_bytes) if 0 < eff_static_tg_bytes <= max_tg_b else 0
         tgs_after = (max_tg_b // air.disjoint_tg_peak_bytes) if air.disjoint_tg_peak_bytes <= max_tg_b else 0
         if eff_reclaim > 0 and (eff_reclaim >= 512 or tgs_after > tgs_before):
+            tier_detail = (
+                f"dyn_pool_kb={int(chip_prof.sram_pool_per_core_kb)},apple7_8_tgs_per_core={tgs_before}->{tgs_after}"
+                if chip_prof.has_dynamic_caching
+                else f"tgs_per_core={tgs_before}->{tgs_after}"
+            )
             flags.add(
                 f"DISJOINT_BRANCH_TG_ALIASING(static={eff_static_tg_bytes}B->peak={air.disjoint_tg_peak_bytes}B,"
-                f"reclaim={eff_reclaim}B,tgs_per_core={tgs_before}->{tgs_after})"
+                f"reclaim={eff_reclaim}B,{tier_detail})"
             )
     if air.metal4_tensor_ops and not chip_prof.has_metal4_tensor:
         flags.add("UNSUPPORTED_METAL4_TENSOR")
@@ -648,10 +884,15 @@ def evaluate_kernel_cost(
     if air.multi_pass_buffers:
         flags.add(f"MULTI_PASS_GLOBAL_REREAD({','.join(air.multi_pass_buffers[:2])})")
     if air.bank_conflict_arrays:
+        bc_details_list = [d for d in getattr(air, "bank_conflict_details", ()) if isinstance(d, dict)]
+        ver_names = [str(d.get("array") or d.get("raw_name")) for d in bc_details_list if d.get("stride_verified")]
+        hint_names = [str(d.get("array") or d.get("raw_name")) for d in bc_details_list if not d.get("stride_verified")]
         if verified_smem_conflict:
-            flags.add(f"SMEM_POW2_BANK_CONFLICT({air.bank_conflict_arrays[0]})")
+            flags.add(f"SMEM_POW2_BANK_CONFLICT({(ver_names or air.bank_conflict_arrays)[0]})")
+            if hint_names:
+                flags.add(f"SMEM_POW2_LAYOUT_HINT({hint_names[0]})")
         else:
-            flags.add(f"SMEM_POW2_LAYOUT_HINT({air.bank_conflict_arrays[0]})")
+            flags.add(f"SMEM_POW2_LAYOUT_HINT({(hint_names or air.bank_conflict_arrays)[0]})")
     if air.uses_bf16 and not chip_prof.native_bf16:
         flags.add("EMULATED_BF16_ON_APPLE7")
     if air.global_atomics > 0:

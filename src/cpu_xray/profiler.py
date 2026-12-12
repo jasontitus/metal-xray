@@ -739,14 +739,16 @@ def exec_batch(
     duration of each member). Each member gets the full `timeout_s`, so the
     batch's total time limit scales with `batch`.
     """
+    if type(batch) is not int or batch < 1:
+        raise ValueError("batch must be a positive integer")
     if batch == 1 and expected_stdout_sha256 is None and not expected_output_files:
         return exec_with_counters(argv, label=label, **kwargs)
-    work_dir = Path(kwargs["cwd"]) if kwargs.get("cwd") is not None else None
+    work_dir = Path(kwargs["cwd"]).absolute() if kwargs.get("cwd") is not None else None
 
     def _resolve_against_cwd(raw_p: str | Path) -> Path:
         p_obj = Path(raw_p)
-        if not p_obj.is_absolute() and work_dir is not None:
-            return work_dir / p_obj
+        if not p_obj.is_absolute():
+            return (work_dir / p_obj) if work_dir is not None else p_obj.absolute()
         return p_obj
 
     norm_expected_files = (
@@ -767,7 +769,12 @@ def exec_batch(
     if expected_stdout_sha256 is not None and call_kwargs.get("stdout_path") is None:
         temp_dir = Path(tempfile.mkdtemp(prefix="cpu-xray-batch-"))
         call_kwargs["stdout_path"] = temp_dir / "stdout.bin"
-    eff_stdout_path = Path(call_kwargs["stdout_path"]) if call_kwargs.get("stdout_path") is not None else None
+    eff_stdout_path = (
+        _resolve_against_cwd(call_kwargs["stdout_path"])
+        if call_kwargs.get("stdout_path") is not None else None
+    )
+    if eff_stdout_path is not None:
+        call_kwargs["stdout_path"] = eff_stdout_path
     members: list[ExecSample] = []
     try:
         for index in range(batch):

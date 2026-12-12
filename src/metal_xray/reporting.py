@@ -17,10 +17,35 @@ def short_kernel_name(name: str, max_len: int = 44) -> str:
     return clean
 
 
-def tg_occupancy_tier(tg_bytes: int | None) -> str:
-    """Format threadgroup SRAM bytes with Apple Silicon 32 KiB occupancy cliff tier."""
-    if not tg_bytes:
+def _resolve_reporting_chip(chip: Any):
+    if chip is None:
+        return None
+    from .chip_profiles import ChipProfile, CHIP_PROFILES, resolve_chip_profile
+    if isinstance(chip, ChipProfile):
+        return chip
+    if isinstance(chip, str) and chip.strip():
+        s = chip.strip()
+        if s in CHIP_PROFILES:
+            return CHIP_PROFILES[s]
+        try:
+            return resolve_chip_profile(s)
+        except Exception:
+            return None
+    return None
+
+
+def tg_occupancy_tier(tg_bytes: int | None, *, chip: Any = None) -> str:
+    """Format threadgroup SRAM bytes: fixed 32 KiB TG/core tiers on Apple7/8 vs Dynamic Caching pool share on Apple9/10."""
+    if tg_bytes is None or tg_bytes <= 0:
         return "0 B"
+    chip_prof = _resolve_reporting_chip(chip)
+    max_tg_bytes = int((chip_prof.max_tg_mem_kb if chip_prof is not None else 32.0) * 1024)
+    if tg_bytes > max_tg_bytes:
+        return f"{tg_bytes:,} B (>{max_tg_bytes // 1024} KiB limit!)"
+    if chip_prof is not None and chip_prof.has_dynamic_caching:
+        pool_kb = int(chip_prof.sram_pool_per_core_kb)
+        pct = 100.0 * float(tg_bytes) / max(1.0, chip_prof.sram_pool_per_core_kb * 1024.0)
+        return f"{tg_bytes:,} B ({pct:.0f}% of {pool_kb} KiB dyn pool/TG)"
     if tg_bytes <= 8192:
         return f"{tg_bytes:,} B (4 TG/c)"
     if tg_bytes <= 8320:
@@ -29,8 +54,6 @@ def tg_occupancy_tier(tg_bytes: int | None) -> str:
         return f"{tg_bytes:,} B (3 TG/c)"
     if tg_bytes <= 16384:
         return f"{tg_bytes:,} B (2 TG/c)"
-    if tg_bytes > 32768:
-        return f"{tg_bytes:,} B (>32 KiB limit!)"
     return f"{tg_bytes:,} B (1 TG/c)"
 
 
@@ -71,25 +94,39 @@ def _format_unresolved_fc_tag(air: dict[str, Any]) -> str:
     return f"UNSPECIALIZED_FC ({', '.join(parts)}{suffix}; re-run with --fc)"
 
 
-def _hotspot_findings(air: dict[str, Any]) -> list[str]:
+def _hotspot_findings(air: dict[str, Any], *, chip: Any = None) -> list[str]:
     findings: list[str] = []
+    chip_prof = _resolve_reporting_chip(chip)
+    dyn_cache = bool(chip_prof is not None and chip_prof.has_dynamic_caching)
+    max_tg_bytes = int((chip_prof.max_tg_mem_kb if chip_prof is not None else 32.0) * 1024)
     unspec_fc = bool(air.get("unspecialized_fc"))
     if unspec_fc:
         findings.append(_format_unresolved_fc_tag(air))
     tg = int(air.get("static_tg_bytes") or 0)
     reclaim = int(air.get("disjoint_tg_reclaimable_bytes") or 0)
     if not unspec_fc:
-        if 8192 < tg <= 8320:
-            findings.append(f"TG SRAM +{tg - 8192} B over 8 KiB cliff")
-        elif tg > 16384:
-            findings.append(f"TG SRAM {tg:,} B (>16 KiB = 1 TG/core)")
+        if tg > max_tg_bytes:
+            findings.append(f"TG SRAM {tg:,} B (>{max_tg_bytes // 1024} KiB limit!)")
+        elif dyn_cache:
+            pool_kb = int(chip_prof.sram_pool_per_core_kb)
+            if tg >= 24576:
+                pct = 100.0 * float(tg) / max(1.0, chip_prof.sram_pool_per_core_kb * 1024.0)
+                findings.append(f"TG SRAM {tg:,} B ({pct:.0f}% of {pool_kb} KiB dyn pool/TG)")
+        else:
+            if 8192 < tg <= 8320:
+                findings.append(f"TG SRAM +{tg - 8192} B over 8 KiB cliff")
+            elif tg > 16384:
+                findings.append(f"TG SRAM {tg:,} B (>16 KiB = 1 TG/core)")
         if reclaim > 0:
             findings.append(f"reclaim {reclaim:,} B disjoint TG")
     bc = air.get("bank_conflict_details") or []
     if bc:
-        names = ", ".join(str(b.get("array", b.get("raw_name", "?"))) for b in bc[:2])
-        tag = "bank conflict" if any(isinstance(b, dict) and b.get("stride_verified") for b in bc) else "pow2 TG layout hint"
-        findings.append(f"{tag}: {names}")
+        ver_bc = [str(b.get("array", b.get("raw_name", "?"))) for b in bc if isinstance(b, dict) and b.get("stride_verified")]
+        hint_bc = [str(b.get("array", b.get("raw_name", "?"))) for b in bc if isinstance(b, dict) and not b.get("stride_verified")]
+        if ver_bc:
+            findings.append(f"bank conflict: {', '.join(ver_bc[:2])}")
+        if hint_bc:
+            findings.append(f"pow2 TG layout hint: {', '.join(hint_bc[:2])}")
     elif air.get("bank_conflict_arrays"):
         findings.append(f"pow2 TG layout hint: {', '.join(air['bank_conflict_arrays'][:2])}")
     max_vec = int(air.get("max_vec_load_bytes") or 0)
@@ -127,11 +164,12 @@ def format_analyze_report(payload: dict[str, Any], fmt: str = "markdown") -> str
             return "\n".join(lines)
         lines.append("")
 
+    chip_ref = payload.get("chip") or (payload.get("cost_estimate") or {}).get("chip_id")
     unspec_fc = bool(ap.get("unspecialized_fc"))
     tg_val = (
         f"~{int(ap.get('static_tg_bytes') or 0):,} B (unspec FC)"
         if unspec_fc
-        else tg_occupancy_tier(ap.get("static_tg_bytes"))
+        else tg_occupancy_tier(ap.get("static_tg_bytes"), chip=chip_ref)
     )
     reclaim_val = (
         f"~{int(ap.get('disjoint_tg_reclaimable_bytes') or 0):,} B (unspec FC)"
@@ -163,7 +201,7 @@ def format_analyze_report(payload: dict[str, Any], fmt: str = "markdown") -> str
     if ap.get("pso_max_threads_per_tg") is not None:
         metric_rows.append(["PSO Max Threads/TG", str(ap["pso_max_threads_per_tg"])])
     if ap.get("pso_static_tg_bytes") is not None:
-        metric_rows.append(["PSO Static TG SRAM", tg_occupancy_tier(ap["pso_static_tg_bytes"])])
+        metric_rows.append(["PSO Static TG SRAM", tg_occupancy_tier(ap["pso_static_tg_bytes"], chip=chip_ref)])
     elif payload.get("pso_skipped_reason") == "UNSPECIALIZED_FC":
         metric_rows.append(["PSO Reflection", "skipped (UNSPECIALIZED_FC — supply --fc)"])
     elif payload.get("pso_skipped_reason"):
@@ -201,7 +239,7 @@ def format_analyze_report(payload: dict[str, Any], fmt: str = "markdown") -> str
     cap_fc = payload.get("capture_fc")
     if isinstance(cap_fc, dict):
         lines.append("")
-        if cap_fc.get("ambiguous_tie"):
+        if cap_fc.get("ambiguous_tie") and not cap_fc.get("tie_resolved"):
             lines.append(
                 f"Capture FC tie: top dispatch count {cap_fc.get('selected_step_count')}/{cap_fc.get('total_step_count')} "
                 "is tied across multiple specializations; pass `--fc` explicitly."
@@ -251,9 +289,16 @@ def format_trace_analysis_report(report: dict[str, Any], fmt: str = "markdown") 
         unspec = bool(air.get("unspecialized_fc")) or h.get("fc_status") == "UNSPECIALIZED_FC"
         if unspec and not air.get("unspecialized_fc"):
             air = {**air, "unspecialized_fc": True, "unresolved_function_constants": h.get("unresolved_function_constants") or []}
-        row_findings = _hotspot_findings(air)
-        if isinstance(h.get("capture_fc"), dict) and h["capture_fc"].get("ambiguous_tie"):
+        row_findings = _hotspot_findings(air, chip=report.get("chip"))
+        if (
+            isinstance(h.get("capture_fc"), dict)
+            and h["capture_fc"].get("ambiguous_tie")
+            and not h["capture_fc"].get("tie_resolved")
+            and h.get("fc_source") != "capture+cli"
+        ):
             row_findings.append("capture FC tie (pass --fc)")
+        if h.get("pso_skipped_reason") and h.get("pso_skipped_reason") != "UNSPECIALIZED_FC":
+            row_findings.append(f"PSO withheld ({h['pso_skipped_reason']})")
         findings = "; ".join(row_findings) or "clean"
         if unspec:
             tg_cell = f"~{int(air.get('static_tg_bytes') or 0):,} B (unspec FC)"
@@ -263,7 +308,7 @@ def format_trace_analysis_report(report: dict[str, Any], fmt: str = "markdown") 
             fc_args = " ".join(f"--fc {item['index']}=<val>" for item in unres[:6])
             unspec_notes.append(f"{short_kernel_name(str(h.get('name', '?')), 44)}: `{fc_args or '--fc INDEX=VALUE'}`")
         else:
-            tg_cell = tg_occupancy_tier(air.get("static_tg_bytes"))
+            tg_cell = tg_occupancy_tier(air.get("static_tg_bytes"), chip=report.get("chip"))
             reg_cell = str(int(air.get("est_live_regs_32b") or 0))
             alloca_cell = f"{int(air.get('private_alloca_bytes') or 0)} B"
         rows.append([
@@ -321,6 +366,14 @@ def format_shader_profile_report(report: dict[str, Any], fmt: str = "markdown") 
             kname,
         ])
     lines.append(_render_table(["#", "Share", "Cum", "Total", "Calls", "Avg", "Kernel"], rows, markdown=markdown))
+    if report.get("metal3_counters_forced") or any("SUSHI_METAL4=0" in str(lim) for lim in (report.get("limitations") or [])):
+        lines.append("")
+        lines.append(
+            "Note (Metal 3 Counter Proxy): `xctrace` shader-profiler intervals do not fire on Metal 4 command buffers, "
+            "so `--metal3-counters` profiled under `SUSHI_METAL4=0`. Relative shares can under/over-weight Metal 4 "
+            "NAX / `cooperative_tensor` kernels; cross-check total Metal 4 GPU busy/idle with `stream-profile` "
+            "and confirm speedups under native Metal 4."
+        )
 
     buckets = report.get("buckets") or []
     if buckets:
@@ -353,8 +406,11 @@ def format_shader_profile_report(report: dict[str, Any], fmt: str = "markdown") 
 
     tel = report.get("telemetry") or {}
     if tel.get("available"):
+        idle_excl = int(tel.get("idle_samples_excluded") or 0)
+        idle_note = f", excluded {idle_excl} idle/load sample(s)" if idle_excl > 0 else ""
         lines.append(
-            f"Thermal/Clock: median {tel.get('gpu_mhz_median')} MHz (min {tel.get('gpu_mhz_min')} MHz), "
+            f"Thermal/Clock: active median {tel.get('gpu_mhz_median')} MHz "
+            f"(min {tel.get('gpu_mhz_min')} MHz{idle_note}), "
             f"GPU {tel.get('gpu_temp_start_c')}→{tel.get('gpu_temp_peak_c')}°C, "
             f"CPU peak {tel.get('cpu_temp_peak_c')}°C"
         )
@@ -371,20 +427,26 @@ def format_stream_report(report: dict[str, Any], fmt: str = "markdown") -> str:
     cpu = report.get("cpu") or {}
     lines: list[str] = []
 
+    scope_s = cp.get("window_scope", "observed_event_span")
     hdr = (
-        f"CPU / GPU / SSD Stream X-Ray ({cp.get('window_ms', 0):.1f} ms window, "
+        f"CPU / GPU / SSD Stream X-Ray ({cp.get('window_ms', 0):.1f} ms window [{scope_s}], "
         f"{report.get('event_count', 0):,} events, {cp.get('attribution_mode', '?')})"
     )
     lines.append(f"### {hdr}" if markdown else hdr)
     lines.append("")
 
     cp_rows = [
+        ["Window Denominator Scope", f"{cp.get('window_ms', 0):.2f} ms", f"{scope_s} (occupied span {cp.get('observed_event_span_ms', cp.get('window_ms', 0)):.2f} ms)"],
         ["GPU Busy (Compute)", f"{cp.get('gpu_busy_ms', 0):.2f} ms", f"{cp.get('gpu_busy_pct', 0):.1f}%"],
         ["GPU Stalled on SSD", f"{cp.get('stalled_on_ssd_ms', 0):.2f} ms", f"{cp.get('stalled_on_ssd_pct', 0):.1f}%"],
         ["GPU Stalled on CPU", f"{cp.get('stalled_on_cpu_ms', 0):.2f} ms", f"{cp.get('stalled_on_cpu_pct', 0):.1f}%"],
         ["Unattributed GPU Idle", f"{cp.get('unattributed_idle_ms', 0):.2f} ms", f"{cp.get('unattributed_idle_pct', 0):.1f}%"],
         ["Hidden / Overlapped SSD", f"{cp.get('ssd_overlapped_ms', 0):.2f} ms", f"{cp.get('ssd_overlap_pct', 0):.1f}% of SSD time"],
     ]
+    edge_ms = float(cp.get("unobserved_edge_ms") or 0.0)
+    win_ms = max(float(cp.get("window_ms") or 0.0), 1e-6)
+    if edge_ms > 0.0:
+        cp_rows.append(["Unobserved Window Edges", f"{edge_ms:.2f} ms", f"{100.0 * edge_ms / win_ms:.1f}% of window"])
     lines.append(_render_table(["Critical-Path Component", "Time", "Share"], cp_rows, markdown=markdown))
 
     if ssd.get("reads") or ssd.get("writes"):
@@ -411,6 +473,23 @@ def format_stream_report(report: dict[str, Any], fmt: str = "markdown") -> str:
             for name, st in list(cpu.items())[:10]
         ]
         lines.append(_render_table(["Event", "Count", "Total", "p50", "p95"], c_rows, markdown=markdown))
+
+    gpu_passes = report.get("gpu") or {}
+    if gpu_passes:
+        lines.append("")
+        lines.append("#### GPU Pass Breakdown" if markdown else "GPU Pass Breakdown:")
+        g_rows = [
+            [
+                f"`{name}`" if markdown else name,
+                str(st["count"]),
+                f"{st['total_ms']:.2f} ms",
+                f"{st.get('share_of_gpu_busy_pct', 0.0):.1f}%",
+                f"{st['p50_us']:.1f} µs",
+                f"{st['p95_us']:.1f} µs",
+            ]
+            for name, st in list(gpu_passes.items())[:12]
+        ]
+        lines.append(_render_table(["GPU Pass / Label", "Count", "Total", "GPU Share", "p50", "p95"], g_rows, markdown=markdown))
 
     layers = [r for r in (report.get("layer_hotspots") or []) if r["wait_ms"] > 0 or r["ssd_ms"] > 0 or r["engram_ms"] > 0][:10]
     if layers:
@@ -481,8 +560,11 @@ def format_stream_report(report: dict[str, Any], fmt: str = "markdown") -> str:
 
     tel = report.get("telemetry") or {}
     if tel.get("available"):
+        idle_excl = int(tel.get("idle_samples_excluded") or 0)
+        idle_note = f", excluded {idle_excl} idle/load sample(s)" if idle_excl > 0 else ""
         lines.append(
-            f"Thermal/Clock: median {tel.get('gpu_mhz_median')} MHz (min {tel.get('gpu_mhz_min')} MHz), "
+            f"Thermal/Clock: active median {tel.get('gpu_mhz_median')} MHz "
+            f"(min {tel.get('gpu_mhz_min')} MHz{idle_note}), "
             f"GPU {tel.get('gpu_temp_start_c')}→{tel.get('gpu_temp_peak_c')}°C, "
             f"CPU peak {tel.get('cpu_temp_peak_c')}°C"
         )

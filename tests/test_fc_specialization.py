@@ -322,7 +322,7 @@ entry:
                     ],
                 },
             ],
-            "steps": [{"pipeline": "p_hot"}, {"pipeline": "p_hot"}],
+            "steps": [{"pipeline": "p_hot"}, {"pipeline": "p_hot"}, {"pipeline": "p1"}],
         }
         decoded = trace_analyzer.decode_capture_function_constants(manifest)
         self.assertEqual(decoded, {"k_tiered_tg": {0: 4}, "k_multi_fc": {2: True, 5: 8, 7: 2.5}})

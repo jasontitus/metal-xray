@@ -352,30 +352,57 @@ def extract_llmprobe_metrics(report: dict[str, Any], server_log_text: str = "") 
     has_top_level_prefill = prefill["median"] is not None
     has_top_level_ttft = ttft["median"] is not None
 
-    if rungs_raw and isinstance(rungs_raw[0], dict):
-        r0 = rungs_raw[0]
+    def _rung_sort_key(pt: dict[str, Any]) -> tuple[int, int, str, str]:
+        tok = _parse_int_tokens(
+            pt.get("tokens") if pt.get("tokens") is not None
+            else (pt.get("targetTokens") if pt.get("targetTokens") is not None else pt.get("inputTokens"))
+        )
+        scen = str(pt.get("scenario") or "").strip().lower()
+        lbl = str(pt.get("label") or pt.get("sizeLabel") or pt.get("rung") or "").strip()
+        return (0 if tok is not None else 1, tok if tok is not None else 0, scen, lbl)
+
+    dict_rungs = [pt for pt in rungs_raw if isinstance(pt, dict)]
+    ordered_rungs = sorted(dict_rungs, key=_rung_sort_key) if dict_rungs else []
+    if ordered_rungs:
+        # Order-invariant deterministic rung fallback (sorted by token budget, scenario, label — never JSON array order).
+        # `has_top_level_*` flags stay False when populated via fallback so multi-rung ABBA never reports a single rung as headline speedup.
         if decode["median"] is None:
-            v = _scalar_or_stat_median(r0.get("decodeTokPerSec"))
-            if v is not None:
-                decode = {"median": v, "min": v, "max": v}
+            for r_cand in ordered_rungs:
+                v = _scalar_or_stat_median(r_cand.get("decodeTokPerSec"))
+                if v is not None:
+                    decode = {"median": v, "min": v, "max": v}
+                    break
         if prefill["median"] is None:
-            v = _scalar_or_stat_median(r0.get("prefillTokPerSec"))
-            if v is not None:
-                prefill = {"median": v, "min": v, "max": v}
+            for r_cand in ordered_rungs:
+                v = _scalar_or_stat_median(r_cand.get("prefillTokPerSec"))
+                if v is not None:
+                    prefill = {"median": v, "min": v, "max": v}
+                    break
         if ttft["median"] is None:
-            v = _scalar_or_stat_median(r0.get("ttftMs"))
-            if v is not None:
-                ttft = {"median": v, "min": v, "max": v}
+            for r_cand in ordered_rungs:
+                v = _scalar_or_stat_median(r_cand.get("ttftMs"))
+                if v is not None:
+                    ttft = {"median": v, "min": v, "max": v}
+                    break
 
     spec = bench.get("speculative") if isinstance(bench.get("speculative"), dict) else {}
-    top_tps = _finite_pos_float(spec.get("tokensPerStep"))
-    has_top_level_tokens_per_step = top_tps is not None
-    r0_spec = (
-        rungs_raw[0].get("speculative")
-        if rungs_raw and isinstance(rungs_raw[0], dict) and isinstance(rungs_raw[0].get("speculative"), dict)
-        else {}
+    top_tps = _finite_pos_float(
+        spec.get("tokensPerStep")
+        if spec.get("tokensPerStep") is not None
+        else (bench.get("tokensPerStep") if bench.get("tokensPerStep") is not None else report.get("tokensPerStep"))
     )
-    tokens_per_step = top_tps if top_tps is not None else _finite_pos_float(r0_spec.get("tokensPerStep"))
+    has_top_level_tokens_per_step = top_tps is not None
+    fallback_tps: float | None = None
+    if top_tps is None:
+        for r_cand in ordered_rungs:
+            r_spec = r_cand.get("speculative") if isinstance(r_cand.get("speculative"), dict) else {}
+            cand_tps = _finite_pos_float(
+                r_spec.get("tokensPerStep") if r_spec.get("tokensPerStep") is not None else r_cand.get("tokensPerStep")
+            )
+            if cand_tps is not None:
+                fallback_tps = cand_tps
+                break
+    tokens_per_step = top_tps if top_tps is not None else fallback_tps
 
     raw_modes = [
         m for m in (_SPEC_MODE_RE.findall(server_log_text) if server_log_text else [])
@@ -399,11 +426,14 @@ def extract_llmprobe_metrics(report: dict[str, Any], server_log_text: str = "") 
             if (tok_int is not None and tok_int >= 1024 and tok_int % 1024 == 0)
             else (str(tok_int) if tok_int is not None else "unknown")
         )
-        label = pt.get("label") or pt.get("sizeLabel") or pt.get("rung") or default_lbl
+        raw_lbl = pt.get("label") or pt.get("sizeLabel") or pt.get("rung")
+        has_explicit_label = isinstance(raw_lbl, str) and bool(raw_lbl.strip())
+        label = raw_lbl.strip() if has_explicit_label else default_lbl
         scenario_raw = pt.get("scenario")
         scenario = str(scenario_raw).strip() if isinstance(scenario_raw, str) and scenario_raw.strip() else None
         rungs.append({
             "label": str(label),
+            "explicit_label": has_explicit_label,
             "scenario": scenario,
             "tokens": tok_int,
             "input_tokens": _parse_int_tokens(pt.get("inputTokens")),
@@ -411,7 +441,9 @@ def extract_llmprobe_metrics(report: dict[str, Any], server_log_text: str = "") 
             "predictable_tok_per_sec": _finite_pos_float(pt_spec.get("predictableTokPerSec")),
             "prefill_tok_per_sec": _scalar_or_stat_median(pt.get("prefillTokPerSec")),
             "ttft_ms": _scalar_or_stat_median(pt.get("ttftMs")),
-            "tokens_per_step": _finite_pos_float(pt_spec.get("tokensPerStep")),
+            "tokens_per_step": _finite_pos_float(
+                pt_spec.get("tokensPerStep") if pt_spec.get("tokensPerStep") is not None else pt.get("tokensPerStep")
+            ),
         })
 
     batching = bench.get("batching") if isinstance(bench.get("batching"), dict) else {}
@@ -518,6 +550,15 @@ def _validate_probe_inputs(
     _ = _resolve_npx_command(llmprobe_cmd)
 
 
+def _has_any_decode_measurement(metrics: dict[str, Any]) -> bool:
+    if (metrics.get("decode_tok_per_sec") or {}).get("median") is not None:
+        return True
+    return any(
+        isinstance(r, dict) and r.get("decode_tok_per_sec") is not None
+        for r in (metrics.get("context_scaling") or [])
+    )
+
+
 def probe_live_endpoint(
     url: str,
     output_dir: str | Path,
@@ -559,7 +600,7 @@ def probe_live_endpoint(
     finally:
         telemetry = recorder.stop() if recorder is not None else None
     metrics = extract_llmprobe_metrics(res["report"])
-    if metrics["decode_tok_per_sec"]["median"] is None:
+    if not _has_any_decode_measurement(metrics):
         raise ValueError("llmprobe completed without any valid decodeTokPerSec benchmark measurement")
     summary: dict[str, Any] = {
         "ok": True,
@@ -636,7 +677,7 @@ def _summarize_metric_pair(
 
 def summarize_abba_passes(passes: list[dict[str, Any]], *, expected_per_arm: int | None = None) -> dict[str, Any]:
     by_arm: dict[str, list[dict[str, Any]]] = {"baseline": [], "candidate": []}
-    arm_models: dict[str, set[str]] = {"baseline": set(), "candidate": set()}
+    arm_models: dict[str, set[str | None]] = {"baseline": set(), "candidate": set()}
     for p in passes:
         arm = p["arm"]
         m = p["metrics"]
@@ -648,21 +689,24 @@ def summarize_abba_passes(passes: list[dict[str, Any]], *, expected_per_arm: int
         if p_mod_s and m_mod_s and p_mod_s != m_mod_s:
             raise ValueError(f"ABBA {arm} pass model {p_mod_s!r} disagrees with report model {m_mod_s!r}")
         mod = m_mod_s or p_mod_s
-        if mod:
-            arm_models[arm].add(mod)
+        arm_models[arm].add(mod)
 
     for arm in ("baseline", "candidate"):
         if len(arm_models[arm]) > 1:
-            raise ValueError(f"ABBA {arm} passes measured inconsistent model identities: {sorted(arm_models[arm])}")
-    if bool(arm_models["baseline"]) != bool(arm_models["candidate"]):
+            raise ValueError(
+                f"ABBA {arm} passes measured inconsistent models: {sorted(str(x) for x in arm_models[arm])}"
+            )
+    if (None in arm_models["baseline"]) != (None in arm_models["candidate"]):
         raise ValueError(
-            "ABBA model identity is missing on one arm while present on the other: "
-            f"baseline={sorted(arm_models['baseline'])}, candidate={sorted(arm_models['candidate'])}"
+            "ABBA model identity is missing on one arm: "
+            f"baseline={sorted(str(x) for x in arm_models['baseline'])}, "
+            f"candidate={sorted(str(x) for x in arm_models['candidate'])}"
         )
-    if arm_models["baseline"] and arm_models["candidate"] and arm_models["baseline"] != arm_models["candidate"]:
+    if arm_models["baseline"] != arm_models["candidate"]:
         raise ValueError(
-            f"ABBA baseline and candidate measured different models: "
-            f"{sorted(arm_models['baseline'])} vs {sorted(arm_models['candidate'])}"
+            "ABBA baseline and candidate measured different models: "
+            f"baseline={sorted(str(x) for x in arm_models['baseline'])}, "
+            f"candidate={sorted(str(x) for x in arm_models['candidate'])}"
         )
 
     def _collect(key: str) -> tuple[list[float], list[float]]:
@@ -670,13 +714,18 @@ def summarize_abba_passes(passes: list[dict[str, Any]], *, expected_per_arm: int
         cv = [m[key]["median"] for m in by_arm["candidate"] if m.get(key, {}).get("median") is not None]
         return bv, cv
 
-    b_dec, c_dec = _collect("decode_tok_per_sec")
-    if not b_dec or not c_dec:
+    if not by_arm["baseline"] or not by_arm["candidate"]:
+        raise ValueError("ABBA run is missing baseline or candidate passes")
+    if any(not _has_any_decode_measurement(m) for m in (*by_arm["baseline"], *by_arm["candidate"])):
         raise ValueError("ABBA run is missing valid decodeTokPerSec measurements")
-    if expected_per_arm is not None and (len(b_dec) != expected_per_arm or len(c_dec) != expected_per_arm):
+    if expected_per_arm is not None and (
+        len(by_arm["baseline"]) != expected_per_arm or len(by_arm["candidate"]) != expected_per_arm
+    ):
         raise ValueError(
-            f"Incomplete ABBA decode measurements: expected {expected_per_arm} per arm, got baseline={len(b_dec)}, candidate={len(c_dec)}"
+            f"Incomplete ABBA decode measurements: expected {expected_per_arm} per arm, "
+            f"got baseline={len(by_arm['baseline'])}, candidate={len(by_arm['candidate'])}"
         )
+    b_dec, c_dec = _collect("decode_tok_per_sec")
 
     b_tps = [m["tokens_per_step"] for m in by_arm["baseline"] if m.get("tokens_per_step") is not None]
     c_tps = [m["tokens_per_step"] for m in by_arm["candidate"] if m.get("tokens_per_step") is not None]
@@ -695,9 +744,12 @@ def summarize_abba_passes(passes: list[dict[str, Any]], *, expected_per_arm: int
             for r in m.get("context_scaling") or []:
                 scen_k = str(r.get("scenario") or "").strip()
                 tok_k = r.get("tokens") if type(r.get("tokens")) is int else None
-                lbl_k = str(r.get("label") or (f"{tok_k // 1024}k" if tok_k and tok_k >= 1024 and tok_k % 1024 == 0 else tok_k or "unknown"))
+                default_tok_lbl = f"{tok_k // 1024}k" if (tok_k is not None and tok_k >= 1024 and tok_k % 1024 == 0) else (str(tok_k) if tok_k is not None else "unknown")
+                raw_r_lbl = r.get("label")
+                lbl_k = str(raw_r_lbl if raw_r_lbl else default_tok_lbl)
+                is_custom_lbl = bool(r.get("explicit_label")) or (raw_r_lbl is not None and str(raw_r_lbl) != default_tok_lbl)
                 out_lbl = f"{scen_k}:{lbl_k}" if scen_k and not lbl_k.startswith(f"{scen_k}:") else lbl_k
-                rkey = (scen_k, tok_k, "" if tok_k is not None else lbl_k)
+                rkey = (scen_k, tok_k, lbl_k if (tok_k is None or is_custom_lbl) else "")
                 if rkey in seen_in_pass:
                     raise ValueError(f"Duplicate contextScaling rung {out_lbl!r} (tokens={tok_k}) within one llmprobe pass")
                 seen_in_pass.add(rkey)
@@ -717,7 +769,7 @@ def summarize_abba_passes(passes: list[dict[str, Any]], *, expected_per_arm: int
 
     sorted_rung_keys = sorted(
         rung_key_order,
-        key=lambda k: (k[0], 0, k[1], "") if k[1] is not None else (k[0], 1, 0, k[2]),
+        key=lambda k: (k[0], 0, k[1], k[2]) if k[1] is not None else (k[0], 1, 0, k[2]),
     )
     req_b = expected_per_arm if expected_per_arm is not None else len(by_arm["baseline"])
     req_c = expected_per_arm if expected_per_arm is not None else len(by_arm["candidate"])
@@ -741,6 +793,11 @@ def summarize_abba_passes(passes: list[dict[str, Any]], *, expected_per_arm: int
         lbl = rung_label_by_key[rkey]
         if lbl in used_labels and rkey[1] is not None:
             lbl = f"{lbl}({rkey[1]})"
+        if lbl in used_labels:
+            dup_i = 2
+            while f"{lbl}#{dup_i}" in used_labels:
+                dup_i += 1
+            lbl = f"{lbl}#{dup_i}"
         used_labels.add(lbl)
         key_to_out_label[rkey] = lbl
         rungs_summary[lbl] = {
@@ -763,7 +820,13 @@ def summarize_abba_passes(passes: list[dict[str, Any]], *, expected_per_arm: int
                 rung_vals[rkey]["ttft_ms"]["candidate"],
                 lower_is_better=True,
             ),
+            "tokens_per_step": _summarize_rung_metric(
+                rung_vals[rkey]["tokens_per_step"]["baseline"],
+                rung_vals[rkey]["tokens_per_step"]["candidate"],
+            ),
         }
+
+    arms_equal_len = len(by_arm["baseline"]) == len(by_arm["candidate"])
 
     def _headline(
         metric_key: str,
@@ -773,20 +836,29 @@ def summarize_abba_passes(passes: list[dict[str, Any]], *, expected_per_arm: int
         *,
         lower_is_better: bool = False,
     ) -> dict[str, Any]:
-        all_have_top = all(m.get(top_flag, True) for m in (*by_arm["baseline"], *by_arm["candidate"]))
+        all_have_top = all(
+            (m.get(top_flag) is True) or (top_flag not in m and len(m.get("context_scaling") or []) == 0 and m.get(metric_key, {}).get("median") is not None)
+            for m in (*by_arm["baseline"], *by_arm["candidate"])
+        ) if metric_key != "tokens_per_step" else all(
+            (m.get(top_flag) is True) or (top_flag not in m and len(m.get("context_scaling") or []) == 0 and m.get("tokens_per_step") is not None)
+            for m in (*by_arm["baseline"], *by_arm["candidate"])
+        )
         if all_have_top:
-            if expected_per_arm is not None and (bv or cv) and (len(bv) != expected_per_arm or len(cv) != expected_per_arm):
+            req_top = expected_per_arm if expected_per_arm is not None else len(by_arm["baseline"])
+            if not arms_equal_len or (bv or cv) and (len(bv) != req_top or len(cv) != req_top):
                 pair = _summarize_metric_pair(bv, cv, lower_is_better=lower_is_better)
                 pair["speedup_x"] = None
                 pair["pct_gain"] = None
-                pair["omitted_reason"] = "incomplete top-level arm samples"
+                pair["omitted_reason"] = "incomplete or unbalanced top-level arm samples"
                 return pair
             return _summarize_metric_pair(bv, cv, lower_is_better=lower_is_better)
         # Never synthesize a headline from order-dependent contextScaling[0]!
         complete_matched = [
             rkey for rkey in sorted_rung_keys
-            if len(rung_vals[rkey][metric_key]["baseline"]) == req_b > 0
-            and len(rung_vals[rkey][metric_key]["candidate"]) == req_c > 0
+            if arms_equal_len
+            and req_b == req_c > 0
+            and len(rung_vals[rkey][metric_key]["baseline"]) == req_b
+            and len(rung_vals[rkey][metric_key]["candidate"]) == req_c
         ]
         if len(complete_matched) == 1 and len(sorted_rung_keys) == 1:
             only_key = complete_matched[0]
@@ -922,7 +994,7 @@ def run_llmprobe_abba(
 
     arm_cmds = {"baseline": baseline_cmd, "candidate": candidate_cmd}
     recorded_passes: list[dict[str, Any]] = []
-    min_hold = float(ready_timeout_s) + float(probe_timeout_s)
+    min_hold = float(ready_timeout_s) + float(probe_timeout_s) + (180.0 if thermal_gate_c is not None else 0.0)
 
     for step_idx, (arm, arm_pass) in enumerate(schedule):
         if not allow_contended:
@@ -947,6 +1019,7 @@ def run_llmprobe_abba(
             srv_env["HOME"] = str(scratch_home)
 
         gate_info = wait_thermal_gate(thermal_gate_c) if thermal_gate_c is not None else None
+        pre_prompt_gate_info: dict[str, Any] | None = None
         telemetry: dict[str, Any] | None = None
         with _gpu_lock_context(
             f"metal-xray-llmprobe-{arm}-p{arm_pass}",
@@ -971,6 +1044,10 @@ def run_llmprobe_abba(
                 try:
                     discovered_model = _wait_http_ready(probe_host, port, proc, server_log, ready_timeout_s)
                     target_model = model or discovered_model
+                    # Re-gate die temperature AFTER weight load / warmup right before timed prompts begin,
+                    # and start macmon recording only for the active benchmark phase (excluding boot/load idle).
+                    if thermal_gate_c is not None:
+                        pre_prompt_gate_info = wait_thermal_gate(thermal_gate_c)
                     if recorder is not None:
                         recorder.start()
                     probe_res = _run_llmprobe_cli(
@@ -999,7 +1076,7 @@ def run_llmprobe_abba(
 
         log_txt = server_log.read_text(encoding="utf-8", errors="replace")
         metrics = extract_llmprobe_metrics(probe_res["report"], server_log_text=log_txt)
-        if metrics["decode_tok_per_sec"]["median"] is None:
+        if not _has_any_decode_measurement(metrics):
             raise ValueError(f"Pass {pass_id} completed without a valid decodeTokPerSec measurement")
         pass_entry: dict[str, Any] = {
             "step": step_idx,
@@ -1014,6 +1091,8 @@ def run_llmprobe_abba(
         }
         if gate_info is not None:
             pass_entry["thermal_gate"] = gate_info
+        if pre_prompt_gate_info is not None:
+            pass_entry["pre_prompt_thermal_gate"] = pre_prompt_gate_info
         if telemetry is not None:
             pass_entry["telemetry"] = telemetry
         recorded_passes.append(pass_entry)

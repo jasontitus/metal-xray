@@ -211,9 +211,12 @@ status. Items are ordered by priority.
   - `iterate` checks every case after the primary parity check and before
     timing: exit code, stdout (or `--tolerance`, which re-runs the frozen
     baseline for that case), stderr for non-zero exits, and output files.
-    With `--allow-different-output` only the exit code is checked unless
-    `--verify-cases` runs `--verify` per case (with `CPU_XRAY_CASE_INDEX`,
-    `CPU_XRAY_CASE_ARGS` and that case's stdout). The brief says which
+    With `--allow-different-output` only the exit code was checked in v3 unless
+    `--verify-cases` ran `--verify` per case (with `CPU_XRAY_CASE_INDEX`,
+    `CPU_XRAY_CASE_ARGS` and that case's stdout). *(Superseded in `54f0282` /
+    December 2026 review: `--verify` now runs across all recorded and held-out
+    cases by default whenever `--verify` is configured, and `--no-verify-cases`
+    withholds acceptance with `UNVERIFIED_CASES` / withholds `SHIP_READY`.)* The brief says which
     checks ran and that cases are not timed.
   - `confirm` times up to `--recorded-cases N` (default 3) recorded cases
     that exit 0, reported separately from `--held-out` (they are visible to
@@ -397,7 +400,7 @@ steal landed there; above 10% the host is rejected.
 | Case outputs vs the no-writes rule | should-fix | Resolved: cases are parity-checked only; the file-access check applies to timed commands. |
 | Cases forced to exit 0; stderr ignored | should-fix | Accepted: any exit code recorded, stderr hashed for non-zero exits, those cases are never timed. |
 | Run-to-run varying case output | should-fix | Accepted: each case runs twice at hunt. |
-| `--allow-different-output` reduces cases to exit codes | should-fix | Accepted: `--verify-cases` opt-in, and the brief states exit-code-only. |
+| `--allow-different-output` reduces cases to exit codes | should-fix | Accepted in v3 (`--verify-cases` opt-in); superseded in `54f0282` (`--verify-cases` enabled by default whenever `--verify` is set; `--no-verify-cases` withholds acceptance/`SHIP_READY`). |
 | Recorded cases are not held-out evidence | should-fix | Accepted: reported separately; held-out advisory kept. |
 | `confirm` cost and multiple per-case gates | should-fix | Partly: capped at `--recorded-cases N` (default 3) with a cost estimate; the per-case non-regression rule is unchanged (a pooled rule is future work). |
 | Session version | should-fix | Accepted: version 3. |
@@ -419,7 +422,7 @@ steal landed there; above 10% the host is rejected.
 | Sequential looks ignored the steal factor | should-fix | Fixed: each look reads steal so far and scales its bar. Test added. |
 | Guard failed open without strace | should-fix | Fixed for `confirm`: `SHIP_READY` needs the check or an explicit `--no-file-access-check` waiver (recorded). `iterate` (screening) only reports it. |
 | Steal factor leeway and the non-regression floor | nit | Documented the vCPU-concentration caveat; the held-out floor is scaled but capped at 1.0 so neutral cases stay passable. |
-| Output files not hashed in timed runs; only the last batch member's stdout | nit | Open (low risk: parity and the file-access trace run first). |
+| Output files not hashed in timed runs; only the last batch member's stdout | nit | Resolved in `54f0282` (`exec_batch` hashes stdout and declared output files on every batch member `1..N` outside the recorded duration). |
 | `-y` fd paths left escaped | nit | Fixed (`_unescape` handles octal and hex escapes). Test added. |
 | `chdir`, symlink target text, traced stdout to /dev/null | nit | Fixed: per-process cwd tracking, symlink target skipped, traced stdout goes to a regular file. |
 | Case `created_outputs` included heuristic paths that were never created | nit | Fixed: only paths the baseline created are recorded. `--case --flag` needs `--case=--flag` (argparse), documented here. |

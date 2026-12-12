@@ -96,6 +96,11 @@ class TestMetal4TimelineSeam(unittest.TestCase):
         )
         if not ir_probe:
             self.skipTest(f"local xcrun metal unavailable: {err}")
+        ir_m4, _, _ = air_analyzer.compile_msl_to_air(
+            _TIERED_M4_MSL, metal_std="metal4.0", allow_remote=False,
+        )
+        # Xcode 26+ supports `-std=metal4.0` (`m5_max_40c`); Xcode 16 (`macos-15` CI) supports `-std=metal3.1` (`m3_max_40c`, Apple9).
+        target_chip = "m5_max_40c" if ir_m4 else "m3_max_40c"
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -105,7 +110,7 @@ class TestMetal4TimelineSeam(unittest.TestCase):
 
             # Zero --fc flags needed: Metal 4 timeline seam supplies live FCs for BOTH tiers!
             rep = trace_analyzer.analyze_trace_hotspots(
-                tl, [root], allow_remote=False, summary_only=True,
+                tl, [root], chip_id=target_chip, allow_remote=False, summary_only=True,
             )
             self.assertTrue(rep["ok"])
             self.assertEqual(rep["unspecialized_fc_count"], 0)
@@ -129,6 +134,7 @@ class TestMetal4TimelineSeam(unittest.TestCase):
                 rc = cli.main([
                     "analyze-trace", str(tl),
                     "--source-dir", str(root),
+                    "--chip", target_chip,
                     "--phase", "2",
                     "--offline",
                     "--format", "markdown",

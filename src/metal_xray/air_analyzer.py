@@ -488,30 +488,29 @@ def _preprocessed_specialization_evidence(preprocessed: str | None, error: str |
         return evidence
 
     fc_decl_re = re.compile(
-        r"\b(?:static\s+)?constant\s+"
+        r"\b(?:static\s+)?(?:constant\s+(?:(?:constexpr|const)\s+)?|constexpr\s+(?:(?:constant|const)\s+)?)"
         r"(?:(?:unsigned|signed|short|long)\s+)*[A-Za-z_][A-Za-z0-9_:<>]*\s+"
         r"[A-Za-z_][A-Za-z0-9_]*\s*"
-        r"\[\[\s*function_constant\s*\(\s*\d+\s*\)\s*\]\]"
+        r"\[\[\s*function_constant\s*\([^;\]]+\)\s*\]\]"
     )
-    has_unmaterialized_decl = bool(
-        fc_decl_re.search(tokens)
-        or re.search(r"\[\[\s*function_constant\s*\(\s*\d+\s*\)\s*\]\]", tokens)
-    )
+    has_unmaterialized_decl = bool(fc_decl_re.search(tokens))
     # Distinguish `[[function_constant(N)]]` declarations from conditional binding references
     # like `[[buffer(1), function_constant(flag)]]`. Once `flag` is materialized into a `constant` /
-    # `constexpr` declaration, the conditional binding is fully specialized.
+    # `constexpr` declaration, the conditional binding is fully specialized; any non-identifier
+    # `function_constant(...)` argument (such as `0`, `0u`, `0x0`, `(0)`, or `IDX + 1`) is a declaration.
     has_unresolved_cond_ref = False
     if not has_unmaterialized_decl and "function_constant" in tokens:
         materialized_names = {
             m.group(1)
             for m in re.finditer(
-                r"\b(?:static\s+)?(?:constant\s+(?:constexpr\s+)?|constexpr\s+(?:constant\s+)?)"
+                r"\b(?:static\s+)?(?:constant\s+(?:(?:constexpr|const)\s+)?|constexpr\s+(?:(?:constant|const)\s+)?)"
                 r"(?:(?:unsigned|signed|short|long)\s+)*[A-Za-z_][A-Za-z0-9_:<>]*\s+([A-Za-z_]\w*)\s*=",
                 tokens,
             )
         }
-        for cm in re.finditer(r"\bfunction_constant\s*\(\s*([A-Za-z_]\w*)\s*\)", tokens):
-            if cm.group(1) not in materialized_names:
+        for fm in re.finditer(r"\bfunction_constant\s*\(([^)]*)\)", tokens):
+            inner_arg = fm.group(1).strip()
+            if not re.fullmatch(r"[A-Za-z_]\w*", inner_arg) or inner_arg not in materialized_names:
                 has_unresolved_cond_ref = True
                 break
 
@@ -524,12 +523,23 @@ def _preprocessed_specialization_evidence(preprocessed: str | None, error: str |
 
 _MACRO_DEFINE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:=[^\x00\r\n]*)?$")
 _FC_DECL_RE = re.compile(
-    r"(?P<prefix>\b(?:static\s+)?constant\s+)"
+    r"(?P<prefix>\b(?:static\s+)?constant\s+(?:const\s+)?)"
     r"(?P<type>(?:(?:unsigned|signed|short|long)\s+)*[A-Za-z_][A-Za-z0-9_:<>]*)\s+"
     r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*"
-    r"\[\[\s*function_constant\s*\(\s*(?P<index>\d+)\s*\)\s*\]\]\s*"
+    r"\[\[\s*function_constant\s*\(\s*\(*\s*(?P<index>(?:0[xX][0-9a-fA-F]+|\d+))[uUlL]*\s*\)*\s*\)\s*\]\]\s*"
     r"(?:=\s*(?P<default>[^;]+?)\s*)?;"
 )
+
+
+def _parse_fc_index_literal(raw_idx: str) -> int:
+    s = raw_idx.strip()
+    if s.startswith(("0x", "0X")):
+        return int(s, 16)
+    if len(s) > 1 and s.startswith("0"):
+        if any(ch not in "01234567" for ch in s):
+            raise ValueError(f"Invalid octal function_constant index literal: {raw_idx!r}")
+        return int(s, 8)
+    return int(s, 10)
 
 
 def extract_function_constants(source: str) -> list[dict[str, Any]]:
@@ -541,7 +551,7 @@ def extract_function_constants(source: str) -> list[dict[str, Any]]:
     tokens = mask_noncode(source)
     found: dict[int, dict[str, Any]] = {}
     for m in _FC_DECL_RE.finditer(tokens):
-        idx = int(m.group("index"))
+        idx = _parse_fc_index_literal(m.group("index"))
         found.setdefault(idx, {
             "index": idx,
             "name": m.group("name"),
@@ -694,6 +704,20 @@ def _format_msl_fc_literal(msl_type: str, value: bool | int | float, name: str =
     raise ValueError(f"unsupported function constant type {msl_type!r} on {name}")
 
 
+def _zero_msl_fc_literal(msl_type: str) -> str:
+    norm = " ".join(msl_type.split())
+    if norm.startswith("metal::"):
+        norm = norm[len("metal::"):]
+    if norm == "bool":
+        return "false"
+    if norm in _FC_INT_LIMITS:
+        _, _, suffix = _FC_INT_LIMITS[norm]
+        return f"0{suffix}"
+    if norm in ("float", "half", "bfloat"):
+        return f"{msl_type}(0.0f)" if norm in ("half", "bfloat") else "0.0f"
+    return f"{msl_type}(0)"
+
+
 def specialize_function_constants(
     source: str,
     fc_values: dict[int, bool | int | float],
@@ -716,7 +740,7 @@ def specialize_function_constants(
         defined_checks_by_name.setdefault(chk.group(1), []).append((chk.start(), chk.end()))
 
     for match in declarations:
-        idx = int(match.group("index"))
+        idx = _parse_fc_index_literal(match.group("index"))
         typ = match.group("type")
         name = match.group("name")
         prefix = match.group("prefix")
@@ -729,25 +753,40 @@ def specialize_function_constants(
             edits.append((match.start(), match.end(), f"{prefix}constexpr {typ} {name} = {lit};"))
             for c_start, c_end in defined_checks_by_name.get(name, ()):
                 edits.append((c_start, c_end, "true"))
-        else:
+        elif materialize_unset_optionals:
             if default_span is not None:
                 for c_start, c_end in defined_checks_by_name.get(name, ()):
                     edits.append((c_start, c_end, "false"))
                 default_expr = source[default_span[0]:default_span[1]].strip()
                 edits.append((match.start(), match.end(), f"{prefix}constexpr {typ} {name} = {default_expr};"))
-            else:
-                # Elide an unset optional FC declaration only when its sole references are inside
-                # `is_function_constant_defined(name)` checks; keep required/referenced FCs (and their
-                # `is_function_constant_defined` predicates) intact so partial specialization stays honest.
+            elif defined_checks_by_name.get(name):
+                # In Metal, an unset FC queried via `is_function_constant_defined(name)` is optional:
+                # fold `is_function_constant_defined(name) -> false` and materialize a typed zero constant
+                # if dead guarded branches still reference `name` (or elide if unreferenced elsewhere).
                 excluded_spans = [(match.start(), match.end()), *defined_checks_by_name.get(name, ())]
                 has_other_ref = any(
                     not any(es <= ref.start() and ref.end() <= ee for es, ee in excluded_spans)
                     for ref in re.finditer(rf"\b{re.escape(name)}\b", tokens)
                 )
-                if not has_other_ref and defined_checks_by_name.get(name):
-                    for c_start, c_end in defined_checks_by_name.get(name, ()):
-                        edits.append((c_start, c_end, "false"))
+                for c_start, c_end in defined_checks_by_name.get(name, ()):
+                    edits.append((c_start, c_end, "false"))
+                if has_other_ref:
+                    zero_lit = _zero_msl_fc_literal(typ)
+                    edits.append((match.start(), match.end(), f"{prefix}constexpr {typ} {name} = {zero_lit};"))
+                else:
                     edits.append((match.start(), match.end(), ""))
+        elif defined_checks_by_name.get(name) and default_span is None:
+            # Direct/partial specialization where `name` is ONLY queried via `is_function_constant_defined(name)`
+            # and never read as a value anywhere else: safe to fold the query to `false` and elide the dead decl.
+            excluded_spans = [(match.start(), match.end()), *defined_checks_by_name.get(name, ())]
+            has_other_ref = any(
+                not any(es <= ref.start() and ref.end() <= ee for es, ee in excluded_spans)
+                for ref in re.finditer(rf"\b{re.escape(name)}\b", tokens)
+            )
+            if not has_other_ref:
+                for c_start, c_end in defined_checks_by_name.get(name, ()):
+                    edits.append((c_start, c_end, "false"))
+                edits.append((match.start(), match.end(), ""))
 
     pieces: list[str] = []
     cursor = 0
@@ -1516,6 +1555,23 @@ def _ir_type_bytes(ty_str: str) -> tuple[int, int]:
     return 4, 1
 
 
+def _ir_type_alloc_bytes(ty_str: str) -> int:
+    """Return LLVM AIR DataLayout `TypeAllocSize` in bytes (`<3 x T>` is 4-element aligned)."""
+    t = ty_str.strip()
+    am = re.match(r"^\[\s*(\d+)\s*x\s*(.+)\]\s*$", t)
+    if am:
+        return int(am.group(1)) * _ir_type_alloc_bytes(am.group(2))
+    m = _VEC_TYPE_RE.match(t)
+    if m:
+        lanes = int(m.group(1))
+        alloc_lanes = 4 if lanes == 3 else lanes
+        return alloc_lanes * _TYPE_BYTE_MAP.get(m.group(2), 4)
+    if t in _TYPE_BYTE_MAP:
+        return _TYPE_BYTE_MAP[t]
+    sb, _ = _ir_type_bytes(t)
+    return sb
+
+
 def _parse_tg_array_shape(ty_str: str) -> tuple[list[int], str, int]:
     dims: list[int] = []
     cur = ty_str.strip()
@@ -1525,7 +1581,7 @@ def _parse_tg_array_shape(ty_str: str) -> tuple[list[int], str, int]:
             break
         dims.append(int(m.group(1)))
         cur = m.group(2).strip()
-    elem_b, _ = _ir_type_bytes(cur)
+    elem_b = _ir_type_alloc_bytes(cur)
     total = elem_b
     for d in dims:
         total *= d
@@ -2508,6 +2564,709 @@ def _analyze_disjoint_tg_aliasing(
     return effective_peak, total_static - effective_peak, alias_groups
 
 
+_LaneVec = tuple[int, ...]
+_LANE_IDENTITY: _LaneVec = tuple(range(32))
+_LANE_ZERO: _LaneVec = (0,) * 32
+_LANE_ONE: _LaneVec = (1,) * 32
+_LANE_QUAD_THREAD: _LaneVec = tuple(i & 3 for i in range(32))
+_LANE_QUAD_GROUP: _LaneVec = tuple(i >> 2 for i in range(32))
+
+
+def _gep_step_strides_bytes(pointee_ty: str, num_indices: int) -> list[int]:
+    """Return byte strides `[s_0, s_1, ..., s_{num_indices-1}]` for `getelementptr pointee_ty, ptr, idx_0, ...`."""
+    cur = re.sub(r"^(?:(?:inbounds|nusw|nuw|nsw)\s+)*", "", pointee_ty.strip())
+    strides: list[int] = []
+    for k in range(num_indices):
+        if k == 0:
+            strides.append(max(1, _ir_type_alloc_bytes(cur)))
+            continue
+        am = re.match(r"^\[\s*\d+\s*x\s*(.+)\]\s*$", cur)
+        if am:
+            cur = am.group(1).strip()
+            strides.append(max(1, _ir_type_alloc_bytes(cur)))
+            continue
+        vm = _VEC_TYPE_RE.match(cur)
+        if vm:
+            cur = vm.group(2).strip()
+            strides.append(max(1, _ir_type_alloc_bytes(cur)))
+            continue
+        strides.append(max(1, _ir_type_alloc_bytes(cur)))
+    return strides
+
+
+def _analyze_tg_simdgroup_bank_conflicts(
+    chosen_fn: str,
+    kernel_info: _AnalyzedIRFunction,
+    func_blocks: dict[str, tuple[str, list[str]]],
+    tg_meta_by_sym: dict[str, dict[str, Any]],
+    thread_attrs: dict[str, str],
+    vec_thread_pos_regs: set[str],
+    *,
+    has_kernel_arg_md: bool,
+    type_names: frozenset[str],
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Evaluate 32-lane simdgroup address vectors on `addrspace(3)` accesses to distinguish real bank conflicts from broadcasts/unit-stride."""
+    cand_syms = {
+        sym for sym, meta in tg_meta_by_sym.items()
+        if int(meta["nbytes"]) >= 512 and int(meta["eb"]) >= 2
+    }
+    if not cand_syms:
+        return [], []
+
+    stats: dict[str, dict[str, Any]] = {
+        sym: {"max_ways": 0, "max_distinct_addrs": 0, "concrete_accesses": 0, "has_dynamic_lane": False}
+        for sym in cand_syms
+    }
+
+    def _record_access(syms: set[str], off_val: _LaneVec | str, access_bytes: int) -> None:
+        relevant = syms & cand_syms
+        if not relevant:
+            return
+        if isinstance(off_val, str):
+            for sym in relevant:
+                stats[sym]["has_dynamic_lane"] = True
+            return
+        distinct_offsets = set(off_val)
+        n_distinct = len(distinct_offsets)
+        if n_distinct <= 1:
+            ways = 1
+        else:
+            acc_b = max(1, access_bytes)
+            lane_word_ranges = [
+                range(byte_off >> 2, ((byte_off + acc_b - 1) >> 2) + 1)
+                for byte_off in off_val
+            ]
+            max_words_per_lane = max((len(wr) for wr in lane_word_ranges), default=1)
+            lanes_per_phase = max(1, 32 >> max(0, max_words_per_lane - 1).bit_length())
+            ways = 1
+            for p_start in range(0, 32, lanes_per_phase):
+                bank_words: dict[int, set[int]] = {}
+                for wr in lane_word_ranges[p_start : p_start + lanes_per_phase]:
+                    for word in wr:
+                        bank_words.setdefault(word & 31, set()).add(word)
+                phase_ways = max((len(words) for words in bank_words.values()), default=1)
+                if phase_ways > ways:
+                    ways = phase_ways
+        for sym in relevant:
+            st = stats[sym]
+            st["concrete_accesses"] += 1
+            if ways > st["max_ways"]:
+                st["max_ways"] = ways
+            if n_distinct > st["max_distinct_addrs"]:
+                st["max_distinct_addrs"] = n_distinct
+
+    def _eval_fn(
+        fn_info: _AnalyzedIRFunction,
+        seed_lanes: dict[str, _LaneVec | str],
+        seed_vecs: dict[str, tuple[_LaneVec, ...]],
+        seed_ptrs: dict[str, tuple[set[str], _LaneVec | str]],
+        seed_dyn_uniform: set[str],
+        call_depth: int,
+        call_stack: frozenset[str],
+    ) -> None:
+        lanes: dict[str, _LaneVec | str] = dict(seed_lanes)
+        vecs: dict[str, tuple[_LaneVec, ...]] = dict(seed_vecs)
+        ptrs: dict[str, tuple[set[str], _LaneVec | str]] = dict(seed_ptrs)
+        dyn_uniform: set[str] = set(seed_dyn_uniform)
+        latched_phis: set[str] = set()
+        latched_ptr_phis: set[str] = set()
+
+        def _extract_reg(tok: str) -> str | None:
+            tm = re.match(
+                r"^(?:(?:nsw|nuw|exact|inbounds|noundef|nonnull|signext|zeroext)\s+)*(?:i\d+\s+)?(%[A-Za-z0-9_$.]+)$",
+                tok.strip(),
+            )
+            return tm.group(1) if tm else None
+
+        def _eval_int_token(tok: str) -> _LaneVec | str | None:
+            t = tok.strip()
+            if not t:
+                return None
+            # Strip leading LLVM type token (`i32 %x`, `i64 0`, `i1 true`, `nuw i32 %x`).
+            tm = re.match(r"^(?:(?:nsw|nuw|exact|inbounds|noundef|nonnull|signext|zeroext)\s+)*(?:i\d+\s+)?(.+)$", t)
+            val_s = tm.group(1).strip() if tm else t
+            if val_s in ("true", "false"):
+                return _LANE_ONE if val_s == "true" else _LANE_ZERO
+            if val_s in ("undef", "poison", "zeroinitializer", "null"):
+                return _LANE_ZERO
+            if re.fullmatch(r"-?\d+", val_s):
+                iv = int(val_s)
+                return (iv,) * 32
+            rm = re.match(r"^(%[A-Za-z0-9_$.]+)$", val_s)
+            if rm:
+                reg = rm.group(1)
+                return lanes.get(reg)
+            return None
+
+        def _combine_add(a: _LaneVec | str, b: _LaneVec | str, scale_b: int = 1) -> _LaneVec | str:
+            if isinstance(a, str) or isinstance(b, str):
+                return "unknown"
+            return tuple(a[i] + b[i] * scale_b for i in range(32))
+
+        def _resolve_ptr_expr(expr: str) -> tuple[set[str], _LaneVec | str] | None:
+            s_ex = expr.strip()
+            # Inline `getelementptr [inbounds|nusw|nuw|nsw] (T, base, idx0, ...)` constant/value expression.
+            gm_in = re.search(r"\bgetelementptr\s+(?:(?:inbounds|nusw|nuw|nsw)\s+)*\(", s_ex)
+            if gm_in:
+                open_p = s_ex.find("(", gm_in.start())
+                if open_p >= 0:
+                    inner = _extract_paren_contents(s_ex, open_p)
+                    gparts = _split_top_level_commas(inner)
+                    if len(gparts) >= 2:
+                        base_res = _resolve_ptr_expr(gparts[1])
+                        if base_res is not None:
+                            b_syms, b_off = base_res
+                            strides = _gep_step_strides_bytes(gparts[0], len(gparts) - 2)
+                            cur_off: _LaneVec | str = b_off
+                            for idx_op, st_b in zip(gparts[2:], strides):
+                                iv = _eval_int_token(idx_op)
+                                if iv is None:
+                                    cur_off = "unknown"
+                                else:
+                                    cur_off = _combine_add(cur_off, iv, st_b)
+                            return b_syms, cur_off
+            #Inline `bitcast (...)` or `addrspacecast (...)`
+            cm_in = re.search(r"\b(?:bitcast|addrspacecast)\s*\(", s_ex)
+            if cm_in:
+                open_p = s_ex.find("(", cm_in.start())
+                if open_p >= 0:
+                    inner = _extract_paren_contents(s_ex, open_p)
+                    to_idx = inner.rfind(" to ")
+                    src_part = inner[:to_idx] if to_idx > 0 else inner
+                    return _resolve_ptr_expr(src_part)
+            for reg in re.findall(r"%[A-Za-z0-9_$.]+", s_ex):
+                if reg in ptrs:
+                    return ptrs[reg]
+            direct_syms = {g for g in _extract_ir_globals(s_ex) if g in tg_meta_by_sym}
+            if direct_syms:
+                return direct_syms, _LANE_ZERO
+            return None
+
+        for pass_idx in range(3):
+            for _lbl, insns in fn_info.blocks:
+                for raw_insn in insns:
+                    s = raw_insn.strip()
+                    dm = re.match(r"^(%[A-Za-z0-9_$.]+)\s*=\s*(.+)$", s)
+                    if dm:
+                        lhs, rhs = dm.group(1), dm.group(2).strip()
+                        if rhs.startswith("extractelement "):
+                            eparts = _split_top_level_commas(rhs[len("extractelement "):])
+                            if len(eparts) >= 2:
+                                vm_reg = re.search(r"(%[A-Za-z0-9_$.]+)\s*$", eparts[0].strip())
+                                comp_v = _eval_int_token(eparts[1])
+                                if vm_reg and vm_reg.group(1) in vecs and isinstance(comp_v, tuple) and len(set(comp_v)) == 1:
+                                    c_idx = comp_v[0]
+                                    vtup = vecs[vm_reg.group(1)]
+                                    lanes[lhs] = vtup[c_idx] if 0 <= c_idx < len(vtup) else _LANE_ZERO
+                                    continue
+                        if rhs.startswith(("zext ", "sext ", "trunc ", "freeze ", "ptrtoint ", "bitcast ", "addrspacecast ")):
+                            rhs_clean = rhs.split(", !")[0].strip()
+                            cm_int = re.match(
+                                r"^(zext|sext|trunc)\s+(?:(?:nneg|nuw|nsw)\s+)*i(\d+)\s+(.+?)\s+to\s+i(\d+)\b",
+                                rhs_clean,
+                            )
+                            if cm_int:
+                                cop, src_b, src_op, dst_b = (
+                                    cm_int.group(1),
+                                    max(1, min(int(cm_int.group(2)), 64)),
+                                    cm_int.group(3).strip(),
+                                    max(1, min(int(cm_int.group(4)), 64)),
+                                )
+                                iv = _eval_int_token(src_op)
+                                s_reg = _extract_reg(src_op)
+                                if s_reg and s_reg in dyn_uniform:
+                                    dyn_uniform.add(lhs)
+                                if isinstance(iv, tuple):
+                                    if cop == "trunc":
+                                        t_mask = (1 << dst_b) - 1
+                                        t_sign = 1 << (dst_b - 1)
+                                        lanes[lhs] = tuple(
+                                            ((v & t_mask) - (1 << dst_b)) if (v & t_sign) else (v & t_mask)
+                                            for v in iv
+                                        )
+                                    elif cop == "zext":
+                                        s_mask = (1 << src_b) - 1
+                                        lanes[lhs] = tuple(v & s_mask for v in iv)
+                                    else:
+                                        s_mask = (1 << src_b) - 1
+                                        s_sign = 1 << (src_b - 1)
+                                        lanes[lhs] = tuple(
+                                            ((v & s_mask) - (1 << src_b)) if (v & s_sign) else (v & s_mask)
+                                            for v in iv
+                                        )
+                                elif iv == "unknown":
+                                    lanes[lhs] = "unknown"
+                                continue
+                            to_m = re.match(
+                                r"^(?:zext|sext|trunc|freeze|ptrtoint|bitcast|addrspacecast)\s+(?:nneg\s+)?(.+?)(?:\s+to\s+.+)?$",
+                                rhs_clean,
+                            )
+                            if to_m:
+                                src_op = to_m.group(1).strip()
+                                p_res = _resolve_ptr_expr(src_op)
+                                if p_res is not None and rhs.startswith(("bitcast ", "addrspacecast ")):
+                                    ptrs[lhs] = p_res
+                                s_reg = _extract_reg(src_op)
+                                if s_reg and s_reg in dyn_uniform:
+                                    dyn_uniform.add(lhs)
+                                iv = _eval_int_token(src_op)
+                                if iv is not None:
+                                    lanes[lhs] = iv
+                            continue
+                        if rhs.startswith("getelementptr "):
+                            g_body = re.sub(r"^getelementptr\s+(?:(?:inbounds|nusw|nuw|nsw)\s+)*", "", rhs)
+                            g_body = g_body.split(", !")[0]
+                            gparts = _split_top_level_commas(g_body)
+                            if len(gparts) >= 2:
+                                base_res = _resolve_ptr_expr(gparts[1])
+                                if base_res is not None:
+                                    b_syms, b_off = base_res
+                                    strides = _gep_step_strides_bytes(gparts[0], len(gparts) - 2)
+                                    cur_off = b_off
+                                    for idx_op, st_b in zip(gparts[2:], strides):
+                                        iv = _eval_int_token(idx_op)
+                                        if iv is None:
+                                            cur_off = "unknown"
+                                        else:
+                                            cur_off = _combine_add(cur_off, iv, st_b)
+                                    ptrs[lhs] = (b_syms, cur_off)
+                            continue
+                        if rhs.startswith("phi "):
+                            lane_latched = lhs in latched_phis and isinstance(lanes.get(lhs), tuple)
+                            ptr_latched = lhs in latched_ptr_phis and lhs in ptrs and isinstance(ptrs[lhs][1], tuple)
+                            if lane_latched and (ptr_latched or lhs not in ptrs):
+                                continue
+                            inc_pairs: list[str] = []
+                            fb_idx = rhs.find("[")
+                            if fb_idx >= 0:
+                                for raw_pair in _split_top_level_commas(rhs[fb_idx:].split(", !")[0]):
+                                    rp = raw_pair.strip()
+                                    if rp.startswith("[") and rp.endswith("]"):
+                                        pp = _split_top_level_commas(rp[1:-1])
+                                        if len(pp) >= 2:
+                                            inc_pairs.append(pp[0].strip())
+                            chosen_phi: _LaneVec | str | None = None
+                            chosen_ptr: tuple[set[str], _LaneVec | str] | None = None
+                            for val_tok in inc_pairs:
+                                v_clean = val_tok.strip()
+                                if v_clean == lhs:
+                                    continue
+                                if not ptr_latched:
+                                    p_cand = _resolve_ptr_expr(v_clean)
+                                    if p_cand is not None:
+                                        if isinstance(p_cand[1], tuple):
+                                            chosen_ptr = p_cand
+                                        elif chosen_ptr is None:
+                                            chosen_ptr = p_cand
+                                if not lane_latched:
+                                    iv = _eval_int_token(v_clean)
+                                    if (isinstance(iv, tuple) and chosen_phi is None) or (isinstance(iv, tuple) and chosen_phi == "unknown"):
+                                        chosen_phi = iv
+                                    elif iv == "unknown" and chosen_phi is None:
+                                        chosen_phi = "unknown"
+                            if not ptr_latched and chosen_ptr is not None:
+                                ptrs[lhs] = chosen_ptr
+                                if isinstance(chosen_ptr[1], tuple):
+                                    latched_ptr_phis.add(lhs)
+                            if not lane_latched and chosen_phi is not None:
+                                lanes[lhs] = chosen_phi
+                                if isinstance(chosen_phi, tuple):
+                                    latched_phis.add(lhs)
+                            continue
+                        if rhs.startswith("icmp "):
+                            im = re.match(r"^icmp\s+(?:samesign\s+)?([a-z]+)\s+i(\d+)\s+(.+)$", rhs.split(", !")[0])
+                            if im:
+                                pred = im.group(1)
+                                cmp_bits = max(1, min(int(im.group(2)), 64))
+                                cmp_mask = (1 << cmp_bits) - 1
+                                cmp_sign = 1 << (cmp_bits - 1)
+                                ops = _split_top_level_commas(im.group(3))
+                                if len(ops) == 2:
+                                    va, vb = _eval_int_token(ops[0]), _eval_int_token(ops[1])
+                                    ra, rb = _extract_reg(ops[0]), _extract_reg(ops[1])
+                                    a_var = isinstance(va, tuple) and len(set(va)) > 1
+                                    b_var = isinstance(vb, tuple) and len(set(vb)) > 1
+                                    if (a_var and rb in dyn_uniform) or (b_var and ra in dyn_uniform):
+                                        lanes[lhs] = "unknown"
+                                    elif isinstance(va, tuple) and isinstance(vb, tuple):
+                                        def _cmp(a_i: int, b_i: int) -> int:
+                                            ua, ub = a_i & cmp_mask, b_i & cmp_mask
+                                            sa = (ua - (1 << cmp_bits)) if (ua & cmp_sign) else ua
+                                            sb = (ub - (1 << cmp_bits)) if (ub & cmp_sign) else ub
+                                            if pred == "eq":
+                                                return int(ua == ub)
+                                            if pred == "ne":
+                                                return int(ua != ub)
+                                            if pred == "slt":
+                                                return int(sa < sb)
+                                            if pred == "sle":
+                                                return int(sa <= sb)
+                                            if pred == "sgt":
+                                                return int(sa > sb)
+                                            if pred == "sge":
+                                                return int(sa >= sb)
+                                            if pred == "ult":
+                                                return int(ua < ub)
+                                            if pred == "ule":
+                                                return int(ua <= ub)
+                                            if pred == "ugt":
+                                                return int(ua > ub)
+                                            if pred == "uge":
+                                                return int(ua >= ub)
+                                            return 0
+                                        lanes[lhs] = tuple(_cmp(va[i], vb[i]) for i in range(32))
+                                    elif va == "unknown" or vb == "unknown":
+                                        lanes[lhs] = "unknown"
+                            continue
+                        if rhs.startswith("select "):
+                            sparts = _split_top_level_commas(rhs[len("select "):].split(", !")[0])
+                            if len(sparts) >= 3:
+                                vc = _eval_int_token(sparts[0])
+                                p1, p2 = _resolve_ptr_expr(sparts[1]), _resolve_ptr_expr(sparts[2])
+                                if p1 is not None or p2 is not None:
+                                    syms_u = (p1[0] if p1 else set()) | (p2[0] if p2 else set())
+                                    if isinstance(vc, tuple) and p1 is not None and p2 is not None and isinstance(p1[1], tuple) and isinstance(p2[1], tuple):
+                                        ptrs[lhs] = (syms_u, tuple(p1[1][i] if vc[i] else p2[1][i] for i in range(32)))
+                                    else:
+                                        ptrs[lhs] = (syms_u, "unknown")
+                                v1, v2 = _eval_int_token(sparts[1]), _eval_int_token(sparts[2])
+                                if isinstance(vc, tuple) and isinstance(v1, tuple) and isinstance(v2, tuple):
+                                    lanes[lhs] = tuple(v1[i] if vc[i] else v2[i] for i in range(32))
+                                elif "unknown" in (vc, v1, v2):
+                                    lanes[lhs] = "unknown"
+                            continue
+                        bm = re.match(
+                            r"^(add|sub|mul|shl|lshr|ashr|and|or|xor|udiv|sdiv|urem|srem)\b"
+                            r"(?:\s+(?:nsw|nuw|exact|disjoint))*\s+i(\d+)\s+(.+)$",
+                            rhs.split(", !")[0],
+                        )
+                        if bm:
+                            op, bits_s, rest = bm.group(1), max(1, min(int(bm.group(2)), 64)), bm.group(3)
+                            ops = _split_top_level_commas(rest)
+                            if len(ops) == 2:
+                                va, vb = _eval_int_token(ops[0]), _eval_int_token(ops[1])
+                                ra, rb = _extract_reg(ops[0]), _extract_reg(ops[1])
+                                a_dyn_u = bool(ra and ra in dyn_uniform)
+                                b_dyn_u = bool(rb and rb in dyn_uniform)
+                                a_var = isinstance(va, tuple) and len(set(va)) > 1
+                                b_var = isinstance(vb, tuple) and len(set(vb)) > 1
+                                stride_sensitive = op in ("mul", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem", "and")
+                                if stride_sensitive and ((a_var and b_dyn_u) or (b_var and a_dyn_u)):
+                                    lanes[lhs] = "unknown"
+                                elif isinstance(va, tuple) and isinstance(vb, tuple):
+                                    if (a_dyn_u or b_dyn_u) and not a_var and not b_var:
+                                        dyn_uniform.add(lhs)
+                                    mask = (1 << bits_s) - 1
+                                    sign_b = 1 << (bits_s - 1)
+                                    out_l: list[int] = []
+                                    for i in range(32):
+                                        ai, bi = va[i], vb[i]
+                                        ua, ub = ai & mask, bi & mask
+                                        sa = (ua - (1 << bits_s)) if (ua & sign_b) else ua
+                                        sb = (ub - (1 << bits_s)) if (ub & sign_b) else ub
+                                        if op == "add":
+                                            ru = (ua + ub) & mask
+                                            r = (ru - (1 << bits_s)) if (ru & sign_b) else ru
+                                        elif op == "sub":
+                                            ru = (ua - ub) & mask
+                                            r = (ru - (1 << bits_s)) if (ru & sign_b) else ru
+                                        elif op == "mul":
+                                            ru = (ua * ub) & mask
+                                            r = (ru - (1 << bits_s)) if (ru & sign_b) else ru
+                                        elif op == "shl":
+                                            if bi < 0 or ub >= bits_s:
+                                                r = 0
+                                            else:
+                                                ru = (ua << ub) & mask
+                                                r = (ru - (1 << bits_s)) if (ru & sign_b) else ru
+                                        elif op == "lshr":
+                                            r = 0 if (bi < 0 or ub >= bits_s) else (ua >> ub)
+                                        elif op == "ashr":
+                                            r = 0 if (bi < 0 or ub >= bits_s) else (sa >> ub)
+                                        elif op == "and":
+                                            ru = ua & ub
+                                            r = (ru - (1 << bits_s)) if (ru & sign_b) else ru
+                                        elif op == "or":
+                                            ru = ua | ub
+                                            r = (ru - (1 << bits_s)) if (ru & sign_b) else ru
+                                        elif op == "xor":
+                                            ru = ua ^ ub
+                                            r = (ru - (1 << bits_s)) if (ru & sign_b) else ru
+                                        elif op == "udiv":
+                                            r = (ua // ub) if ub != 0 else 0
+                                        elif op == "sdiv":
+                                            if sb == 0:
+                                                r = 0
+                                            else:
+                                                q = (abs(sa) // abs(sb)) * (-1 if (sa < 0) != (sb < 0) else 1)
+                                                ru = q & mask
+                                                r = (ru - (1 << bits_s)) if (ru & sign_b) else ru
+                                        elif op == "urem":
+                                            r = (ua % ub) if ub != 0 else 0
+                                        else:  # srem
+                                            if sb == 0:
+                                                r = 0
+                                            else:
+                                                q = (abs(sa) // abs(sb)) * (-1 if (sa < 0) != (sb < 0) else 1)
+                                                r = sa - q * sb
+                                        out_l.append(r)
+                                    lanes[lhs] = tuple(out_l)
+                                elif va == "unknown" or vb == "unknown":
+                                    lanes[lhs] = "unknown"
+                            continue
+                        if rhs.startswith(("atomicrmw ", "cmpxchg ")):
+                            if pass_idx == 2:
+                                ap_parts = _split_top_level_commas(rhs.split(", !")[0])
+                                for ap in ap_parts:
+                                    p_at = _resolve_ptr_expr(ap)
+                                    if p_at is not None:
+                                        _record_access(p_at[0], p_at[1], 4)
+                            lanes[lhs] = "unknown"
+                            continue
+                        if rhs.startswith("load "):
+                            l_clean = re.sub(r"^load\s+(?:atomic\s+|volatile\s+)*", "", rhs.split(", !")[0])
+                            lparts = _split_top_level_commas(l_clean)
+                            if len(lparts) >= 2:
+                                ld_ty = lparts[0].strip()
+                                ptr_part = lparts[1].strip()
+                                as_m = re.search(r"addrspace\((\d+)\)", ptr_part)
+                                ld_as = int(as_m.group(1)) if as_m else 0
+                                if ld_as == 2:
+                                    ptr_regs = re.findall(r"%[A-Za-z0-9_$.]+", ptr_part)
+                                    if any(
+                                        lanes.get(pr) == "unknown"
+                                        or (isinstance(lanes.get(pr), tuple) and len(set(lanes[pr])) > 1)
+                                        for pr in ptr_regs
+                                    ):
+                                        lanes[lhs] = "unknown"
+                                    else:
+                                        lanes[lhs] = _LANE_ZERO
+                                        dyn_uniform.add(lhs)
+                                else:
+                                    p_ld = _resolve_ptr_expr(ptr_part)
+                                    if p_ld is not None:
+                                        if pass_idx == 2 and (ld_as == 3 or (p_ld[0] & cand_syms)):
+                                            ab, _ = _ir_type_bytes(ld_ty)
+                                            _record_access(p_ld[0], p_ld[1], ab)
+                                        lanes[lhs] = _LANE_ONE if (isinstance(p_ld[1], tuple) and len(set(p_ld[1])) == 1) else "unknown"
+                                    else:
+                                        ptr_regs = re.findall(r"%[A-Za-z0-9_$.]+", ptr_part)
+                                        if any(lanes.get(pr) == "unknown" or (isinstance(lanes.get(pr), tuple) and len(set(lanes[pr])) > 1) for pr in ptr_regs):
+                                            lanes[lhs] = "unknown"
+                                        else:
+                                            lanes[lhs] = _LANE_ZERO
+                                            dyn_uniform.add(lhs)
+                            continue
+                        if "call " in rhs:
+                            cm = re.search(r'@("[^"]+"|[A-Za-z0-9_$.]+)\s*\(', rhs)
+                            if cm:
+                                callee = _unquote_ir_sym(cm.group(1))
+                                open_c = rhs.find("(", cm.start())
+                                cargs = _split_top_level_commas(_extract_paren_contents(rhs, open_c)) if open_c >= 0 else []
+                                if callee.startswith(("air.get_thread_index_in_simdgroup", "air.get_thread_index_in_threadgroup")):
+                                    lanes[lhs] = _LANE_IDENTITY
+                                    continue
+                                if callee.startswith("air.get_thread_index_in_quadgroup"):
+                                    lanes[lhs] = _LANE_QUAD_THREAD
+                                    continue
+                                if callee.startswith("air.get_quadgroup_index_in_threadgroup"):
+                                    lanes[lhs] = _LANE_QUAD_GROUP
+                                    continue
+                                if callee.startswith(("air.get_simdgroup_index_in_threadgroup", "air.get_threadgroup_position_in_grid")):
+                                    ret_prefix = rhs[:cm.start()]
+                                    vm_ret = _VEC_TYPE_RE.search(ret_prefix)
+                                    if vm_ret:
+                                        vecs[lhs] = (_LANE_ONE,) * max(1, int(vm_ret.group(1)))
+                                    else:
+                                        lanes[lhs] = _LANE_ONE
+                                    continue
+                                if callee.startswith(("air.get_thread_position_in_threadgroup", "air.get_thread_position_in_grid")):
+                                    ret_prefix = rhs[:cm.start()]
+                                    if _VEC_TYPE_RE.search(ret_prefix):
+                                        vecs[lhs] = (_LANE_IDENTITY, _LANE_ZERO, _LANE_ZERO)
+                                    elif cargs:
+                                        dim_v = _eval_int_token(cargs[0])
+                                        if isinstance(dim_v, tuple) and len(set(dim_v)) == 1:
+                                            lanes[lhs] = _LANE_IDENTITY if dim_v[0] == 0 else _LANE_ZERO
+                                        else:
+                                            lanes[lhs] = "unknown"
+                                    else:
+                                        lanes[lhs] = _LANE_IDENTITY
+                                    continue
+                                if callee.startswith(("llvm.umin.", "llvm.umax.", "llvm.smin.", "llvm.smax.")) and len(cargs) == 2:
+                                    va, vb = _eval_int_token(cargs[0]), _eval_int_token(cargs[1])
+                                    if isinstance(va, tuple) and isinstance(vb, tuple):
+                                        if ".umin." in callee or ".smin." in callee:
+                                            lanes[lhs] = tuple(min(va[i], vb[i]) for i in range(32))
+                                        else:
+                                            lanes[lhs] = tuple(max(va[i], vb[i]) for i in range(32))
+                                        continue
+                                if callee in func_blocks or any(
+                                    kw in callee
+                                    for kw in (
+                                        "atomic",
+                                        "simd_shuffle",
+                                        "simd_broadcast",
+                                        "simd_prefix",
+                                        "simd_sum",
+                                        "simd_min",
+                                        "simd_max",
+                                        "simd_and",
+                                        "simd_or",
+                                        "simd_xor",
+                                        "quad_shuffle",
+                                        "quad_broadcast",
+                                    )
+                                ):
+                                    lanes[lhs] = "unknown"
+                                    continue
+                                arg_vals = [_eval_int_token(a) for a in cargs]
+                                if any(v == "unknown" or (isinstance(v, tuple) and len(set(v)) > 1) for v in arg_vals):
+                                    lanes[lhs] = "unknown"
+                                else:
+                                    lanes[lhs] = _LANE_ONE
+
+                    if pass_idx == 2:
+                        if s.startswith("store "):
+                            sparts = _split_top_level_commas(s[len("store "):].split(", !")[0])
+                            if len(sparts) >= 2:
+                                val_ty_m = re.match(r"^(?:atomic\s+|volatile\s+)*(<[^>]+>|\[.+\]|\S+)", sparts[0].strip())
+                                st_ty = val_ty_m.group(1) if val_ty_m else "float"
+                                p_st = _resolve_ptr_expr(sparts[1])
+                                if p_st is not None:
+                                    ab, _ = _ir_type_bytes(st_ty)
+                                    _record_access(p_st[0], p_st[1], ab)
+                        elif "call " in s:
+                            cm = re.search(r'@("[^"]+"|[A-Za-z0-9_$.]+)\s*\(', s)
+                            if cm:
+                                callee = _unquote_ir_sym(cm.group(1))
+                                open_c = s.find("(", cm.start())
+                                cargs = _split_top_level_commas(_extract_paren_contents(s, open_c)) if open_c >= 0 else []
+                                if callee in func_blocks and callee not in call_stack and call_depth < _MAX_HELPER_CALL_DEPTH:
+                                    h_sig, h_body = func_blocks[callee]
+                                    h_info = _analyze_ir_function(callee, h_sig, h_body, type_names)
+                                    h_lanes: dict[str, _LaneVec | str] = {}
+                                    h_vecs: dict[str, tuple[_LaneVec, ...]] = {}
+                                    h_ptrs: dict[str, tuple[set[str], _LaneVec | str]] = {}
+                                    h_dyn_u: set[str] = set()
+                                    for h_param, carg in zip(h_info.ir_param_names, cargs):
+                                        p_arg = _resolve_ptr_expr(carg)
+                                        if p_arg is not None:
+                                            h_ptrs[h_param] = p_arg
+                                        vm_arg = re.search(r"(%[A-Za-z0-9_$.]+)\s*$", carg.strip())
+                                        if vm_arg and vm_arg.group(1) in vecs:
+                                            h_vecs[h_param] = vecs[vm_arg.group(1)]
+                                        if vm_arg and vm_arg.group(1) in dyn_uniform:
+                                            h_dyn_u.add(h_param)
+                                        iv_arg = _eval_int_token(carg)
+                                        if iv_arg is not None:
+                                            h_lanes[h_param] = iv_arg
+                                    _eval_fn(h_info, h_lanes, h_vecs, h_ptrs, h_dyn_u, call_depth + 1, call_stack | {callee})
+                                else:
+                                    # Builtin/atomic/mma intrinsic touching TG pointer directly
+                                    for carg in cargs:
+                                        p_arg = _resolve_ptr_expr(carg)
+                                        if p_arg is not None and "simdgroup_load" not in callee and "simdgroup_store" not in callee:
+                                            _record_access(p_arg[0], p_arg[1], 4)
+
+    init_lanes: dict[str, _LaneVec | str] = {}
+    init_vecs: dict[str, tuple[_LaneVec, ...]] = {}
+    init_dyn_u: set[str] = set()
+    for p_idx, p_decl in enumerate(_split_top_level_commas(kernel_info.sig_str)):
+        if p_idx >= len(kernel_info.ir_param_names):
+            continue
+        p_reg = kernel_info.ir_param_names[p_idx]
+        p_ty = p_decl[:p_decl.rfind(p_reg)].strip() if p_reg in p_decl else p_decl
+        vm_param = _VEC_TYPE_RE.search(p_ty)
+        attr = thread_attrs.get(p_reg)
+        if attr in ("thread_index_in_simdgroup", "thread_index_in_threadgroup"):
+            init_lanes[p_reg] = _LANE_IDENTITY
+        elif attr in ("simdgroup_index_in_threadgroup", "threadgroup_position_in_grid"):
+            if vm_param:
+                init_vecs[p_reg] = (_LANE_ONE,) * max(1, int(vm_param.group(1)))
+            else:
+                init_lanes[p_reg] = _LANE_ONE
+        elif attr == "thread_index_in_quadgroup":
+            init_lanes[p_reg] = _LANE_QUAD_THREAD
+        elif attr == "quadgroup_index_in_threadgroup":
+            init_lanes[p_reg] = _LANE_QUAD_GROUP
+        elif attr in ("thread_position_in_threadgroup", "thread_position_in_grid"):
+            if p_reg in vec_thread_pos_regs or vm_param:
+                init_vecs[p_reg] = (_LANE_IDENTITY, _LANE_ZERO, _LANE_ZERO)
+            else:
+                init_lanes[p_reg] = _LANE_IDENTITY
+        else:
+            if not _is_ir_pointer_type(p_ty):
+                if not has_kernel_arg_md:
+                    clean_p = p_reg.lstrip("%").lower()
+                    if clean_p in ("n", "m", "k", "sg", "simd", "wg", "tg", "batch", "rows", "cols"):
+                        if vm_param:
+                            init_vecs[p_reg] = (_LANE_ONE,) * max(1, int(vm_param.group(1)))
+                        else:
+                            init_lanes[p_reg] = _LANE_ONE
+                    elif vm_param:
+                        init_vecs[p_reg] = (_LANE_IDENTITY, _LANE_ZERO, _LANE_ZERO)
+                    else:
+                        init_lanes[p_reg] = _LANE_IDENTITY
+                else:
+                    if vm_param:
+                        init_vecs[p_reg] = (_LANE_ONE,) * max(1, int(vm_param.group(1)))
+                    elif attr is not None:
+                        init_lanes[p_reg] = _LANE_ONE
+                    else:
+                        init_lanes[p_reg] = _LANE_ZERO
+                        init_dyn_u.add(p_reg)
+
+    _eval_fn(kernel_info, init_lanes, init_vecs, {}, init_dyn_u, 0, frozenset({chosen_fn}))
+
+    out_arrays: list[str] = []
+    out_details: list[dict[str, Any]] = []
+    for sym, meta in tg_meta_by_sym.items():
+        if sym not in cand_syms:
+            continue
+        st = stats[sym]
+        max_ways = int(st["max_ways"])
+        n_distinct = int(st["max_distinct_addrs"])
+        concrete = int(st["concrete_accesses"])
+        dyn_lane = bool(st["has_dynamic_lane"])
+        dims = list(meta["dims"])
+        inner = int(meta["inner"])
+        eb = int(meta["eb"])
+        nbytes = int(meta["nbytes"])
+        row_bytes = inner * eb
+        is_2d_pow2 = len(dims) >= 2 and (
+            (inner >= 32 and (inner & (inner - 1)) == 0)
+            or (row_bytes >= 128 and (row_bytes & (row_bytes - 1)) == 0)
+        )
+
+        if max_ways >= 4:
+            stride_verified = True
+        elif dyn_lane and (is_2d_pow2 or (len(dims) == 1 and inner >= 32)):
+            stride_verified = False
+        elif concrete == 0 and is_2d_pow2:
+            stride_verified = False
+        elif max_ways == 2 and n_distinct > 8:
+            stride_verified = False
+        else:
+            # Proven conflict-free across 32 simdgroup lanes (unit-stride, uniform/sub-simdgroup broadcast, or XOR-swizzled).
+            continue
+
+        arr_label = f"{meta['disp_name']}{dims}"
+        pad_elems = max(1, 4 // max(1, eb))
+        out_arrays.append(arr_label)
+        out_details.append({
+            "array": arr_label,
+            "raw_name": str(meta["clean_name"]),
+            "bytes": nbytes,
+            "inner_dim": inner,
+            "bank_stride_bytes": inner * eb,
+            "stride_verified": stride_verified,
+            "conflict_ways": max_ways,
+            "suggestion": f"pad inner dim {inner} -> {inner + pad_elems} or apply XOR lane swizzle",
+        })
+    return out_arrays, out_details
+
+
 def _fc_indices_from_defined_intrinsic(
     stmt: str,
     md_nodes: dict[str, str],
@@ -2563,11 +3322,11 @@ def _extract_air_unresolved_function_constants(
         body = md_nodes.get(mid, "")
         sym_m = re.search(r'@("[^"]+"|[A-Za-z0-9_$.]+)', body)
         strs = re.findall(r'!"([^"]+)"', body)
-        idx_m = re.search(r"\bi32\s+(\d+)\s*$", body.strip())
-        if sym_m and len(strs) >= 2 and idx_m:
+        idx_matches = re.findall(r"\bi32\s+(\d+)\b", body)
+        if sym_m and len(strs) >= 2 and idx_matches:
             init_sym = _unquote_ir_sym(sym_m.group(1))
             msl_type, fc_name = strs[0], strs[1]
-            fc_idx = int(idx_m.group(1))
+            fc_idx = int(idx_matches[0])
             fc_by_idx[fc_idx] = {"index": fc_idx, "name": fc_name, "type": msl_type}
             fc_by_init[init_sym] = fc_idx
             fc_by_name[fc_name] = fc_idx
@@ -3004,128 +3763,72 @@ def parse_air_llvm_ir(
         )
     elif specialization["status"] == "unresolved":
         sibling_owns_all_fcs = False
-        if len(func_blocks) > 1 and chosen_fn in kernel_arg_mds:
-            if provenance.get("compile_succeeded") and any(l.startswith("!air.function_constants") for l in lines):
-                sibling_owns_all_fcs = True
-            else:
-                from .msl_source import mask_noncode
+        entry_kernels = [fn for fn in func_blocks if fn in kernel_arg_mds]
+        if len(entry_kernels) > 1 and chosen_fn in kernel_arg_mds:
+            from .msl_source import mask_noncode
 
-                sibling_indices: set[int] = set()
-                for other_fn in func_blocks:
-                    if other_fn == chosen_fn or other_fn not in kernel_arg_mds:
-                        continue
-                    other_visited = {other_fn}
-                    other_queue = [other_fn]
-                    other_refs: set[str] = set()
-                    while other_queue:
-                        cur_o = other_queue.pop()
-                        _, cur_obody = func_blocks[cur_o]
-                        orefs = _extract_ir_globals("\n".join(cur_obody))
-                        other_refs |= orefs
-                        for osym in orefs:
-                            if osym in func_blocks and osym not in other_visited:
-                                other_visited.add(osym)
-                                other_queue.append(osym)
-                    c_work = [s for s in other_refs if s in module_const_refs]
-                    c_seen = set(c_work)
-                    while c_work:
-                        cs = c_work.pop()
-                        for tr in module_const_refs.get(cs, ()):
-                            other_refs.add(tr)
-                            if tr in module_const_refs and tr not in c_seen:
-                                c_seen.add(tr)
-                                c_work.append(tr)
-                    other_fcs = _extract_air_unresolved_function_constants(
-                        lines, md_nodes, kernel_arg_mds, func_blocks, other_fn, other_refs, original_msl,
-                        visited_fns=other_visited,
-                        compiler_provenance=provenance,
-                        specialization_status="unresolved",
-                    )
-                    for fc_item in other_fcs:
-                        if isinstance(fc_item.get("index"), int):
-                            sibling_indices.add(int(fc_item["index"]))
-                if sibling_indices:
-                    masked_orig = mask_noncode(re.sub(r"\\\r?\n", "", original_msl or ""))
-                    declared_indices = {int(m.group("index")) for m in _FC_DECL_RE.finditer(masked_orig)}
-                    if not declared_indices or declared_indices.issubset(sibling_indices):
-                        sibling_owns_all_fcs = True
+            sibling_indices: set[int] = set()
+            for other_fn in entry_kernels:
+                if other_fn == chosen_fn:
+                    continue
+                other_visited = {other_fn}
+                other_queue = [other_fn]
+                other_refs: set[str] = set()
+                while other_queue:
+                    cur_o = other_queue.pop()
+                    _, cur_obody = func_blocks[cur_o]
+                    orefs = _extract_ir_globals("\n".join(cur_obody))
+                    other_refs |= orefs
+                    for osym in orefs:
+                        if osym in func_blocks and osym not in other_visited:
+                            other_visited.add(osym)
+                            other_queue.append(osym)
+                c_work = [s for s in other_refs if s in module_const_refs]
+                c_seen = set(c_work)
+                while c_work:
+                    cs = c_work.pop()
+                    for tr in module_const_refs.get(cs, ()):
+                        other_refs.add(tr)
+                        if tr in module_const_refs and tr not in c_seen:
+                            c_seen.add(tr)
+                            c_work.append(tr)
+                other_fcs = _extract_air_unresolved_function_constants(
+                    lines, md_nodes, kernel_arg_mds, func_blocks, other_fn, other_refs, original_msl,
+                    visited_fns=other_visited,
+                    compiler_provenance=provenance,
+                    specialization_status="unresolved",
+                )
+                for fc_item in other_fcs:
+                    if isinstance(fc_item.get("index"), int):
+                        sibling_indices.add(int(fc_item["index"]))
+            if sibling_indices:
+                masked_orig = mask_noncode(re.sub(r"\\\r?\n", "", original_msl or ""))
+                declared_indices: set[int] = set()
+                bad_fc_literal = False
+                for m_fc in _FC_DECL_RE.finditer(masked_orig):
+                    try:
+                        declared_indices.add(_parse_fc_index_literal(m_fc.group("index")))
+                    except ValueError:
+                        bad_fc_literal = True
+                air_md_indices: set[int] = set()
+                for line_fc in lines:
+                    if line_fc.startswith("!air.function_constants"):
+                        for mid_fc in re.findall(r"!(\d+)", line_fc):
+                            im_list = re.findall(r"\bi32\s+(\d+)\b", md_nodes.get(mid_fc, ""))
+                            if im_list:
+                                air_md_indices.add(int(im_list[0]))
+                all_required_indices = declared_indices | air_md_indices
+                has_unparsed_decl = bad_fc_literal or bool(not all_required_indices and re.search(r"\bfunction_constant\s*\(", masked_orig))
+                if not has_unparsed_decl and all_required_indices.issubset(sibling_indices):
+                    sibling_owns_all_fcs = True
         if sibling_owns_all_fcs:
             prof.specialization_identity["function_constants"] = "materialized_or_absent"
         else:
             prof.eligible_for_ranking = False
             prof.limitations.append("Unresolved function constants: specialize before ranking this pipeline.")
 
-    # Detect verified strided `addrspace(3)` accesses across `chosen_fn` and transitive helpers
-    # so 1D adjacent-lane threadgroup arrays (e.g. `a[t]` / `a[(t+1)%128]`) are not falsely flagged.
-    # Opaque-pointer AIR lowers `float a[t]` to an `i8` byte GEP with `shl %t, 2` (`* sizeof(float)`),
-    # which is element stride 1 (unit stride), NOT a multi-element bank stride.
-    max_gep_byte_stride: dict[str, int] = {}
-    max_gep_elem_stride: dict[str, int] = {}
-    for fn_n in visited_fns:
-        if fn_n not in func_blocks:
-            continue
-        reg_scale: dict[str, int] = {}
-        fn_body = func_blocks[fn_n][1]
-        for _sp in range(3):
-            for raw_l in fn_body:
-                sl = raw_l.strip()
-                dm = re.match(r"^%([A-Za-z0-9_$.]+)\s*=\s*(.+)$", sl)
-                if not dm:
-                    continue
-                lhs_r, rhs_r = dm.group(1), dm.group(2)
-                op_word = rhs_r.split()[0] if rhs_r.split() else ""
-                if op_word in ("shl", "mul"):
-                    op_args = _split_top_level_commas(rhs_r)
-                    if len(op_args) >= 2:
-                        src_regs = re.findall(r"%([A-Za-z0-9_$.]+)", op_args[0])
-                        c_matches = re.findall(r"(?<![A-Za-z0-9_$.%@-])(\d+)\b", op_args[-1])
-                        if src_regs and c_matches:
-                            base_s = max(reg_scale.get(r, 1) for r in src_regs)
-                            c_val = int(c_matches[-1])
-                            factor = (1 << min(c_val, 30)) if op_word == "shl" else c_val
-                            if factor >= 1:
-                                reg_scale[lhs_r] = max(reg_scale.get(lhs_r, 1), base_s * factor)
-                elif op_word in ("zext", "sext", "trunc", "freeze", "add", "sub", "or", "xor", "select", "phi"):
-                    src_regs = re.findall(r"%([A-Za-z0-9_$.]+)", rhs_r)
-                    if src_regs:
-                        reg_scale[lhs_r] = max(reg_scale.get(r, 1) for r in src_regs)
-                elif op_word == "and":
-                    op_args = _split_top_level_commas(rhs_r)
-                    src_regs = re.findall(r"%([A-Za-z0-9_$.]+)", op_args[0]) if op_args else []
-                    if src_regs:
-                        s0 = max(reg_scale.get(r, 1) for r in src_regs)
-                        c_matches = re.findall(r"(?<![A-Za-z0-9_$.%@-])(\d+)\b", op_args[-1]) if len(op_args) >= 2 else []
-                        if not c_matches or (int(c_matches[-1]) & s0) == s0 or int(c_matches[-1]) >= s0:
-                            reg_scale[lhs_r] = max(reg_scale.get(lhs_r, 1), s0)
-        for raw_l in fn_body:
-            sl = raw_l.strip()
-            if "getelementptr" not in sl or "addrspace(3)" not in sl:
-                continue
-            gep_syms = _extract_ir_globals(sl)
-            if not gep_syms:
-                continue
-            gep_rhs = sl.split("getelementptr", 1)[1]
-            gparts = _split_top_level_commas(gep_rhs)
-            if not gparts:
-                continue
-            is_byte_gep = bool(re.search(r"\bi8\b", gparts[0]))
-            last_regs = re.findall(r"%([A-Za-z0-9_$.]+)", gparts[-1])
-            last_scale = max((reg_scale.get(r, 1) for r in last_regs), default=0)
-            if is_byte_gep:
-                for gsym in gep_syms:
-                    max_gep_byte_stride[gsym] = max(max_gep_byte_stride.get(gsym, 0), last_scale)
-            else:
-                # Typed GEP: 1D `[N x T]` has 4 parts `(ty, ptr, 0, idx)`; 2D `[R x [C x T]]` has >=5 `(ty, ptr, 0, row, col)`.
-                has_col_major_2d = (
-                    len(gparts) >= 5
-                    and bool(re.search(r"%[A-Za-z0-9_$.]+", gparts[3]))
-                    and (not last_regs or last_scale >= 2)
-                )
-                est_elem_s = max(last_scale, 2 if has_col_major_2d else 0)
-                for gsym in gep_syms:
-                    max_gep_elem_stride[gsym] = max(max_gep_elem_stride.get(gsym, 0), est_elem_s)
-
     tg_globals_owned: list[dict[str, Any]] = []
+    tg_meta_by_sym: dict[str, dict[str, Any]] = {}
     seen_tg_clean_names: dict[str, int] = {}
     for line in lines:
         gm = _TG_GLOBAL_RE.match(line.strip())
@@ -3151,31 +3854,16 @@ def parse_air_llvm_ir(
             tg_globals_owned.append({"sym": sym, "name": disp_name, "bytes": nbytes, "align": align_val})
             inner = dims[-1] if len(dims) >= 2 else (dims[0] if dims else 0)
             eb, _ = _ir_type_bytes(elem_ty)
-            obs_elem_stride = max(
-                max_gep_elem_stride.get(sym, 0),
-                max_gep_byte_stride.get(sym, 0) // max(1, eb),
-            )
-            stride_verified = obs_elem_stride >= 2 and (obs_elem_stride % 2 == 0)
-            is_2d_pow2_tile = len(dims) >= 2 and inner >= 32 and (inner & (inner - 1)) == 0
-            is_1d_strided = len(dims) == 1 and inner >= 32 and (inner & (inner - 1)) == 0 and stride_verified
-            if nbytes >= 512 and eb in (2, 4) and (is_2d_pow2_tile or is_1d_strided):
-                prof.bank_conflict_arrays.append(f"{clean_name}{dims}")
-                pad_elems = max(1, 16 // eb)
-                prof.bank_conflict_details.append({
-                    "array": disp_name,
-                    "raw_name": clean_name,
-                    "dims": dims,
-                    "elem_type": elem_ty,
-                    "elem_bytes": eb,
-                    "inner_dim": inner,
-                    "bytes": nbytes,
-                    "bank_stride_bytes": inner * eb,
-                    "stride_verified": stride_verified,
-                    "suggestion": (
-                        f"Inner dim {inner} ({inner * eb} B) is a power-of-two multiple of 32 banks; "
-                        f"pad inner dim by +{pad_elems} elements or XOR-swizzle indices."
-                    ),
-                })
+            tg_meta_by_sym[sym] = {
+                "sym": sym,
+                "disp_name": disp_name,
+                "clean_name": clean_name,
+                "dims": dims,
+                "elem_ty": elem_ty,
+                "eb": eb,
+                "nbytes": nbytes,
+                "inner": inner,
+            }
 
     sig_str, body_lines = func_blocks[chosen_fn]
     type_names = frozenset(tm.group(1) for tm in map(_TYPE_DEF_RE.match, lines) if tm)
@@ -3240,6 +3928,17 @@ def parse_air_llvm_ir(
     if not kernel_info.blocks:
         prof.disjoint_tg_peak_bytes = prof.static_tg_bytes
         return prof
+
+    prof.bank_conflict_arrays, prof.bank_conflict_details = _analyze_tg_simdgroup_bank_conflicts(
+        chosen_fn,
+        kernel_info,
+        func_blocks,
+        tg_meta_by_sym,
+        prof.thread_attrs,
+        vec_thread_pos_regs,
+        has_kernel_arg_md=(chosen_fn in kernel_arg_mds),
+        type_names=type_names,
+    )
 
     (
         prof.disjoint_tg_peak_bytes,

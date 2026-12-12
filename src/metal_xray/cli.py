@@ -63,7 +63,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     capture_fc_arg = getattr(args, "capture_fc", None)
     fc_source: str | None = None
     capture_fc_detail: dict[str, Any] | None = None
-    global_fc_override: dict[int, bool | int | float] = {}
+    explicit_fc_override: dict[int, bool | int | float] = {}
     if capture_fc_arg is not None or (
         isinstance(fc_json, dict) and (
             ("pipelines" in fc_json and isinstance(fc_json.get("pipelines"), (dict, list)))
@@ -74,21 +74,32 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         from .trace_analyzer import (
             _KERNEL_DEF_RE,
             _resolve_kernel_fc,
+            capture_tie_is_resolved,
+            capture_unsupported_is_resolved,
             inspect_capture_function_constants,
             parse_trace_function_constants,
+            resolve_tied_capture_constants,
         )
         cap_inspected: dict[str, dict[str, Any]] = {}
+        is_cap_json = isinstance(fc_json, dict) and "pipelines" in fc_json and isinstance(fc_json.get("pipelines"), (dict, list))
         if capture_fc_arg is not None:
             cap_inspected.update(inspect_capture_function_constants(capture_fc_arg))
-        elif isinstance(fc_json, dict) and "pipelines" in fc_json and isinstance(fc_json.get("pipelines"), (dict, list)):
+        elif is_cap_json:
             cap_inspected.update(inspect_capture_function_constants(fc_json))
         global_fc, per_kernel_fc = parse_trace_function_constants(
             getattr(args, "fc_items", None),
             fc_json,
             capture_fc=capture_fc_arg,
         )
-        global_fc_override = dict(global_fc)
-        cap_keys = {k for k, info in cap_inspected.items() if not info.get("ambiguous_tie") and info.get("selected_constants") is not None}
+        _, explicit_per_kernel = parse_trace_function_constants(
+            getattr(args, "fc_items", None),
+            None if is_cap_json else fc_json,
+            capture_fc=None,
+        )
+        cap_keys = {
+            k for k, info in cap_inspected.items()
+            if not info.get("ambiguous_tie") and info.get("selected_constants") is not None
+        } - set(explicit_per_kernel)
         target_name = args.function
         if not target_name:
             k_names = [m.group(1) for m in _KERNEL_DEF_RE.finditer(mask_noncode(code))]
@@ -99,6 +110,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             stem_t = target_name[:sep_i] if sep_i > 0 else target_name
             capture_fc_detail = next((cap_inspected[ck] for ck in (target_name, stem_t) if ck in cap_inspected), None)
             fc_values, fc_source = _resolve_kernel_fc(target_name, target_name, global_fc, per_kernel_fc, capture_keys=cap_keys)
+            explicit_fc_override, _ = _resolve_kernel_fc(target_name, target_name, global_fc, explicit_per_kernel, capture_keys=set())
         elif len(cap_inspected) == 1 and not global_fc:
             only_fn, only_detail = next(iter(cap_inspected.items()))
             capture_fc_detail = only_detail
@@ -107,20 +119,31 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                 fc_source = "capture"
             else:
                 fc_values = {}
+            explicit_fc_override = dict(explicit_per_kernel.get(only_fn, {}))
         elif len(per_kernel_fc) == 1 and not global_fc:
             fc_values = dict(next(iter(per_kernel_fc.values())))
             fc_source = "per_kernel_json"
+            explicit_fc_override = dict(fc_values)
         else:
             fc_values = global_fc
             fc_source = "cli" if global_fc else None
+            explicit_fc_override = dict(global_fc)
+        if capture_fc_detail is not None:
+            resolved_tie_cli = resolve_tied_capture_constants(capture_fc_detail, explicit_fc_override)
+            if resolved_tie_cli is not None:
+                fc_values = resolved_tie_cli
+                fc_source = "capture+cli"
+                capture_fc_detail = {**capture_fc_detail, "tie_resolved": True}
     else:
+        from .trace_analyzer import capture_tie_is_resolved, capture_unsupported_is_resolved
         fc_values = parse_function_constants(getattr(args, "fc_items", None), fc_json)
-        global_fc_override = dict(fc_values)
+        explicit_fc_override = dict(fc_values)
         fc_source = "cli" if fc_values else None
 
     prep_info: dict[str, Any] = {}
     effective_code = code
     out_fmt = getattr(args, "output_format", "json")
+    mat_unset_cli = bool(fc_source and fc_source.split("+", 1)[0] in ("capture", "per_kernel_json", "timeline_m4"))
     if include_dirs or defines or fc_values or fc_source is not None:
         prepared, prep_info, prep_err = prepare_msl_for_analysis(
             code,
@@ -128,7 +151,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             include_dirs=include_dirs,
             defines=defines,
             function_constants=fc_values,
-            materialize_unset_optionals=(fc_source is not None),
+            materialize_unset_optionals=mat_unset_cli,
             allow_remote=not args.offline,
         )
         if prepared is None:
@@ -172,22 +195,37 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         parse_air_llvm_ir(ir_txt, function_name=args.function, backend_tag=backend, metal_std=chip.metal_std, original_msl=effective_code)
         if ir_txt else analyze_msl_source_fallback(effective_code, args.function or "kernel_fn", backend_tag=backend, metal_std=chip.metal_std, compile_error=err)
     )
-    if capture_fc_detail is not None and capture_fc_detail.get("ambiguous_tie") and not global_fc_override:
+    tie_blocked = not capture_tie_is_resolved(capture_fc_detail, explicit_fc_override)
+    unsup_blocked = not capture_unsupported_is_resolved(capture_fc_detail, explicit_fc_override)
+    zero_blocked = bool(capture_fc_detail is not None and capture_fc_detail.get("zero_dispatches") and not explicit_fc_override)
+    if tie_blocked:
         air.eligible_for_ranking = False
         air.limitations.append(
             "CAPTURE_FC_AMBIGUOUS_TIE: capture contains tied top specialization dispatch counts; "
             "pass --fc explicitly before ranking."
         )
+    elif unsup_blocked and capture_fc_detail is not None:
+        air.eligible_for_ranking = False
+        air.limitations.append(
+            f"CAPTURE_FC_UNSUPPORTED_ENCODING: {capture_fc_detail['unsupported_encoding']}; pass --fc explicitly."
+        )
+    elif zero_blocked:
+        air.eligible_for_ranking = False
+        air.limitations.append(
+            "CAPTURE_FC_ZERO_DISPATCHES: capture recorded 0 dispatches for this kernel; pass --fc explicitly."
+        )
     pso_skipped_reason: str | None = None
     if args.reflect_pso:
-        if air.unspecialized_fc:
+        if not air.available:
+            pso_skipped_reason = "AIR_UNAVAILABLE"
+        elif air.unspecialized_fc:
             pso_skipped_reason = "UNSPECIALIZED_FC"
         else:
             from .autotuner import apply_verified_pso_reflection
             eff_fast_math = bool(air.compile_provenance.get("fast_math", True))
             pso = reflect_pso_local(
                 effective_code,
-                [{"label": "default", "threads": dispatch.get("threads", [128, 1, 1])}],
+                [{"label": "default", "threads": [1, 1, 1]}],
                 function_name=air.function_name,
                 metal_std=air.metal_std,
                 fast_math=eff_fast_math,
@@ -208,6 +246,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         from .trace_analyzer import compact_air_summary
         out: dict[str, Any] = {
             "backend": backend,
+            "chip": chip.chip_id,
             "compile_error": err if not ir_txt else None,
             "summary": compact_air_summary(air),
         }
@@ -223,10 +262,16 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             print(json.dumps(out, indent=2))
         else:
             print(format_analyze_report(out, fmt=out_fmt))
-        tie_blocked = bool(capture_fc_detail and capture_fc_detail.get("ambiguous_tie") and not global_fc_override)
-        return 0 if (air.available and not tie_blocked and not (pso_skipped_reason and pso_skipped_reason != "UNSPECIALIZED_FC")) else 2
+        return 0 if (
+            air.available
+            and not tie_blocked
+            and not unsup_blocked
+            and not zero_blocked
+            and not (pso_skipped_reason and pso_skipped_reason != "UNSPECIALIZED_FC")
+        ) else 2
     out = {
         "backend": backend,
+        "chip": chip.chip_id,
         "compile_error": err if not ir_txt else None,
         "air_profile": air.to_dict(),
         "cost_estimate": est.to_dict(),
@@ -247,10 +292,14 @@ def cmd_analyze_trace(args: argparse.Namespace) -> int:
     from .reporting import format_trace_analysis_report
     from .trace_analyzer import analyze_trace_hotspots, parse_trace_function_constants
     fc_json = _load_optional_json_arg(getattr(args, "fc_json", None), "--fc-json")
+    is_cap_fc_json = isinstance(fc_json, dict) and "pipelines" in fc_json and isinstance(fc_json.get("pipelines"), (dict, list))
     fc_values, per_kernel_fc = parse_trace_function_constants(
         getattr(args, "fc_items", None),
-        fc_json,
+        None if is_cap_fc_json else fc_json,
     )
+    eff_capture_fc = getattr(args, "capture_fc", None)
+    if eff_capture_fc is None and is_cap_fc_json:
+        eff_capture_fc = fc_json
     out_fmt = getattr(args, "output_format", "json")
     report = analyze_trace_hotspots(
         args.trace,
@@ -262,7 +311,7 @@ def cmd_analyze_trace(args: argparse.Namespace) -> int:
         defines=args.defines,
         function_constants=fc_values or None,
         per_kernel_fc=per_kernel_fc or None,
-        capture_fc=getattr(args, "capture_fc", None),
+        capture_fc=eff_capture_fc,
         reflect_pso=args.reflect_pso,
         allow_remote=not args.offline,
         pid=args.pid,
@@ -710,7 +759,11 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--family", default="", help="Kernel family hint (e.g. quant, norm, matmul, attention)")
     pa.add_argument("--dispatch", default=None, help="Dispatch JSON string or file (`{\"threads\":[128,1,1],\"grid\":[64,1,1]}`)")
     pa.add_argument("--workloads", default=None, help="Workloads JSON list or file")
-    pa.add_argument("--reflect-pso", action="store_true", help="Query local Metal PSO thread/threadgroup limits (not measured registers or occupancy)")
+    pa.add_argument(
+        "--reflect-pso", action="store_true",
+        help="Query local Metal PSO thread/threadgroup limits with matching compile options (pass `--chip local`; "
+             "withholds PSO limits and exits 2 if `--chip` GPU family differs from local hardware)",
+    )
     pa.add_argument("-I", "--include-dir", action="append", default=[], dest="include_dirs", help="Include directory passed to `xcrun metal` (repeatable)")
     pa.add_argument("-D", "--define", action="append", default=[], dest="defines", help="Preprocessor macro definition NAME or NAME=VALUE (repeatable)")
     pa.add_argument("--fc", action="append", default=[], dest="fc_items", help="Materialize Metal function_constant INDEX=VALUE before AIR/PSO analysis (repeatable, e.g. --fc 0=64 --fc 1=8)")
@@ -736,7 +789,11 @@ def build_parser() -> argparse.ArgumentParser:
     pat.add_argument("--start-after", type=float, default=None, help="Trace window start in seconds (for shader-intervals.xml or timeline.jsonl)")
     pat.add_argument("--end-before", type=float, default=None, help="Trace window end in seconds (for shader-intervals.xml or timeline.jsonl)")
     pat.add_argument("--phase", type=int, default=None, help="Filter gpu.dispatch events by engine phase integer (for sushi.timeline.v1 JSONL)")
-    pat.add_argument("--reflect-pso", action="store_true", help="Query local Metal PSO thread/threadgroup limits")
+    pat.add_argument(
+        "--reflect-pso", action="store_true",
+        help="Query local Metal PSO thread/threadgroup limits with matching compile options (pass `--chip local`; "
+             "withholds PSO limits on cross-family GPU mismatch)",
+    )
     pat.add_argument("--summary", action="store_true", help="Emit compact high-signal AIR summaries per hotspot")
     pat.add_argument("--format", choices=["json", "table", "markdown"], default="json", dest="output_format", help="Output format (default: json)")
     pat.add_argument("--report-md", default=None, help="Also write a PR-ready Markdown report to this path")
@@ -782,7 +839,10 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--offline", action="store_true", help="Disable remote SSH `xcrun metal` compiler fallback")
     pd.set_defaults(func=cmd_dossier)
 
-    pt = sub.add_parser("diff-test", help="Run differential aligned + odd-tail poison-buffer micro-fuzzer against baseline")
+    pt = sub.add_parser(
+        "diff-test",
+        help="Run differential aligned + odd-tail poison-buffer micro-fuzzer against baseline (exits 2 on mismatch/refusal, 130 on INTERRUPTED)",
+    )
     pt.add_argument("--baseline", required=True, help="Path to reference .metal or .zig source")
     pt.add_argument("--candidate", required=True, help="Path to candidate .metal or .zig source")
     pt.add_argument("--baseline-zig-symbol", default=None, help="Reference Zig source const")
@@ -793,8 +853,8 @@ def build_parser() -> argparse.ArgumentParser:
     pt.add_argument("--params-abi", default=None, help="Params struct ABI JSON list (`[{\"name\":\"N\",\"metal_type\":\"uint\"}]`)")
     pt.add_argument("--dims", default="M,N,K", help="Comma-separated symbolic dimension names")
     pt.add_argument("--hosts", default=None, help="Ordered worker hosts (default: $METAL_XRAY_WORKER_HOSTS or local)")
-    pt.add_argument("--atol", type=float, default=1e-2)
-    pt.add_argument("--rtol", type=float, default=1e-2)
+    pt.add_argument("--atol", type=float, default=1e-2, help="Absolute numeric parity tolerance (default: 0.01; pass --atol 0 --rtol 0 for bit-exact parity)")
+    pt.add_argument("--rtol", type=float, default=1e-2, help="Relative numeric parity tolerance (default: 0.01; pass --atol 0 --rtol 0 for bit-exact parity)")
     pt.add_argument("--output-elements", required=True, help="Exact output element count or shape expression, e.g. M*N")
     pt.add_argument("--workload", default=None, help="Concrete shape/parameter JSON; never inferred output extents")
     pt.add_argument("--buffer-elements", required=True, help="Input binding to exact element-count expression JSON, e.g. {\"0\":\"M*N\",\"1\":\"N\"}")
@@ -931,7 +991,7 @@ def build_parser() -> argparse.ArgumentParser:
     pk.add_argument("--force", action="store_true", help="Re-time even when this device has a cached pick")
     pk.add_argument("--host", default=None, help="Run the probe on this SSH host instead of locally")
     pk.add_argument("--hosts", default=None, help="Comma-separated target hosts (e.g. local,worker-a) to probe concurrently in parallel")
-    pk.add_argument("--rounds", type=int, default=5, help="Paired ABBA rounds (two variants)")
+    pk.add_argument("--rounds", type=int, default=5, help="Rotated palindromic ABBA rounds (2-4 variants) or alternating pass pairs (5+ variants)")
     pk.add_argument("--repeats", type=int, default=20, help="Dispatches per sample")
     pk.add_argument("--warmup", type=int, default=6)
     pk.add_argument("--lock-max-min", type=int, default=2, help="Declared GPU lock duration limit in minutes")
@@ -983,8 +1043,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    eff_argv = list(sys.argv[1:] if argv is None else argv)
+    if eff_argv and eff_argv[0] == "stream-profile":
+        for idx_a, tok_a in enumerate(eff_argv[:-1]):
+            if (
+                tok_a == "--dispatch"
+                and eff_argv[idx_a + 1] not in ("precise", "relaxed")
+                and not eff_argv[idx_a + 1].startswith("-")
+                and eff_argv[idx_a + 1].lower().endswith(".json")
+            ):
+                eff_argv[idx_a] = "--dispatch=precise"
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(eff_argv)
     try:
         return int(args.func(args))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:

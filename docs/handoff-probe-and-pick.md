@@ -46,12 +46,12 @@ A spec names one source and two or more variants of the same kernel:
 `pick` then:
 
 1. reads the device identity (`mode="device_info"`: name, registry id, Apple family flags, max threadgroup
-   memory, compiler sha256, SDK build) — this is **CPU-only**, no dispatch, safe on a busy box;
+   memory, compiler sha256, SDK build, `runner_source_sha256`, and `verification_contract = "pick-verify-v2"`) — this is **CPU-only**, no dispatch, safe on a busy box;
 2. keys the cache on `sha256(spec + source + variant labels/constants + buffers + check contract + identity)`,
-   plus `metal_std` when the spec declares one, so a pick is valid for exactly one device, toolchain and
-   language standard;
-3. unless cached (or `--force`), runs every variant in one probe process, paired ABBA for two variants and
-   interleaved repeats for three or more, with `idempotent: true` and a `before_sample` reset;
+   plus `metal_std` when the spec declares one, so a pick is valid for exactly one device, toolchain, runner
+   verification contract, and language standard (and verifies returned probe `provenance` + `device.registry_id` before caching);
+3. unless cached (or `--force`), runs every variant in one probe process — rotated palindromic ABBA (`abba_rounds`)
+   for two to four variants and alternating pass pairs (`2 * rounds`) for five or more — with `idempotent: true` and a `before_sample` reset;
 4. **refuses** a probe in which any variant failed to build or run, overwrote guard bytes or mutated a
    read-only input (reported as "did not complete cleanly", with the runner's reason), then any variant that is
    not bit-identical to the first (`parity_ok` and `max_abs_diff == 0`), and any spec whose check contract covers

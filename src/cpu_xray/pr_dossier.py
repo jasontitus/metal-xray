@@ -346,7 +346,7 @@ def export_pr_dossier(
                 )
             inc_patch_sha = session.get("incumbent_patch_sha256")
             conf_patch_sha = confirm.get("patch_sha256")
-            if inc_patch_sha and conf_patch_sha and inc_patch_sha != conf_patch_sha:
+            if inc_patch_sha and conf_patch_sha != inc_patch_sha:
                 stale_confirmation = True
                 stale_reasons.append(
                     f"The confirmed patch digest (`{str(conf_patch_sha)[:12]}`) differs from the current promoted "
@@ -470,6 +470,15 @@ def export_pr_dossier(
         if confirm.get("base_commit"):
             lines.append(f"- **Base commit:** `{str(confirm['base_commit'])[:12]}`")
         lines.append(f"- **Correctness mode:** `{confirm.get('correctness_mode', 'byte_exact')}`")
+        ver = confirm.get("verification")
+        if isinstance(ver, dict):
+            vcases = ver.get("cases") or []
+            v_done = sum(1 for r in vcases if isinstance(r, dict) and r.get("verified") is True and r.get("passed") is True)
+            v_total = max(len(vcases), int(ver.get("expected_cases") or 0))
+            v_status = "PASS" if ver.get("all_cases_covered") else "INCOMPLETE/FAILED"
+            lines.append(
+                f"- **Verification oracle:** {v_status} (`{v_done}/{v_total}` case(s) verified)"
+            )
         tol = confirm.get("tolerance")
         if tol:
             lines.append(f"- **Tolerance:** `{json.dumps(tol, sort_keys=True)}`")
@@ -506,14 +515,20 @@ def export_pr_dossier(
         held = confirm.get("held_out") or []
         lines.extend(["", "## Held-Out Workloads"])
         if held:
-            lines.append("| # | Args | Parity | Wall | Cycles | Verdict |")
-            lines.append("|---:|---|---|---:|---:|---|")
+            lines.append("| # | Kind | Args | Parity | Wall | Cycles | Verdict |")
+            lines.append("|---:|---|---|---|---:|---:|---|")
             for idx, ho in enumerate(held, start=1):
                 args_s = str(ho.get("args_str") or "").replace("|", "/")[:64]
+                kind_s = "recorded case" if ho.get("kind") == "recorded" else "held-out"
                 lines.append(
-                    f"| {idx} | `{args_s}` | {'PASS' if ho.get('parity_ok') else 'FAIL'} | "
+                    f"| {idx} | {kind_s} | `{args_s}` | {'PASS' if ho.get('parity_ok') else 'FAIL'} | "
                     f"{_num(ho.get('wall_speedup'))}x | {_num(ho.get('cycle_reduction_ratio'))}x | "
                     f"`{ho.get('verdict')}` |"
+                )
+            if any(ho.get("kind") == "recorded" for ho in held):
+                lines.append(
+                    "- Recorded cases (`hunt --case`) were visible during tuning; they guard against "
+                    "regressions but are not unseen held-out evidence."
                 )
             for idx, ho in enumerate(held, start=1):
                 lines.extend(_cpu_time_gate_lines(f"held-out #{idx}", ho.get("cpu_time_gate")))

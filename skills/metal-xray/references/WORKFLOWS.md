@@ -13,9 +13,10 @@ Invoke the skill's launcher via `<skill-dir>/scripts/metal-xray` (shown below as
 ./scripts/metal-xray analyze /path/to/sushi/src/qwen4/qwen4_hc.zig \
   --zig-symbol HC_FUSED8_D_SOURCE \
   --function sushi_hc_read_d8 \
-  --chip m2_max_38c \
+  --chip local \
   --reflect-pso
 ```
+Pass `--chip local` whenever using `--reflect-pso`: reflection verifies compile options (`metal_std`, `fast_math`, `defines`), records `pso_reflection_device`, and fails closed with exit `2` (`DEVICE_MISMATCH`) if `--chip`'s GPU family differs from local hardware (omit `--reflect-pso` when modeling another GPU family offline). When specializing via `--capture-fc <capture.json>`, default `constants: []` pipelines are ranked alongside specialized pipelines by dispatch count, and tied top counts set `capture_fc.ambiguous_tie = true` (withholding ranking until `--fc` or per-kernel `--fc-json` covers all differing indices). For Metal 4 Sushi runs, `stream-profile sushi.json --dispatch precise` captures exact `MTL4CounterHeap` per-kernel timings + live FCs into `timeline.jsonl`, which `analyze-trace timeline.jsonl --source-dir ... [--phase 2]` specializes automatically without `--metal3-counters`.
 
 ### 1.2 Probe function-constant-specialized kernels & cache per-device picks (`pick`)
 Production `.metallib` kernels in Sushi specialize on Metal `function_constant`s (`ROWS`, `BK`, `DK`, `BITS`, `NSG`, `HAS_GATE`). Put all variants inside **one** `.metal` source file (under distinct `function_name`s or specialized via `"constants"`; per-variant `source_file` keys are rejected so a variant can never accidentally benchmark baseline against itself). Supported buffer `"init"` strings: `zeros`, `f32_rand`, `f16_rand`, `bf16_rand`, `u8_quant`, `u32_array`, `f32_array`, `scalar_u32`, `scalar_f32`, `hex_bytes`. Supported check `"dtype"` strings: `f32`, `f16`, `bf16`, `u32`, `i32`, `u8` (check **every** written output buffer for `atol: 0, rtol: 0` when bit-exact):
@@ -79,11 +80,11 @@ entry = read_pick("sushi_hc_read_d8_rows7.json")  # None if unmeasured on this d
 ```
 `read_pick` returns `None` when the current device+toolchain+runner verification contract has no verified pick (never guesses), and `~/.metal-xray/pick.json` can be copied across Macs safely because cache keys embed `registryID`, GPU family flags, compiler SHA-256, SDK build, `runner_source_sha256`, and `verification_contract`.
 
-For symbolic aligned + odd-tail canary verification before timing (pass `--atol 0 --rtol 0` for bit-exact kernels; CLI defaults are `0.01`):
+For symbolic aligned + odd-tail canary verification before timing (pass `--atol 0 --rtol 0` for bit-exact kernels; CLI defaults are `0.01`; `diff-test` exits `2` on parity mismatch/refusal and `130` on `INTERRUPTED` worker probes):
 ```bash
 ./scripts/metal-xray diff-test --baseline ref.metal --candidate cand.metal --function rms_norm \
   --base-dispatch '{"threads":[128,1,1],"grid":["M",1,1]}' \
-  --dims M,N --output-elements 'M*N' --buffer-elements '{"0":"M*N","1":"N","2":"M*N"}' \
+  --dims M,N --output-elements 'M*N' --buffer-elements '{"0":"M*N","1":"N"}' \
   --workload '{"M":64,"N":4096,"eps":0.00001}' \
   --cases '[{"M":1,"N":4096,"eps":0.00001},{"M":5,"N":37,"eps":0.00001}]' \
   --params-abi '[{"name":"M","metal_type":"uint"},{"name":"N","metal_type":"uint"},{"name":"eps","metal_type":"float"}]' \
@@ -119,7 +120,7 @@ Or probe an already-running server without stopping it:
 ./scripts/metal-xray llmprobe --url 127.0.0.1:12345 --rungs 4k,16k --output runs/live-probe
 ```
 
-*(Only compare same-methodology cells: `llmprobe --bench-only` cold-prefill rungs vs `llmprobe --bench-only`, and internal `sushi bench` restore-window runs vs `sushi bench`.)*
+*(Only compare same-methodology cells: `llmprobe --bench-only` cold-prefill rungs vs `llmprobe --bench-only`, and internal `sushi bench` restore-window runs vs `sushi bench`. `metal-xray llmprobe` enforces a second pre-prompt `--thermal-gate` after model weights load, computes `gpu_mhz_median` over active GPU residency samples so `~396 MHz` model-load idle clocks never dilute active `~1620 MHz` compute clocks, rejects cross-arm model-identity mismatches, pairs context-scaling rungs strictly by `(scenario, target_tokens, label)`, and omits multi-rung headline `speedup_x` via `omitted_reason` when `llmprobe` emits no top-level aggregate.)*
 
 ---
 

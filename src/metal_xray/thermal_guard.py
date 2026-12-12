@@ -59,20 +59,58 @@ def parse_macmon_json_line(line: str) -> dict[str, float] | None:
         return None
     if not isinstance(raw, dict):
         return None
-    temp = raw.get("temp") or {}
-    gpu_usage = raw.get("gpu_usage") or []
-    memory = raw.get("memory") or {}
+    raw_temp = raw.get("temp")
+    temp = raw_temp if isinstance(raw_temp, dict) else {}
+    gpu_usage = raw.get("gpu_usage")
+    raw_mem = raw.get("memory")
+    memory = raw_mem if isinstance(raw_mem, dict) else {}
     gpu_mhz = None
-    if isinstance(gpu_usage, list) and gpu_usage and not isinstance(gpu_usage[0], bool):
+    gpu_active_ratio = None
+    if isinstance(gpu_usage, list) and gpu_usage:
+        if gpu_usage[0] is not None and not isinstance(gpu_usage[0], bool):
+            try:
+                cand_mhz = float(gpu_usage[0])
+                if math.isfinite(cand_mhz) and cand_mhz > 0.0:
+                    gpu_mhz = cand_mhz
+            except (TypeError, ValueError):
+                gpu_mhz = None
+        if len(gpu_usage) >= 2 and gpu_usage[1] is not None and not isinstance(gpu_usage[1], bool):
+            try:
+                raw_ratio = float(gpu_usage[1])
+                if math.isfinite(raw_ratio) and raw_ratio >= 0.0:
+                    if raw_ratio <= 1.5:
+                        gpu_active_ratio = min(1.0, raw_ratio)
+                    else:
+                        gpu_active_ratio = min(1.0, raw_ratio / 100.0)
+            except (TypeError, ValueError):
+                gpu_active_ratio = None
+    if gpu_mhz is None and raw.get("gpu_freq_mhz") is not None and not isinstance(raw.get("gpu_freq_mhz"), bool):
         try:
-            gpu_mhz = float(gpu_usage[0])
+            cand_mhz = float(raw["gpu_freq_mhz"])
+            if math.isfinite(cand_mhz) and cand_mhz > 0.0:
+                gpu_mhz = cand_mhz
         except (TypeError, ValueError):
             gpu_mhz = None
-    elif raw.get("gpu_freq_mhz") is not None and not isinstance(raw.get("gpu_freq_mhz"), bool):
-        try:
-            gpu_mhz = float(raw["gpu_freq_mhz"])
-        except (TypeError, ValueError):
-            gpu_mhz = None
+    if gpu_active_ratio is None:
+        for active_key, is_pct in (
+            ("gpu_active_ratio", False),
+            ("gpu_utilization", False),
+            ("gpu_active_pct", True),
+        ):
+            val = raw.get(active_key)
+            if val is not None and not isinstance(val, bool):
+                try:
+                    rv = float(val)
+                    if math.isfinite(rv) and rv >= 0.0:
+                        if is_pct:
+                            gpu_active_ratio = min(1.0, rv / 100.0)
+                        elif rv <= 1.5:
+                            gpu_active_ratio = min(1.0, rv)
+                        else:
+                            gpu_active_ratio = min(1.0, rv / 100.0)
+                        break
+                except (TypeError, ValueError):
+                    pass
 
     def _flt(value: Any) -> float | None:
         if value is None or isinstance(value, bool):
@@ -88,7 +126,8 @@ def parse_macmon_json_line(line: str) -> dict[str, float] | None:
         k: v for k, v in (
             ("gpu_temp_c", _flt(temp.get("gpu_temp_avg"))),
             ("cpu_temp_c", _flt(temp.get("cpu_temp_avg"))),
-            ("gpu_mhz", gpu_mhz if gpu_mhz is not None and math.isfinite(gpu_mhz) else None),
+            ("gpu_mhz", gpu_mhz if (gpu_mhz is not None and math.isfinite(gpu_mhz) and gpu_mhz > 0.0) else None),
+            ("gpu_active_ratio", gpu_active_ratio),
             ("gpu_power_w", _flt(raw.get("gpu_power"))),
             ("cpu_power_w", _flt(raw.get("cpu_power"))),
             ("swap_gb", (swap_bytes / (1024.0 ** 3)) if swap_bytes is not None else None),
@@ -179,11 +218,48 @@ def wait_thermal_gate(
         time.sleep(poll_s)
 
 
-def summarize_telemetry_samples(samples: list[dict[str, float]]) -> dict[str, Any]:
-    """Reduce raw `macmon` telemetry samples into summary clock/thermal/power statistics."""
+def summarize_telemetry_samples(
+    samples: list[dict[str, float]],
+    *,
+    min_active_ratio: float = 0.15,
+    min_active_power_w: float = 8.0,
+) -> dict[str, Any]:
+    """Reduce raw `macmon` telemetry samples into active-filtered clock/thermal/power statistics.
+
+    Idle and SSD weight-loading intervals on Apple Silicon drop GPU frequency to ~396-444 MHz with
+    low active residency (`gpu_usage[1] < 0.15`) and low GPU power. Averaging those samples with
+    active compute (~1398-1620 MHz) corrupts clock-drift checks, so `gpu_mhz_median` and
+    `gpu_mhz_active_*` filter out idle samples whenever active compute samples are present while
+    preserving `gpu_mhz_all_samples_*` and `idle_samples_excluded` for auditability.
+    """
     if not samples:
         return {"available": False, "samples": 0}
-    mhz = [s["gpu_mhz"] for s in samples if "gpu_mhz" in s]
+    mhz_samples = [s for s in samples if "gpu_mhz" in s]
+    mhz = [s["gpu_mhz"] for s in mhz_samples]
+    max_mhz = max(mhz) if mhz else 0.0
+    has_ratio = any("gpu_active_ratio" in s for s in mhz_samples)
+
+    active_samples_list: list[dict[str, float]] = []
+    for s in mhz_samples:
+        if "gpu_active_ratio" in s:
+            if s["gpu_active_ratio"] >= min_active_ratio:
+                active_samples_list.append(s)
+        elif not has_ratio:
+            # Fallback when active residency is absent: exclude deep-idle floor (<55% of observed peak MHz
+            # and low GPU power) when the trace also observed active boost clocks (>=700 MHz).
+            is_deep_idle = (
+                max_mhz >= 700.0
+                and s["gpu_mhz"] < 0.55 * max_mhz
+                and s.get("gpu_power_w", 0.0) < min_active_power_w
+            )
+            if not is_deep_idle:
+                active_samples_list.append(s)
+
+    active_filter_applied = bool(active_samples_list) and len(active_samples_list) < len(mhz_samples)
+    eff_mhz_samples = active_samples_list if active_samples_list else mhz_samples
+    active_mhz = [s["gpu_mhz"] for s in eff_mhz_samples]
+    active_gw = [s["gpu_power_w"] for s in eff_mhz_samples if "gpu_power_w" in s]
+
     gt = [s["gpu_temp_c"] for s in samples if "gpu_temp_c" in s]
     ct = [s["cpu_temp_c"] for s in samples if "cpu_temp_c" in s]
     gw = [s["gpu_power_w"] for s in samples if "gpu_power_w" in s]
@@ -192,12 +268,21 @@ def summarize_telemetry_samples(samples: list[dict[str, float]]) -> dict[str, An
     return {
         "available": True,
         "samples": len(samples),
-        "gpu_mhz_median": round(statistics.median(mhz), 1) if mhz else None,
-        "gpu_mhz_min": round(min(mhz), 1) if mhz else None,
+        "active_samples": len(active_samples_list),
+        "idle_samples_excluded": (len(mhz_samples) - len(active_samples_list)) if active_samples_list else 0,
+        "active_filter_applied": active_filter_applied,
+        "gpu_mhz_median": round(statistics.median(active_mhz), 1) if active_mhz else None,
+        "gpu_mhz_active_mean": round(statistics.mean(active_mhz), 1) if active_mhz else None,
+        "gpu_mhz_active_min": round(min(active_mhz), 1) if active_mhz else None,
+        "gpu_mhz_min": round(min(active_mhz), 1) if active_mhz else None,
         "gpu_mhz_max": round(max(mhz), 1) if mhz else None,
+        "gpu_mhz_all_samples_median": round(statistics.median(mhz), 1) if mhz else None,
+        "gpu_mhz_all_samples_mean": round(statistics.mean(mhz), 1) if mhz else None,
+        "gpu_mhz_all_samples_min": round(min(mhz), 1) if mhz else None,
         "gpu_temp_start_c": round(gt[0], 1) if gt else None,
         "gpu_temp_peak_c": round(max(gt), 1) if gt else None,
         "cpu_temp_peak_c": round(max(ct), 1) if ct else None,
+        "gpu_power_active_mean_w": round(statistics.mean(active_gw), 1) if active_gw else None,
         "gpu_power_mean_w": round(statistics.mean(gw), 1) if gw else None,
         "cpu_power_mean_w": round(statistics.mean(cw), 1) if cw else None,
         "swap_peak_gb": round(max(swap), 2) if swap else None,

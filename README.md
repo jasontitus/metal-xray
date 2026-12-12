@@ -8,13 +8,13 @@ This repository ships two zero-dependency CLIs and two plug-and-play coding-agen
 
 `metal-xray` bridges Metal Shading Language (`.metal` / MLX `fast::metal_kernel` / `mlx-serve`) and LLM-driven or human kernel optimization across every Apple Silicon GPU generation:
 
-- **`air_analyzer.py` — Hardened `air64` LLVM-IR Forensics:** Compiles `.metal` (or wrapped headerless MLX bodies) via `xcrun metal -O2 -S -emit-llvm` and computes **exact CFG Dominators** (`Dom(u)`) for natural-loop detection, **affine lane-stride** dataflow (`uniform`, `unit_coalesced`, `strided`, `indirect`), **backward SSA live-register** pressure, static threadgroup bank-conflict detection, and `simdgroup_matrix` / Metal-4 `cooperative_tensor` counts.
-- **`cost_model.py` — 3-Regime AGX Physics Model & Two-Phase Prompting:** Evaluates launch/wave-fill, SLC-vs-DRAM memory traffic (distinguishing `O(MNK)` untiled re-reads from `BM×BN` shared-memory / `simdgroup_matrix` reuse), and Dynamic Caching (`Apple9+`) vs. fixed-partition (`Apple7/8`) occupancy. Provides **Two-Phase LLM Prompting**:
+- **`air_analyzer.py` — Hardened `air64` LLVM-IR Forensics:** Compiles `.metal` (or wrapped headerless MLX bodies) via `xcrun metal -O2 -S -emit-llvm` and computes **exact CFG Dominators** (`Dom(u)`) for natural-loop detection, **affine lane-stride** dataflow (`uniform`, `unit_coalesced`, `strided`, `indirect`), **backward SSA live-register** pressure, **32-lane simdgroup bank-conflict evaluation** (distinguishing stride-verified `>= 4`-way bank collisions `SMEM_POW2_BANK_CONFLICT` from zero-conflict uniform/sub-simdgroup broadcasts and advisory `SMEM_POW2_LAYOUT_HINT` shapes), and `simdgroup_matrix` / Metal-4 `cooperative_tensor` counts.
+- **`cost_model.py` — 3-Regime AGX Physics Model & Two-Phase Prompting:** Evaluates launch/wave-fill (with **C99/MSL operator precedence, integer promotions, and truncated-toward-zero `/` and `%`** on symbolic dispatch and extent expressions), SLC-vs-DRAM memory traffic (distinguishing `O(MNK)` untiled re-reads from `BM×BN` shared-memory / `simdgroup_matrix` reuse), and Dynamic Caching (`Apple9+`: `64 KiB` unified pool on M3/M4, `96 KiB` on M5) vs. fixed-partition (`Apple7/8`: `32 KiB` threadgroup SRAM) occupancy. Provides **Two-Phase LLM Prompting**:
   - *Turn 1 (`render_turn1_guardrails`)*: ~85-token numerical guardrails + `#ifndef` parameterization scaffold.
-  - *Turn 2+ (`render_compact_turn2_digest`)*: Post-attempt AIR diagnostics, PSO thread/threadgroup limits and mismatch coordinates. PSO limits do not measure register use or occupancy.
-- **`diff_tester.py` — Differential Tiny-Shape Bug Localizer:** Requires declared input/output extents and buffer ABI. Checks typed output parity and independent guards, distinguishes baseline failures, and rejects missing execution evidence. Representative performance cases and work contracts are explicit; tiny-shape parity alone never selects a performance winner.
+  - *Turn 2+ (`render_compact_turn2_digest`)*: Post-attempt AIR diagnostics, verified PSO thread/threadgroup limits (`pso_reflection_device`) and mismatch coordinates. PSO limits do not measure register use or occupancy.
+- **`diff_tester.py` — Differential Tiny-Shape Bug Localizer:** Requires declared input/output extents and buffer ABI. Checks typed output parity and independent guards, distinguishes baseline failures, rejects missing execution evidence, and exits `130` on `INTERRUPTED` worker probes. Representative performance cases and work contracts are explicit; tiny-shape parity alone never selects a performance winner.
 - **`fusion_planner.py` — Quotient-DAG Subgraph Fusion Planner:** Determines optimal `S=1` decode vs. `S>>1` prefill fusion boundaries while preventing single-threadgroup core-starvation traps and prefill GEMM fusions.
-- **`native/metal_runner.mm`, `autotuner.py` & `pick.py` — Native Objective-C++ Runner & Per-Device Probe-and-Pick:** Zero-GPU-queue PSO reflection (`maxTotalThreadsPerThreadgroup`, `staticThreadgroupMemoryLength`, `MTLCounterSet` enumeration), dynamic `recommendedMaxWorkingSetSize` memory caps, FIFO `gpu-lock.sh run` coordination, hardware `IOAccelerator` GPU-utilization + CPU-load contention refusal, symmetric **ABBA** command-buffer timing across local and SSH Apple Silicon workers, and device/toolchain-scoped bit-exact `metal-xray pick` / `read_pick` selection.
+- **`native/metal_runner.mm`, `autotuner.py` & `pick.py` — Native Objective-C++ Runner & Per-Device Probe-and-Pick:** Zero-GPU-queue PSO reflection (`maxTotalThreadsPerThreadgroup`, `staticThreadgroupMemoryLength`, `MTLCounterSet` enumeration), dynamic `recommendedMaxWorkingSetSize` memory caps, FIFO `gpu-lock.sh run` coordination, hardware `IOAccelerator` GPU-utilization + CPU-load contention refusal, symmetric **ABBA** command-buffer timing (paired ABBA for 2 variants, rotated palindromic ABBA for 2–4 variants, alternating pass pairs for 5+) across local and SSH Apple Silicon workers, and device + toolchain + runner-contract (`runner_source_sha256`, `PICK_VERIFICATION_CONTRACT = "pick-verify-v2"`) scoped bit-exact `metal-xray pick` / `read_pick` selection.
 - **`measurement.py` & `experiments.py` — Controlled GPU Experiments:** Frozen, integrity-checked source/input bundles, ordered ABBA/BAAB samples, before/after A/A controls, paired uncertainty, representative matrices and independent confirmation.
 - **`workload.py` & `search.py` — Evidence-Bound Search:** Provenance-checked telemetry, preregistered diagnostic probes, scoped rejected-attempt history and held-out search evaluation.
 - **`skills/metal-xray/SKILL.md` & `skills/cpu-xray/SKILL.md` — Installable Coding-Agent Skills:** Plug-and-play GPU and CPU optimization runbooks, regime playbooks, workflows, and zero-install `./scripts/metal-xray` & `./scripts/cpu-xray` launchers for Claude Code, Antigravity, and Codex.
@@ -64,7 +64,7 @@ Run the unit and native regression tests. Native tests require an available Meta
 PYTHONPATH=src /usr/bin/python3 -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-The [December 2026 correctness review](docs/reviews/2026-12-11/README.md) includes a fix checklist, standalone regression probes and Metal fixtures.
+The [December 2026 correctness review](docs/reviews/2026-12-11/README.md) documents 16 resolved verification findings, standalone regression probes (`docs/reviews/2026-12-11/review_probes.py`), and permanent CI regression tests (`tests/test_review_2026_12_11.py`).
 
 ### Worker and compiler hosts
 
@@ -95,34 +95,44 @@ export METAL_XRAY_HOST_CHIPS="m1-mini.local=m1_mini_8c,m4-mini.local=m4_pro_14c"
 metal-xray worker-status --deep-device-info
 
 # 2. Compile a .metal kernel to AIR IR + evaluate 3-regime AGX cost + hardware PSO reflection
-metal-xray analyze path/to/kernel.metal --function my_kernel --chip m4_pro_14c --reflect-pso
+#    (use `--chip local` with `--reflect-pso`; cross-family `--chip` withholds PSO limits and exits 2)
+metal-xray analyze path/to/kernel.metal --function my_kernel --chip local --reflect-pso
+
+# 2b. Native Metal 4 timeline profiling + automatic live-FC hotspot AIR forensics (Sushi `MTL4CounterHeap`)
+metal-xray stream-profile sushi.json --dispatch precise --seconds 35 --max-tokens 512 --output runs/m4-stream
+metal-xray analyze-trace runs/m4-stream/timeline.jsonl --source-dir path/to/shaders --phase 2 --format markdown
 
 # 3. Render Two-Phase LLM prompts (lean Turn-1 guardrails vs. rich Turn-2 forensics)
 metal-xray dossier --phase turn1 --chips m4_pro_14c --family quant
 metal-xray dossier --phase turn2 --kernel path/to/kernel.metal --chips m4_pro_14c
 
-# 4. Run differential aligned + odd-tail poison-canary bug localization against a baseline kernel
+# 4. Run differential aligned + odd-tail poison-canary bug localization (exits 2 on mismatch/refusal, 130 on INTERRUPTED)
 metal-xray diff-test \
   --baseline ref.metal \
   --candidate cand.metal \
   --function rms_norm \
+  --base-dispatch '{"threads":[128,1,1],"grid":["M",1,1]}' \
   --dims M,N \
   --output-elements 'M*N' \
   --buffer-elements '{"0":"M*N","1":"N"}' \
-  --workload '{"M":5,"N":37,"eps":0.00001}' \
-  --params-abi '[{"name":"M","metal_type":"uint"},{"name":"N","metal_type":"uint"},{"name":"eps","metal_type":"float"}]'
+  --workload '{"M":64,"N":4096,"eps":0.00001}' \
+  --cases '[{"M":1,"N":4096,"eps":0.00001},{"M":5,"N":37,"eps":0.00001}]' \
+  --params-abi '[{"name":"M","metal_type":"uint"},{"name":"N","metal_type":"uint"},{"name":"eps","metal_type":"float"}]' \
+  --atol 0 --rtol 0
 
 # 5. Plan optimal S=1 decode vs S=512 prefill fusion boundaries for an operator DAG
 metal-xray plan-fusion subgraph.json --chip m4_pro_14c,m5_max_40c
 
-# 6. Bit-exact paired ABBA probe-and-pick on an uncontended local or remote Apple Silicon worker
-metal-xray pick spec.json [--host m1-mini.local] [--cache ~/.metal-xray/pick.json] [--force]
+# 6. Bit-exact palindromic ABBA probe-and-pick (2-4 variants; alternating pass pairs for 5+)
+metal-xray pick spec.json [--hosts local,m1-mini.local] [--cache ~/.metal-xray/pick.json] [--force]
 
 # 7. Engine-agnostic external end-to-end ABBA benchmark via `npx llmprobe --bench-only`
+#    (enforces pre-prompt thermal gate after weight load, active-only macmon clock filtering,
+#     cross-arm model identity, and strict `(scenario, target_tokens, label)` rung pairing)
 metal-xray llmprobe \
   --baseline-cmd '/path/to/base-engine --serve --model /path/to/model --host 127.0.0.1 --port {port} --warmup-full' \
   --candidate-cmd '/path/to/cand-engine --serve --model /path/to/model --host 127.0.0.1 --port {port} --warmup-full' \
-  --rungs 4k,16k --rounds 1 --settle-seconds 10 --output results/llmprobe-abba
+  --rungs 4k,16k --rounds 1 --settle-seconds 10 --thermal-gate 50 --max-clock-drift-mhz 25 --output results/llmprobe-abba
 ```
 
 ### Metal embedded in Zig
@@ -739,7 +749,9 @@ metal-xray evaluate-search holdout.json
   and matching compiler evidence for the requested standard; unavailable
   preprocessing is an explicit failure, not raw-source substitution.
 - Native dispatch `grid` values count **threadgroups**, unlike MLX's total-thread
-  grid. `threads` gives each threadgroup's dimensions. Convert the dispatch along
+  grid. `threads` gives each threadgroup's dimensions. Symbolic dispatch and buffer-extent
+  expressions evaluate with **C99/MSL operator precedence, integer promotions/casts, octal/hex
+  literals, and truncated-toward-zero `/` and `%`** (`eval_grid_dim_strict`). Convert the dispatch along
   with the wrapped body; otherwise a valid MLX launch can write out of bounds.
 - Native requests specify `check_buffer_index` as a binding slot,
   `check_elements` as the exact scalar output extent and `check_dtype` as its

@@ -83,6 +83,131 @@ _MTL_SCALAR_STRUCT_FMT: dict[int, str] = {
     85: "<Q",  # MTLDataTypeULong
 }
 
+# Valid non-scalar Metal MTLDataType codes (vectors & matrices in <Metal/MTLArgument.h>) that can appear
+# in capture manifests on pipelines whose constants are not scalar-specializable via `--fc INDEX=SCALAR`.
+_MTL_KNOWN_NONSCALAR_TYPES: frozenset[int] = frozenset({
+    *range(4, 16),    # float2..float4, float2x2..float4x4
+    *range(17, 29),   # half2..half4, half2x2..half4x4
+    *range(30, 33),   # int2..int4
+    *range(34, 37),   # uint2..uint4
+    *range(38, 41),   # short2..short4
+    *range(42, 45),   # ushort2..ushort4
+    *range(46, 49),   # char2..char4
+    *range(50, 53),   # uchar2..uchar4
+    *range(54, 57),   # bool2..bool4
+    *range(82, 85),   # long2..long4
+    *range(86, 89),   # ulong2..ulong4
+    *range(122, 129), # bfloat2..bfloat4 & matrix variants
+})
+
+
+def _canonicalize_capture_fc_item(
+    item: Any,
+    *,
+    fn: str,
+    pid: str | None,
+) -> tuple[int, tuple[Any, ...], bool | int | float | None, str | None]:
+    """Validate and canonicalize one capture constant entry before ranking pipelines.
+
+    Returns `(idx, raw_sig_token, scalar_value_if_supported, unsupported_reason_if_nonscalar)`.
+    Raises `ValueError` on malformed entries, non-finite scalar floats, or unknown `MTLDataType` codes.
+    """
+    if not isinstance(item, dict):
+        raise ValueError(f"capture pipeline {pid or fn!r} constant entry must be an object")
+    idx = item.get("index")
+    if type(idx) is not int or idx < 0:
+        raise ValueError(f"capture pipeline {pid or fn!r} has invalid constant index: {idx!r}")
+    if "value" in item:
+        val = item["value"]
+        if not isinstance(val, (bool, int, float)):
+            raise ValueError(f"unsupported function constant value type on {fn}[{idx}]")
+        if isinstance(val, float):
+            if not math.isfinite(val):
+                raise ValueError(f"non-finite function constant value on {fn}[{idx}]")
+            # Preserve IEEE-754 -0.0 vs +0.0 distinction in pipeline bucket keys.
+            raw_tok: tuple[Any, ...] = ("val_f64", struct.pack("<d", val))
+            return idx, raw_tok, val, None
+        if isinstance(val, bool):
+            return idx, ("val_bool", bool(val)), bool(val), None
+        return idx, ("val_int", int(val)), int(val), None
+
+    mtl_type = item.get("type")
+    raw_hex = item.get("hex")
+    if not isinstance(raw_hex, str):
+        raise ValueError(f"capture pipeline {pid or fn!r} constant {idx} missing hex payload")
+    raw_bytes = bytes.fromhex(raw_hex)
+    if mtl_type == 121:
+        if len(raw_bytes) != 2:
+            raise ValueError(f"bfloat16 function constant on {fn}[{idx}] requires 2 bytes, got {len(raw_bytes)}")
+        bf_val = struct.unpack("<f", b"\x00\x00" + raw_bytes)[0]
+        if not math.isfinite(bf_val):
+            raise ValueError(f"non-finite bfloat16 function constant on {fn}[{idx}]")
+        return idx, ("mtl", 121, raw_bytes), bf_val, None
+    fmt = _MTL_SCALAR_STRUCT_FMT.get(mtl_type) if type(mtl_type) is int else None
+    if fmt is not None:
+        if len(raw_bytes) != struct.calcsize(fmt):
+            raise ValueError(
+                f"function constant byte length mismatch on {fn}[{idx}] (type={mtl_type}): "
+                f"expected {struct.calcsize(fmt)}, got {len(raw_bytes)}"
+            )
+        val = struct.unpack(fmt, raw_bytes)[0]
+        if isinstance(val, float) and not math.isfinite(val):
+            raise ValueError(f"non-finite float function constant on {fn}[{idx}]")
+        scalar_val: bool | int | float = bool(val) if fmt == "<?" else val
+        return idx, ("mtl", mtl_type, raw_bytes), scalar_val, None
+    if type(mtl_type) is int and mtl_type in _MTL_KNOWN_NONSCALAR_TYPES:
+        if not raw_bytes:
+            raise ValueError(f"non-scalar function constant on {fn}[{idx}] (type={mtl_type}) has empty hex payload")
+        return idx, ("mtl_nonscalar", mtl_type, raw_bytes), None, f"non-scalar MTLDataType {mtl_type} on {fn}[{idx}]"
+    raise ValueError(f"unsupported MTLDataType {mtl_type!r} on {fn}[{idx}]")
+
+
+def capture_unsupported_is_resolved(
+    cap_detail: dict[str, Any] | None,
+    explicit_override: dict[int, Any] | None,
+) -> bool:
+    """Return True iff `cap_detail` has no `unsupported_encoding` or `explicit_override` covers every unsupported FC index."""
+    if not isinstance(cap_detail, dict) or not cap_detail.get("unsupported_encoding"):
+        return True
+    if not explicit_override:
+        return False
+    unsup_indices = cap_detail.get("unsupported_indices")
+    if isinstance(unsup_indices, list) and unsup_indices:
+        return all(int(idx) in explicit_override for idx in unsup_indices)
+    return False
+
+
+def capture_tie_is_resolved(
+    cap_detail: dict[str, Any] | None,
+    explicit_override: dict[int, Any] | None,
+) -> bool:
+    """Return True iff `cap_detail` has no `ambiguous_tie` or `explicit_override` covers all tied differing indices."""
+    if not isinstance(cap_detail, dict) or not cap_detail.get("ambiguous_tie"):
+        return True
+    if not explicit_override:
+        return False
+    diff_indices = cap_detail.get("tied_differing_indices")
+    if isinstance(diff_indices, list) and diff_indices:
+        return all(int(idx) in explicit_override for idx in diff_indices)
+    return bool(explicit_override)
+
+
+def resolve_tied_capture_constants(
+    cap_detail: dict[str, Any] | None,
+    explicit_override: dict[int, bool | int | float] | None,
+) -> dict[int, bool | int | float] | None:
+    """When `explicit_override` disambiguates a tied capture kernel, merge shared tied constants under the override."""
+    if not isinstance(cap_detail, dict) or not cap_detail.get("ambiguous_tie") or not explicit_override:
+        return None
+    if not capture_tie_is_resolved(cap_detail, explicit_override):
+        return None
+    if not capture_unsupported_is_resolved(cap_detail, explicit_override):
+        return None
+    shared = cap_detail.get("tied_shared_constants")
+    merged: dict[int, bool | int | float] = dict(shared) if isinstance(shared, dict) else {}
+    merged.update(explicit_override)
+    return merged
+
 
 def inspect_capture_function_constants(
     capture_source: str | Path | dict[str, Any],
@@ -121,13 +246,14 @@ def inspect_capture_function_constants(
 
     step_counts: dict[str, int] = {}
     raw_steps = data.get("steps")
+    has_recorded_steps = isinstance(raw_steps, list) and len(raw_steps) > 0
     if isinstance(raw_steps, list):
         for step in raw_steps:
             if isinstance(step, dict) and isinstance(step.get("pipeline"), str):
                 pid = step["pipeline"]
                 step_counts[pid] = step_counts.get(pid, 0) + 1
 
-    grouped: dict[str, dict[tuple[tuple[int, type, bool | int | float], ...], dict[str, Any]]] = {}
+    grouped: dict[str, dict[tuple[tuple[int, tuple[Any, ...]], ...], dict[str, Any]]] = {}
     for pid, pipe in pipelines_iter:
         fn = pipe.get("function")
         if not isinstance(fn, str) or not fn.strip():
@@ -137,54 +263,31 @@ def inspect_capture_function_constants(
             consts = []
         if not isinstance(consts, list):
             raise ValueError(f"capture pipeline {pid or fn!r} 'constants' must be a list")
+        raw_map: dict[int, tuple[Any, ...]] = {}
         decoded: dict[int, bool | int | float] = {}
+        unsupported_reasons: list[str] = []
+        unsupported_idxs: list[int] = []
         for item in consts:
-            if not isinstance(item, dict):
-                raise ValueError(f"capture pipeline {pid or fn!r} constant entry must be an object")
-            idx = item.get("index")
-            if type(idx) is not int or idx < 0:
-                raise ValueError(f"capture pipeline {pid or fn!r} has invalid constant index: {idx!r}")
-            if "value" in item:
-                val = item["value"]
-                if not isinstance(val, (bool, int, float)):
-                    raise ValueError(f"unsupported function constant value type on {fn}[{idx}]")
-                if isinstance(val, float) and not math.isfinite(val):
-                    raise ValueError(f"non-finite function constant value on {fn}[{idx}]")
-                decoded[idx] = val
-                continue
-            mtl_type = item.get("type")
-            raw_hex = item.get("hex")
-            if not isinstance(raw_hex, str):
-                raise ValueError(f"capture pipeline {pid or fn!r} constant {idx} missing hex payload")
-            raw_bytes = bytes.fromhex(raw_hex)
-            if mtl_type == 121:
-                if len(raw_bytes) != 2:
-                    raise ValueError(f"bfloat16 function constant on {fn}[{idx}] requires 2 bytes, got {len(raw_bytes)}")
-                bf_val = struct.unpack("<f", b"\x00\x00" + raw_bytes)[0]
-                if not math.isfinite(bf_val):
-                    raise ValueError(f"non-finite bfloat16 function constant on {fn}[{idx}]")
-                decoded[idx] = bf_val
-                continue
-            fmt = _MTL_SCALAR_STRUCT_FMT.get(mtl_type) if type(mtl_type) is int else None
-            if fmt is None:
-                raise ValueError(f"unsupported MTLDataType {mtl_type!r} on {fn}[{idx}]")
-            if len(raw_bytes) != struct.calcsize(fmt):
-                raise ValueError(
-                    f"function constant byte length mismatch on {fn}[{idx}] (type={mtl_type}): "
-                    f"expected {struct.calcsize(fmt)}, got {len(raw_bytes)}"
-                )
-            val = struct.unpack(fmt, raw_bytes)[0]
-            if isinstance(val, float) and not math.isfinite(val):
-                raise ValueError(f"non-finite float function constant on {fn}[{idx}]")
-            decoded[idx] = bool(val) if fmt == "<?" else val
+            idx, raw_tok, scalar_val, unsup = _canonicalize_capture_fc_item(item, fn=fn, pid=pid)
+            if idx in raw_map:
+                raise ValueError(f"capture pipeline {pid or fn!r} has duplicate constant index: {idx}")
+            raw_map[idx] = raw_tok
+            if unsup is not None:
+                unsupported_reasons.append(unsup)
+                unsupported_idxs.append(idx)
+            elif scalar_val is not None:
+                decoded[idx] = scalar_val
 
-        sig = tuple((k, type(v), v) for k, v in sorted(decoded.items()))
+        sig = tuple(sorted(raw_map.items()))
         weight = step_counts.get(pid, 0) if pid is not None else 0
         fn_groups = grouped.setdefault(fn, {})
         bucket = fn_groups.get(sig)
         if bucket is None:
             bucket = {
-                "constants": decoded,
+                "raw_map": raw_map,
+                "constants": None if unsupported_reasons else decoded,
+                "unsupported_encoding": "; ".join(unsupported_reasons) if unsupported_reasons else None,
+                "unsupported_indices": sorted(unsupported_idxs),
                 "step_count": 0,
                 "pipeline_ids": [],
                 "order": len(fn_groups),
@@ -199,24 +302,73 @@ def inspect_capture_function_constants(
         ranked = sorted(fn_groups.values(), key=lambda b: (-b["step_count"], b["order"]))
         top_count = ranked[0]["step_count"]
         tied_top = [b for b in ranked if b["step_count"] == top_count]
-        ambiguous = len(tied_top) > 1
+        zero_dispatches = bool(has_recorded_steps and top_count == 0)
+        ambiguous = len(tied_top) > 1 and not zero_dispatches
+        differing_indices: list[int] = []
+        tied_shared: dict[int, bool | int | float] = {}
+        tied_unsup_reasons: list[str] = []
+        tied_unsup_indices: list[int] = []
+        if ambiguous:
+            all_tied_idxs = sorted({idx for b in tied_top for idx in b["raw_map"]})
+            differing_indices = [
+                idx for idx in all_tied_idxs
+                if len({b["raw_map"].get(idx) for b in tied_top}) > 1
+            ]
+            for b in tied_top:
+                if b["unsupported_encoding"] and b["unsupported_encoding"] not in tied_unsup_reasons:
+                    tied_unsup_reasons.append(b["unsupported_encoding"])
+                for u_idx in b.get("unsupported_indices") or []:
+                    if u_idx not in tied_unsup_indices:
+                        tied_unsup_indices.append(u_idx)
+            tied_unsup_indices.sort()
+            for idx in all_tied_idxs:
+                if idx in differing_indices or idx in tied_unsup_indices:
+                    continue
+                if all(isinstance(b.get("constants"), dict) and idx in b["constants"] for b in tied_top):
+                    tied_shared[idx] = tied_top[0]["constants"][idx]
         total_steps = sum(b["step_count"] for b in ranked)
-        details[fn] = {
-            "selected_constants": None if ambiguous else dict(ranked[0]["constants"]),
-            "selected_pipeline_ids": [] if ambiguous else list(ranked[0]["pipeline_ids"]),
+        top_unsup = (
+            None
+            if zero_dispatches
+            else ("; ".join(tied_unsup_reasons) or None if ambiguous else ranked[0]["unsupported_encoding"])
+        )
+        top_unsup_indices = (
+            []
+            if zero_dispatches
+            else (tied_unsup_indices if ambiguous else list(ranked[0].get("unsupported_indices") or []))
+        )
+        selected_consts = (
+            None
+            if (ambiguous or zero_dispatches or top_unsup is not None or ranked[0]["constants"] is None)
+            else dict(ranked[0]["constants"])
+        )
+        entry_info: dict[str, Any] = {
+            "selected_constants": selected_consts,
+            "selected_pipeline_ids": [] if (ambiguous or zero_dispatches) else list(ranked[0]["pipeline_ids"]),
             "selected_step_count": top_count,
             "total_step_count": total_steps,
             "ambiguous_tie": ambiguous,
+            "zero_dispatches": zero_dispatches,
             "alternatives": [
                 {
                     "pipeline_ids": list(b["pipeline_ids"]),
                     "step_count": b["step_count"],
-                    "constants": dict(b["constants"]),
+                    "constants": dict(b["constants"]) if isinstance(b["constants"], dict) else None,
+                    **({"unsupported_encoding": b["unsupported_encoding"]} if b["unsupported_encoding"] else {}),
                 }
                 for b in ranked
             ],
             "note": "Dispatch count does not establish GPU time share.",
         }
+        if differing_indices:
+            entry_info["tied_differing_indices"] = differing_indices
+        if tied_shared:
+            entry_info["tied_shared_constants"] = tied_shared
+        if top_unsup is not None:
+            entry_info["unsupported_encoding"] = top_unsup
+        if top_unsup_indices:
+            entry_info["unsupported_indices"] = top_unsup_indices
+        details[fn] = entry_info
     return details
 
 
@@ -380,16 +532,54 @@ def _validate_kernel_row(raw: Any, index: int) -> dict[str, Any]:
         "samples": samples_raw,
         "avg_us": avg_us,
     }
-    if isinstance(raw.get("fc_values"), dict):
-        out_row["fc_values"] = {
-            int(k): v for k, v in raw["fc_values"].items()
-            if (isinstance(k, int) or (isinstance(k, str) and k.isascii() and k.isdigit()))
-            and isinstance(v, (bool, int, float))
-        }
-    for opt_k in ("pso_max_threads_per_tg", "pso_static_tg_bytes", "grid", "tg", "phases"):
+    if raw.get("fc_values") is not None:
+        if not isinstance(raw["fc_values"], dict):
+            raise ValueError(f"trace kernels[{index}] 'fc_values' must be an object")
+        parsed_fc: dict[int, bool | int | float] = {}
+        for k, v in raw["fc_values"].items():
+            if type(k) is int and k >= 0:
+                idx_fc = k
+            elif isinstance(k, str) and k.strip().isascii() and k.strip().isdigit():
+                idx_fc = int(k.strip())
+            else:
+                raise ValueError(f"trace kernels[{index}] has invalid fc_values index: {k!r}")
+            if isinstance(v, bool):
+                parsed_fc[idx_fc] = v
+            elif type(v) is int:
+                parsed_fc[idx_fc] = v
+            elif isinstance(v, float) and math.isfinite(v):
+                parsed_fc[idx_fc] = v
+            else:
+                raise ValueError(f"trace kernels[{index}] has invalid fc_values[{idx_fc}]: {v!r}")
+        out_row["fc_values"] = parsed_fc
+    if type(raw.get("pso_max_threads_per_tg")) is int and raw["pso_max_threads_per_tg"] > 0:
+        out_row["pso_max_threads_per_tg"] = raw["pso_max_threads_per_tg"]
+    if type(raw.get("pso_static_tg_bytes")) is int and raw["pso_static_tg_bytes"] >= 0:
+        out_row["pso_static_tg_bytes"] = raw["pso_static_tg_bytes"]
+    for opt_k in ("grid", "tg", "phases", "device_family"):
         if raw.get(opt_k) is not None:
             out_row[opt_k] = raw[opt_k]
     return out_row
+
+
+def _load_m4_timeline_summary(
+    source: str | Path,
+    *,
+    trace_label: str | Path,
+    start_after: float | None,
+    end_before: float | None,
+    phase: int | None,
+) -> dict[str, Any]:
+    events = parse_timeline_jsonl(source, start_after=start_after, end_before=end_before)
+    has_any_dispatch = any(ev.get("event") == "gpu.dispatch" for ev in events)
+    summary = summarize_metal4_dispatches(events, phase=phase, top=100)
+    if not summary["kernels"]:
+        if has_any_dispatch and phase is not None:
+            raise ValueError(f"timeline JSONL contains no gpu.dispatch events matching --phase {phase}: {trace_label}")
+        raise ValueError(
+            f"timeline JSONL contains no gpu.dispatch events (re-run Sushi with SUSHI_TIMELINE_DISPATCH=1): {trace_label}"
+        )
+    return summary
 
 
 def _load_trace_kernels(
@@ -409,23 +599,26 @@ def _load_trace_kernels(
             end_before=end_before,
         )
     if path.suffix.lower() == ".jsonl":
-        events = parse_timeline_jsonl(path, start_after=start_after, end_before=end_before)
-        summary = summarize_metal4_dispatches(events, phase=phase, top=100)
-        if not summary["kernels"]:
-            raise ValueError(
-                f"timeline JSONL contains no gpu.dispatch events (re-run Sushi with SUSHI_TIMELINE_DISPATCH=1): {trace_path}"
-            )
-        return summary
+        return _load_m4_timeline_summary(
+            path, trace_label=trace_path, start_after=start_after, end_before=end_before, phase=phase
+        )
     raw_text = path.read_text(encoding="utf-8")
     try:
         data = json.loads(raw_text)
     except ValueError:
-        events = parse_timeline_jsonl(raw_text, start_after=start_after, end_before=end_before)
-        summary = summarize_metal4_dispatches(events, phase=phase, top=100)
-        if summary["kernels"]:
-            return summary
-        raise ValueError(
-            f"trace file must be shader-profile.json, shader-intervals.xml, or sushi.timeline.v1 JSONL: {trace_path}"
+        try:
+            return _load_m4_timeline_summary(
+                raw_text, trace_label=trace_path, start_after=start_after, end_before=end_before, phase=phase
+            )
+        except ValueError as exc:
+            if "matching --phase" in str(exc) or "gpu.dispatch" in str(exc):
+                raise
+            raise ValueError(
+                f"trace file must be shader-profile.json, shader-intervals.xml, or sushi.timeline.v1 JSONL: {trace_path}"
+            ) from exc
+    if isinstance(data, dict) and "kernels" not in data and ("event" in data or "ts_ns" in data):
+        return _load_m4_timeline_summary(
+            raw_text, trace_label=trace_path, start_after=start_after, end_before=end_before, phase=phase
         )
     if not isinstance(data, dict) or not isinstance(data.get("kernels"), list):
         raise ValueError(
@@ -466,6 +659,7 @@ def analyze_trace_hotspots(
     defs = normalize_defines(defines)
     fc = dict(function_constants or {})
     pk_fc: dict[str, dict[int, bool | int | float]] = {}
+    explicit_pk_fc: dict[str, dict[int, bool | int | float]] = {}
     capture_keys: set[str] = set()
     capture_details: dict[str, dict[str, Any]] = {}
     if capture_fc is not None:
@@ -478,6 +672,7 @@ def analyze_trace_hotspots(
         for kpat, mapping in per_kernel_fc.items():
             kstr = str(kpat)
             pk_fc[kstr] = dict(mapping)
+            explicit_pk_fc[kstr] = dict(mapping)
             capture_keys.discard(kstr)
     symbol_index = index_metal_sources(source_dirs)
 
@@ -509,44 +704,52 @@ def analyze_trace_hotspots(
             continue
 
         eff_fc, fc_source = _resolve_kernel_fc(name, target_fn, fc, pk_fc, capture_keys=capture_keys)
+        explicit_override, _ = _resolve_kernel_fc(name, target_fn, fc, explicit_pk_fc, capture_keys=set())
+        sep_idx_c = name.find("__", 1)
+        stem_c = name[:sep_idx_c] if sep_idx_c > 0 else name
+        cap_detail = next((capture_details[ck] for ck in (name, target_fn, stem_c) if ck in capture_details), None)
+        if cap_detail is not None:
+            resolved_tie_fc = resolve_tied_capture_constants(cap_detail, explicit_override)
+            if resolved_tie_fc is not None:
+                eff_fc = resolved_tie_fc
+                fc_source = "capture+cli"
+                row["capture_fc"] = {**cap_detail, "tie_resolved": True}
+            else:
+                row["capture_fc"] = cap_detail
         live_fc = k.get("fc_values")
         if live_fc is not None and fc_source is None:
             eff_fc = dict(live_fc)
             fc_source = "timeline_m4"
-        elif live_fc is not None and fc_source == "cli":
+        elif live_fc is not None and fc_source in ("cli", "per_kernel_json", "per_kernel_json+cli"):
             merged = dict(live_fc)
             merged.update(eff_fc)
             eff_fc = merged
-            fc_source = "timeline_m4+cli"
+            fc_source = f"timeline_m4+{fc_source}"
         if k.get("pso_max_threads_per_tg") is not None or k.get("pso_static_tg_bytes") is not None:
             row["live_m4_pso"] = {
                 key_p: k[key_p]
                 for key_p in ("pso_max_threads_per_tg", "pso_static_tg_bytes", "grid", "tg", "phases")
                 if k.get(key_p) is not None
             }
-        sep_idx_c = name.find("__", 1)
-        stem_c = name[:sep_idx_c] if sep_idx_c > 0 else name
-        cap_detail = next((capture_details[ck] for ck in (name, target_fn, stem_c) if ck in capture_details), None)
-        if cap_detail is not None:
-            row["capture_fc"] = cap_detail
+        mat_unset = bool(fc_source and fc_source.split("+", 1)[0] in ("capture", "per_kernel_json", "timeline_m4"))
         cache_key = (
             src_path,
-            fc_source is not None,
-            tuple((idx_k, type(val_k), val_k) for idx_k, val_k in sorted(eff_fc.items())),
+            mat_unset,
+            tuple((idx_k, type(val_k), struct.pack("<d", val_k) if isinstance(val_k, float) else val_k) for idx_k, val_k in sorted(eff_fc.items())),
         )
         if cache_key not in file_cache:
             raw_code = src_path.read_text(encoding="utf-8")
             eff_code: str | None = raw_code
             prep_info: dict[str, Any] = {}
             prep_err: str | None = None
-            if inc or defs or eff_fc or fc_source is not None:
+            if inc or defs or eff_fc or mat_unset:
                 eff_code, prep_info, prep_err = prepare_msl_for_analysis(
                     raw_code,
                     metal_std=chip.metal_std,
                     include_dirs=inc,
                     defines=defs,
                     function_constants=eff_fc,
-                    materialize_unset_optionals=(fc_source is not None),
+                    materialize_unset_optionals=mat_unset,
                     allow_remote=allow_remote,
                 )
             if eff_code is None:
@@ -572,10 +775,21 @@ def analyze_trace_hotspots(
                 metal_std=chip.metal_std,
                 original_msl=eff_code,
             )
-            if cap_detail is not None and cap_detail.get("ambiguous_tie") and not fc:
+            if not capture_tie_is_resolved(cap_detail, explicit_override):
                 air.eligible_for_ranking = False
                 air.limitations.append(
                     "CAPTURE_FC_AMBIGUOUS_TIE: capture contains tied top specialization dispatch counts; "
+                    "pass --fc or per-kernel --fc-json covering all differing indices before ranking."
+                )
+            elif not capture_unsupported_is_resolved(cap_detail, explicit_override):
+                air.eligible_for_ranking = False
+                air.limitations.append(
+                    f"CAPTURE_FC_UNSUPPORTED_ENCODING: {cap_detail['unsupported_encoding']}; pass --fc explicitly."
+                )
+            elif cap_detail is not None and cap_detail.get("zero_dispatches") and not explicit_override:
+                air.eligible_for_ranking = False
+                air.limitations.append(
+                    "CAPTURE_FC_ZERO_DISPATCHES: capture recorded 0 dispatches for this kernel; "
                     "pass --fc explicitly before ranking."
                 )
         except ValueError as exc:
@@ -602,7 +816,7 @@ def analyze_trace_hotspots(
             if reflect_pso and eff_code is not None:
                 pso = reflect_pso_local(
                     eff_code,
-                    [{"label": "default", "threads": [128, 1, 1]}],
+                    [{"label": "default", "threads": [1, 1, 1]}],
                     function_name=air.function_name,
                     metal_std=air.metal_std,
                     fast_math=bool(air.compile_provenance.get("fast_math", True)),
@@ -621,10 +835,22 @@ def analyze_trace_hotspots(
                 if air.pso_reflection_device:
                     row["pso_reflection_device"] = air.pso_reflection_device
             elif k.get("pso_max_threads_per_tg") is not None or k.get("pso_static_tg_bytes") is not None:
-                if k.get("pso_max_threads_per_tg") is not None:
-                    air.pso_max_threads_per_tg = int(k["pso_max_threads_per_tg"])
-                if k.get("pso_static_tg_bytes") is not None:
-                    air.pso_static_tg_bytes = int(k["pso_static_tg_bytes"])
+                rec_dev_fam = k.get("device_family")
+                m4_family_ok = chip.gpu_family in ("apple9", "apple10") and (
+                    not rec_dev_fam or rec_dev_fam == chip.gpu_family
+                )
+                if fc_source in (None, "timeline_m4") and not defs and m4_family_ok:
+                    if k.get("pso_max_threads_per_tg") is not None:
+                        air.pso_max_threads_per_tg = int(k["pso_max_threads_per_tg"])
+                    if k.get("pso_static_tg_bytes") is not None:
+                        air.pso_static_tg_bytes = int(k["pso_static_tg_bytes"])
+                    if not rec_dev_fam:
+                        air.limitations.append(
+                            "PSO limits taken from sushi.timeline.v1 gpu.dispatch metadata; "
+                            "ensure --chip matches the GPU family that recorded the timeline."
+                        )
+                else:
+                    row["pso_skipped_reason"] = "TIMELINE_M4_CHIP_OR_OPTION_MISMATCH"
 
         analyzed_count += 1
         row["status"] = "ok"

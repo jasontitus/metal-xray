@@ -42,6 +42,9 @@ from typing import Any
 from . import autotuner as _autotuner
 from .autotuner import check_remote_worker_status, local_worker_hygiene, run_probe_local, run_probe_on_remote_mac
 
+_ORIG_AUTOTUNER_PROBE_LOCAL = _autotuner.run_probe_local
+_ORIG_AUTOTUNER_PROBE_REMOTE = _autotuner.run_probe_on_remote_mac
+
 CACHE_ENV = "METAL_XRAY_PICK_CACHE"
 DEFAULT_CACHE = "~/.metal-xray/pick.json"
 FAMILIES = ("apple7", "apple8", "apple9", "apple10")
@@ -160,6 +163,7 @@ def device_identity(host: str | None = None) -> dict:
             receipt = _autotuner._verified_runner_receipt(runner)
             cache_key_tuple = (
                 "local",
+                id(run_probe_local),
                 PICK_VERIFICATION_CONTRACT,
                 receipt.get("runner_source_sha256") or _runner_source_sha256(),
                 receipt.get("fingerprint"),
@@ -174,6 +178,10 @@ def device_identity(host: str | None = None) -> dict:
             cache_key_tuple = None
 
     payload = {"mode": "device_info"}
+    used_real_ident = (
+        (host is None and run_probe_local is _ORIG_AUTOTUNER_PROBE_LOCAL and _autotuner._run_owned is _autotuner._DEFAULT_RUN_OWNED)
+        or (host is not None and run_probe_on_remote_mac is _ORIG_AUTOTUNER_PROBE_REMOTE and _autotuner._run_owned is _autotuner._DEFAULT_RUN_OWNED)
+    )
     result = run_probe_local(payload) if host is None else run_probe_on_remote_mac(
         host, payload, require_free_lock=False
     )
@@ -182,6 +190,10 @@ def device_identity(host: str | None = None) -> dict:
         raise ValueError("device identity unavailable: " + str(result.get("error") or result.get("error_kind")))
     device = result.get("device") or {}
     provenance = result.get("provenance") or {}
+    if used_real_ident:
+        for req_pf in ("compiler_sha256", "sdk_build", "runner_source_sha256"):
+            if not provenance.get(req_pf):
+                raise ValueError(f"device identity missing runner provenance field {req_pf!r}")
     ident = {
         "name": device.get("name"),
         "registry_id": device.get("registry_id"),
@@ -189,7 +201,7 @@ def device_identity(host: str | None = None) -> dict:
         "max_threadgroup_memory_bytes": device.get("max_threadgroup_memory_bytes"),
         "compiler_sha256": provenance.get("compiler_sha256"),
         "sdk_build": provenance.get("sdk_build"),
-        "runner_source_sha256": provenance.get("runner_source_sha256") or _runner_source_sha256(),
+        "runner_source_sha256": provenance.get("runner_source_sha256") if used_real_ident else (provenance.get("runner_source_sha256") or _runner_source_sha256()),
         "verification_contract": PICK_VERIFICATION_CONTRACT,
     }
     if cache_key_tuple is not None:
@@ -538,27 +550,46 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
     used_real_runner = False
     if host is None:
         if (probe is run_probe_local or probe is _DEFAULT_RUN_PROBE_LOCAL):
-            used_real_runner = (run_probe_local is _DEFAULT_RUN_PROBE_LOCAL and _autotuner._run_owned is _autotuner._DEFAULT_RUN_OWNED)
+            used_real_runner = (run_probe_local is _ORIG_AUTOTUNER_PROBE_LOCAL and _autotuner._run_owned is _autotuner._DEFAULT_RUN_OWNED)
             result = run_probe_local(payload, require_free_lock=require_free_lock, max_lock_min=lock_max_min, timeout_s=timeout_s)
         else:
             result = probe(payload)
     else:
         eff_remote = run_probe_on_remote_mac if remote_probe is _DEFAULT_RUN_PROBE_REMOTE else remote_probe
-        used_real_runner = (eff_remote is _DEFAULT_RUN_PROBE_REMOTE and _autotuner._run_owned is _autotuner._DEFAULT_RUN_OWNED)
+        used_real_runner = (eff_remote is _ORIG_AUTOTUNER_PROBE_REMOTE and _autotuner._run_owned is _autotuner._DEFAULT_RUN_OWNED)
         result = eff_remote(
             host, payload, require_free_lock=require_free_lock, lock_max_min=lock_max_min, timeout_s=timeout_s
         )
     _raise_if_interrupted(result)
     returned_prov = result.get("provenance")
-    if isinstance(returned_prov, dict):
+    if used_real_runner:
+        if not isinstance(returned_prov, dict):
+            raise ValueError("probe result is missing runner provenance; refusing to cache unverified pick")
         for pfield in ("compiler_sha256", "sdk_build", "runner_source_sha256"):
-            if identity.get(pfield) and (used_real_runner or pfield in returned_prov):
+            if not identity.get(pfield) or not returned_prov.get(pfield) or returned_prov[pfield] != identity[pfield]:
+                raise ValueError(
+                    f"probe provenance mismatch on {pfield}: identity={identity.get(pfield)!r} vs probe={returned_prov.get(pfield)!r}"
+                )
+    elif isinstance(returned_prov, dict):
+        for pfield in ("compiler_sha256", "sdk_build", "runner_source_sha256"):
+            if identity.get(pfield) and pfield in returned_prov:
                 if not returned_prov.get(pfield) or returned_prov[pfield] != identity[pfield]:
                     raise ValueError(
                         f"probe provenance mismatch on {pfield}: identity={identity[pfield]!r} vs probe={returned_prov.get(pfield)!r}"
                     )
-    elif used_real_runner and any(identity.get(k) for k in ("compiler_sha256", "sdk_build", "runner_source_sha256")):
-        raise ValueError("probe result is missing runner provenance; refusing to cache unverified pick")
+    probe_dev = result.get("device")
+    if used_real_runner:
+        if not isinstance(probe_dev, dict) or probe_dev.get("registry_id") is None or identity.get("registry_id") is None:
+            raise ValueError("probe result is missing device registry_id; refusing to cache unverified pick")
+        if str(probe_dev["registry_id"]) != str(identity["registry_id"]):
+            raise ValueError(
+                f"probe device registry_id mismatch: identity={identity['registry_id']!r} vs probe={probe_dev['registry_id']!r}"
+            )
+    elif isinstance(probe_dev, dict) and identity.get("registry_id") is not None and "registry_id" in probe_dev:
+        if probe_dev.get("registry_id") is None or str(probe_dev["registry_id"]) != str(identity["registry_id"]):
+            raise ValueError(
+                f"probe device registry_id mismatch: identity={identity['registry_id']!r} vs probe={probe_dev.get('registry_id')!r}"
+            )
     rows = result.get("results") or []
     if len(rows) != len(variants):
         raise ValueError("probe failed: " + str(result.get("error") or result.get("error_kind") or "no results"))

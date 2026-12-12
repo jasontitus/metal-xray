@@ -628,6 +628,18 @@ def _resolve_known_token(token: str) -> ChipProfile | None:
         return CHIP_PROFILES[HOST_TO_CHIP[token]]
     if token in ("local", "auto"):
         return detect_local_chip_profile()
+    m_scaled = re.fullmatch(r"([a-z0-9_]+)_(\d+)c", token)
+    if m_scaled:
+        stem, cores_s = m_scaled.group(1), m_scaled.group(2)
+        base: ChipProfile | None = None
+        if stem in CHIP_PROFILES:
+            base = CHIP_PROFILES[stem]
+        elif stem in HOST_TO_CHIP:
+            base = CHIP_PROFILES[HOST_TO_CHIP[stem]]
+        else:
+            base = next((p for cid, p in CHIP_PROFILES.items() if re.sub(r"_\d+c$", "", cid) == stem), None)
+        if base is not None:
+            return scale_chip_profile_cores(base, int(cores_s))
     return None
 
 

@@ -197,9 +197,20 @@ def _window_normalize_events(
     raw_max_end = max(obs_max_end, (trace_end_ns - origin) if trace_end_ns is not None else 0)
     start_ns = None if start_s is None else int(round(start_s * 1e9))
     end_ns = None if end_s is None else int(round(end_s * 1e9))
+    if window_requested:
+        if start_ns is not None and start_ns > raw_max_end:
+            return _WindowedTimeline([], window_bounds_ns=None, window_requested=True)
+        if end_ns is not None and start_ns is not None and end_ns <= start_ns:
+            return _WindowedTimeline([], window_bounds_ns=None, window_requested=True)
+        if end_ns is not None and end_ns <= 0:
+            return _WindowedTimeline([], window_bounds_ns=None, window_requested=True)
     win_lo = min(max(0, start_ns), raw_max_end) if start_ns is not None else 0
     win_hi = min(end_ns, raw_max_end) if end_ns is not None else raw_max_end
-    bounds = (win_lo, win_hi) if win_hi > win_lo else None
+    upper_exclusive = bool(end_ns is not None and end_ns <= raw_max_end)
+    has_explicit_envelope = window_requested or trace_end_ns is not None
+    if window_requested and upper_exclusive and win_hi <= win_lo:
+        return _WindowedTimeline([], window_bounds_ns=None, window_requested=True)
+    bounds = (win_lo, win_hi) if (has_explicit_envelope and win_hi > win_lo) else None
 
     normalized: list[dict[str, Any]] = []
     for ev in raw_events:
@@ -225,7 +236,9 @@ def _window_normalize_events(
             ev_copy["bytes"] = int(round(ev_copy["bytes"] * (new_dur / dur)))
         normalized.append(ev_copy)
     normalized.sort(key=lambda e: (e["ts_ns"], e["lane"], e["event"]))
-    return _WindowedTimeline(normalized, window_bounds_ns=bounds, window_requested=window_requested)
+    wt = _WindowedTimeline(normalized, window_bounds_ns=bounds, window_requested=window_requested)
+    wt.window_upper_exclusive = upper_exclusive  # type: ignore[attr-defined]
+    return wt
 
 
 def parse_timeline_jsonl(
@@ -256,8 +269,20 @@ def parse_timeline_jsonl(
         s = line.strip()
         if not s or s.startswith("#"):
             continue
+        def _parse_finite_float(num_s: str) -> float:
+            val = float(num_s)
+            if not math.isfinite(val):
+                raise ValueError(f"non-finite float literal {num_s!r}")
+            return val
+
         try:
-            obj = json.loads(s)
+            obj = json.loads(
+                s,
+                parse_float=_parse_finite_float,
+                parse_constant=lambda c: (_ for _ in ()).throw(
+                    ValueError(f"non-finite JSON constant {c!r}")
+                ),
+            )
         except ValueError as exc:
             raise ValueError(f"invalid timeline JSON on line {lineno}: {exc}") from exc
         if not isinstance(obj, dict):
@@ -369,18 +394,65 @@ def parse_xctrace_file_activity(xml_text: str, *, pid: int | None = None) -> lis
     return events
 
 
-def _extract_dispatch_fc(meta: dict[str, Any]) -> dict[int, bool | int]:
-    fc: dict[int, bool | int] = {}
+def _validate_window_bounds_ns(
+    window_bounds_ns: Any, events: Any
+) -> tuple[tuple[int, int] | None, bool]:
+    if window_bounds_ns is not None:
+        if (
+            not isinstance(window_bounds_ns, (tuple, list))
+            or len(window_bounds_ns) != 2
+            or type(window_bounds_ns[0]) is not int
+            or type(window_bounds_ns[1]) is not int
+            or window_bounds_ns[0] < 0
+            or window_bounds_ns[1] <= window_bounds_ns[0]
+        ):
+            raise ValueError(
+                "window_bounds_ns must be a 2-int (start_ns, end_ns) pair with 0 <= start_ns < end_ns"
+            )
+        return (window_bounds_ns[0], window_bounds_ns[1]), True
+    bounds = getattr(events, "window_bounds_ns", None)
+    if (
+        isinstance(bounds, tuple)
+        and len(bounds) == 2
+        and type(bounds[0]) is int
+        and type(bounds[1]) is int
+        and 0 <= bounds[0] < bounds[1]
+    ):
+        return bounds, bool(getattr(events, "window_upper_exclusive", True))
+    return None, True
+
+
+def _extract_dispatch_fc(meta: dict[str, Any]) -> dict[int, bool | int | float]:
+    fc: dict[int, bool | int | float] = {}
     raw_flags = meta.get("fc_flags")
-    if isinstance(raw_flags, dict):
+    if raw_flags is not None:
+        if not isinstance(raw_flags, dict):
+            raise ValueError("gpu.dispatch meta.fc_flags must be an object")
         for k, v in raw_flags.items():
-            if isinstance(k, str) and k.strip().isascii() and k.strip().isdigit() and isinstance(v, bool):
-                fc[int(k.strip())] = v
+            if not (isinstance(k, str) and k.strip().isascii() and k.strip().isdigit()) or not isinstance(v, bool):
+                raise ValueError(f"invalid gpu.dispatch fc_flags entry {k!r}: {v!r}")
+            fc[int(k.strip())] = v
     raw_ints = meta.get("fc_ints")
-    if isinstance(raw_ints, dict):
+    if raw_ints is not None:
+        if not isinstance(raw_ints, dict):
+            raise ValueError("gpu.dispatch meta.fc_ints must be an object")
         for k, v in raw_ints.items():
-            if isinstance(k, str) and k.strip().isascii() and k.strip().isdigit() and type(v) is int:
-                fc[int(k.strip())] = v
+            if not (isinstance(k, str) and k.strip().isascii() and k.strip().isdigit()) or type(v) is not int:
+                raise ValueError(f"invalid gpu.dispatch fc_ints entry {k!r}: {v!r}")
+            fc[int(k.strip())] = v
+    raw_floats = meta.get("fc_floats")
+    if raw_floats is not None:
+        if not isinstance(raw_floats, dict):
+            raise ValueError("gpu.dispatch meta.fc_floats must be an object")
+        for k, v in raw_floats.items():
+            if (
+                not (isinstance(k, str) and k.strip().isascii() and k.strip().isdigit())
+                or isinstance(v, bool)
+                or not isinstance(v, (int, float))
+                or not math.isfinite(float(v))
+            ):
+                raise ValueError(f"invalid gpu.dispatch fc_floats entry {k!r}: {v!r}")
+            fc[int(k.strip())] = float(v)
     return fc
 
 
@@ -389,9 +461,16 @@ def summarize_metal4_dispatches(
     *,
     phase: int | None = None,
     top: int = 32,
+    window_bounds_ns: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     """Aggregate `gpu.dispatch` events from `sushi.timeline.v1` into ranked Metal 4 kernel hotspots + live FCs."""
-    buckets: dict[tuple[str, tuple[tuple[int, type, bool | int], ...]], dict[str, Any]] = {}
+    import struct as _struct
+
+    if phase is not None and type(phase) is not int:
+        raise ValueError("phase must be an integer")
+    bounds, upper_excl = _validate_window_bounds_ns(window_bounds_ns, events)
+
+    buckets: dict[tuple[str, tuple[tuple[int, type, Any], ...]], dict[str, Any]] = {}
     total_ns = 0
     dispatch_count = 0
     for ev in events:
@@ -401,24 +480,43 @@ def summarize_metal4_dispatches(
         if not isinstance(meta, dict):
             continue
         ev_phase = meta.get("phase")
-        if phase is not None and ev_phase != phase:
+        if phase is not None and (type(ev_phase) is not int or ev_phase != phase):
             continue
-        kernel = str(meta.get("kernel") or "").strip()
-        if not kernel:
+        raw_kernel = meta.get("kernel")
+        if not isinstance(raw_kernel, str) or not raw_kernel.strip():
             continue
+        kernel = raw_kernel.strip()
+        ts_ns = _as_nonneg_int(ev.get("ts_ns", 0), "gpu.dispatch.ts_ns")
         dur_ns = _as_nonneg_int(ev.get("dur_ns", 0), "gpu.dispatch.dur_ns")
+        if bounds is not None:
+            b_lo, b_hi = bounds
+            a, b_end = ts_ns, ts_ns + dur_ns
+            if dur_ns == 0:
+                if ts_ns < b_lo or (ts_ns >= b_hi if upper_excl else ts_ns > b_hi):
+                    continue
+            else:
+                if b_end <= b_lo or a >= b_hi:
+                    continue
+                dur_ns = max(0, min(b_end, b_hi) - max(a, b_lo))
         fc = _extract_dispatch_fc(meta)
-        fc_sig = tuple((idx, type(val), val) for idx, val in sorted(fc.items()))
+        fc_sig = tuple(
+            (idx, type(val), _struct.pack("<d", val) if isinstance(val, float) else val)
+            for idx, val in sorted(fc.items())
+        )
         key = (kernel, fc_sig)
         b = buckets.get(key)
         if b is None:
+            raw_pso_thr = meta.get("pso_max_threads")
+            raw_pso_tg = meta.get("pso_tg_bytes")
+            raw_dev_fam = meta.get("device_family") or meta.get("gpu_family")
             b = {
                 "name": kernel,
                 "dur_ns": 0,
                 "samples": 0,
                 "fc_values": fc,
-                "pso_max_threads_per_tg": meta.get("pso_max_threads") if type(meta.get("pso_max_threads")) is int else None,
-                "pso_static_tg_bytes": meta.get("pso_tg_bytes") if type(meta.get("pso_tg_bytes")) is int else None,
+                "pso_max_threads_per_tg": raw_pso_thr if (type(raw_pso_thr) is int and raw_pso_thr > 0) else None,
+                "pso_static_tg_bytes": raw_pso_tg if (type(raw_pso_tg) is int and raw_pso_tg >= 0) else None,
+                "device_family": str(raw_dev_fam).strip().lower() if isinstance(raw_dev_fam, str) and raw_dev_fam.strip() else None,
                 "grid": meta.get("grid") if isinstance(meta.get("grid"), list) else None,
                 "tg": meta.get("tg") if isinstance(meta.get("tg"), list) else None,
                 "phases": defaultdict(int),
@@ -449,6 +547,8 @@ def summarize_metal4_dispatches(
             entry["pso_max_threads_per_tg"] = b["pso_max_threads_per_tg"]
         if b["pso_static_tg_bytes"] is not None:
             entry["pso_static_tg_bytes"] = b["pso_static_tg_bytes"]
+        if b.get("device_family") is not None:
+            entry["device_family"] = b["device_family"]
         if b["grid"] is not None:
             entry["grid"] = b["grid"]
         if b["tg"] is not None:
@@ -472,12 +572,7 @@ def analyze_stream_timeline(
 ) -> dict[str, Any]:
     """Compute 3-lane CPU/GPU/SSD critical-path decomposition, forensics, and actionable findings."""
     ceiling_gbs = _validate_nvme_ceiling(nvme_ceiling_gbs)
-    bounds = window_bounds_ns if window_bounds_ns is not None else getattr(events, "window_bounds_ns", None)
-    if bounds is not None and (
-        not isinstance(bounds, tuple) or len(bounds) != 2
-        or type(bounds[0]) is not int or type(bounds[1]) is not int or bounds[1] <= bounds[0]
-    ):
-        bounds = None
+    bounds, upper_excl = _validate_window_bounds_ns(window_bounds_ns, events)
     if not events and bounds is None:
         return {
             "ok": False,
@@ -488,6 +583,7 @@ def analyze_stream_timeline(
 
     gpu_pass_spans: list[tuple[int, int]] = []
     gpu_dispatch_spans: list[tuple[int, int]] = []
+    saw_gpu_dispatch = False
     ssd_wait_spans: list[tuple[int, int]] = []
     ssd_all_spans: list[tuple[int, int]] = []
     ssd_read_spans: list[tuple[int, int]] = []
@@ -507,6 +603,7 @@ def analyze_stream_timeline(
     cache_misses = 0
 
     cpu_by_event: dict[str, list[float]] = defaultdict(list)
+    gpu_by_event: dict[str, list[float]] = defaultdict(list)
     layer_stats: dict[int, dict[str, Any]] = defaultdict(lambda: {
         "wait_ns": 0, "ssd_ns": 0, "engram_ns": 0,
         "read_bytes": 0, "write_bytes": 0, "reads": 0,
@@ -524,7 +621,7 @@ def analyze_stream_timeline(
         raw_nbytes = _as_nonneg_int(ev.get("bytes", 0), f"event[{idx}].bytes") if ev.get("bytes") is not None else 0
         if bounds is not None:
             if raw_d == 0:
-                if raw_a < bounds[0] or raw_a >= bounds[1]:
+                if raw_a < bounds[0] or (raw_a >= bounds[1] if upper_excl else raw_a > bounds[1]):
                     continue
                 a, b, d, nbytes = raw_a, raw_a, 0, raw_nbytes
             else:
@@ -560,11 +657,17 @@ def analyze_stream_timeline(
             if layer >= 0:
                 layer_stats[layer]["wait_ns"] += d
         elif name == "gpu.dispatch":
-            gpu_dispatch_spans.append((a, b))
+            saw_gpu_dispatch = True
+            if d > 0:
+                gpu_dispatch_spans.append((a, b))
         elif name == "gpu.pass" or (
             lane == "gpu" and not name.startswith("gpu.wait") and name != "gpu.idle"
         ):
-            gpu_pass_spans.append((a, b))
+            if d > 0:
+                gpu_pass_spans.append((a, b))
+            if name == "gpu.pass" or d > 0:
+                g_label = str(meta.get("kernel") or meta.get("pass") or name).strip() or "gpu.pass"
+                gpu_by_event[g_label].append(d / 1e3)
 
         if lane == "ssd" and name not in _SSD_WAIT_EVENTS:
             ssd_all_spans.append((a, b))
@@ -611,7 +714,7 @@ def analyze_stream_timeline(
         edge_unobserved_ns = 0
     window_ns = max(1, win_end - win_start)
 
-    gpu_busy = _merge_intervals(gpu_pass_spans or gpu_dispatch_spans)
+    gpu_busy = _merge_intervals(gpu_pass_spans) or _merge_intervals(gpu_dispatch_spans)
     gpu_idle = _subtract_intervals([(win_start, win_end)], gpu_busy) if gpu_busy else [(win_start, win_end)]
     ssd_active = _merge_intervals(ssd_all_spans)
     ssd_reads_merged = _merge_intervals(ssd_read_spans)
@@ -704,6 +807,18 @@ def analyze_stream_timeline(
         for ev_name, lats in sorted(cpu_by_event.items(), key=lambda kv: -sum(kv[1]))
     }
 
+    gpu_busy_ms_denom = max(gpu_busy_ns / 1e6, 1e-9)
+    gpu_forensics = {
+        ev_name: {
+            "count": len(lats),
+            "total_ms": round(sum(lats) / 1e3, 3),
+            "share_of_gpu_busy_pct": round(min(100.0, 100.0 * (sum(lats) / 1e3) / gpu_busy_ms_denom), 1) if gpu_busy_ns > 0 else 0.0,
+            "p50_us": round(_percentile(lats, 50), 1),
+            "p95_us": round(_percentile(lats, 95), 1),
+        }
+        for ev_name, lats in sorted(gpu_by_event.items(), key=lambda kv: -sum(kv[1]))
+    }
+
     layer_hotspots = []
     for layer_id, st in layer_stats.items():
         l_tot = st["hits"] + st["misses"]
@@ -763,27 +878,39 @@ def analyze_stream_timeline(
             ),
         })
     if not findings and critical_path["gpu_busy_pct"] >= 85.0:
-        findings.append({
-            "severity": "info",
-            "category": "gpu_bound",
-            "message": (
-                f"GPU-bound ({critical_path['gpu_busy_pct']:.1f}% busy); CPU/SSD overlap is healthy — "
-                "optimize GPU kernels via `metal-xray shader-profile` / `analyze-trace`."
-            ),
-        })
+        if window_scope == "observed_event_span":
+            findings.append({
+                "severity": "info",
+                "category": "occupied_span_gpu_active",
+                "message": (
+                    f"GPU active across {critical_path['gpu_busy_pct']:.1f}% of observed event span "
+                    f"({critical_path['observed_event_span_ms']:.1f} ms denominator; leading/trailing idle outside "
+                    "recorded events is unobserved, so whole-slice GPU-bound utilization is not established)."
+                ),
+            })
+        else:
+            findings.append({
+                "severity": "info",
+                "category": "gpu_bound",
+                "message": (
+                    f"GPU-bound ({critical_path['gpu_busy_pct']:.1f}% busy across {window_scope}); "
+                    "CPU/SSD overlap is healthy — optimize GPU kernels via `metal-xray shader-profile` / `analyze-trace`."
+                ),
+            })
 
     out_report: dict[str, Any] = {
         "ok": True,
         "kind": "stream_xray",
-        "event_count": len(events),
+        "event_count": len(all_spans),
         "critical_path": critical_path,
         "ssd": ssd_forensics,
         "cpu": cpu_forensics,
+        "gpu": gpu_forensics,
         "layer_hotspots": layer_hotspots[:20],
         "findings": findings,
     }
-    if gpu_dispatch_spans:
-        m4_summary = summarize_metal4_dispatches(events, top=15)
+    if saw_gpu_dispatch:
+        m4_summary = summarize_metal4_dispatches(events, top=15, window_bounds_ns=window_bounds_ns)
         if m4_summary["kernels"]:
             out_report["metal4_kernels"] = m4_summary["kernels"]
             out_report["metal4_dispatch_count"] = m4_summary["dispatch_count"]
@@ -867,6 +994,8 @@ def stream_profile(
     """Run an owned engine under Tier 2 (`SUSHI_TIMELINE_TRACE`) and/or Tier 1 (`xctrace`), then analyze."""
     if type(seconds) is not int or not (1 <= seconds <= 600):
         raise ValueError("seconds must be an integer in [1, 600]")
+    if dispatch_mode not in (None, "precise", "relaxed"):
+        raise ValueError("dispatch_mode must be None, 'precise', or 'relaxed'")
     start_s = _parse_nonneg_seconds(start_after, "start_after", allow_zero=True)
     end_s = _parse_nonneg_seconds(end_before, "end_before", allow_zero=False)
     if start_s is not None and end_s is not None and end_s <= start_s:
@@ -890,11 +1019,14 @@ def stream_profile(
 
     launch_env = dict(manifest["launch"].get("env", {}))
     timeline_file = out / "timeline.jsonl"
+    environment = dict(os.environ)
     if engine_name == "sushi":
         launch_env["SUSHI_TIMELINE_TRACE"] = str(timeline_file)
-        if dispatch_mode:
+        if dispatch_mode is not None:
             launch_env["SUSHI_TIMELINE_DISPATCH"] = str(dispatch_mode)
-    environment = {**os.environ, **launch_env}
+        elif "SUSHI_TIMELINE_DISPATCH" not in launch_env:
+            environment.pop("SUSHI_TIMELINE_DISPATCH", None)
+    environment.update(launch_env)
     _check_clean_environment(environment, "stream profile")
     xctrace_env = _xctrace_env_args(launch_env) if use_xctrace else []
 
@@ -948,8 +1080,17 @@ def stream_profile(
             raise ValueError("declared artifact changed during stream profile")
 
     events: list[dict[str, Any]] = []
+    xctrace_duration_ms: float | None = None
     if timeline_file.is_file() and timeline_file.stat().st_size > 0:
         events = parse_timeline_jsonl(timeline_file, start_after=start_after, end_before=end_before)
+        if use_xctrace and trace_path.exists():
+            try:
+                target_meta = _launched_process(trace_path, out)
+                dur_ns_meta = int(target_meta.get("duration_ns") or 0)
+                if dur_ns_meta > 0:
+                    xctrace_duration_ms = round(dur_ns_meta / 1e6, 3)
+            except Exception:
+                pass
     elif use_xctrace and trace_path.exists():
         target = _launched_process(trace_path, out)
         raw_xc_events: list[dict[str, Any]] = []
@@ -986,6 +1127,8 @@ def stream_profile(
 
     report = analyze_stream_timeline(events, nvme_ceiling_gbs=ceiling_gbs)
     report["output_dir"] = str(out)
+    if xctrace_duration_ms is not None:
+        report["xctrace_duration_ms"] = xctrace_duration_ms
     if timeline_file.is_file():
         report["timeline_path"] = str(timeline_file)
     if gate_info is not None:

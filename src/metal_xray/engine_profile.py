@@ -1067,14 +1067,16 @@ def shader_profile(
     manifest, command, cwd, executable_hash, endpoint, frozen = engine._manifest(Path(manifest_path))
     if manifest.get("capture"):
         raise ValueError("shader profile cannot use capture options")
+    engine_name = manifest.get("engine")
     launch_env = dict(manifest["launch"].get("env", {}))
-    if metal3_counters:
+    prev_m4 = launch_env.get("SUSHI_METAL4", os.environ.get("SUSHI_METAL4"))
+    forced_m3 = bool(metal3_counters and engine_name == "sushi" and str(prev_m4) != "0")
+    if metal3_counters and engine_name == "sushi":
         launch_env["SUSHI_METAL4"] = "0"
     environment = {**os.environ, **launch_env}
     _check_clean_environment(environment, "shader profile")
     xctrace_env = _xctrace_env_args(launch_env)
     output = Path(output).absolute()
-    engine_name = manifest.get("engine")
     bench_output = (output / "sushi-bench") if engine_name == "sushi" else None
     argv = _prompt_argv(command, prompt, max_tokens=max_tokens, engine_name=engine_name,
                         bench_output=bench_output)
@@ -1134,8 +1136,13 @@ def shader_profile(
         "Prompt-mode offline execution omits HTTP serving, scheduling, and concurrency overhead.",
         "Native traces may contain environment metadata and must remain private.",
     ]
-    if metal3_counters:
-        limitations.append("Forced SUSHI_METAL4=0 (--metal3-counters) so xctrace emits Metal GPU shader-profiler intervals.")
+    if forced_m3:
+        limitations.append(
+            "Forced SUSHI_METAL4=0 (--metal3-counters) because Apple xctrace Metal GPU shader-profiler intervals "
+            "do not fire on Metal 4 command buffers; relative kernel shares reflect Metal 3 execution and can "
+            "slightly under- or over-weight Metal 4 NAX / cooperative_tensor kernels compared to production Metal 4 runs. "
+            "Use stream-profile (SUSHI_METAL4=1) for Metal 4 GPU busy/idle and confirm speedups under native Metal 4."
+        )
     if start_after_s is not None or end_before_s is not None:
         limitations.append(f"Filtered shader samples to trace window [{start_after_s or 0.0}s, {end_before_s if end_before_s is not None else 'end'}s).")
     if time_limited:
@@ -1143,6 +1150,7 @@ def shader_profile(
     if not (clean_exit or time_limited):
         report = {"version": 1, "kind": "shader_profile", "ok": False, "prompt": prompt,
                   "max_tokens": max_tokens, "executable_sha256": executable_hash,
+                  "metal3_counters_forced": forced_m3,
                   "process": target, "reason": "launched target did not exit cleanly",
                   "record": record, "scope": scope, "limitations": limitations,
                   "total_seconds": 0.0, "kernels": [], "matched_rows": 0, "excluded_rows": 0,
@@ -1169,6 +1177,7 @@ def shader_profile(
     )
     report = {"version": 1, "kind": "shader_profile", "prompt": prompt,
               "max_tokens": max_tokens, "executable_sha256": executable_hash,
+              "metal3_counters_forced": forced_m3,
               "process": target, "record": record, "scope": scope, "limitations": limitations,
               **intervals}
     if gate_info is not None:
@@ -1187,7 +1196,7 @@ def shader_profile(
     if not intervals["kernels"] or not intervals["matched_rows"]:
         if intervals.get("window_excluded_rows", 0) > 0:
             reason = "no shader samples fell inside the requested time window"
-        elif engine_name == "sushi" and launch_env.get("SUSHI_METAL4") != "0":
+        elif engine_name == "sushi" and str(environment.get("SUSHI_METAL4", "")) != "0":
             reason = ("no shader samples matched the launched process "
                       "(Metal 4 command buffers do not emit xctrace shader-profiler intervals; "
                       "retry with --metal3-counters or SUSHI_METAL4=0 in launch.env)")

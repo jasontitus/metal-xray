@@ -18,7 +18,7 @@ Use this when the user names a command to speed up (`zstd -19 x.txt -o x.txt.zst
 
 1. **Check the host.** `./scripts/cpu-xray doctor` says whether hardware counters, `perf` and Valgrind work, and which evidence tier `iterate` can reach. If one run takes tens of milliseconds, also run `./scripts/cpu-xray startup -- <cmd>`: when imports or dynamic loading dominate, fix those first. If the brief flags peak-RSS growth or the profile is full of `malloc`/`free`, run `./scripts/cpu-xray memory -- <cmd>` to see allocation sites. If it flags a mostly-waiting run (CPU time well below wall time), run `./scripts/cpu-xray syscalls -- <cmd>`.
 2. **Profile.** `./scripts/cpu-xray hunt -- <cmd> [args]` (options: `--repo`, `--build`, `--verify`, `--stdin FILE`, `--batch N`, `--output-file`, `--case "<other args>"` for extra inputs checked for parity every iteration). It freezes the baseline binary and outputs, profiles, extracts the #1 hotspot and writes `<session>/turn1_brief.md`.
-   - Never use input-deleting or in-place flags (`gzip` without `-k`, `zstd --rm`); `hunt` refuses them.
+   - Never use input-deleting or in-place flags (`gzip` without `-k`, `zstd --rm`, `sed -i`, `find -delete`, `dd conv=notrunc`/`of=<existing>`); `hunt` refuses known destructive commands before launch and protects declared positional regular files (`<= 256 MiB` full byte copy; `> 256 MiB` hardlink protecting unlink/rename only; indirect files opened via flags/configs are not backed up — use disposable inputs when testing unfamiliar tools).
    - Aim for 0.3–2 s per run. Shorter runs are batched automatically (`--batch`); `--stdin` freezes a read-only copy of the input.
    - Without `perf`, hotspots come from Callgrind instruction counts (instruction share, not time share).
    - Go programs: profile with `go test -bench <name> -cpuprofile cpu.pprof` (or `pprof.StartCPUProfile`), then `./scripts/cpu-xray pprof cpu.pprof` ranks project functions; use `hunt` on the built binary for timing.
@@ -26,9 +26,9 @@ Use this when the user names a command to speed up (`zstd -19 x.txt -o x.txt.zst
    ```bash
    ./scripts/cpu-xray iterate <session> --hypothesis "<one line>" --rounds 5 --revert-on-reject --promote
    ```
-   It rebuilds, checks exit code, stdout and output-file parity before timing, runs A/A-controlled ABBA against the current incumbent, and writes `turn2_brief.md`. Exit 0 means accepted.
+   It rebuilds, checks exit code, stdout and output-file parity before timing, runs A/A-controlled ABBA against the current incumbent, hashes stdout and output files on every member of `--batch N` samples (`TIMED_OUTPUT_CHANGED`), and writes `turn2_brief.md` (with `--revert-on-reject` preflighting restoration and refusing rollback if concurrent tracked edits occurred — prefer an isolated `git worktree`). Exit 0 means accepted.
    - **No hardware counters (most VMs):** add `--rounds 6 --evidence cpu-time` (optionally `--max-rounds 40`). Success is `ACCEPTED_CPU_TIME`, a weaker, separately named tier; say "accepted on CPU-time evidence" when you report it.
-   - Output that legitimately changes needs a semantic `--verify` plus `--allow-different-output`; last-digit float drift needs `--tolerance`. Never waive parity without an oracle.
+   - Output that legitimately changes needs a semantic `--verify` plus `--allow-different-output` (`correctness_mode=semantic_verify`); last-digit float drift needs `--tolerance`. Whenever `--verify` is configured, it runs automatically across primary, recorded `--case`, and `--held-out` workloads (receiving `$CPU_XRAY_CANDIDATE_STDOUT`, `$CPU_XRAY_BASELINE_STDOUT`, `$CPU_XRAY_CASE_KIND`, `$CPU_XRAY_CASE_INDEX`, `$CPU_XRAY_CASE_ARGS`, `$CPU_XRAY_OUTPUT_FILES`, `$CPU_XRAY_OUTPUT_FILES_JSON`); `--no-verify-cases` withholds acceptance (`UNVERIFIED_CASES`) and `SHIP_READY`. Never waive parity without an oracle.
    - Without hardware counters, `turn2_brief.md` adds Cachegrind instruction/branch/cache deltas when one run takes ≤ 2 s (`--simulate always|never` overrides). Use them to explain a result, never as acceptance.
 4. **Stop** after 3–5 rejections with no new lever, or when the target is below ~10% of the profile. After a win, re-profile: the bottleneck may have moved.
 5. **Confirm before claiming anything.** Write an adversarial edge-case script (empty, tiny, odd and SIMD-boundary sizes, degenerate values, error paths) comparing `$CPU_XRAY_BASELINE_BIN` with `$CPU_XRAY_CANDIDATE_BIN`, then:
@@ -36,7 +36,7 @@ Use this when the user names a command to speed up (`zstd -19 x.txt -o x.txt.zst
    ./scripts/cpu-xray confirm <session> --held-out "<other args>" --test-cmd "<project tests>" --test-cmd "<edge-case script>" --rounds 5
    ```
    Use the same `--evidence` as `iterate`. Only `SHIP_READY` (or `SHIP_READY_CPU_TIME`, reported as such) is shippable. Be skeptical of wins above 2x (check the baseline was not handicapped) and below 10% (check code-layout robustness).
-6. **Report.** `./scripts/cpu-xray report <session> --export-pr <new dir>` writes the patch and a PR summary with the evidence and its tier.
+6. **Report.** `./scripts/cpu-xray report <session> --export-pr <new dir>` exports the frozen `confirm/confirmed.patch` verbatim as `candidate.patch` (flagging any post-`confirm` working-tree drift as `STALE_CONFIRMATION`) and writes `PR_SUMMARY.md` with prose-only path redaction, `patch_warnings`, and the evidence tier.
 
 ## Reporting rules
 

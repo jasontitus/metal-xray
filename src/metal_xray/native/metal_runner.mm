@@ -311,10 +311,18 @@ int main(int argc, const char* argv[]) {
                 if (![entry isKindOfClass:[NSString class]]) fail(@"each define must be a string");
                 NSString* s = (NSString*)entry;
                 NSRange eq = [s rangeOfString:@"="];
+                NSString* mname = (eq.location == NSNotFound) ? s : [s substringToIndex:eq.location];
+                if (mname.length == 0) fail(@"define macro name must not be empty");
+                for (NSUInteger ci_m = 0; ci_m < mname.length; ++ci_m) {
+                    unichar ch = [mname characterAtIndex:ci_m];
+                    bool ok_ch = (ch == '_') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                                 (ci_m > 0 && ch >= '0' && ch <= '9');
+                    if (!ok_ch) fail([NSString stringWithFormat:@"invalid define macro name: %@", mname]);
+                }
                 if (eq.location == NSNotFound) {
-                    macros[s] = @1;
+                    macros[mname] = @1;
                 } else {
-                    macros[[s substringToIndex:eq.location]] = [s substringFromIndex:eq.location + 1];
+                    macros[mname] = [s substringFromIndex:eq.location + 1];
                 }
                 [applied_defines addObject:s];
             }
@@ -543,24 +551,27 @@ int main(int argc, const char* argv[]) {
                 NSArray* g_arr = nonnull_json(st[@"grid"]) ?: @[@1, @1, @1];
                 NSArray* t_arr = nonnull_json(st[@"threads"]) ?: @[@32, @1, @1];
                 uint64_t gd[3] = {1, 1, 1}, td[3] = {1, 1, 1};
-                for (int kind = 0; kind < 2 && ok; ++kind) {
-                    NSArray* dims = kind ? t_arr : g_arr;
-                    if (![dims isKindOfClass:[NSArray class]] || dims.count < 1 || dims.count > 3) {
-                        plan.error_msg = @"grid and threads must have one to three dimensions"; ok = false; break;
-                    }
-                    for (NSUInteger d = 0; d < dims.count; ++d) {
-                        uint64_t n;
-                        if (!unsigned_number(dims[d], n) || n > UINT32_MAX || (kind && n == 0)) {
-                            plan.error_msg = @"invalid launch dimension"; ok = false; break;
+                if (![mode isEqual:@"reflect"]) {
+                    for (int kind = 0; kind < 2 && ok; ++kind) {
+                        NSArray* dims = kind ? t_arr : g_arr;
+                        if (![dims isKindOfClass:[NSArray class]] || dims.count < 1 || dims.count > 3) {
+                            plan.error_msg = @"grid and threads must have one to three dimensions"; ok = false; break;
                         }
-                        (kind ? td : gd)[d] = n;
+                        for (NSUInteger d = 0; d < dims.count; ++d) {
+                            uint64_t n;
+                            if (!unsigned_number(dims[d], n) || n > UINT32_MAX || (kind && n == 0)) {
+                                plan.error_msg = @"invalid launch dimension"; ok = false; break;
+                            }
+                            (kind ? td : gd)[d] = n;
+                        }
                     }
+                    if (!ok) break;
                 }
-                if (!ok) break;
                 NSUInteger tx = td[0], ty = td[1], tz = td[2];
 
-                if (tx > device.maxThreadsPerThreadgroup.width || ty > device.maxThreadsPerThreadgroup.height ||
-                    tz > device.maxThreadsPerThreadgroup.depth || tx > pso.maxTotalThreadsPerThreadgroup / ty / tz) {
+                if (![mode isEqual:@"reflect"] &&
+                    (tx > device.maxThreadsPerThreadgroup.width || ty > device.maxThreadsPerThreadgroup.height ||
+                     tz > device.maxThreadsPerThreadgroup.depth || tx > pso.maxTotalThreadsPerThreadgroup / ty / tz)) {
                     plan.error_msg = [NSString stringWithFormat:@"threads %lu exceeds PSO maxTotalThreadsPerThreadgroup %lu",
                                       (unsigned long)(tx * ty * tz), (unsigned long)pso.maxTotalThreadsPerThreadgroup];
                     ok = false;
@@ -1454,7 +1465,9 @@ int main(int argc, const char* argv[]) {
             @"ordered_samples": ordered_samples, @"results": cand_results,
             @"evidence": @{@"source": src, @"buffers": buf_specs,
                 @"compile_options": @{@"fast_math": @(fast_math_val),
-                    @"language_version": @(comp_opts.languageVersion)},
+                    @"language_version": @(comp_opts.languageVersion),
+                    @"metal_std": requested_std_name ?: (id)[NSNull null],
+                    @"defines": applied_defines},
                 @"check_dtype": check_dtype, @"check_elements": checking ? (id)@(total_requested_check_elems) : (id)[NSNull null],
                 @"check_buffer_index": req[@"check_buffer_index"] ?: (id)[NSNull null],
                 @"checks": req[@"checks"] ?: (id)[NSNull null]},
