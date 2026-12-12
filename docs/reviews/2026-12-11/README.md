@@ -10,28 +10,28 @@ The source links point to the reviewed commit. As each fix lands, link its commi
 
 **High priority**
 
-- [ ] [1. Reject held-out stdout mismatches before timing.](#1-a-failed-held-out-comparison-can-still-produce-ship_ready)
-- [ ] [2. Require semantic verification for every case and report its scope.](#2-semantic-verification-covers-only-the-primary-input)
-- [ ] [3. Bind exported patches, digests and evidence tiers to the confirmed candidate.](#3-the-pr-dossier-can-ship-a-different-patch-from-the-confirmed-one)
-- [ ] [4. Protect original input files before the first workload run.](#4-destructive-workloads-are-detected-after-the-first-run)
-- [ ] [5. Check every member of a timing batch.](#5-automatic-batching-hides-incorrect-outputs)
-- [ ] [6. Use matching Metal language versions and compile options for AIR and reflection.](#6-metal-reflection-can-measure-a-different-shader-from-air)
+- [x] [1. Reject held-out stdout mismatches before timing.](#1-a-failed-held-out-comparison-can-still-produce-ship_ready) · [54f0282](https://github.com/jasontitus/metal-xray/commit/54f02822b91de5335e107e5937b473a1ebe268e9) · [test_review_2026_12_11.py](../../../tests/test_review_2026_12_11.py)
+- [x] [2. Require semantic verification for every case and report its scope.](#2-semantic-verification-covers-only-the-primary-input) · [54f0282](https://github.com/jasontitus/metal-xray/commit/54f02822b91de5335e107e5937b473a1ebe268e9) · [test_review_2026_12_11.py](../../../tests/test_review_2026_12_11.py)
+- [x] [3. Bind exported patches, digests and evidence tiers to the confirmed candidate.](#3-the-pr-dossier-can-ship-a-different-patch-from-the-confirmed-one) · [54f0282](https://github.com/jasontitus/metal-xray/commit/54f02822b91de5335e107e5937b473a1ebe268e9) · [test_review_2026_12_11.py](../../../tests/test_review_2026_12_11.py)
+- [x] [4. Protect original input files before the first workload run.](#4-destructive-workloads-are-detected-after-the-first-run) · [54f0282](https://github.com/jasontitus/metal-xray/commit/54f02822b91de5335e107e5937b473a1ebe268e9) · [test_review_2026_12_11.py](../../../tests/test_review_2026_12_11.py)
+- [x] [5. Check every member of a timing batch.](#5-automatic-batching-hides-incorrect-outputs) · [54f0282](https://github.com/jasontitus/metal-xray/commit/54f02822b91de5335e107e5937b473a1ebe268e9) · [test_review_2026_12_11.py](../../../tests/test_review_2026_12_11.py)
+- [x] [6. Use matching Metal language versions and compile options for AIR and reflection.](#6-metal-reflection-can-measure-a-different-shader-from-air) · [54f0282](https://github.com/jasontitus/metal-xray/commit/54f02822b91de5335e107e5937b473a1ebe268e9) · [test_review_2026_12_11.py](../../../tests/test_review_2026_12_11.py)
 
 **Medium priority**
 
-- [ ] [7. Include pipelines with default constants when ranking capture usage.](#7-capture-selection-can-prefer-a-rarely-used-specialization)
-- [ ] [8. Recognize fully specialized conditional buffer bindings.](#8-materialized-conditional-bindings-still-fail-the-ranking-check)
-- [ ] [9. Compare matching llmprobe context sizes and model identities.](#9-llmprobe-can-report-a-2-gain-when-every-measured-size-is-identical)
-- [ ] [10. Match C dispatch arithmetic or reject ambiguous expressions.](#10-dispatch-arithmetic-differs-from-c)
-- [ ] [11. Preserve requested timeline boundaries when calculating utilization.](#11-stream-window-reporting-drops-idle-time-at-both-edges)
-- [ ] [12. Preserve unrelated tracked edits during rejection rollback.](#12-rejection-rollback-can-discard-concurrent-tracked-edits)
+- [x] [7. Include pipelines with default constants when ranking capture usage.](#7-capture-selection-can-prefer-a-rarely-used-specialization) · [54f0282](https://github.com/jasontitus/metal-xray/commit/54f02822b91de5335e107e5937b473a1ebe268e9) · [test_review_2026_12_11.py](../../../tests/test_review_2026_12_11.py)
+- [x] [8. Recognize fully specialized conditional buffer bindings.](#8-materialized-conditional-bindings-still-fail-the-ranking-check) · [54f0282](https://github.com/jasontitus/metal-xray/commit/54f02822b91de5335e107e5937b473a1ebe268e9) · [test_review_2026_12_11.py](../../../tests/test_review_2026_12_11.py)
+- [x] [9. Compare matching llmprobe context sizes and model identities.](#9-llmprobe-can-report-a-2-gain-when-every-measured-size-is-identical) · [54f0282](https://github.com/jasontitus/metal-xray/commit/54f02822b91de5335e107e5937b473a1ebe268e9) · [test_review_2026_12_11.py](../../../tests/test_review_2026_12_11.py)
+- [x] [10. Match C dispatch arithmetic or reject ambiguous expressions.](#10-dispatch-arithmetic-differs-from-c) · [54f0282](https://github.com/jasontitus/metal-xray/commit/54f02822b91de5335e107e5937b473a1ebe268e9) · [test_review_2026_12_11.py](../../../tests/test_review_2026_12_11.py)
+- [x] [11. Preserve requested timeline boundaries when calculating utilization.](#11-stream-window-reporting-drops-idle-time-at-both-edges) · [54f0282](https://github.com/jasontitus/metal-xray/commit/54f02822b91de5335e107e5937b473a1ebe268e9) · [test_review_2026_12_11.py](../../../tests/test_review_2026_12_11.py)
+- [x] [12. Preserve unrelated tracked edits during rejection rollback.](#12-rejection-rollback-can-discard-concurrent-tracked-edits) · [54f0282](https://github.com/jasontitus/metal-xray/commit/54f02822b91de5335e107e5937b473a1ebe268e9) · [test_review_2026_12_11.py](../../../tests/test_review_2026_12_11.py)
 
 **Additional gaps**
 
-- [ ] [13. Separate bank conflict hints from unverified cost penalties.](#13-bank-conflict-scoring)
-- [ ] [14. Invalidate persistent picks when the runner verification contract changes.](#14-picking-across-runner-updates)
-- [ ] [15. Supply workload data in the Metal skill's diff-test example.](#15-skill-example)
-- [ ] [16. Return a nonzero status for interrupted diff-test runs.](#16-interrupted-diff-test-exit)
+- [x] [13. Separate bank conflict hints from unverified cost penalties.](#13-bank-conflict-scoring) · [54f0282](https://github.com/jasontitus/metal-xray/commit/54f02822b91de5335e107e5937b473a1ebe268e9) · [test_review_2026_12_11.py](../../../tests/test_review_2026_12_11.py)
+- [x] [14. Invalidate persistent picks when the runner verification contract changes.](#14-picking-across-runner-updates) · [54f0282](https://github.com/jasontitus/metal-xray/commit/54f02822b91de5335e107e5937b473a1ebe268e9) · [test_review_2026_12_11.py](../../../tests/test_review_2026_12_11.py)
+- [x] [15. Supply workload data in the Metal skill's diff-test example.](#15-skill-example) · [54f0282](https://github.com/jasontitus/metal-xray/commit/54f02822b91de5335e107e5937b473a1ebe268e9) · [test_review_2026_12_11.py](../../../tests/test_review_2026_12_11.py)
+- [x] [16. Return a nonzero status for interrupted diff-test runs.](#16-interrupted-diff-test-exit) · [54f0282](https://github.com/jasontitus/metal-xray/commit/54f02822b91de5335e107e5937b473a1ebe268e9) · [test_review_2026_12_11.py](../../../tests/test_review_2026_12_11.py)
 
 ## High priority
 
