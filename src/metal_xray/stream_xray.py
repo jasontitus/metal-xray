@@ -369,6 +369,101 @@ def parse_xctrace_file_activity(xml_text: str, *, pid: int | None = None) -> lis
     return events
 
 
+def _extract_dispatch_fc(meta: dict[str, Any]) -> dict[int, bool | int]:
+    fc: dict[int, bool | int] = {}
+    raw_flags = meta.get("fc_flags")
+    if isinstance(raw_flags, dict):
+        for k, v in raw_flags.items():
+            if isinstance(k, str) and k.strip().isascii() and k.strip().isdigit() and isinstance(v, bool):
+                fc[int(k.strip())] = v
+    raw_ints = meta.get("fc_ints")
+    if isinstance(raw_ints, dict):
+        for k, v in raw_ints.items():
+            if isinstance(k, str) and k.strip().isascii() and k.strip().isdigit() and type(v) is int:
+                fc[int(k.strip())] = v
+    return fc
+
+
+def summarize_metal4_dispatches(
+    events: list[dict[str, Any]],
+    *,
+    phase: int | None = None,
+    top: int = 32,
+) -> dict[str, Any]:
+    """Aggregate `gpu.dispatch` events from `sushi.timeline.v1` into ranked Metal 4 kernel hotspots + live FCs."""
+    buckets: dict[tuple[str, tuple[tuple[int, type, bool | int], ...]], dict[str, Any]] = {}
+    total_ns = 0
+    dispatch_count = 0
+    for ev in events:
+        if ev.get("event") != "gpu.dispatch":
+            continue
+        meta = ev.get("meta") or {}
+        if not isinstance(meta, dict):
+            continue
+        ev_phase = meta.get("phase")
+        if phase is not None and ev_phase != phase:
+            continue
+        kernel = str(meta.get("kernel") or "").strip()
+        if not kernel:
+            continue
+        dur_ns = _as_nonneg_int(ev.get("dur_ns", 0), "gpu.dispatch.dur_ns")
+        fc = _extract_dispatch_fc(meta)
+        fc_sig = tuple((idx, type(val), val) for idx, val in sorted(fc.items()))
+        key = (kernel, fc_sig)
+        b = buckets.get(key)
+        if b is None:
+            b = {
+                "name": kernel,
+                "dur_ns": 0,
+                "samples": 0,
+                "fc_values": fc,
+                "pso_max_threads_per_tg": meta.get("pso_max_threads") if type(meta.get("pso_max_threads")) is int else None,
+                "pso_static_tg_bytes": meta.get("pso_tg_bytes") if type(meta.get("pso_tg_bytes")) is int else None,
+                "grid": meta.get("grid") if isinstance(meta.get("grid"), list) else None,
+                "tg": meta.get("tg") if isinstance(meta.get("tg"), list) else None,
+                "phases": defaultdict(int),
+            }
+            buckets[key] = b
+        b["dur_ns"] += dur_ns
+        b["samples"] += 1
+        if type(ev_phase) is int:
+            b["phases"][ev_phase] += 1
+        total_ns += dur_ns
+        dispatch_count += 1
+
+    ranked = sorted(buckets.values(), key=lambda x: (-x["dur_ns"], -x["samples"], x["name"]))[:top]
+    kernels: list[dict[str, Any]] = []
+    for b in ranked:
+        secs = b["dur_ns"] / 1e9
+        share = (b["dur_ns"] / total_ns) if total_ns > 0 else 0.0
+        avg_us = (b["dur_ns"] / 1e3 / b["samples"]) if b["samples"] > 0 else 0.0
+        entry: dict[str, Any] = {
+            "name": b["name"],
+            "share": round(share, 6),
+            "seconds": round(secs, 6),
+            "samples": b["samples"],
+            "avg_us": round(avg_us, 2),
+            "fc_values": b["fc_values"],
+        }
+        if b["pso_max_threads_per_tg"] is not None:
+            entry["pso_max_threads_per_tg"] = b["pso_max_threads_per_tg"]
+        if b["pso_static_tg_bytes"] is not None:
+            entry["pso_static_tg_bytes"] = b["pso_static_tg_bytes"]
+        if b["grid"] is not None:
+            entry["grid"] = b["grid"]
+        if b["tg"] is not None:
+            entry["tg"] = b["tg"]
+        if b["phases"]:
+            entry["phases"] = dict(sorted(b["phases"].items()))
+        kernels.append(entry)
+
+    return {
+        "total_seconds": round(total_ns / 1e9, 6),
+        "dispatch_count": dispatch_count,
+        "kernels": kernels,
+    }
+
+
 def analyze_stream_timeline(
     events: list[dict[str, Any]],
     *,
@@ -392,6 +487,7 @@ def analyze_stream_timeline(
         }
 
     gpu_pass_spans: list[tuple[int, int]] = []
+    gpu_dispatch_spans: list[tuple[int, int]] = []
     ssd_wait_spans: list[tuple[int, int]] = []
     ssd_all_spans: list[tuple[int, int]] = []
     ssd_read_spans: list[tuple[int, int]] = []
@@ -463,6 +559,8 @@ def analyze_stream_timeline(
             ssd_wait_spans.append((a, b))
             if layer >= 0:
                 layer_stats[layer]["wait_ns"] += d
+        elif name == "gpu.dispatch":
+            gpu_dispatch_spans.append((a, b))
         elif name == "gpu.pass" or (
             lane == "gpu" and not name.startswith("gpu.wait") and name != "gpu.idle"
         ):
@@ -513,7 +611,7 @@ def analyze_stream_timeline(
         edge_unobserved_ns = 0
     window_ns = max(1, win_end - win_start)
 
-    gpu_busy = _merge_intervals(gpu_pass_spans)
+    gpu_busy = _merge_intervals(gpu_pass_spans or gpu_dispatch_spans)
     gpu_idle = _subtract_intervals([(win_start, win_end)], gpu_busy) if gpu_busy else [(win_start, win_end)]
     ssd_active = _merge_intervals(ssd_all_spans)
     ssd_reads_merged = _merge_intervals(ssd_read_spans)
@@ -674,7 +772,7 @@ def analyze_stream_timeline(
             ),
         })
 
-    return {
+    out_report: dict[str, Any] = {
         "ok": True,
         "kind": "stream_xray",
         "event_count": len(events),
@@ -684,6 +782,12 @@ def analyze_stream_timeline(
         "layer_hotspots": layer_hotspots[:20],
         "findings": findings,
     }
+    if gpu_dispatch_spans:
+        m4_summary = summarize_metal4_dispatches(events, top=15)
+        if m4_summary["kernels"]:
+            out_report["metal4_kernels"] = m4_summary["kernels"]
+            out_report["metal4_dispatch_count"] = m4_summary["dispatch_count"]
+    return out_report
 
 
 def export_perfetto_trace(events: list[dict[str, Any]], output_path: str | Path) -> Path:
@@ -702,6 +806,8 @@ def export_perfetto_trace(events: list[dict[str, Any]], output_path: str | Path)
     for ev in events:
         pid = _LANE_PID.get(ev["lane"], 2)
         tlabel = str(ev.get("tid") or ev["lane"])
+        if ev.get("event") == "gpu.dispatch":
+            tlabel = f"{tlabel}-dispatches"
         key = (pid, tlabel)
         if key not in tid_map:
             tid_num = next_tid[pid]
@@ -724,7 +830,9 @@ def export_perfetto_trace(events: list[dict[str, Any]], output_path: str | Path)
             if dur_v > 0:
                 args["gbps"] = round(bytes_v / dur_v, 2)
         label = ev["event"]
-        if layer_v >= 0:
+        if ev.get("event") == "gpu.dispatch" and args.get("kernel"):
+            label = str(args["kernel"])
+        elif layer_v >= 0:
             label = f"{label} L{layer_v}"
         trace_events.append({
             "ph": "X",
@@ -752,6 +860,7 @@ def stream_profile(
     end_before: float | None = None,
     thermal_gate_c: float | None = None,
     use_xctrace: bool = False,
+    dispatch_mode: str | None = None,
     nvme_ceiling_gbs: float = 6.5,
     perfetto_path: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -783,6 +892,8 @@ def stream_profile(
     timeline_file = out / "timeline.jsonl"
     if engine_name == "sushi":
         launch_env["SUSHI_TIMELINE_TRACE"] = str(timeline_file)
+        if dispatch_mode:
+            launch_env["SUSHI_TIMELINE_DISPATCH"] = str(dispatch_mode)
     environment = {**os.environ, **launch_env}
     _check_clean_environment(environment, "stream profile")
     xctrace_env = _xctrace_env_args(launch_env) if use_xctrace else []

@@ -268,6 +268,7 @@ def cmd_analyze_trace(args: argparse.Namespace) -> int:
         pid=args.pid,
         start_after=args.start_after,
         end_before=args.end_before,
+        phase=getattr(args, "phase", None),
         summary_only=args.summary or out_fmt != "json",
     )
     if getattr(args, "report_md", None):
@@ -313,6 +314,7 @@ def cmd_stream_profile(args: argparse.Namespace) -> int:
         end_before=args.end_before,
         thermal_gate_c=args.thermal_gate,
         use_xctrace=args.xctrace,
+        dispatch_mode=getattr(args, "dispatch_mode", None),
         nvme_ceiling_gbs=args.nvme_ceiling_gbs,
         perfetto_path=args.perfetto,
     )
@@ -719,8 +721,8 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--offline", action="store_true", help="Disable remote SSH `xcrun metal` compiler fallback")
     pa.set_defaults(func=cmd_analyze)
 
-    pat = sub.add_parser("analyze-trace", help="Resolve top-N hottest kernels from shader-profile.json or shader-intervals.xml to .metal sources and run AIR forensics")
-    pat.add_argument("trace", help="Path to shader-profile.json or shader-intervals.xml")
+    pat = sub.add_parser("analyze-trace", help="Resolve top-N hottest kernels from shader-profile.json, shader-intervals.xml, or Metal 4 sushi.timeline.v1 JSONL to .metal sources and run AIR forensics")
+    pat.add_argument("trace", help="Path to shader-profile.json, shader-intervals.xml, or sushi.timeline.v1 .jsonl (with gpu.dispatch events)")
     pat.add_argument("--source-dir", action="append", required=True, dest="source_dirs", help="Directory or .metal file containing shader sources (repeatable)")
     pat.add_argument("--top", type=int, default=8, help="Maximum number of hottest kernels to analyze (default: 8)")
     pat.add_argument("--min-share", type=float, default=0.0, help="Minimum GPU share [0..1] to include")
@@ -731,8 +733,9 @@ def build_parser() -> argparse.ArgumentParser:
     pat.add_argument("--fc-json", default=None, help="JSON object or file of global {idx: val}, per-kernel {pattern: {idx: val}}, or capture manifest pipelines")
     pat.add_argument("--capture-fc", default=None, help="Path to a metal-xray capture manifest JSON (or bundle dir) to pull live MTLFunctionConstantValues per kernel")
     pat.add_argument("--pid", type=int, default=None, help="Process PID filter when input is shader-intervals.xml")
-    pat.add_argument("--start-after", type=float, default=None, help="Trace window start in seconds (for shader-intervals.xml)")
-    pat.add_argument("--end-before", type=float, default=None, help="Trace window end in seconds (for shader-intervals.xml)")
+    pat.add_argument("--start-after", type=float, default=None, help="Trace window start in seconds (for shader-intervals.xml or timeline.jsonl)")
+    pat.add_argument("--end-before", type=float, default=None, help="Trace window end in seconds (for shader-intervals.xml or timeline.jsonl)")
+    pat.add_argument("--phase", type=int, default=None, help="Filter gpu.dispatch events by engine phase integer (for sushi.timeline.v1 JSONL)")
     pat.add_argument("--reflect-pso", action="store_true", help="Query local Metal PSO thread/threadgroup limits")
     pat.add_argument("--summary", action="store_true", help="Emit compact high-signal AIR summaries per hotspot")
     pat.add_argument("--format", choices=["json", "table", "markdown"], default="json", dest="output_format", help="Output format (default: json)")
@@ -760,6 +763,7 @@ def build_parser() -> argparse.ArgumentParser:
     psp.add_argument("--end-before", type=float, default=None)
     psp.add_argument("--thermal-gate", type=float, default=None, help="Wait for GPU & CPU < TEMP_C via macmon before profiling")
     psp.add_argument("--xctrace", action="store_true", help="Also capture Tier 1 xctrace Metal System Trace + File Activity")
+    psp.add_argument("--dispatch", nargs="?", const="precise", default=None, choices=["precise", "relaxed"], dest="dispatch_mode", help="Enable Metal 4 per-dispatch MTL4CounterHeap kernel timing + live FC capture (`precise` or `relaxed`)")
     psp.add_argument("--nvme-ceiling-gbs", type=float, default=6.5)
     psp.add_argument("--perfetto", default=None, help="Optional custom output path for Perfetto JSON")
     psp.add_argument("--format", choices=["json", "table", "markdown"], default="json", dest="output_format", help="Output format (default: json)")
