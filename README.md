@@ -64,6 +64,8 @@ Run the unit and native regression tests. Native tests require an available Meta
 PYTHONPATH=src /usr/bin/python3 -m unittest discover -s tests -p "test_*.py" -v
 ```
 
+The [December 2026 correctness review](docs/reviews/2026-12-11/README.md) includes a fix checklist, standalone regression probes and Metal fixtures.
+
 ### Worker and compiler hosts
 
 Host names are machine-specific, so they come from the environment rather than the source. Host names
