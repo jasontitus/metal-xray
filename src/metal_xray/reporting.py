@@ -430,6 +430,44 @@ def format_stream_report(report: dict[str, Any], fmt: str = "markdown") -> str:
         ]
         lines.append(_render_table(["Layer", "GPU Wait", "SSD I/O", "Read", "Reads", "Hit%", "Engram"], l_rows, markdown=markdown))
 
+    m4_kernels = report.get("metal4_kernels") or []
+    if m4_kernels:
+        lines.append("")
+        lines.append(
+            "#### Top Metal 4 Kernels (MTL4CounterHeap + Live FCs)"
+            if markdown
+            else "Top Metal 4 Kernels (MTL4CounterHeap + Live FCs):"
+        )
+        m4_rows = []
+        for idx, k in enumerate(m4_kernels[:15], 1):
+            kname = short_kernel_name(str(k.get("name", "?")), max_len=40)
+            if markdown:
+                kname = f"`{kname}`"
+            fc_map = k.get("fc_values") or {}
+            fc_str = ",".join(f"{fk}={fv}" for fk, fv in sorted(fc_map.items())) if fc_map else "—"
+            if len(fc_str) > 28:
+                fc_str = fc_str[:27] + "…"
+            pso_tg = f"{int(k['pso_static_tg_bytes']):,} B" if k.get("pso_static_tg_bytes") is not None else "—"
+            pso_thr = str(k["pso_max_threads_per_tg"]) if k.get("pso_max_threads_per_tg") is not None else "—"
+            m4_rows.append([
+                str(idx),
+                f"{float(k.get('share', 0.0)) * 100:.2f}%",
+                f"{float(k.get('seconds', 0.0)) * 1000:.2f} ms",
+                str(k.get("samples", 0)),
+                f"{float(k.get('avg_us', 0.0)):.1f} µs",
+                pso_tg,
+                pso_thr,
+                fc_str,
+                kname,
+            ])
+        lines.append(
+            _render_table(
+                ["#", "Share", "Total", "Calls", "Avg", "PSO TG", "MaxThr", "Live FCs", "Kernel"],
+                m4_rows,
+                markdown=markdown,
+            )
+        )
+
     findings = report.get("findings") or []
     if findings:
         lines.append("")

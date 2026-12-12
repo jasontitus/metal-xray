@@ -22,6 +22,7 @@ from .air_analyzer import (
 from .autotuner import apply_verified_pso_reflection, reflect_pso_local
 from .chip_profiles import resolve_chip_profile
 from .engine_profile import parse_shader_intervals
+from .stream_xray import parse_timeline_jsonl, summarize_metal4_dispatches
 from .msl_source import mask_noncode
 
 _KERNEL_DEF_RE = re.compile(
@@ -372,13 +373,23 @@ def _validate_kernel_row(raw: Any, index: int) -> dict[str, Any]:
     )
     if "avg_us" in raw and raw["avg_us"] is None:
         raise ValueError(f"trace kernels[{index}] has invalid numeric field 'avg_us'")
-    return {
+    out_row: dict[str, Any] = {
         "name": name.strip(),
         "share": share,
         "seconds": seconds,
         "samples": samples_raw,
         "avg_us": avg_us,
     }
+    if isinstance(raw.get("fc_values"), dict):
+        out_row["fc_values"] = {
+            int(k): v for k, v in raw["fc_values"].items()
+            if (isinstance(k, int) or (isinstance(k, str) and k.isascii() and k.isdigit()))
+            and isinstance(v, (bool, int, float))
+        }
+    for opt_k in ("pso_max_threads_per_tg", "pso_static_tg_bytes", "grid", "tg", "phases"):
+        if raw.get(opt_k) is not None:
+            out_row[opt_k] = raw[opt_k]
+    return out_row
 
 
 def _load_trace_kernels(
@@ -387,6 +398,7 @@ def _load_trace_kernels(
     pid: int | None = None,
     start_after: float | None = None,
     end_before: float | None = None,
+    phase: int | None = None,
 ) -> dict[str, Any]:
     path = Path(trace_path).expanduser().resolve(strict=True)
     if path.suffix.lower() == ".xml":
@@ -396,9 +408,29 @@ def _load_trace_kernels(
             start_after=start_after,
             end_before=end_before,
         )
-    data = json.loads(path.read_text(encoding="utf-8"))
+    if path.suffix.lower() == ".jsonl":
+        events = parse_timeline_jsonl(path, start_after=start_after, end_before=end_before)
+        summary = summarize_metal4_dispatches(events, phase=phase, top=100)
+        if not summary["kernels"]:
+            raise ValueError(
+                f"timeline JSONL contains no gpu.dispatch events (re-run Sushi with SUSHI_TIMELINE_DISPATCH=1): {trace_path}"
+            )
+        return summary
+    raw_text = path.read_text(encoding="utf-8")
+    try:
+        data = json.loads(raw_text)
+    except ValueError:
+        events = parse_timeline_jsonl(raw_text, start_after=start_after, end_before=end_before)
+        summary = summarize_metal4_dispatches(events, phase=phase, top=100)
+        if summary["kernels"]:
+            return summary
+        raise ValueError(
+            f"trace file must be shader-profile.json, shader-intervals.xml, or sushi.timeline.v1 JSONL: {trace_path}"
+        )
     if not isinstance(data, dict) or not isinstance(data.get("kernels"), list):
-        raise ValueError(f"trace file must be shader-profile.json or shader-intervals.xml: {trace_path}")
+        raise ValueError(
+            f"trace file must be shader-profile.json, shader-intervals.xml, or sushi.timeline.v1 JSONL: {trace_path}"
+        )
     return data
 
 
@@ -419,6 +451,7 @@ def analyze_trace_hotspots(
     pid: int | None = None,
     start_after: float | None = None,
     end_before: float | None = None,
+    phase: int | None = None,
     summary_only: bool = False,
 ) -> dict[str, Any]:
     """Resolve top-N hottest kernels from a trace to `.metal` files and run AIR forensics on each."""
@@ -426,7 +459,7 @@ def analyze_trace_hotspots(
         raise ValueError("top must be an integer in [1, 100]")
     if isinstance(min_share, bool) or not isinstance(min_share, (int, float)) or not (0.0 <= float(min_share) <= 1.0):
         raise ValueError("min_share must be in [0.0, 1.0]")
-    trace = _load_trace_kernels(trace_path, pid=pid, start_after=start_after, end_before=end_before)
+    trace = _load_trace_kernels(trace_path, pid=pid, start_after=start_after, end_before=end_before, phase=phase)
     validated_kernels = [_validate_kernel_row(k, idx) for idx, k in enumerate(trace.get("kernels", []))]
     chip = resolve_chip_profile(chip_id)
     inc = normalize_include_dirs(include_dirs)
@@ -476,6 +509,21 @@ def analyze_trace_hotspots(
             continue
 
         eff_fc, fc_source = _resolve_kernel_fc(name, target_fn, fc, pk_fc, capture_keys=capture_keys)
+        live_fc = k.get("fc_values")
+        if live_fc is not None and fc_source is None:
+            eff_fc = dict(live_fc)
+            fc_source = "timeline_m4"
+        elif live_fc is not None and fc_source == "cli":
+            merged = dict(live_fc)
+            merged.update(eff_fc)
+            eff_fc = merged
+            fc_source = "timeline_m4+cli"
+        if k.get("pso_max_threads_per_tg") is not None or k.get("pso_static_tg_bytes") is not None:
+            row["live_m4_pso"] = {
+                key_p: k[key_p]
+                for key_p in ("pso_max_threads_per_tg", "pso_static_tg_bytes", "grid", "tg", "phases")
+                if k.get(key_p) is not None
+            }
         sep_idx_c = name.find("__", 1)
         stem_c = name[:sep_idx_c] if sep_idx_c > 0 else name
         cap_detail = next((capture_details[ck] for ck in (name, target_fn, stem_c) if ck in capture_details), None)
@@ -572,6 +620,11 @@ def analyze_trace_hotspots(
                     row["pso_skipped_reason"] = pso_skip
                 if air.pso_reflection_device:
                     row["pso_reflection_device"] = air.pso_reflection_device
+            elif k.get("pso_max_threads_per_tg") is not None or k.get("pso_static_tg_bytes") is not None:
+                if k.get("pso_max_threads_per_tg") is not None:
+                    air.pso_max_threads_per_tg = int(k["pso_max_threads_per_tg"])
+                if k.get("pso_static_tg_bytes") is not None:
+                    air.pso_static_tg_bytes = int(k["pso_static_tg_bytes"])
 
         analyzed_count += 1
         row["status"] = "ok"
