@@ -1,0 +1,673 @@
+"""5-Regime CPU Microarchitectural Cost Model & Two-Phase LLM Synthesis Dossier Generator (`cost_model.py`).
+
+Inspired by `metal-xray/cost_model.py`, adapted for out-of-order superscalar CPUs:
+  - Hypothesizes Working-Set Cache Capacity (`L1D_RESIDENT`, `L2_RESIDENT`, `L3_OR_SLC_RESIDENT`, `DRAM_SPILL`)
+    across heterogeneous targets (e.g. `Apple M2 Max` 128 KiB L1D / 16 MiB L2 vs. `Intel Kaby Lake` 32 KiB L1D / 256 KiB L2).
+  - Classifies code into 5 static CPU bottleneck hypotheses (not measured regimes):
+      1. `SERIAL_DEPENDENCY_LATENCY_BOUND` (pointer/index chase, serial input-cursor chain, `llvm-mca` stall ratio >= 1.65x)
+      2. `CACHE_OR_DRAM_LATENCY_BOUND` (random/hash-table probes spilling L1D into L2/L3/SLC/DRAM)
+      3. `BRANCH_MISPREDICT_OR_BOUNDS_BOUND` (high static branch density or `panic_bounds_check` inside loops)
+      4. `SCALAR_PORT_OR_MISSED_SIMD_BOUND` (unvectorized scalar loop without loop-carried pointer dependency)
+      5. `SIMD_OR_MEMORY_BANDWIDTH_BOUND` (vectorized NEON/AVX2 streaming/tiled kernel; optimize fusion/spills/tails)
+  - Provides Two-Phase LLM Prompting:
+      * Turn 1 (`render_turn1_guardrails`): ~115-token correctness + cache/SIMD guardrail + parametric `const`/`#ifndef` hook.
+      * Turn 2 (`render_compact_turn2_digest`): ~230-token surgical post-attempt forensics (diff-fuzz + ABBA PMU counters + IR/MCA).
+      * Full (`render_synthesis_dossier`): Multi-CPU forensic breakdown + optional extracted code chunk.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .cpu_profiles import CPUProfile, render_cpu_idiom_sheet, resolve_cpu_profile
+from .c_context import CPreprocessingError
+from .hotspot import ExtractedChunk, extract_optimization_chunk
+from .ir_asm_analyzer import StaticCodeProfile, analyze_source_function
+
+
+@dataclass
+class CPUCostEstimate:
+    cpu_id: str
+    cpu_display_name: str
+    function_name: str
+    working_set_kb: float
+    cache_residency_tier: str           # "L1D_RESIDENT", "L2_RESIDENT", "L3_OR_SLC_RESIDENT", "DRAM_SPILL"
+    modeled_random_load_cycles: float
+    est_cycles_per_iter: float | None
+    est_effective_ipc: float | None
+    simd_utilization_ratio: float       # 0.0 (scalar) .. 1.0 (full native vector width)
+    primary_regime: str
+    bottleneck_flags: list[str] = field(default_factory=list)
+    prescriptions: list[str] = field(default_factory=list)
+    static_profile: StaticCodeProfile | None = None
+    evidence_available: bool = False
+    ranking_eligible: bool = False
+    unavailable_reason: str = ""
+    calibration_used: bool = False
+    assumptions: list[str] = field(default_factory=lambda: [
+        "Static regime hypothesis, not a measured bottleneck.",
+        "Working set is supplied/estimated, not measured cache residency; tier assumes 85% usable cache capacity.",
+        "CPU database latencies only; host memory calibration is not used.",
+        "Heuristic-selected assembly region, not a measured hot loop or comparable whole-function work unit.",
+        "Branch penalty assumes 12% misses on up to four data-dependent branches; not a measured miss rate.",
+        "Excess load latency assumes one serial miss, or a 0.35 overlap factor without a serial chain.",
+    ])
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+
+def simd_target(profile) -> str:
+    """The instruction set that reaches the profile's widest SIMD width.
+
+    Profiles list a narrower set first (AVX2 before AVX-512, SSE4.2 before AVX2); naming it next
+    to the wider width would ask for vectors that set does not have.
+    """
+    extensions = tuple(profile.simd_extensions)
+    for bits, prefix in ((512, "AVX512"), (256, "AVX")):
+        if profile.simd_width_bits >= bits:
+            wide = [ext for ext in extensions if ext.startswith(prefix)]
+            if wide:
+                return wide[0]
+    return extensions[0] if extensions else "SIMD"
+
+def _classify_cache_tier(working_set_kb: float, cpu: CPUProfile) -> tuple[str, float]:
+    l3_kb = cpu.l3_or_slc_mb * 1024.0
+    if working_set_kb <= 0.85 * cpu.l1d_kb:
+        return "L1D_RESIDENT", cpu.l1d_latency_cycles
+    if working_set_kb <= 0.85 * cpu.l2_kb:
+        return "L2_RESIDENT", cpu.l2_latency_cycles
+    if working_set_kb <= 0.85 * l3_kb:
+        return "L3_OR_SLC_RESIDENT", cpu.l3_slc_latency_cycles
+    return "DRAM_SPILL", round(cpu.dram_latency_ns * cpu.peak_ghz, 1)
+
+
+def evaluate_cpu_cost(
+    static_prof: StaticCodeProfile,
+    cpu: CPUProfile | str,
+    *,
+    working_set_kb: float = 32.0,
+    forbid_unsafe: bool = False,
+    family: str = "",
+) -> CPUCostEstimate:
+    """Evaluate static hypotheses only; mismatched or unsupported evidence is capacity-only."""
+    prof = resolve_cpu_profile(cpu) if isinstance(cpu, str) else cpu
+    ws_kb = max(1.0, float(working_set_kb))
+    cache_tier, load_lat_cyc = _classify_cache_tier(ws_kb, prof)
+
+    flags: list[str] = []
+    prescriptions: list[str] = []
+
+    missing_symbol = not static_prof.matched_symbol or (
+        static_prof.num_basic_blocks == 0 and static_prof.asm_total_insns == 0
+    )
+    target_matches = static_prof.isa == prof.isa and static_prof.target_cpu_id == prof.cpu_id
+    codegen_available = static_prof.available and not missing_symbol and target_matches
+    mca_matches = (
+        static_prof.mca.available
+        and static_prof.mca.mcpu == prof.llvm_mcpu
+        and static_prof.mca.effective_mcpu == prof.llvm_mcpu
+        and static_prof.mca.mtriple == prof.llvm_mtriple
+        and static_prof.mca.mca_cycles_per_iter > 0
+    )
+    sampled_release = static_prof.compile_provenance.get("kind") == "sampled_release"
+    if sampled_release:
+        region_matches = static_prof.mca.selection_method == "sampled_cfg_cycle"
+        eligible = codegen_available and mca_matches and region_matches
+        reason = "" if eligible else (
+            static_prof.unavailable_reason or static_prof.mca.unavailable_reason
+            or "Verified sampled call-free CFG cycle and matching ISA/MCA model required"
+        )
+        return CPUCostEstimate(
+            cpu_id=prof.cpu_id, cpu_display_name=prof.display_name,
+            function_name=static_prof.function_name, working_set_kb=round(ws_kb, 1),
+            cache_residency_tier=cache_tier, modeled_random_load_cycles=load_lat_cyc,
+            est_cycles_per_iter=round(static_prof.mca.mca_cycles_per_iter, 2) if eligible else None,
+            est_effective_ipc=round(static_prof.mca.mca_ipc, 2) if eligible else None,
+            simd_utilization_ratio=0.0,
+            primary_regime="SAMPLED_RELEASE_CYCLE" if eligible else "SAMPLED_RELEASE_COST_UNAVAILABLE",
+            bottleneck_flags=["SAMPLE_WEIGHTED_CFG_CYCLE"] if eligible else ["STATIC_CYCLE_ESTIMATE_UNAVAILABLE"],
+            prescriptions=["Use fixed-work correctness and ABBA checks to test changes; sample weights are not branch-edge frequencies."],
+            static_profile=static_prof, evidence_available=codegen_available,
+            ranking_eligible=eligible, unavailable_reason=reason,
+            assumptions=[
+                "Cycle selected by exact release-PC sample weights within the verified artifact CFG.",
+                "Periodic PC samples do not establish the executed branch path or iteration counts.",
+                "MCA models the selected instruction body on the requested CPU, not measured runtime or causal stalls.",
+                "Ordinary control transfers are excluded from MCA; cycles with calls or counter-updating branches are not costed.",
+                "No IR analysis or compiler-target equivalence; zero IR counters mean unavailable, not absent operations.",
+                "Working-set/cache tiers are assumptions and do not add penalties to this MCA-only cycle cost.",
+                "Different selected cycles are not comparable whole-function work units.",
+            ],
+        )
+    loop_region_matches = (
+        static_prof.mca.selection_method == "cfg_cycle" if static_prof.num_loops > 0
+        else static_prof.mca.selection_method == "straight_line_function"
+    )
+    if not codegen_available or not mca_matches or not loop_region_matches:
+        reason = static_prof.unavailable_reason or (
+            "Function identity absent or ambiguous" if missing_symbol else
+            "Codegen target does not match requested CPU/ISA" if not target_matches else
+            f"MCA selection {static_prof.mca.selection_method} does not identify "
+            + ("a loop CFG cycle" if static_prof.num_loops > 0 else "a complete straight-line function") if not loop_region_matches else
+            static_prof.mca.unavailable_reason or "Matching requested MCA model unavailable"
+        )
+        return CPUCostEstimate(
+            cpu_id=prof.cpu_id, cpu_display_name=prof.display_name,
+            function_name=static_prof.function_name, working_set_kb=round(ws_kb, 1),
+            cache_residency_tier=cache_tier, modeled_random_load_cycles=load_lat_cyc,
+            est_cycles_per_iter=None, est_effective_ipc=None, simd_utilization_ratio=0.0,
+            primary_regime="UNRESOLVED_OR_INLINED_SYMBOL" if missing_symbol else "CAPACITY_ONLY_UNAVAILABLE_TARGET_EVIDENCE",
+            bottleneck_flags=["STATIC_CYCLE_ESTIMATE_UNAVAILABLE"],
+            prescriptions=["Capacity hypothesis only; obtain matching function codegen and CPU model before static ranking."],
+            static_profile=static_prof, evidence_available=codegen_available, unavailable_reason=reason,
+        )
+
+    # Guard 2: Straight-line dispatcher / helper with zero loops
+    if static_prof.num_loops == 0:
+        return CPUCostEstimate(
+            cpu_id=prof.cpu_id,
+            cpu_display_name=prof.display_name,
+            function_name=static_prof.function_name,
+            working_set_kb=round(ws_kb, 1),
+            cache_residency_tier=cache_tier,
+            modeled_random_load_cycles=load_lat_cyc,
+            est_cycles_per_iter=round(static_prof.mca.mca_cycles_per_iter, 2),
+            est_effective_ipc=round(static_prof.mca.mca_ipc, 2),
+            simd_utilization_ratio=min(1.0, float(static_prof.max_simd_bits) / float(max(128, prof.simd_width_bits))),
+            primary_regime="STRAIGHT_LINE_NO_LOOP",
+            bottleneck_flags=["NO_LOOP_IN_FUNCTION"],
+            prescriptions=[
+                "Function has no natural loops in IR (likely an outer wrapper or straight-line helper); "
+                "inspect its loop-bearing callees instead."
+            ],
+            static_profile=static_prof,
+            evidence_available=True,
+            ranking_eligible=True,
+        )
+
+    simd_ratio = min(1.0, float(static_prof.loop_max_simd_bits) / float(max(128, prof.simd_width_bits)))
+    if static_prof.loop_max_simd_bits == 0 and static_prof.swar_ctz_xor_ops > 0:
+        simd_ratio = 0.50  # 64-bit SWAR word-at-a-time
+
+    # Flag microarchitectural hazards
+    if static_prof.loop_bounds_check_edges > 0:
+        flags.append(f"STATIC_LOOP_BOUNDS_CHECKS({static_prof.loop_bounds_check_edges}_panic_edges)")
+        prescriptions.append(
+            "Hoist Rust slice bounds checks out of the inner loop using `chunks_exact(N)` or a single outer "
+            "`if let Some(win) = slice.get(pos..pos + FIXED)` + `.try_into().unwrap()`."
+        )
+
+    if static_prof.asm_stack_spill_ops >= 6:
+        flags.append(f"STACK_FRAME_TRAFFIC_OR_SPILLS({static_prof.asm_stack_spill_ops}_sp_ops)")
+        prescriptions.append(
+            "Reduce live temporaries or separate cold slow-path table setup behind a non-inlined function boundary to avoid stack spills."
+        )
+
+    if static_prof.loop_div_rem_ops > 0:
+        flags.append(f"INT_DIV_OR_REM_IN_LOOP({static_prof.loop_div_rem_ops})")
+        prescriptions.append(
+            "Inspect compiler strength reduction before changing integer division/remainder. "
+            "For a proven nonzero power-of-two divisor, unsigned remainder can use a mask and unsigned division a shift; "
+            "other replacements must preserve signedness, rounding, overflow, and divide-by-zero behavior."
+        )
+
+    if static_prof.loop_calls > 0:
+        flags.append(f"NON_INLINED_CALLS_IN_LOOP({static_prof.loop_calls})")
+
+    has_dep_gather = static_prof.loop_dependent_gather_loads > 0
+    is_random_or_chained = (
+        static_prof.has_loop_carried_load_chain
+        or static_prof.has_loop_carried_cursor_chain
+        or has_dep_gather
+        or static_prof.loop_mul_hash_ops > 0
+        or (static_prof.mca.available and static_prof.mca.dependency_stall_ratio >= 1.65)
+    )
+
+    if cache_tier != "L1D_RESIDENT" and (is_random_or_chained or ws_kb > prof.l1d_kb):
+        flags.append(f"WORKING_SET_EXCEEDS_L1D({ws_kb:.0f}KiB>{prof.l1d_kb}KiB->{cache_tier})")
+        if cache_tier in ("L3_OR_SLC_RESIDENT", "DRAM_SPILL"):
+            flags.append(f"WORKING_SET_EXCEEDS_L2({ws_kb:.0f}KiB>{prof.l2_kb}KiB)")
+
+    if has_dep_gather:
+        flags.append(f"DEPENDENT_HASH_OR_TABLE_GATHER({static_prof.loop_dependent_gather_loads}_loads)")
+
+    if static_prof.has_loop_carried_load_chain:
+        if static_prof.has_loop_carried_cursor_chain:
+            flags.append("SERIAL_CURSOR_DEPENDENCY_CHAIN")
+        else:
+            flags.append("LOOP_CARRIED_LOAD_TO_ADDR_CHAIN")
+
+    if static_prof.mca.available and static_prof.mca.dependency_stall_ratio >= 1.65:
+        flags.append(f"MCA_DEPENDENCY_STALL({static_prof.mca.dependency_stall_ratio:.2f}x_over_port_floor)")
+
+    high_branchiness = (
+        static_prof.loop_cond_branches >= 4
+        and static_prof.loop_cond_branches > 2 * max(1, static_prof.loop_select_branchless_ops)
+    )
+    if high_branchiness:
+        flags.append(f"HIGH_INNER_LOOP_BRANCH_DENSITY({static_prof.loop_cond_branches}_cond_br)")
+
+    if static_prof.num_loops > 0 and static_prof.loop_max_simd_bits == 0 and static_prof.swar_ctz_xor_ops == 0 and not is_random_or_chained:
+        flags.append("SCALAR_UNVECTORIZED_LOOP")
+    elif static_prof.loop_max_simd_bits == 128 and prof.simd_width_bits >= 256:
+        flags.append(f"NARROW_128B_SIMD_ON_{prof.simd_width_bits}B_CPU")
+
+    # Same-target MCA simulation plus explicitly hypothetical cache/branch penalties.
+    base_mca_cyc = static_prof.mca.mca_cycles_per_iter
+
+    # `llvm-mca` assumes L1D hit latency (~4 cycles); add excess cache miss latency on random/chained loads!
+    extra_mem_cyc = 0.0
+    if is_random_or_chained and load_lat_cyc > prof.l1d_latency_cycles:
+        serial_miss_penalty = load_lat_cyc - prof.l1d_latency_cycles
+        # Serial chains and 2-stage hash->window gathers pay full dependent load latency unless hoisted/overlapped
+        mlp_factor = 1.0 if (static_prof.has_loop_carried_load_chain or has_dep_gather) else 0.35
+        extra_mem_cyc = serial_miss_penalty * mlp_factor
+
+    extra_br_cyc = 0.0
+    if high_branchiness:
+        # Model ~12% misprediction rate on data-dependent inner-loop branches beyond loop latch
+        data_branches = max(0, static_prof.loop_cond_branches - max(1, static_prof.num_loops))
+        extra_br_cyc = min(4, data_branches) * 0.12 * prof.branch_mispredict_cycles
+
+    est_cyc = round(max(0.5, base_mca_cyc + extra_mem_cyc + extra_br_cyc), 2)
+    loop_insns = max(1, static_prof.mca.loop_asm_insns or (static_prof.loop_int_alu_ops + static_prof.loop_scalar_loads + static_prof.loop_vec_loads + static_prof.loop_cond_branches))
+    est_ipc = round(min(float(prof.decode_width), float(loop_insns) / est_cyc), 2)
+
+    # Determine Primary Regime & Top Prescriptions
+    if is_random_or_chained and cache_tier in ("L2_RESIDENT", "L3_OR_SLC_RESIDENT", "DRAM_SPILL") and (extra_mem_cyc >= 0.25 * base_mca_cyc or has_dep_gather):
+        regime = "CACHE_OR_DRAM_LATENCY_BOUND"
+        prescriptions.insert(
+            0,
+            f"Load-latency bound on hash/table/window probes ({ws_kb:.0f} KiB > {prof.l1d_kb} KiB L1D -> {cache_tier}, ~{load_lat_cyc:.0f}c/miss): "
+            "hoist independent hash/table lookups ahead of match comparisons so MSHRs overlap misses, shrink table entries (`u32`->`u16` or smaller `HASH_LOG`), or co-locate tags+offsets in one 64B cache line.",
+        )
+    elif static_prof.has_loop_carried_load_chain or has_dep_gather or (static_prof.mca.available and static_prof.mca.dependency_stall_ratio >= 1.65):
+        regime = "SERIAL_DEPENDENCY_LATENCY_BOUND"
+        prescriptions.insert(
+            0,
+            "Latency-bound on dependent table/window probes or carried cursor chain (`IPC` is load-to-use / chain-latency capped, NOT bandwidth-bound): "
+            "issue independent hash/bucket loads in parallel before branching (`hash4` alongside `hash8`), prune fruitless comparisons early, or precompute L1-resident cursor transitions.",
+        )
+    elif high_branchiness or static_prof.loop_bounds_check_edges >= 2:
+        regime = "BRANCH_MISPREDICT_OR_BOUNDS_BOUND"
+        prescriptions.insert(
+            0,
+            f"Eliminate unpredictable inner-loop branches (~{prof.branch_mispredict_cycles:.0f}c mispredict penalty): separate the common fast path "
+            "(e.g. 16B fixed wildcopy when `lit_len < 15 && match_len < 15` with sufficient slack) from the rare continuation slow path, and use branchless `select`/SWAR.",
+        )
+    elif static_prof.loop_max_simd_bits == 0 and static_prof.num_loops > 0:
+        regime = "SCALAR_PORT_OR_MISSED_SIMD_BOUND"
+        if forbid_unsafe:
+            prescriptions.insert(
+                0,
+                "Unlock safe-Rust autovectorization (`#![forbid(unsafe_code)]`): process fixed `chunks_exact(64)` / `chunks_exact_mut(64)` tiles "
+                "into local `[u8; 64]` arrays so LLVM lowers the loop to 128b NEON / 256b AVX2 vector loads & shuffles without bounds checks, or use 64-bit `u64` SWAR.",
+            )
+        else:
+            prescriptions.insert(
+                0,
+                f"Vectorize the scalar loop across {prof.simd_width_bits}-bit SIMD lanes (`chunks_exact` autovectorization or `{simd_target(prof)}` intrinsics) "
+                "and unroll 2-4 accumulators to saturate all vector pipes.",
+            )
+    elif static_prof.loop_max_simd_bits >= 128:
+        regime = "SIMD_OR_MEMORY_BANDWIDTH_BOUND"
+        prescriptions.insert(
+            0,
+            f"IR natural loops contain operations up to {static_prof.loop_max_simd_bits} bits (not measured hot-loop attribution; `est_ipc={est_ipc}`): focus on fusing multi-pass memory reads/writes "
+            f"to stay inside {prof.l1d_kb} KiB L1D, eliminating stack temporaries, and tuning tile size (`32B`/`64B`/`128B`).",
+        )
+    else:
+        regime = "UNCLASSIFIED"
+        prescriptions.insert(0, "No supported loop regime identified; inspect the loop and workload before prescribing SIMD or bandwidth optimizations.")
+
+    return CPUCostEstimate(
+        cpu_id=prof.cpu_id,
+        cpu_display_name=prof.display_name,
+        function_name=static_prof.function_name,
+        working_set_kb=round(ws_kb, 1),
+        cache_residency_tier=cache_tier,
+        modeled_random_load_cycles=load_lat_cyc,
+        est_cycles_per_iter=est_cyc,
+        est_effective_ipc=est_ipc,
+        simd_utilization_ratio=round(simd_ratio, 2),
+        primary_regime=regime,
+        bottleneck_flags=flags,
+        prescriptions=prescriptions[:4],
+        static_profile=static_prof,
+        evidence_available=True,
+        ranking_eligible=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Two-Phase & Multi-CPU LLM Synthesis Dossiers
+# ---------------------------------------------------------------------------
+
+def render_turn1_guardrails(
+    cpu: CPUProfile | str,
+    *,
+    lang: str = "rust",
+    forbid_unsafe: bool = False,
+    working_set_kb: float | None = None,
+    family: str = "",
+    enable_specializations: bool = True,
+) -> str:
+    """Phase 1 (Turn-1) lean guardrail block (~115 tokens): protects edge-case parity while exposing tunable constants."""
+    ch = resolve_cpu_profile(cpu) if isinstance(cpu, str) else cpu
+    safety_rule = (
+        "Crate enforces `#![forbid(unsafe_code)]` — DO NOT emit `unsafe` or `core::arch`; use `chunks_exact`, fixed-array `.try_into().unwrap()` after one `.get(...)` check, and `u64` SWAR (`from_le_bytes` + `trailing_zeros`)."
+        if (lang == "rust" and forbid_unsafe)
+        else f"Preserve exact public signature and safe boundary checks; target `{simd_target(ch)}` ({ch.simd_width_bits}-bit SIMD)."
+    )
+    ws_note = (
+        f" Assumed table working set is ~{working_set_kb:.0f} KiB (not measured residency) vs `{ch.l1d_kb} KiB L1D` / `{ch.l2_kb} KiB L2`."
+        if working_set_kb is not None
+        else f" Cache budget: `{ch.l1d_kb} KiB L1D` ({ch.l1d_latency_cycles:.0f}c), `{ch.l2_kb} KiB L2` ({ch.l2_latency_cycles:.0f}c)."
+    )
+    lines = [
+        f"=== CPU X-RAY TURN-1 GUARDRAILS ({ch.display_name} | {ch.decode_width}-wide, SIMD={ch.simd_width_bits}b, L1D={ch.l1d_kb}KiB) ===",
+        f"1. Edge-Case Correctness First: Preserve exact function signature and handle `0`-byte, sub-vector (`1..15`B), non-multiple prime tails, and overlapping RLE offsets (`offset < 16`) cleanly.{ws_note}",
+        f"2. Codegen & SIMD Rule: {safety_rule}",
+    ]
+    if enable_specializations:
+        knob = (
+            "`const XRAY_TILE: usize = 64;` / `const XRAY_STEP: usize = 4;`"
+            if lang == "rust"
+            else "`#ifndef XRAY_TILE\\n#define XRAY_TILE 64\\n#endif`"
+        )
+        lines.append(
+            f"3. Parametric Tuning Hook: Expose 1-2 named compile-time constants ({knob}) so CPU X-Ray can compile-gate and ABBA-sweep variants across target CPUs."
+        )
+    return "\n".join(lines)
+
+
+def render_compact_turn2_digest(
+    source_path: str | Path,
+    function_name: str,
+    cpu: CPUProfile | str,
+    *,
+    working_set_kb: float = 32.0,
+    forbid_unsafe: bool = False,
+    family: str = "",
+    abba_result: Any | None = None,
+    diff_verdict: Any | None = None,
+    compile_commands: str | Path | None = None,
+    translation_unit: str | Path | None = None,
+    extra_cflags: list[str] | None = None,
+    sampled_profile: str | Path | None = None,
+) -> str:
+    """Phase 2 (Turn-2+) surgical forensics block (~240 tokens): diff-test root cause + ABBA PMU counters + IR/MCA."""
+    ch = resolve_cpu_profile(cpu) if isinstance(cpu, str) else cpu
+    context_kwargs = {k: v for k, v in {
+        "compile_commands": compile_commands, "translation_unit": translation_unit, "extra_cflags": extra_cflags,
+        "sampled_profile": sampled_profile,
+    }.items() if v is not None}
+    sprof = analyze_source_function(source_path, function_name, cpu=ch, **context_kwargs)
+    est = evaluate_cpu_cost(sprof, ch, working_set_kb=working_set_kb, forbid_unsafe=forbid_unsafe, family=family)
+
+    lines: list[str] = [
+        f"=== CPU X-RAY TURN-2 FORENSICS (`{function_name}` on {ch.display_name}) ===",
+    ]
+    lines.extend(_render_static_evidence(sprof))
+    lines.append("Assumptions: " + " ".join(est.assumptions))
+    if diff_verdict is not None:
+        dd = diff_verdict.to_dict() if hasattr(diff_verdict, "to_dict") else dict(diff_verdict)
+        if not dd.get("parity_passed"):
+            lines.append(f"CRITICAL PARITY BUG [{dd.get('bug_category')}]: {dd.get('diagnostic_summary')}")
+        else:
+            lines.append("Parity Verifier: PASSED empty, sub-vector (`<16B`), odd-prime tail, RLE-overlap, and canary guard checks.")
+
+    if abba_result is not None:
+        ad = abba_result.to_dict() if hasattr(abba_result, "to_dict") else dict(abba_result)
+        if ad.get("ok"):
+            pcore = ad.get("min_pcore_share")
+            pcore_text = "unavailable" if pcore is None else f"{pcore * 100:.1f}%"
+            lines.append(
+                f"Live ABBA PMU Counters [{ad.get('verdict')}]: wall={ad.get('wall_speedup'):.3f}x "
+                f"({ad.get('candidate_median_ms'):.2f}ms vs {ad.get('baseline_median_ms'):.2f}ms), "
+                f"cycles={ad.get('cycle_reduction_ratio'):.3f}x, insns_cand/base={ad.get('instruction_ratio_cand_over_base'):.3f}x, "
+                f"IPC={ad.get('baseline_ipc'):.2f}->{ad.get('candidate_ipc'):.2f}, P-core={pcore_text}"
+            )
+
+    mca_s = (
+        f"mca_cyc/iter={sprof.mca.mca_cycles_per_iter:.2f} (port_floor={sprof.mca.mca_block_rthroughput:.2f}, "
+        f"dep_stall={sprof.mca.dependency_stall_ratio:.2f}x, mca_ipc={sprof.mca.mca_ipc:.2f})"
+        if sprof.mca.available
+        else "mca=unavailable"
+    )
+    if sprof.compile_provenance.get("kind") == "sampled_release":
+        lines.append(f"Sample-guided release model: {est.primary_regime} | {mca_s}; IR-derived metrics unavailable")
+    else:
+        lines.append(
+            f"Static regime hypothesis: {est.primary_regime} | capacity hypothesis={est.cache_residency_tier} ({est.working_set_kb:.0f}KiB -> modeled ~{est.modeled_random_load_cycles:.0f}c/load) | "
+            f"loops={sprof.num_loops} (depth={sprof.max_loop_depth}), loop_max_simd={sprof.loop_max_simd_bits}b, function_max_simd={sprof.max_simd_bits}b, "
+            f"vec_ld/st={sprof.loop_vec_loads}/{sprof.loop_vec_stores}, scalar_ld={sprof.loop_scalar_loads}, "
+            f"swar_ctz={sprof.swar_ctz_xor_ops}, cond_br={sprof.loop_cond_branches}, bounds_panics={sprof.loop_bounds_check_edges} | {mca_s}"
+        )
+    if est.unavailable_reason:
+        lines.append("Unavailable cycle evidence: " + est.unavailable_reason)
+    if est.bottleneck_flags:
+        lines.append("Actionable Flags: " + ", ".join(est.bottleneck_flags[:5]))
+    if est.prescriptions:
+        lines.append("Top Prescription: " + est.prescriptions[0])
+    return "\n".join(lines)
+
+
+def _render_static_evidence(sprof: StaticCodeProfile) -> list[str]:
+    provenance = sprof.compile_provenance
+    sampled_release = provenance.get("kind") == "sampled_release"
+    lines = [
+        f"Compiler evidence [{sprof.target_cpu_id or 'unknown target'}]: available={sprof.available}, "
+        f"matched_symbol={sprof.matched_symbol or 'unavailable'}, ISA={sprof.isa}, backend={sprof.compile_backend}",
+        f"Compile provenance: {provenance.get('kind', 'unspecified')}; "
+        f"compiler={provenance.get('compiler', 'unknown')} {provenance.get('compiler_version', '')}; "
+        f"flags={provenance.get('flags', [])}; source={provenance.get('entry', provenance.get('artifact', 'unknown'))}",
+        "Evidence limitations: " + provenance.get("limitations", "Build provenance unavailable; production equivalence not established."),
+        (
+            f"Release ASM: instructions={sprof.asm_total_insns}, vector instructions={sprof.asm_simd_insns}, "
+            f"stack operations={sprof.asm_stack_spill_ops}; IR metrics unavailable"
+            if sampled_release else
+            f"Static IR/ASM: bbs={sprof.num_basic_blocks}, loops={sprof.num_loops} (depth={sprof.max_loop_depth}), "
+            f"loop_max_simd={sprof.loop_max_simd_bits}b, function_max_simd={sprof.max_simd_bits}b, function_asm_simd_insns={sprof.asm_simd_insns}/{sprof.asm_total_insns}, "
+            f"bounds_panics_in_loop={sprof.loop_bounds_check_edges}, sp_ops={sprof.asm_stack_spill_ops}, "
+            f"load_chain={sprof.has_loop_carried_load_chain}, cursor_chain={sprof.has_loop_carried_cursor_chain}"
+        ),
+    ]
+    if sprof.simd_summary:
+        summary = sprof.simd_summary
+        lines.append(
+            f"SIMD static mix: kinds={summary['kind_counts']}; families={summary['family_counts']}; "
+            f"operand/lane widths (bits)={summary['width_counts']}; scalable={summary['scalable_instruction_count']}. "
+            "Instruction counts are not lane utilization, hotness, or measured throughput."
+        )
+        for recommendation in sprof.simd_recommendations:
+            lines.append(
+                f"SIMD hypothesis [{recommendation['id']}]: {recommendation['hypothesis']} "
+                f"Evidence: {recommendation['evidence']} Validate: {recommendation['validation']}"
+            )
+    if sampled_release:
+        lines.append(
+            f"Sampled selection: {provenance.get('selection_basis', 'unavailable')}; "
+            f"cycle weight={provenance.get('selected_sample_weight', 0)}/{provenance.get('total_sample_weight', 0)}; "
+            f"addresses={', '.join(provenance.get('selected_addresses', [])[:8])}"
+        )
+        call_sites = provenance.get("call_sites", [])
+        if call_sites:
+            lines.append(f"Selected-cycle calls ({len(call_sites)} total; not measured call frequencies):")
+            for site in call_sites[:4]:
+                target = site["target_symbol"] or (
+                    f"{site['target_address']} (symbol unavailable)"
+                    if site["target_address"] else "indirect target unresolved"
+                )
+                lines.append(f"  {site['object_address']}: {site['instruction']} -> {target}")
+            if len(call_sites) > 4:
+                lines.append("  Remaining call sites are retained in JSON compile_provenance.call_sites.")
+    selection = provenance.get("function_selection")
+    if selection and selection["selected_symbol"]:
+        selected = next(item for item in selection["candidates"] if item["symbol"] == selection["selected_symbol"])
+        lines.append("Selected compiler identity: " + selected["demangled"])
+    if sprof.unavailable_reason:
+        lines.append("Unavailable codegen: " + sprof.unavailable_reason)
+    if sprof.mca.available:
+        label = "Sample-guided release" if sampled_release else "Heuristic-region"
+        limit = "sample-weighted candidate cycle, not a measured path" if sampled_release else "not measured hotness"
+        lines.append(
+            f"{label} llvm-mca: requested={sprof.mca.mcpu}, effective={sprof.mca.effective_mcpu}, "
+            f"triple={sprof.mca.mtriple}, cycles/iter={sprof.mca.mca_cycles_per_iter:.2f}, "
+            f"port_rthroughput={sprof.mca.mca_block_rthroughput:.2f}, "
+            f"dep_stall_ratio={sprof.mca.dependency_stall_ratio:.2f}x; selection={sprof.mca.selection_method}; {limit}"
+        )
+        if sprof.mca.loop_asm_preview:
+            lines.append(f"  {label} ASM Preview ({limit}): " + " ; ".join(sprof.mca.loop_asm_preview[:8]))
+    else:
+        lines.append("llvm-mca unavailable: " + (sprof.mca.unavailable_reason or "No simulation evidence"))
+    if sprof.vectorized_remarks:
+        lines.append("  Vectorized Remarks: " + " | ".join(sprof.vectorized_remarks[:2]))
+    if sprof.missed_vectorize_remarks:
+        lines.append("  Missed-SIMD Remarks: " + " | ".join(sprof.missed_vectorize_remarks[:2]))
+    return lines
+
+
+def render_synthesis_dossier(
+    source_path: str | Path,
+    function_name: str,
+    target_cpus: list[str | CPUProfile],
+    *,
+    working_set_kb: float | None = None,
+    family: str = "",
+    include_extracted_chunk: bool = True,
+    amdahl_entry: dict[str, Any] | None = None,
+    compile_commands: str | Path | None = None,
+    translation_unit: str | Path | None = None,
+    extra_cflags: list[str] | None = None,
+    sampled_profile: str | Path | None = None,
+) -> str:
+    """Produce a comprehensive multi-CPU Synthesis Dossier combining chunk context, IR/ASM/MCA, and cache physics."""
+    src = Path(source_path).resolve()
+    cpus = [resolve_cpu_profile(c) if isinstance(c, str) else c for c in (target_cpus or ["local"])]
+
+    context_kwargs = {k: v for k, v in {
+        "compile_commands": compile_commands, "translation_unit": translation_unit, "extra_cflags": extra_cflags,
+    }.items() if v is not None}
+    if sampled_profile is not None:
+        return "\n\n".join([
+            f"=== CPU X-RAY SAMPLED RELEASE DOSSIER: `{function_name}` ===",
+            "The retained release artifact is analyzed without recompilation; current source contents and build flags are not verified.",
+            *(render_compact_turn2_digest(
+                src, function_name, ch, working_set_kb=working_set_kb if working_set_kb is not None else 32.0,
+                family=family, sampled_profile=sampled_profile, **context_kwargs,
+            ) for ch in cpus),
+        ])
+    chunk: ExtractedChunk | None = None
+    chunk_error = ""
+    try:
+        chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
+        chunk = extract_optimization_chunk(chunk_root, function_name, cpu=cpus[0], **context_kwargs)
+    except CPreprocessingError:
+        raise
+    except (ValueError, OSError) as exc:
+        chunk_error = str(exc)
+
+    if chunk and chunk.language == "zig":
+        return "\n\n".join([
+            f"=== CPU X-RAY ZIG SOURCE CONTEXT: `{function_name}` ===",
+            "Synthetic Zig compiler analysis is unavailable. Build using the project's toolchain "
+            "with full DWARF; capture discover --instructions and supply --sampled-profile "
+            "for verified release instructions, inline chains and CFG analysis.",
+            *([chunk.assembled_prompt_chunk] if include_extracted_chunk else []),
+        ])
+    ws_kb = working_set_kb
+    if ws_kb is None:
+        if chunk and chunk.table_footprints:
+            ws_kb = sum(chunk.table_footprints.values()) / 1024.0
+        else:
+            ws_kb = 32.0
+
+    forbid_unsafe = chunk.forbid_unsafe if chunk else False
+    lang = chunk.language if chunk else ("rust" if src.suffix == ".rs" else "c")
+    target_file = Path(chunk.preprocessing_provenance.get("entry", chunk.file_path)) if chunk else src
+
+    lines: list[str] = [
+        f"=== CPU X-RAY SYNTHESIS DOSSIER: `{function_name}` ===",
+        f"Working-set assumption: {ws_kb:.1f} KiB "
+        f"({'caller supplied' if working_set_kb is not None else 'static table footprints' if chunk and chunk.table_footprints else 'default assumption'}); not measured cache residency.",
+    ]
+    if chunk_error:
+        lines.append(f"Source extraction unavailable [{cpus[0].cpu_id}]: {chunk_error}; requested-symbol synthetic codegen only, without extracted source invariants.")
+    if chunk and chunk.preprocessing_provenance:
+        lines.append(f"Initial source/working-set context: {cpus[0].cpu_id}; C definitions are re-extracted independently for every target.")
+    if amdahl_entry:
+        factors = []
+        for key, precision in (
+            ("amdahl_speedup_if_1_5x", 3), ("amdahl_speedup_if_2_0x", 3), ("amdahl_max_ceiling", 2),
+        ):
+            value = amdahl_entry.get(key)
+            factors.append("unavailable" if value is None else f"{value:.{precision}f}x")
+        lines.append(
+            f"Outer-Layer Hotspot Evidence: rank=#{amdahl_entry.get('rank', '?')} | "
+            f"exclusive sample share={amdahl_entry.get('exclusive_pct', 0):.1f}% "
+            f"(inclusive={amdahl_entry.get('inclusive_pct', 0):.1f}%) | "
+            f"whole-program speedup if 1.5x={factors[0]}, if 2.0x={factors[1]} (ceiling={factors[2]})"
+        )
+        if "unavailable" in factors:
+            lines.append("Amdahl leverage unavailable: raw thread-stack sample shares are not established CPU-work shares.")
+
+    if chunk:
+        inv: list[str] = [f"file={Path(chunk.file_path).name}:{chunk.start_line}-{chunk.end_line}", f"lang={chunk.language}"]
+        if chunk.forbid_unsafe:
+            inv.append("#![forbid(unsafe_code)]")
+        if chunk.msrv:
+            inv.append(f"MSRV={chunk.msrv}")
+        if chunk.table_footprints:
+            tf = ", ".join(f"{k}={v/1024.0:.1f}KiB" for k, v in chunk.table_footprints.items())
+            inv.append(f"tables=[{tf}]")
+        lines.append("Crate & Chunk Invariants: " + " | ".join(inv))
+
+    lines.append("\n--- Cross-CPU Static Hypotheses (independent codegen per target) ---")
+    for cpu_index, ch in enumerate(cpus):
+        target_chunk = chunk
+        if cpu_index and (not chunk or chunk.language != "rust"):
+            try:
+                target_chunk = extract_optimization_chunk(chunk_root, function_name, cpu=ch, **context_kwargs)
+            except CPreprocessingError:
+                raise
+            except (ValueError, OSError) as exc:
+                target_chunk = None
+                lines.append(f"Source extraction unavailable [{ch.cpu_id}]: {exc}; requested-symbol synthetic codegen only, without extracted source invariants; working-set assumption remains {ws_kb:.1f} KiB.")
+        analysis_file = Path(target_chunk.preprocessing_provenance.get("entry", target_chunk.file_path)) if target_chunk else target_file
+        sprof = analyze_source_function(analysis_file, function_name, cpu=ch, **context_kwargs)
+        lines.extend(_render_static_evidence(sprof))
+        target_ws = (
+            sum(target_chunk.table_footprints.values()) / 1024.0
+            if working_set_kb is None and target_chunk and target_chunk.table_footprints else ws_kb
+        )
+        est = evaluate_cpu_cost(sprof, ch, working_set_kb=target_ws, forbid_unsafe=forbid_unsafe, family=family)
+        cycle_text = "unavailable (capacity-only)" if est.est_cycles_per_iter is None else f"{est.est_cycles_per_iter:.2f}"
+        ipc_text = "unavailable" if est.est_effective_ipc is None else f"{est.est_effective_ipc:.2f}"
+        lines.append(
+            f"[{ch.cpu_id} | {ch.display_name}] regime hypothesis={est.primary_regime} | "
+            f"capacity hypothesis={est.cache_residency_tier} (assumed ws={est.working_set_kb:.0f}KiB vs "
+            f"L1D={ch.l1d_kb}KiB/L2={ch.l2_kb}KiB, modeled ~{est.modeled_random_load_cycles:.0f}c/load) | "
+            f"est_cyc/iter={cycle_text}, est_ipc={ipc_text}, simd_util={est.simd_utilization_ratio:.2f}"
+        )
+        lines.append("  Assumptions: " + " ".join(est.assumptions))
+        if est.unavailable_reason:
+            lines.append("  Unavailable cycle evidence: " + est.unavailable_reason)
+        if est.bottleneck_flags:
+            lines.append("  Flags: " + ", ".join(est.bottleneck_flags))
+        for p_idx, presc in enumerate(est.prescriptions[:2], start=1):
+            lines.append(f"  Action {p_idx}: {presc}")
+        if include_extracted_chunk and target_chunk and target_chunk.language != "rust":
+            lines.append(f"\n--- Active source context [{ch.cpu_id}] ---\n" + target_chunk.assembled_prompt_chunk)
+
+    for ch in cpus:
+        lines.append("")
+        lines.append(render_cpu_idiom_sheet(ch, lang=lang, forbid_unsafe=forbid_unsafe, family=family))
+
+    if include_extracted_chunk and chunk and chunk.language == "rust":
+        lines.append("\n" + chunk.assembled_prompt_chunk)
+
+    return "\n".join(lines)

@@ -14,12 +14,14 @@ from metal_xray import capture_requests
 
 class TestRequestAdmissionABI(unittest.TestCase):
     def test_json_identity_owned_across_nested_phase_and_background_scopes(self) -> None:
-        zig = Path(os.environ.get("METAL_XRAY_TEST_ZIG", str(Path.home() / "experiments/sushi/.zig-toolchain/zig")))
-        try:
-            has_zig = zig.is_file()
-        except OSError:
-            has_zig = False
-        compiler = str(zig) if has_zig else shutil.which("zig")
+        zig_env = os.environ.get("METAL_XRAY_TEST_ZIG", "").strip()
+        has_zig = False
+        if zig_env:
+            try:
+                has_zig = Path(zig_env).is_file()
+            except OSError:
+                has_zig = False
+        compiler = zig_env if has_zig else shutil.which("zig")
         if not compiler:
             self.skipTest("Zig compiler unavailable")
         native = Path(capture_requests.__file__).parent / "native"
@@ -65,6 +67,8 @@ pub fn main() !void {
             binary = root / "fixture"
             result = subprocess.run([compiler, "build-exe", str(root / "fixture.zig"),
                                      str(root / "events.c"), "-lc", "-O", "ReleaseFast",
+                                     "--cache-dir", str(root / "zig-cache"),
+                                     "--global-cache-dir", str(root / "zig-global-cache"),
                                      "-femit-bin=" + str(binary)], capture_output=True, text=True, timeout=40)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             env = dict(os.environ, METAL_XRAY_CAPTURE_LIBRARY="observation-sink")

@@ -1,6 +1,10 @@
-# Metal X-Ray (`metal-xray` v0.2)
+# Metal X-Ray & CPU X-Ray (`metal-xray` + `cpu-xray` v0.2)
 
-**Static AIR Compiler Forensics, Multi-Silicon Cost Modeling, Subgraph Fusion Planning, Differential Poison-Canary Micro-Fuzzing & Live Specialization Autotuning for Apple Silicon (`Apple7` M1 – `Apple10` M5).**
+**Unified Apple Silicon Metal GPU (`metal-xray`, `stream-xray`) and AArch64 / x86_64 CPU (`cpu-xray`) Compiler Forensics, Hardware Counter Profiling, Cost Modeling, Differential Verification & Symmetric ABBA Benchmarking.**
+
+This repository ships two zero-dependency CLIs and two plug-and-play coding-agent skills in one unified package:
+- **`metal-xray`** ([`skills/metal-xray/SKILL.md`](skills/metal-xray/SKILL.md)): Apple Silicon (`Apple7` M1 – `Apple10` M5) Metal GPU shader profiler, `air64` LLVM-IR forensics, PSO reflection, `pick` / `read_pick` variant selector, `stream-xray` cross-boundary CPU/GPU/SSD timeline analyzer, and `npx llmprobe --bench-only` external ABBA runner.
+- **`cpu-xray`** ([`skills/cpu-xray/SKILL.md`](skills/cpu-xray/SKILL.md), full manual: [`docs/CPU_XRAY_README.md`](docs/CPU_XRAY_README.md)): Rust, C, C++, Zig, and Python CPU optimizer with hardware PMU counters, DWARF hotspot attribution, LLVM-IR / ASM / `llvm-mca` compiler forensics, multi-CPU cache/SIMD cost modeling (`Apple M1–M5`, `Zen 3–5`, `Graviton4`, `Neoverse V2 / Grace`, `Sapphire/Emerald Rapids`), canary edge-case verification, and palindromic ABBA benchmarking.
 
 `metal-xray` bridges Metal Shading Language (`.metal` / MLX `fast::metal_kernel` / `mlx-serve`) and LLM-driven or human kernel optimization across every Apple Silicon GPU generation:
 
@@ -13,7 +17,7 @@
 - **`native/metal_runner.mm`, `autotuner.py` & `pick.py` — Native Objective-C++ Runner & Per-Device Probe-and-Pick:** Zero-GPU-queue PSO reflection (`maxTotalThreadsPerThreadgroup`, `staticThreadgroupMemoryLength`, `MTLCounterSet` enumeration), dynamic `recommendedMaxWorkingSetSize` memory caps, FIFO `gpu-lock.sh run` coordination, hardware `IOAccelerator` GPU-utilization + CPU-load contention refusal, symmetric **ABBA** command-buffer timing across local and SSH Apple Silicon workers, and device/toolchain-scoped bit-exact `metal-xray pick` / `read_pick` selection.
 - **`measurement.py` & `experiments.py` — Controlled GPU Experiments:** Frozen, integrity-checked source/input bundles, ordered ABBA/BAAB samples, before/after A/A controls, paired uncertainty, representative matrices and independent confirmation.
 - **`workload.py` & `search.py` — Evidence-Bound Search:** Provenance-checked telemetry, preregistered diagnostic probes, scoped rejected-attempt history and held-out search evaluation.
-- **`skills/metal-xray/SKILL.md` — Installable Coding-Agent Skill:** Plug-and-play agent runbook, [AGX Regime Playbook](skills/metal-xray/references/REGIME_PLAYBOOK.md), [Sushi/MLX Workflows](skills/metal-xray/references/WORKFLOWS.md), and zero-install `./scripts/metal-xray` launcher for Claude Code, Antigravity, and Codex.
+- **`skills/metal-xray/SKILL.md` & `skills/cpu-xray/SKILL.md` — Installable Coding-Agent Skills:** Plug-and-play GPU and CPU optimization runbooks, regime playbooks, workflows, and zero-install `./scripts/metal-xray` & `./scripts/cpu-xray` launchers for Claude Code, Antigravity, and Codex.
 
 ---
 
@@ -24,25 +28,32 @@ Core `metal-xray` (including `skills/metal-xray`) has **zero external Python pac
 | Mode | Required Tools & Packages | Not Required |
 |---|---|---|
 | **Core CLI & Coding-Agent Skill** (`analyze`, `dossier`, `diff-test`, `abba`, `pick`, `llmprobe`, `capture-*`, `shader-profile`) | macOS on Apple Silicon (`Apple7`–`Apple10`), Python 3.9+, Apple Command Line Tools (`/usr/bin/clang++` + `Metal.framework`), Apple Metal Toolchain (`xcrun metal` for AIR LLVM-IR; `xcrun xctrace` optional for `shader-profile`; Node.js 18+ / `npx` optional for `llmprobe`) | Zero pip deps, no `kbench`, no Inkling model, no `mlx-serve` |
+| **`cpu-xray` Core CLI & Skill** (`doctor`, `hunt`, `iterate`, `confirm`, `discover`, `dossier`, `diff-test`, `abba`, `memory`, `startup`, `syscalls`, `pprof`) | macOS or Linux (`aarch64` / `x86_64`), Python 3.9+, system C/C++/Rust/Zig toolchain (`clang` / `llvm-mca` / `perf` or macOS sampling tools; `pip install -e '.[dependencies]'` optional for `capstone`) | Zero mandatory pip deps (full reference: [`docs/CPU_XRAY_README.md`](docs/CPU_XRAY_README.md)) |
 | **Optional Autonomous Local-LLM Search** (`export-adapter`, `optimize-engine`, `optimize-engines`) | Above + `mlx-serve`, `pip install --isolated -e '.[proposals,export]'` (`transformers`, `mlx`, `numpy`, `safetensors`), and the 140 MB [`sliderforthewin/inkling-2-mini-metal-loop-r6`](https://huggingface.co/sliderforthewin/inkling-2-mini-metal-loop-r6) adapter fused onto `ddalcu/Inkling-2-Mini-MLX-8bit` | No `kbench`, no separate training repo |
 
 ```bash
 pip install -e .
 ```
 
-### Install the Coding-Agent Skill (Claude Code, Antigravity, Codex)
+### Install the Coding-Agent Skills (Claude Code, Antigravity, Codex)
 
-Symlink `skills/metal-xray` into your agent's skill directory (the `./scripts/metal-xray` wrapper resolves symlinks back to your checkout without requiring a global pip install):
+Symlink `skills/metal-xray` and `skills/cpu-xray` into your agent's skill directory (the `./scripts/metal-xray` and `./scripts/cpu-xray` wrappers resolve symlinks back to your checkout without requiring a global pip install):
 
 ```bash
 # Claude Code
-mkdir -p ~/.claude/skills && ln -sfn "$(pwd)/skills/metal-xray" ~/.claude/skills/metal-xray
+mkdir -p ~/.claude/skills
+ln -sfn "$(pwd)/skills/metal-xray" ~/.claude/skills/metal-xray
+ln -sfn "$(pwd)/skills/cpu-xray"   ~/.claude/skills/cpu-xray
 
 # Antigravity / .agents standard
-mkdir -p ~/.agents/skills && ln -sfn "$(pwd)/skills/metal-xray" ~/.agents/skills/metal-xray
+mkdir -p ~/.agents/skills
+ln -sfn "$(pwd)/skills/metal-xray" ~/.agents/skills/metal-xray
+ln -sfn "$(pwd)/skills/cpu-xray"   ~/.agents/skills/cpu-xray
 
 # Codex
-mkdir -p ~/.codex/skills && ln -sfn "$(pwd)/skills/metal-xray" ~/.codex/skills/metal-xray
+mkdir -p ~/.codex/skills
+ln -sfn "$(pwd)/skills/metal-xray" ~/.codex/skills/metal-xray
+ln -sfn "$(pwd)/skills/cpu-xray"   ~/.codex/skills/cpu-xray
 ```
 
 With the skill installed, ask the agent to speed up a Metal kernel or engine ("make `my_kernel` in `kernels.zig` faster on this Mac"). It follows [`skills/metal-xray/SKILL.md`](skills/metal-xray/SKILL.md): check GPU contention, inspect compiled AIR and hardware PSO caps, test candidates in a scratch file outside your tree, prove bit-exactness and time via `pick`, verify cross-generation non-regression, and confirm end-to-end with `llmprobe`.
@@ -64,7 +75,9 @@ in this README and in `docs/` and `benchmarks/` (`m1-mini.local`, `m4-mini.local
 | `METAL_XRAY_WORKER_HOSTS` | Ordered, comma-separated GPU workers for `diff-test` and `worker-status` (`local` = this Mac) | `local` |
 | `METAL_XRAY_REMOTE_COMPILER_HOSTS` | SSH hosts that may run `xcrun metal` when it is unavailable locally | none (local only) |
 | `METAL_XRAY_COMPILER_HOST` | Pin a single remote compiler host | unset |
-| `METAL_XRAY_HOST_CHIPS` | `host=chip_profile` pairs so a host name resolves to a chip profile, e.g. `m4-mini.local=m4_pro_14c` | unset |
+| `METAL_XRAY_HOST_CHIPS` | `host=chip_profile` pairs so a host name resolves to a GPU chip profile, e.g. `m4-mini.local=m4_pro_14c` | unset |
+| `CPU_XRAY_HOST_CPUS` | `host=cpu_profile` pairs so a host name resolves to a CPU profile in `cpu-xray`, e.g. `mac-studio.local=m1_ultra` | unset |
+| `CPU_XRAY_CPU_PROFILE` | Explicit local CPU profile override for virtualized/shared CI runners (e.g. `amd_zen4`, `m4_pro`) | unset |
 
 ```bash
 export METAL_XRAY_WORKER_HOSTS="m1-mini.local,m4-mini.local,local"

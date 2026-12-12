@@ -725,7 +725,7 @@ def parse_sushi_engine_log(text):
         out["gpu_idle_ms"] = int(i_ms)
         out["gpu_busy_pct"] = int(pct)
     mtp_matches = re.findall(
-        r"\[mtp-trace\][^\n]*?total=([0-9.]+)[^\n]*?build=([0-9.]+)\s+ple=([0-9.]+)\s+ple_sync=([0-9.]+)\s+dispatch=([0-9.]+)\s+wait=([0-9.]+)",
+        r"\[mtp-trace\][^\n]*?total=(\d+(?:\.\d+)?)[^\n]*?build=(\d+(?:\.\d+)?)\s+ple=(\d+(?:\.\d+)?)\s+ple_sync=(\d+(?:\.\d+)?)\s+dispatch=(\d+(?:\.\d+)?)\s+wait=(\d+(?:\.\d+)?)",
         text,
     )
     if mtp_matches:
@@ -739,7 +739,7 @@ def parse_sushi_engine_log(text):
             "wait_ms": float(wt),
         }
     spec_matches = re.findall(
-        r"\[spec-stats\]\s+mode=(\S+)[^\n]*?avg_per_round=([0-9.]+)\s+per_draft_pct=([0-9.]+)%",
+        r"\[spec-stats\]\s+mode=(\S+)[^\n]*?avg_per_round=(\d+(?:\.\d+)?)\s+per_draft_pct=(\d+(?:\.\d+)?)%",
         text,
     )
     if spec_matches:
@@ -750,7 +750,7 @@ def parse_sushi_engine_log(text):
             "per_draft_pct": float(pct),
         }
     bench_matches = re.findall(
-        r"\[bench\][^\n]*?prefill\s+([0-9.]+)\s+tok/s[^\n]*?decode\s+([0-9.]+)\s+tok/s",
+        r"\[bench\][^\n]*?prefill\s+(\d+(?:\.\d+)?)\s+tok/s[^\n]*?decode\s+(\d+(?:\.\d+)?)\s+tok/s",
         text,
     )
     if bench_matches:
@@ -1052,6 +1052,9 @@ def shader_profile(
     bucket_s = _parse_nonneg_seconds(bucket_seconds, "bucket_seconds", allow_zero=False)
     if start_after_s is not None and end_before_s is not None and end_before_s <= start_after_s:
         raise ValueError("end_before must be greater than start_after")
+    if thermal_gate_c is not None:
+        from .thermal_guard import validate_thermal_gate_c
+        validate_thermal_gate_c(thermal_gate_c)
     manifest, command, cwd, executable_hash, endpoint, frozen = engine._manifest(Path(manifest_path))
     if manifest.get("capture"):
         raise ValueError("shader profile cannot use capture options")
@@ -1075,12 +1078,6 @@ def shader_profile(
     _save(output / "record-command.json", {"argv": record, "cwd": str(cwd),
                                            "executable_sha256": executable_hash})
     record_log = output / "record.log"
-    fd = os.open(record_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-    except BaseException:
-        os.close(fd)
-        raise
     gate_info = None
     recorder = None
     telemetry = None
@@ -1088,17 +1085,25 @@ def shader_profile(
         from .thermal_guard import ClockThermalRecorder, wait_thermal_gate
         gate_info = wait_thermal_gate(thermal_gate_c)
         recorder = ClockThermalRecorder()
-        recorder.start()
+    fd = os.open(record_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
     with os.fdopen(fd, "wb") as log_stream:
-        process = subprocess.Popen(record, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
-                                   stdout=log_stream, stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            process.wait(timeout=seconds + 180)
-        except BaseException as exc:
-            _terminate_process_group(process)
-            if isinstance(exc, subprocess.TimeoutExpired):
-                raise ValueError("xctrace record timed out; see record.log") from None
-            raise
+            if recorder is not None:
+                recorder.start()
+            process = subprocess.Popen(record, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
+                                       stdout=log_stream, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                process.wait(timeout=seconds + 180)
+            except BaseException as exc:
+                _terminate_process_group(process)
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    raise ValueError("xctrace record timed out; see record.log") from None
+                raise
         finally:
             if recorder is not None:
                 telemetry = recorder.stop()

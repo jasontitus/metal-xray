@@ -20,9 +20,7 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import shutil
-import statistics
 import subprocess
 import sys
 from typing import Any
@@ -33,6 +31,7 @@ from .engine_profile import (
     _check_clean_environment,
     _launched_process,
     _parse_nonneg_seconds,
+    _process_pid,
     _prompt_argv,
     _save,
     _sha,
@@ -43,7 +42,7 @@ from .engine_profile import (
     parse_metal_intervals,
     parse_sushi_engine_log,
 )
-from .thermal_guard import ClockThermalRecorder, wait_thermal_gate
+from .thermal_guard import ClockThermalRecorder, validate_thermal_gate_c, wait_thermal_gate
 
 VALID_LANES = frozenset({"gpu", "cpu", "ssd", "mem"})
 _SSD_WAIT_EVENTS = frozenset({"gpu.wait_slab", "gpu.wait_kvp", "ssd.wait_slab", "ssd.wait_kvp"})
@@ -60,6 +59,30 @@ _CPU_BLOCKING_EVENTS = frozenset({
 _SSD_READ_EVENTS = frozenset({"ssd.pread", "ssd.fill_pread", "ssd.kvp_read", "ssd.prefix_read", "ssd.read"})
 _SSD_WRITE_EVENTS = frozenset({"ssd.pwrite", "ssd.kvp_write", "ssd.prefix_write", "ssd.write"})
 _LANE_PID = {"gpu": 1, "cpu": 2, "ssd": 3, "mem": 4}
+
+
+def _as_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{label} must be an integer")
+    return value
+
+
+def _as_nonneg_int(value: Any, label: str) -> int:
+    v = _as_int(value, label)
+    if v < 0:
+        raise ValueError(f"{label} must be non-negative")
+    return v
+
+
+def _validate_nvme_ceiling(nvme_ceiling_gbs: float) -> float:
+    if (
+        isinstance(nvme_ceiling_gbs, bool)
+        or not isinstance(nvme_ceiling_gbs, (int, float))
+        or not math.isfinite(float(nvme_ceiling_gbs))
+        or float(nvme_ceiling_gbs) <= 0
+    ):
+        raise ValueError("nvme_ceiling_gbs must be a finite positive number")
+    return float(nvme_ceiling_gbs)
 
 
 def _merge_intervals(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -143,6 +166,45 @@ def _size_bucket(nbytes: int) -> str:
     return ">=1MiB"
 
 
+def _window_normalize_events(
+    raw_events: list[dict[str, Any]],
+    *,
+    start_s: float | None = None,
+    end_s: float | None = None,
+) -> list[dict[str, Any]]:
+    if not raw_events:
+        return []
+    origin = min(ev["ts_ns"] for ev in raw_events)
+    start_ns = None if start_s is None else int(round(start_s * 1e9))
+    end_ns = None if end_s is None else int(round(end_s * 1e9))
+
+    normalized: list[dict[str, Any]] = []
+    for ev in raw_events:
+        rel = ev["ts_ns"] - origin
+        dur = ev["dur_ns"]
+        if dur == 0:
+            if start_ns is not None and rel < start_ns:
+                continue
+            if end_ns is not None and rel >= end_ns:
+                continue
+            lo, new_dur = rel, 0
+        else:
+            end_rel = rel + dur
+            lo = max(rel, start_ns) if start_ns is not None else rel
+            hi = min(end_rel, end_ns) if end_ns is not None else end_rel
+            if hi <= lo:
+                continue
+            new_dur = hi - lo
+        ev_copy = dict(ev)
+        ev_copy["ts_ns"] = lo
+        ev_copy["dur_ns"] = new_dur
+        if new_dur != dur and dur > 0 and ev_copy.get("bytes", 0) > 0:
+            ev_copy["bytes"] = int(round(ev_copy["bytes"] * (new_dur / dur)))
+        normalized.append(ev_copy)
+    normalized.sort(key=lambda e: (e["ts_ns"], e["lane"], e["event"]))
+    return normalized
+
+
 def parse_timeline_jsonl(
     source: str | Path,
     *,
@@ -155,8 +217,17 @@ def parse_timeline_jsonl(
     if start_s is not None and end_s is not None and end_s <= start_s:
         raise ValueError("end_before must be greater than start_after")
 
-    path = Path(source).expanduser()
-    text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else str(source)
+    if isinstance(source, Path):
+        text = source.expanduser().read_text(encoding="utf-8", errors="replace")
+    elif isinstance(source, str):
+        stripped = source.lstrip()
+        if "\n" in source or stripped.startswith(("{", "#")) or stripped == "":
+            text = source
+        else:
+            text = Path(source).expanduser().read_text(encoding="utf-8", errors="replace")
+    else:
+        raise ValueError("timeline source must be a file path or JSONL text")
+
     raw_events: list[dict[str, Any]] = []
     for lineno, line in enumerate(text.splitlines(), 1):
         s = line.strip()
@@ -172,43 +243,34 @@ def parse_timeline_jsonl(
         event = str(obj.get("event", "")).strip()
         if lane not in VALID_LANES or not event:
             continue
-        try:
-            ts_ns = int(obj["ts_ns"])
-            dur_ns = int(obj.get("dur_ns", 0))
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError(f"timeline line {lineno} lacks integer ts_ns/dur_ns") from exc
-        if ts_ns < 0 or dur_ns < 0:
-            raise ValueError(f"timeline line {lineno} has negative ts_ns or dur_ns")
+        if "ts_ns" not in obj:
+            raise ValueError(f"timeline line {lineno} lacks integer ts_ns/dur_ns")
+        ts_ns = _as_nonneg_int(obj["ts_ns"], f"timeline line {lineno} ts_ns")
+        dur_ns = _as_nonneg_int(obj.get("dur_ns", 0), f"timeline line {lineno} dur_ns")
+        ver = _as_int(obj.get("v", 1), f"timeline line {lineno} v")
+        layer = _as_int(obj["layer"], f"timeline line {lineno} layer") if obj.get("layer") is not None else -1
+        nbytes = _as_nonneg_int(obj["bytes"], f"timeline line {lineno} bytes") if obj.get("bytes") is not None else 0
+        meta_raw = obj.get("meta")
+        if meta_raw is not None and not isinstance(meta_raw, dict):
+            raise ValueError(f"timeline line {lineno} meta must be a JSON object")
+        meta = dict(meta_raw) if isinstance(meta_raw, dict) else {}
+        if "hits" in meta:
+            meta["hits"] = _as_nonneg_int(meta["hits"], f"timeline line {lineno} meta.hits")
+        if "misses" in meta:
+            meta["misses"] = _as_nonneg_int(meta["misses"], f"timeline line {lineno} meta.misses")
         raw_events.append({
-            "v": int(obj.get("v", 1)),
+            "v": ver,
             "ts_ns": ts_ns,
             "dur_ns": dur_ns,
             "lane": lane,
             "event": event,
             "tid": str(obj.get("tid") or lane),
-            "layer": int(obj["layer"]) if obj.get("layer") is not None else -1,
-            "bytes": int(obj.get("bytes") or 0),
-            "meta": dict(obj["meta"]) if isinstance(obj.get("meta"), dict) else {},
+            "layer": layer,
+            "bytes": nbytes,
+            "meta": meta,
         })
 
-    if not raw_events:
-        return []
-    origin = min(ev["ts_ns"] for ev in raw_events)
-    start_ns = None if start_s is None else int(round(start_s * 1e9))
-    end_ns = None if end_s is None else int(round(end_s * 1e9))
-
-    normalized: list[dict[str, Any]] = []
-    for ev in raw_events:
-        rel = ev["ts_ns"] - origin
-        if start_ns is not None and rel + ev["dur_ns"] <= start_ns:
-            continue
-        if end_ns is not None and rel >= end_ns:
-            continue
-        ev_copy = dict(ev)
-        ev_copy["ts_ns"] = rel
-        normalized.append(ev_copy)
-    normalized.sort(key=lambda e: (e["ts_ns"], e["lane"], e["event"]))
-    return normalized
+    return _window_normalize_events(raw_events, start_s=start_s, end_s=end_s)
 
 
 def parse_xctrace_file_activity(xml_text: str, *, pid: int | None = None) -> list[dict[str, Any]]:
@@ -218,78 +280,69 @@ def parse_xctrace_file_activity(xml_text: str, *, pid: int | None = None) -> lis
     except ET.ParseError as exc:
         raise ValueError("invalid xctrace file-activity XML") from exc
     resolve = _xml_reference_resolver(root)
-    schemas = root.findall(".//schema")
-    if not schemas:
-        return []
-    schema = schemas[0]
-    cols = [c.findtext("mnemonic") or "" for c in schema.findall("col")]
     events: list[dict[str, Any]] = []
-    for row in root.iter("row"):
-        cells = list(row)
-        if len(cells) != len(cols):
+    for node in root.findall(".//node"):
+        schema = node.find("schema")
+        if schema is None:
             continue
-        vals: dict[str, Any] = {}
-        for col, cell in zip(cols, cells):
-            rc = resolve(cell)
-            vals[col] = None if (rc is None or rc.tag == "sentinel") else rc
-        if pid is not None and vals.get("process") is not None:
-            pnode = vals["process"]
-            pid_el = pnode.find("pid")
-            rpid = None
-            if pid_el is not None:
-                rp = resolve(pid_el)
-                if rp is not None and (rp.text or "").strip().isdigit():
-                    rpid = int(rp.text.strip())
-            else:
-                m = re.search(r"\((\d+)\)\s*$", pnode.get("fmt") or pnode.text or "")
-                if m:
-                    rpid = int(m.group(1))
-            if rpid is not None and rpid != pid:
+        cols = [c.findtext("mnemonic") or "" for c in schema.findall("col")]
+        if not cols:
+            continue
+        for row in node.findall("row"):
+            cells = list(row)
+            if len(cells) != len(cols):
                 continue
-        def _first(*keys: str) -> Any:
-            for k in keys:
-                if vals.get(k) is not None:
-                    return vals[k]
-            return None
+            vals: dict[str, Any] = {}
+            for col, cell in zip(cols, cells):
+                rc = resolve(cell)
+                vals[col] = None if (rc is None or rc.tag == "sentinel") else rc
+            if pid is not None and _process_pid(vals.get("process"), resolve) != pid:
+                continue
 
-        st_node = _first("start", "time")
-        dur_node = _first("duration")
-        if st_node is None or dur_node is None:
-            continue
-        try:
-            ts_ns = int((st_node.text or "").strip())
-            dur_ns = int((dur_node.text or "").strip())
-        except ValueError:
-            continue
-        if ts_ns < 0 or dur_ns < 0:
-            continue
-        op_node = _first("operation", "syscall", "name")
-        op = ((op_node.get("fmt") or op_node.text or "") if op_node is not None else "").lower()
-        size_node = _first("bytes", "size", "byte-count")
-        nbytes = 0
-        if size_node is not None:
-            txt = (size_node.text or "").strip()
-            if txt.isdigit():
-                nbytes = int(txt)
-        path_node = _first("path", "file-path")
-        fpath = ((path_node.get("fmt") or path_node.text or "") if path_node is not None else "").strip()
-        if "write" in op:
-            ev_name = "ssd.kvp_write" if fpath.endswith(".kvp") else "ssd.pwrite"
-        elif "read" in op:
-            ev_name = "ssd.kvp_read" if fpath.endswith(".kvp") else "ssd.pread"
-        else:
-            continue
-        events.append({
-            "v": 1,
-            "ts_ns": ts_ns,
-            "dur_ns": dur_ns,
-            "lane": "ssd",
-            "event": ev_name,
-            "tid": "xctrace-io",
-            "layer": -1,
-            "bytes": nbytes,
-            "meta": {"path": fpath, "op": op} if fpath else {"op": op},
-        })
+            def _first(*keys: str) -> Any:
+                for k in keys:
+                    if vals.get(k) is not None:
+                        return vals[k]
+                return None
+
+            st_node = _first("start", "time")
+            dur_node = _first("duration")
+            if st_node is None or dur_node is None:
+                continue
+            try:
+                ts_ns = int((st_node.text or "").strip())
+                dur_ns = int((dur_node.text or "").strip())
+            except ValueError:
+                continue
+            if ts_ns < 0 or dur_ns < 0:
+                continue
+            op_node = _first("operation", "syscall", "name")
+            op = ((op_node.get("fmt") or op_node.text or "") if op_node is not None else "").lower()
+            size_node = _first("bytes", "size", "byte-count")
+            nbytes = 0
+            if size_node is not None:
+                txt = (size_node.text or "").strip()
+                if txt.isascii() and txt.isdigit():
+                    nbytes = int(txt)
+            path_node = _first("path", "file-path")
+            fpath = ((path_node.get("fmt") or path_node.text or "") if path_node is not None else "").strip()
+            if "write" in op:
+                ev_name = "ssd.kvp_write" if fpath.endswith(".kvp") else "ssd.pwrite"
+            elif "read" in op:
+                ev_name = "ssd.kvp_read" if fpath.endswith(".kvp") else "ssd.pread"
+            else:
+                continue
+            events.append({
+                "v": 1,
+                "ts_ns": ts_ns,
+                "dur_ns": dur_ns,
+                "lane": "ssd",
+                "event": ev_name,
+                "tid": "xctrace-io",
+                "layer": -1,
+                "bytes": nbytes,
+                "meta": {"path": fpath, "op": op} if fpath else {"op": op},
+            })
     return events
 
 
@@ -299,6 +352,7 @@ def analyze_stream_timeline(
     nvme_ceiling_gbs: float = 6.5,
 ) -> dict[str, Any]:
     """Compute 3-lane CPU/GPU/SSD critical-path decomposition, forensics, and actionable findings."""
+    ceiling_gbs = _validate_nvme_ceiling(nvme_ceiling_gbs)
     if not events:
         return {
             "ok": False,
@@ -333,34 +387,44 @@ def analyze_stream_timeline(
         "hits": 0, "misses": 0,
     })
     ssd_workers: set[str] = set()
+    all_spans: list[tuple[int, int]] = []
 
-    for ev in events:
-        a = int(ev["ts_ns"])
-        d = int(ev["dur_ns"])
+    for idx, ev in enumerate(events):
+        if not isinstance(ev, dict):
+            raise ValueError(f"event[{idx}] must be a dict")
+        a = _as_nonneg_int(ev.get("ts_ns"), f"event[{idx}].ts_ns")
+        d = _as_nonneg_int(ev.get("dur_ns", 0), f"event[{idx}].dur_ns")
         b = a + d
-        lane = ev["lane"]
-        name = ev["event"]
-        layer = int(ev.get("layer", -1))
-        nbytes = int(ev.get("bytes", 0))
+        all_spans.append((a, b))
+        lane = str(ev.get("lane", "")).lower()
+        name = str(ev.get("event", "")).strip()
+        layer = _as_int(ev.get("layer", -1), f"event[{idx}].layer") if ev.get("layer") is not None else -1
+        nbytes = _as_nonneg_int(ev.get("bytes", 0), f"event[{idx}].bytes") if ev.get("bytes") is not None else 0
         meta = ev.get("meta") or {}
+        if not isinstance(meta, dict):
+            raise ValueError(f"event[{idx}].meta must be a dict")
 
-        if "hits" in meta:
-            cache_hits += int(meta["hits"])
+        if meta.get("hits") is not None:
+            hits_v = _as_nonneg_int(meta["hits"], f"event[{idx}].meta.hits")
+            cache_hits += hits_v
             if layer >= 0:
-                layer_stats[layer]["hits"] += int(meta["hits"])
-        if "misses" in meta:
-            cache_misses += int(meta["misses"])
+                layer_stats[layer]["hits"] += hits_v
+        if meta.get("misses") is not None:
+            misses_v = _as_nonneg_int(meta["misses"], f"event[{idx}].meta.misses")
+            cache_misses += misses_v
             if layer >= 0:
-                layer_stats[layer]["misses"] += int(meta["misses"])
+                layer_stats[layer]["misses"] += misses_v
 
-        if name == "gpu.pass" or (lane == "gpu" and name not in _SSD_WAIT_EVENTS):
-            gpu_pass_spans.append((a, b))
-        elif name in _SSD_WAIT_EVENTS:
+        if name in _SSD_WAIT_EVENTS:
             ssd_wait_spans.append((a, b))
             if layer >= 0:
                 layer_stats[layer]["wait_ns"] += d
+        elif name == "gpu.pass" or (
+            lane == "gpu" and not name.startswith("gpu.wait") and name != "gpu.idle"
+        ):
+            gpu_pass_spans.append((a, b))
 
-        if lane == "ssd":
+        if lane == "ssd" and name not in _SSD_WAIT_EVENTS:
             ssd_all_spans.append((a, b))
             ssd_workers.add(str(ev.get("tid") or "ssd"))
             if name in _SSD_READ_EVENTS or ("read" in name and "write" not in name):
@@ -386,13 +450,11 @@ def analyze_stream_timeline(
 
         if lane == "cpu":
             cpu_by_event[name].append(d / 1e3)
-            if name in _CPU_BLOCKING_EVENTS or name != "cpu.gpu_wait":
+            if name in _CPU_BLOCKING_EVENTS or (not name.startswith("cpu.gpu_wait") and name != "cpu.idle"):
                 cpu_block_spans.append((a, b))
             if name == "cpu.engram_wait" and layer >= 0:
                 layer_stats[layer]["engram_ns"] += d
 
-    # Window span: bound to GPU active window if GPU passes exist, else all events
-    all_spans = gpu_pass_spans or [(int(e["ts_ns"]), int(e["ts_ns"]) + int(e["dur_ns"])) for e in events]
     win_start = min(a for a, _ in all_spans)
     win_end = max(b for _, b in all_spans)
     window_ns = max(1, win_end - win_start)
@@ -465,7 +527,7 @@ def analyze_stream_timeline(
         "write_mb": round(total_write_bytes / (1024 * 1024), 2),
         "active_read_gbs": round(ssd_active_gbs, 2),
         "wall_read_gbs": round(ssd_wall_gbs, 2),
-        "nvme_ceiling_gbs": float(nvme_ceiling_gbs),
+        "nvme_ceiling_gbs": ceiling_gbs,
         "read_lat_p50_us": round(_percentile(read_lat_us, 50), 1),
         "read_lat_p95_us": round(_percentile(read_lat_us, 95), 1),
         "read_lat_p99_us": round(_percentile(read_lat_us, 99), 1),
@@ -515,13 +577,13 @@ def analyze_stream_timeline(
                 f"only {critical_path['ssd_overlap_pct']:.0f}% of SSD I/O was hidden behind GPU{suffix}."
             ),
         })
-    if sized_reads >= 8 and small_read_frac >= 0.40 and ssd_active_gbs < nvme_ceiling_gbs * 0.65:
+    if sized_reads >= 8 and small_read_frac >= 0.40 and ssd_active_gbs < ceiling_gbs * 0.65:
         findings.append({
             "severity": "medium",
             "category": "ssd_fragmentation",
             "message": (
                 f"Small-read fragmentation: {ssd_forensics['small_read_pct']:.0f}% of SSD reads are <64 KiB "
-                f"({ssd_active_gbs:.2f} GB/s active vs ~{nvme_ceiling_gbs:.1f} GB/s NVMe ceiling); "
+                f"({ssd_active_gbs:.2f} GB/s active vs ~{ceiling_gbs:.1f} GB/s NVMe ceiling); "
                 "coalesce adjacent expert/page reads to >=256 KiB."
             ),
         })
@@ -594,27 +656,31 @@ def export_perfetto_trace(events: list[dict[str, Any]], output_path: str | Path)
             })
         tid_num = tid_map[key]
         args: dict[str, Any] = dict(ev.get("meta") or {})
-        if int(ev.get("layer", -1)) >= 0:
-            args["layer"] = int(ev["layer"])
-        if int(ev.get("bytes", 0)) > 0:
-            args["bytes"] = int(ev["bytes"])
-            if int(ev["dur_ns"]) > 0:
-                args["gbps"] = round(int(ev["bytes"]) / int(ev["dur_ns"]), 2)
+        layer_v = _as_int(ev.get("layer", -1), "event.layer") if ev.get("layer") is not None else -1
+        bytes_v = _as_nonneg_int(ev.get("bytes", 0), "event.bytes") if ev.get("bytes") is not None else 0
+        dur_v = _as_nonneg_int(ev.get("dur_ns", 0), "event.dur_ns")
+        ts_v = _as_nonneg_int(ev["ts_ns"], "event.ts_ns")
+        if layer_v >= 0:
+            args["layer"] = layer_v
+        if bytes_v > 0:
+            args["bytes"] = bytes_v
+            if dur_v > 0:
+                args["gbps"] = round(bytes_v / dur_v, 2)
         label = ev["event"]
-        if int(ev.get("layer", -1)) >= 0:
-            label = f"{label} L{ev['layer']}"
+        if layer_v >= 0:
+            label = f"{label} L{layer_v}"
         trace_events.append({
             "ph": "X",
             "pid": pid,
             "tid": tid_num,
             "cat": ev["lane"],
             "name": label,
-            "ts": round(int(ev["ts_ns"]) / 1e3, 3),
-            "dur": round(int(ev["dur_ns"]) / 1e3, 3),
+            "ts": round(ts_v / 1e3, 3),
+            "dur": round(dur_v / 1e3, 3),
             "args": args,
         })
 
-    out.write_text(json.dumps({"traceEvents": trace_events}, separators=(",", ":")), encoding="utf-8")
+    out.write_text(json.dumps({"traceEvents": trace_events}, separators=(",", ":"), allow_nan=False), encoding="utf-8")
     return out
 
 
@@ -633,12 +699,24 @@ def stream_profile(
     perfetto_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run an owned engine under Tier 2 (`SUSHI_TIMELINE_TRACE`) and/or Tier 1 (`xctrace`), then analyze."""
+    if type(seconds) is not int or not (1 <= seconds <= 600):
+        raise ValueError("seconds must be an integer in [1, 600]")
+    start_s = _parse_nonneg_seconds(start_after, "start_after", allow_zero=True)
+    end_s = _parse_nonneg_seconds(end_before, "end_before", allow_zero=False)
+    if start_s is not None and end_s is not None and end_s <= start_s:
+        raise ValueError("end_before must be greater than start_after")
+    ceiling_gbs = _validate_nvme_ceiling(nvme_ceiling_gbs)
+    if thermal_gate_c is not None:
+        validate_thermal_gate_c(thermal_gate_c)
+    if use_xctrace and (sys.platform != "darwin" or not shutil.which("xcrun")):
+        raise ValueError("xctrace stream profiling requires macOS and Xcode xctrace")
+
     manifest, command, cwd, executable_hash, _, frozen = engine._manifest(Path(manifest_path))
     if manifest.get("capture"):
         raise ValueError("stream profile cannot use capture options")
     out = Path(output).expanduser().absolute()
-    out.mkdir(mode=0o700, parents=True, exist_ok=False)
-    _save(out / "manifest.json", manifest)
+    if out.exists():
+        raise FileExistsError(f"Output directory already exists: {out}")
 
     engine_name = manifest.get("engine")
     bench_output = (out / "sushi-bench") if engine_name == "sushi" else None
@@ -650,22 +728,21 @@ def stream_profile(
         launch_env["SUSHI_TIMELINE_TRACE"] = str(timeline_file)
     environment = {**os.environ, **launch_env}
     _check_clean_environment(environment, "stream profile")
+    xctrace_env = _xctrace_env_args(launch_env) if use_xctrace else []
+
+    out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    _save(out / "manifest.json", manifest)
 
     gate_info = wait_thermal_gate(thermal_gate_c) if thermal_gate_c is not None else None
     recorder = ClockThermalRecorder() if thermal_gate_c is not None else None
-    if recorder is not None:
-        recorder.start()
 
     trace_path = out / "stream.trace"
     if use_xctrace:
-        if sys.platform != "darwin" or not shutil.which("xcrun"):
-            raise ValueError("xctrace stream profiling requires macOS and Xcode xctrace")
-        xctrace_env = _xctrace_env_args(launch_env)
         run_cmd = [
             "xcrun", "xctrace", "record",
             "--template", "Metal System Trace",
             "--instrument", "File Activity",
-            "--time-limit", f"{int(seconds)}s",
+            "--time-limit", f"{seconds}s",
             "--no-prompt", *xctrace_env,
             "--output", str(trace_path),
             "--launch", "--", *argv,
@@ -676,13 +753,15 @@ def stream_profile(
     log_path = out / "run.log"
     telemetry = None
     try:
+        if recorder is not None:
+            recorder.start()
         with log_path.open("wb") as log_stream:
             proc = subprocess.Popen(
                 run_cmd, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
                 stdout=log_stream, stderr=subprocess.STDOUT, start_new_session=True,
             )
             try:
-                proc.wait(timeout=int(seconds) + 180)
+                proc.wait(timeout=seconds + 180)
             except BaseException as exc:
                 _terminate_process_group(proc)
                 if isinstance(exc, subprocess.TimeoutExpired):
@@ -705,7 +784,7 @@ def stream_profile(
         events.extend(parse_timeline_jsonl(timeline_file, start_after=start_after, end_before=end_before))
     elif use_xctrace and trace_path.exists():
         target = _launched_process(trace_path, out)
-        # Export Metal intervals + File Activity XML
+        raw_xc_events: list[dict[str, Any]] = []
         for schema, fname, kind in (
             ("metal-gpu-intervals", "gpu-intervals.xml", "gpu"),
             ("syscall", "file-activity.xml", "ssd"),
@@ -718,16 +797,18 @@ def stream_profile(
             if exp.returncode == 0 and exp.stdout.strip():
                 _write_private(out / fname, exp.stdout)
                 if kind == "gpu":
-                    for row in parse_metal_intervals(exp.stdout, target["pid"]):
+                    parsed_gpu = parse_metal_intervals(exp.stdout, target["pid"])
+                    for row in parsed_gpu.get("intervals", []):
                         if row.get("gpu_active") and row["end_ns"] > row["start_ns"]:
-                            events.append({
+                            raw_xc_events.append({
                                 "v": 1, "ts_ns": row["start_ns"], "dur_ns": row["end_ns"] - row["start_ns"],
                                 "lane": "gpu", "event": "gpu.pass", "tid": "gpu0", "layer": -1, "bytes": 0, "meta": {},
                             })
                 else:
-                    events.extend(parse_xctrace_file_activity(exp.stdout, pid=target["pid"]))
+                    raw_xc_events.extend(parse_xctrace_file_activity(exp.stdout, pid=target["pid"]))
+        events = _window_normalize_events(raw_xc_events, start_s=start_s, end_s=end_s)
 
-    report = analyze_stream_timeline(events, nvme_ceiling_gbs=nvme_ceiling_gbs)
+    report = analyze_stream_timeline(events, nvme_ceiling_gbs=ceiling_gbs)
     report["output_dir"] = str(out)
     if timeline_file.is_file():
         report["timeline_path"] = str(timeline_file)

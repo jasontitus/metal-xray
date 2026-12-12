@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -85,9 +86,12 @@ class SkillAndExportTests(unittest.TestCase):
             dst_script = copied / "metal-xray"
             shutil.copy2(SKILL_DIR / "scripts" / "metal-xray", dst_script)
             os.chmod(dst_script, 0o755)
+            pybin = Path(tmp) / "pybin"
+            pybin.mkdir()
+            (pybin / "python3").symlink_to(sys.executable)
             env = dict(os.environ)
-            # Put ONLY the copied script dir + basic system dirs on PATH (no pip metal-xray)
-            env["PATH"] = f"{copied}:/usr/bin:/bin"
+            # Put ONLY the copied script dir + pybin + basic system dirs on PATH (no pip metal-xray)
+            env["PATH"] = f"{copied}:{pybin}:/usr/bin:/bin"
             env.pop("VIRTUAL_ENV", None)
             proc = subprocess.run(
                 ["/bin/sh", str(dst_script), "--version"],

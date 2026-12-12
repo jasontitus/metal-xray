@@ -1,0 +1,60 @@
+#!/bin/sh
+# Self-contained launcher for `cpu-xray` (resolves symlinks from `~/.claude/skills/cpu-xray` or `~/.agents/skills/cpu-xray`,
+# respects active virtualenvs, and avoids self-recursive or ping-pong PATH execution when installed by copy).
+set -e
+
+FIND_PY=""
+for cand in "${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}" "$(command -v python3 2>/dev/null || true)" "/usr/bin/python3"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+        FIND_PY="$cand"
+        break
+    fi
+done
+
+if [ -z "$FIND_PY" ]; then
+    echo "Error: python3 not found on PATH" >&2
+    exit 1
+fi
+
+SELF_REAL="$("$FIND_PY" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$0" 2>/dev/null || true)"
+REPO_ROOT="$("$FIND_PY" -c 'import os, pathlib, sys; print(pathlib.Path(os.path.realpath(sys.argv[1])).parents[3])' "$0" 2>/dev/null || true)"
+
+if [ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT/src/cpu_xray" ]; then
+    if [ -n "${VIRTUAL_ENV:-}" ] && [ -x "$VIRTUAL_ENV/bin/python" ]; then
+        PY_BIN="$VIRTUAL_ENV/bin/python"
+    elif [ -x "$REPO_ROOT/.venv/bin/python" ]; then
+        PY_BIN="$REPO_ROOT/.venv/bin/python"
+    else
+        PY_BIN="$FIND_PY"
+    fi
+    PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" exec "$PY_BIN" -m cpu_xray.cli "$@"
+fi
+
+# Fallback to an installed `cpu-xray` binary on PATH, skipping our own directory/realpath and passing shrunk PATH to prevent ping-pong recursion.
+FOUND_AND_PATH="$("$FIND_PY" -c '
+import os, sys
+self_real, bin_name = sys.argv[1], sys.argv[2]
+self_dir = os.path.dirname(self_real) if self_real else ""
+kept, found = [], ""
+for p in os.environ.get("PATH", "").split(os.pathsep):
+    if not p:
+        continue
+    cand = os.path.join(p, bin_name)
+    cand_real = os.path.realpath(cand) if os.path.exists(cand) else ""
+    if (self_dir and os.path.realpath(p) == self_dir) or (self_real and cand_real == self_real):
+        continue
+    kept.append(p)
+    if not found and os.path.isfile(cand) and os.access(cand, os.X_OK):
+        found = cand
+print(found)
+print(os.pathsep.join(kept))
+' "$SELF_REAL" "cpu-xray" 2>/dev/null || true)"
+
+FOUND="$(printf '%s\n' "$FOUND_AND_PATH" | sed -n '1p')"
+CLEAN_PATH="$(printf '%s\n' "$FOUND_AND_PATH" | sed -n '2p')"
+if [ -n "$FOUND" ]; then
+    PATH="$CLEAN_PATH" exec "$FOUND" "$@"
+fi
+
+echo "Error: could not locate cpu_xray package from $0 (install with 'pip install -e .' or symlink skills/cpu-xray from the repo checkout)" >&2
+exit 1

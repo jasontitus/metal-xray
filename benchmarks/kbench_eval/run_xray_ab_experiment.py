@@ -63,7 +63,7 @@ from metal_xray import (  # noqa: E402
 
 # Placeholder; point it at your own scoring Mac.
 MINI_HOST = os.environ.get("METAL_XRAY_SCORING_HOST", "m4-mini.local")
-MINI_EXT_ROOT = "/Volumes/FastExt/inkling-adaptive-loop"
+MINI_EXT_ROOT = os.environ.get("METAL_XRAY_KBENCH_REMOTE_ROOT", "/path/to/remote-kbench-root")
 M4_CALIBRATED_FAST_MARGIN = 1.1093
 
 # Stratified 16-task `dev40` panel (4 slow/modest correct + 4 compile_error + 4 incorrect + 4 fast anchors)

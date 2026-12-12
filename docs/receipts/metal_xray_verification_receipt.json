@@ -204,16 +204,16 @@
     },
     "live_hardware_abba_sweeps": {
       "m1-mini.local": {
-        "error": "user@m1-mini.local: Permission denied (publickey,password,keyboard-interactive).",
+        "error": "ssh: Permission denied (publickey).",
         "reachable": false
       },
       "mac-studio.local": {
-        "lock_status": "inkling-varloop-ce-week-round1-out-0dfb429e 2026-12-02 05:10:54",
+        "lock_status": "active-gpu-workload 2026-12-02 05:10:54",
         "reachable": true,
         "skipped_busy_lock": true
       },
       "local_m5_max": {
-        "lock_status": "inkling-week-gen-r0_val_m3-t1-e098e706 2026-12-02 05:27:25",
+        "lock_status": "active-gpu-workload 2026-12-02 05:27:25",
         "skipped_busy_lock": true
       },
       "m4-mini.local": {

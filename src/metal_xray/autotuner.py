@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import signal
 import tempfile
@@ -371,11 +372,11 @@ _WORKLOAD_INSPECT_SH = (
     'lavg=$(/usr/sbin/sysctl -n vm.loadavg 2>/dev/null | LC_ALL=C /usr/bin/awk \'{print $2}\' || true); '
     '[ -n "$lavg" ] && printf "LOAD1=%s\\n" "$lavg"; '
     'self_pid=$$; '
-    'busy=$(LC_ALL=C ps -axww -o pid=,pcpu=,command= 2>/dev/null | LC_ALL=C /usr/bin/awk -v sp="$self_pid" \''
+    'busy=$(LC_ALL=C ps axww -o pid=,pcpu=,command= 2>/dev/null | LC_ALL=C /usr/bin/awk -v sp="$self_pid" \''
     '$1 == sp { next } '
     # Our own status/probe shells (and their command-substitution subshells) carry this marker.
     '/METAL_XRAY_OWNED/ { next } '
-    '$3 ~ /(^|\\/)g?awk$/ || ($3 ~ /(^|\\/)ps$/ && $4 ~ /^-ax/) { next } '
+    '$3 ~ /(^|\\/)g?awk$/ || ($3 ~ /(^|\\/)ps$/ && $4 ~ /^-?ax/) { next } '
     '$3 ~ /(^|\\/)(tail|head|cat|less|more|grep|egrep|fgrep|rg)$/ { next } '
     '/(^|\\/| )gpu-lock\\.sh[[:space:]]+(run|acquire|release|status|break|rule)([[:space:]]|$)/ { next } '
     '/(train_.*mlx|varloop|eval_kbench|kbench\\.py|llmprobe|sushi-ubench|metal_runner|llama-(bench|cli|batched-bench|perplexity)|mlx_lm\\.(benchmark|generate|lora|evaluate|chat)|zig[[:space:]]+build)/ && ($2 + 0 >= 0.5) { print; next } '
@@ -395,7 +396,7 @@ OWNED_PROCESS_MARKER = "METAL_XRAY_OWNED"
 # running job: GPU-job names must also be using some CPU.
 GPU_JOB_MIN_PCPU = 0.5
 _LOCAL_SKIP_WORKLOAD_RE = re.compile(
-    r"^\s*\d+\s+[0-9.,]+\s+(?:(?:/[^\s]*/)?(?:g?awk|ps)\s+-ax|"
+    r"^\s*\d+\s+[0-9.,]+\s+(?:(?:/[^\s]*/)?(?:g?awk|ps)\s+-?ax|"
     r"(?:/[^\s]*/)?(?:tail|head|cat|less|more|grep|egrep|fgrep|rg)(?:\s|$)|"
     r"(?:/bin/bash\s+)?(?:/[^\s]*/)?gpu-lock\.sh\s+(?:run|acquire|release|status|break|rule)(?:\s|$))"
 )
@@ -476,7 +477,8 @@ def local_worker_hygiene(lock_sh: Path | None = None) -> dict[str, Any]:
         pass
     try:
         ps_env = {**os.environ, "LC_ALL": "C"} if _run_owned is _DEFAULT_RUN_OWNED else None
-        p = _run_owned(["/bin/ps", "-axww", "-o", "pid=,pcpu=,command="], timeout=4, env=ps_env)
+        ps_bin = shutil.which("ps") or "/bin/ps"
+        p = _run_owned([ps_bin, "axww", "-o", "pid=,pcpu=,command="], timeout=4, env=ps_env)
         for line in p.stdout.splitlines():
             stripped = line.strip()
             if not stripped or _LOCAL_SKIP_WORKLOAD_RE.search(stripped) or OWNED_PROCESS_MARKER in stripped:

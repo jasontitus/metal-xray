@@ -6,6 +6,7 @@ import shlex
 import signal
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -415,7 +416,7 @@ class AcquisitionSafetyTests(unittest.TestCase):
             )
 
         with patch.object(autotuner, "_run_owned", return_value=BusyGpuOnly()):
-            status = autotuner.check_remote_worker_status("macstudio.local")
+            status = autotuner.check_remote_worker_status("mac-studio.local")
         self.assertTrue(status["lock_free"])
         self.assertEqual(status["gpu_utilization_pct"], 98)
         self.assertEqual(status["gpu_in_use_gib"], 40.37)
@@ -425,7 +426,7 @@ class AcquisitionSafetyTests(unittest.TestCase):
         # run_probe_on_remote_mac with require_free_lock=True must refuse a contended host even if lock_free=True
         with patch.object(autotuner, "check_remote_worker_status", return_value=status), \
              patch.object(autotuner, "_run_owned") as run_ssh:
-            skipped = autotuner.run_probe_on_remote_mac("macstudio.local", {"mode": "sweep"}, require_free_lock=True)
+            skipped = autotuner.run_probe_on_remote_mac("mac-studio.local", {"mode": "sweep"}, require_free_lock=True)
         self.assertFalse(skipped["ok"])
         self.assertTrue(skipped["skipped_busy_lock"])
         self.assertEqual(skipped["gpu_utilization_pct"], 98)
@@ -502,9 +503,17 @@ class AcquisitionSafetyTests(unittest.TestCase):
         self.assertIn('GPU_LOCK_SETTLE_MAX_S="${GPU_LOCK_SETTLE_MAX_S:-0}"', captured["script"])
         self.assertIn(".compiler_sha256", captured["script"])
 
-    @unittest.skipUnless(shutil.which("ps") and os.path.exists("/usr/bin/awk") and os.path.exists("/bin/ps"),
+    @unittest.skipUnless(shutil.which("ps") and os.path.exists("/usr/bin/awk"),
                          "needs ps and /usr/bin/awk")
     def test_workload_scan_ignores_itself_and_idle_name_matches(self):
+        ps_bin = shutil.which("ps") or "/bin/ps"
+        try:
+            probe = subprocess.run([ps_bin, "axww", "-o", "pid="], capture_output=True, text=True, timeout=4)
+        except OSError as exc:
+            self.skipTest(f"ps execution blocked by sandbox: {exc}")
+        if probe.returncode != 0 or str(os.getpid()) not in probe.stdout.split():
+            self.skipTest("ps process listing unavailable in this sandbox")
+        other_pre_pids = set(probe.stdout.split()) - {str(os.getpid())}
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "train_qwen_mlx.log"
             log.write_text("", encoding="utf-8")
@@ -525,10 +534,16 @@ class AcquisitionSafetyTests(unittest.TestCase):
                 time.sleep(0.3)
         flagged = [line for line in remote.splitlines() if line.startswith("WORKLOADS=")]
         self.assertEqual(len(flagged), 1, remote)
-        # Exactly the busy job: not this scan's own shell or subshells, not the idle pager.
-        self.assertEqual([entry.split()[0] for entry in flagged[0][len("WORKLOADS="):].split("\\n")],
-                         [str(busy.pid)])
-        self.assertEqual([entry.split()[0] for entry in local], [str(busy.pid)])
+        # Exactly the busy job (excluding any pre-existing unrelated server on the developer host):
+        # not this process, not this scan's own shell or subshells, and not the idle pager.
+        remote_pids = [
+            entry.split()[0]
+            for entry in flagged[0][len("WORKLOADS="):].split("\\n")
+            if entry.split()[0] not in other_pre_pids
+        ]
+        local_pids = [entry.split()[0] for entry in local if entry.split()[0] not in other_pre_pids]
+        self.assertEqual(remote_pids, [str(busy.pid)])
+        self.assertEqual(local_pids, [str(busy.pid)])
 
     def test_lock_script_presence_is_reported_locally_and_remotely(self):
         class Status:
@@ -583,6 +598,7 @@ class AcquisitionSafetyTests(unittest.TestCase):
             self.assertEqual(accepted.returncode, 0, accepted.stderr)
             self.assertEqual(fresh.stat().st_mode & 0o777, 0o700)
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS Metal runner and capture caches")
     def test_warm_air_runner_and_capture_caches_spawn_zero_subprocesses_and_detect_tampering(self):
         from metal_xray import air_analyzer, capture
 

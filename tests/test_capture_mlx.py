@@ -24,10 +24,8 @@ import unittest
 from metal_xray import capture_mlx, capture_mlx_serve
 
 
-_SOURCE = Path(os.environ.get(
-    "MLX_CAPTURE_SOURCE_ROOT",
-    str(Path.home() / ".local/share/looped-qwen4/native/mlx-serve/lib/mlx-src"),
-))
+_SOURCE_ENV = os.environ.get("MLX_CAPTURE_SOURCE_ROOT", "").strip()
+_SOURCE = Path(_SOURCE_ENV) if _SOURCE_ENV else Path("/nonexistent/mlx-capture-source-root")
 _SUPPORT = Path(capture_mlx.__file__).parent / "native" / "capture_mlx_support.h"
 
 
@@ -179,8 +177,8 @@ def _is_accessible_file(path: Path) -> bool:
         return False
 
 
-@unittest.skipUnless(_is_accessible_file(_SOURCE / "mlx/scheduler.cpp"),
-                     "reviewed MLX source checkout unavailable")
+@unittest.skipUnless(bool(_SOURCE_ENV) and _is_accessible_file(_SOURCE / "mlx/scheduler.cpp"),
+                     "reviewed MLX source checkout unavailable; set MLX_CAPTURE_SOURCE_ROOT")
 class TestMLXRequestWorkers(_HostCompiler):
     def test_unicode_include_and_queued_request_phase_ownership(self) -> None:
         with tempfile.TemporaryDirectory(prefix="mlx-请求-") as temp:
@@ -258,7 +256,11 @@ int main() {
         self.assertEqual(validations, contexts[:3])
 
 
-@unittest.skipUnless((_SOURCE / "mlx/backend/metal/device.cpp").is_file(),
+def _has_mlx_source() -> bool:
+    return bool(_SOURCE_ENV) and _is_accessible_file(_SOURCE / "mlx/backend/metal/device.cpp")
+
+
+@unittest.skipUnless(_has_mlx_source(),
                      "reviewed MLX source checkout unavailable; set MLX_CAPTURE_SOURCE_ROOT")
 class TestMLXTransformedMethods(_HostCompiler):
     def test_inline_setters_and_exact_dispatch_boundaries_execute(self) -> None:
@@ -499,8 +501,8 @@ int main() {
                 capture_mlx.instrumentation(_SOURCE, hook)
 
 
-@unittest.skipUnless((_SOURCE.parent.parent / "build/libs.zig").is_file(),
-                     "reviewed MLX-Serve checkout is unavailable")
+@unittest.skipUnless(bool(_SOURCE_ENV) and _is_accessible_file(_SOURCE.parent.parent / "build/libs.zig"),
+                     "reviewed MLX-Serve checkout is unavailable; set MLX_CAPTURE_SOURCE_ROOT")
 class TestMLXServeExtensions(_HostCompiler):
     def test_external_waits_report_before_operations(self) -> None:
         overlay = capture_mlx_serve.instrumentation(_SOURCE.parent.parent, "/capture_hook.h")

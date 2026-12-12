@@ -510,13 +510,16 @@ def probe_live_endpoint(
     if out.exists():
         raise FileExistsError(f"Output directory already exists: {out}")
     _validate_probe_inputs(runs=runs, timeout_s=timeout_s, llmprobe_cmd=llmprobe_cmd, url=url)
+    if thermal_gate_c is not None:
+        from .thermal_guard import validate_thermal_gate_c
+        validate_thermal_gate_c(thermal_gate_c)
     out.mkdir(parents=True, exist_ok=False)
     save_path = out / "llmprobe.json"
     gate_info = wait_thermal_gate(thermal_gate_c) if thermal_gate_c is not None else None
     recorder = ClockThermalRecorder() if thermal_gate_c is not None else None
-    if recorder is not None:
-        recorder.start()
     try:
+        if recorder is not None:
+            recorder.start()
         res = _run_llmprobe_cli(
             url.strip(),
             save_path,
@@ -748,6 +751,10 @@ def run_llmprobe_abba(
         raise ValueError("lock_max_min must be an integer in 1..240")
     _validate_finite_seconds(settle_seconds, "settle_seconds", lo=0.0, hi=120.0, allow_zero=True)
     _validate_finite_seconds(ready_timeout_s, "ready_timeout_s", lo=0.0, hi=1800.0)
+    if thermal_gate_c is not None:
+        from .thermal_guard import validate_max_clock_drift_mhz, validate_thermal_gate_c
+        validate_thermal_gate_c(thermal_gate_c)
+        validate_max_clock_drift_mhz(max_clock_drift_mhz)
     _validate_probe_inputs(runs=runs, timeout_s=probe_timeout_s, llmprobe_cmd=llmprobe_cmd)
     # Validate command syntax before touching filesystem
     real_home = str(Path.home())

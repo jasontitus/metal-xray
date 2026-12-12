@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "metal-xray"
 version = "0.2.0"
-description = "Static AIR LLVM-IR analyzer, multi-generation Apple Silicon (Apple7..Apple10/Metal-4) cost model, differential micro-fuzzer, ABBA Function-Constant autotuner, and regime-aware subgraph fusion planner."
+description = "Unified Apple Silicon Metal GPU (metal-xray, stream-xray) and AArch64/x86_64 CPU (cpu-xray) profiler, compiler-forensics engine, cost model, differential verifier, and ABBA benchmark suite."
 readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "MIT"}
@@ -15,12 +15,15 @@ dependencies = []
 [project.optional-dependencies]
 proposals = ["transformers>=4.55"]
 export = ["mlx>=0.22", "numpy>=1.24", "safetensors>=0.4"]
+dependencies = ["capstone>=5,<6"]
 
 [project.scripts]
 metal-xray = "metal_xray.cli:main"
+cpu-xray = "cpu_xray.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
 metal_xray = ["native/*.mm", "native/*.h", "native/*.cpp", "native/*.zig", "native/*.metal"]
+cpu_xray = ["native/*.c", "native/*.h"]

@@ -124,6 +124,55 @@ class StreamXrayTests(unittest.TestCase):
         self.assertEqual(rep["critical_path"]["attribution_mode"], "temporal_overlap")
         self.assertAlmostEqual(rep["critical_path"]["stalled_on_ssd_ms"], 2.0)
 
+    def test_leading_trailing_stalls_strict_pid_and_validation_guards(self):
+        # 1) Leading SSD stall [0, 8ms] -> GPU pass [8ms, 10ms] -> trailing CPU verify_build [10ms, 15ms]
+        #    Plus ssd.wait_slab on ssd lane must NOT be counted as active SSD I/O or workers_observed!
+        events = [
+            {"v": 1, "ts_ns": 0,          "dur_ns": 8_000_000, "lane": "ssd", "event": "ssd.pread",        "tid": "io-0", "layer": 3, "bytes": 32 * 1024 * 1024, "meta": {}},
+            {"v": 1, "ts_ns": 0,          "dur_ns": 8_000_000, "lane": "ssd", "event": "ssd.wait_slab",    "tid": "main", "layer": 3, "bytes": 0,                "meta": {}},
+            {"v": 1, "ts_ns": 8_000_000,  "dur_ns": 2_000_000, "lane": "gpu", "event": "gpu.pass",         "tid": "gpu0", "layer": -1, "bytes": 0,               "meta": {}},
+            {"v": 1, "ts_ns": 10_000_000, "dur_ns": 5_000_000, "lane": "cpu", "event": "cpu.verify_build", "tid": "main", "layer": -1, "bytes": 0,               "meta": {}},
+        ]
+        rep = stream_xray.analyze_stream_timeline(events)
+        cp = rep["critical_path"]
+        self.assertAlmostEqual(cp["window_ms"], 15.0)
+        self.assertAlmostEqual(cp["gpu_busy_ms"], 2.0)
+        self.assertAlmostEqual(cp["stalled_on_ssd_ms"], 8.0)
+        self.assertAlmostEqual(cp["stalled_on_cpu_ms"], 5.0)
+        self.assertEqual(rep["ssd"]["workers_observed"], 1)
+        self.assertLessEqual(rep["ssd"]["wall_read_gbs"], rep["ssd"]["active_read_gbs"])
+
+        # 2) Long inline JSONL string (>1024 bytes) parses cleanly without ENAMETOOLONG,
+        #    while missing CLI file returns exit code 2 (FileNotFoundError) instead of parsing filename as JSONL!
+        long_inline = "\n".join(
+            json.dumps({"v": 1, "ts_ns": i * 1000, "dur_ns": 500, "lane": "gpu", "event": "gpu.pass", "tid": "g" * 80})
+            for i in range(30)
+        )
+        parsed_inline = stream_xray.parse_timeline_jsonl(long_inline)
+        self.assertEqual(len(parsed_inline), 30)
+        with self.assertRaises(FileNotFoundError):
+            stream_xray.parse_timeline_jsonl("/nonexistent/missing_timeline.jsonl")
+
+        # 3) Fail-closed PID filtering on sentinel/missing process in parse_xctrace_file_activity
+        xml_sentinel = """<trace-query-result><node><schema name="syscall">
+<col><mnemonic>start</mnemonic></col><col><mnemonic>duration</mnemonic></col>
+<col><mnemonic>operation</mnemonic></col><col><mnemonic>bytes</mnemonic></col>
+<col><mnemonic>path</mnemonic></col><col><mnemonic>process</mnemonic></col></schema>
+<row><start>1000</start><duration>500</duration><operation fmt="pread"/><bytes>4096</bytes>
+<path fmt="/secret/other_proc"/><sentinel/></row>
+<row><start>2000</start><duration>500</duration><operation fmt="pread"/><bytes>4096</bytes>
+<path fmt="/unparsed/pid"/><process fmt="unknown_format"/></row>
+</node></trace-query-result>"""
+        self.assertEqual(stream_xray.parse_xctrace_file_activity(xml_sentinel, pid=42), [])
+
+        # 4) Reject bool ts_ns, null hits, and invalid nvme_ceiling_gbs
+        with self.assertRaises(ValueError):
+            stream_xray.parse_timeline_jsonl('{"v":1,"ts_ns":true,"dur_ns":10,"lane":"gpu","event":"gpu.pass"}\n')
+        with self.assertRaises(ValueError):
+            stream_xray.parse_timeline_jsonl('{"v":1,"ts_ns":10,"dur_ns":10,"lane":"ssd","event":"ssd.pread","meta":{"hits":null}}\n')
+        with self.assertRaises(ValueError):
+            stream_xray.analyze_stream_timeline(events, nvme_ceiling_gbs=-1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

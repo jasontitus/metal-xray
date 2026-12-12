@@ -70,7 +70,7 @@ Every candidate fused kernel was verified for numerical parity (`atol=1e-2, rtol
 
 ## 4. Provisioned Worker Status (`m1-mini.local` M1 Mac mini)
 
-- **Host:** `Macmini.localdomain` (`m1-mini.local`), `Apple M1` (`8`-core `Apple7` GPU, `8 GiB` unified RAM, `32 GiB` free SSD, `macOS 27.2`).
+- **Host:** `m1-mini-host` (`m1-mini.local`), `Apple M1` (`8`-core `Apple7` GPU, `8 GiB` unified RAM, `32 GiB` free SSD, `macOS 27.2`).
 - **Installed & Verified:**
   - Apple Command Line Tools (`clang++ 21.0.0`) + native `/tmp/metal_xray_worker/metal_runner` (`Metal.framework`, `recommendedMaxWorkingSetSize = 5.46 GiB`).
   - Python virtual environment `~/metal-xray-venv` (`Python 3.9.6` + `numpy 2.0.2`).

@@ -64,6 +64,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
 
     prep_info: dict[str, Any] = {}
     effective_code = code
+    out_fmt = getattr(args, "output_format", "json")
     if include_dirs or defines or fc_values:
         prepared, prep_info, prep_err = prepare_msl_for_analysis(
             code,
@@ -71,6 +72,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             include_dirs=include_dirs,
             defines=defines,
             function_constants=fc_values,
+            allow_remote=not args.offline,
         )
         if prepared is None:
             air = analyze_msl_source_fallback(
@@ -81,6 +83,21 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                 compile_error=prep_err,
             )
             est = evaluate_kernel_cost(air, dispatch, workloads, chip, family=args.family)
+            if getattr(args, "summary", False) or out_fmt != "json":
+                from .reporting import format_analyze_report
+                from .trace_analyzer import compact_air_summary
+                out_err: dict[str, Any] = {
+                    "backend": "compile_failed",
+                    "compile_error": prep_err,
+                    "summary": compact_air_summary(air),
+                }
+                if prep_info:
+                    out_err["preprocessing"] = prep_info
+                if out_fmt == "json":
+                    print(json.dumps(out_err, indent=2))
+                else:
+                    print(format_analyze_report(out_err, fmt=out_fmt))
+                return 2
             out = {
                 "backend": "compile_failed",
                 "compile_error": prep_err,
@@ -106,7 +123,6 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             air.pso_static_tg_bytes = int(rows[0]["pso_static_tg_bytes"])
 
     est = evaluate_kernel_cost(air, dispatch, workloads, chip, family=args.family)
-    out_fmt = getattr(args, "output_format", "json")
     if getattr(args, "summary", False) or out_fmt != "json":
         from .reporting import format_analyze_report
         from .trace_analyzer import compact_air_summary
@@ -170,7 +186,7 @@ def cmd_analyze_trace(args: argparse.Namespace) -> int:
 def cmd_stream_analyze(args: argparse.Namespace) -> int:
     from .reporting import format_stream_report
     from .stream_xray import analyze_stream_timeline, export_perfetto_trace, parse_timeline_jsonl
-    events = parse_timeline_jsonl(args.timeline, start_after=args.start_after, end_before=args.end_before)
+    events = parse_timeline_jsonl(Path(args.timeline), start_after=args.start_after, end_before=args.end_before)
     report = analyze_stream_timeline(events, nvme_ceiling_gbs=args.nvme_ceiling_gbs)
     if args.perfetto and events:
         pf = export_perfetto_trace(events, args.perfetto)
@@ -808,7 +824,7 @@ def build_parser() -> argparse.ArgumentParser:
     pk.add_argument("--cache", default=None, help="Pick cache path (default: $METAL_XRAY_PICK_CACHE or ~/.metal-xray/pick.json)")
     pk.add_argument("--force", action="store_true", help="Re-time even when this device has a cached pick")
     pk.add_argument("--host", default=None, help="Run the probe on this SSH host instead of locally")
-    pk.add_argument("--hosts", default=None, help="Comma-separated target hosts (e.g. local,m1-mini.local) to probe concurrently in parallel")
+    pk.add_argument("--hosts", default=None, help="Comma-separated target hosts (e.g. local,worker-a) to probe concurrently in parallel")
     pk.add_argument("--rounds", type=int, default=5, help="Paired ABBA rounds (two variants)")
     pk.add_argument("--repeats", type=int, default=20, help="Dispatches per sample")
     pk.add_argument("--warmup", type=int, default=6)

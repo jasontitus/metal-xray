@@ -5,12 +5,13 @@ from typing import Any
 
 
 def short_kernel_name(name: str, max_len: int = 44) -> str:
-    """Trim redundant `sushi_k_` prefix and `__dtype` suffix for readable tables."""
+    """Trim redundant `sushi_k_` prefix and trailing `__dtype` suffix for readable tables."""
     clean = name
     if clean.startswith("sushi_k_"):
         clean = clean[len("sushi_k_"):]
-    if "__" in clean:
-        clean = clean.split("__", 1)[0]
+    sep_idx = clean.find("__", 1)
+    if sep_idx > 0:
+        clean = clean[:sep_idx]
     if len(clean) > max_len:
         return clean[: max_len - 1] + "…"
     return clean
@@ -28,26 +29,35 @@ def tg_occupancy_tier(tg_bytes: int | None) -> str:
         return f"{tg_bytes:,} B (3 TG/c)"
     if tg_bytes <= 16384:
         return f"{tg_bytes:,} B (2 TG/c)"
+    if tg_bytes > 32768:
+        return f"{tg_bytes:,} B (>32 KiB limit!)"
     return f"{tg_bytes:,} B (1 TG/c)"
 
 
+def _sanitize_cell(cell: Any, *, markdown: bool) -> str:
+    text = str(cell).replace("\r", " ").replace("\n", " ")
+    return text.replace("|", "\\|") if markdown else text
+
+
 def _render_table(headers: list[str], rows: list[list[str]], *, markdown: bool) -> str:
-    widths = [len(h) for h in headers]
-    for row in rows:
+    clean_headers = [_sanitize_cell(h, markdown=markdown) for h in headers]
+    clean_rows = [[_sanitize_cell(c, markdown=markdown) for c in row] for row in rows]
+    widths = [len(h) for h in clean_headers]
+    for row in clean_rows:
         for i, cell in enumerate(row):
             if i < len(widths):
                 widths[i] = max(widths[i], len(cell))
     if markdown:
         lines = [
-            "| " + " | ".join(headers) + " |",
-            "| " + " | ".join("---" for _ in headers) + " |",
+            "| " + " | ".join(clean_headers) + " |",
+            "| " + " | ".join("---" for _ in clean_headers) + " |",
         ]
-        for row in rows:
+        for row in clean_rows:
             lines.append("| " + " | ".join(row) + " |")
         return "\n".join(lines)
     fmt = "  ".join(f"{{:<{w}}}" for w in widths)
-    lines = [fmt.format(*headers), "  ".join("-" * w for w in widths)]
-    for row in rows:
+    lines = [fmt.format(*clean_headers), "  ".join("-" * w for w in widths)]
+    for row in clean_rows:
         lines.append(fmt.format(*row))
     return "\n".join(lines)
 

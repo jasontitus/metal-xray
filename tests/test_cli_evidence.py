@@ -2,14 +2,26 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import functools
 import io
 import json
 from pathlib import Path
+import shutil
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from metal_xray import air_analyzer
 from metal_xray.cli import main
+
+
+@functools.lru_cache(maxsize=1)
+def _has_local_xcrun_metal() -> bool:
+    if sys.platform != "darwin" or shutil.which("xcrun") is None:
+        return False
+    ident = air_analyzer._toolchain_identity()
+    return bool(ident.get("compiler_path") and ident.get("compiler_version"))
 
 
 class EvidenceCommandTests(unittest.TestCase):
@@ -241,7 +253,7 @@ class EvidenceCommandTests(unittest.TestCase):
             specialize_function_constants,
         )
 
-        # Unit validation checks
+        # Unit validation checks (run on every platform including Linux CI)
         self.assertEqual(normalize_defines(["FOO", "BAR=42"]), ("FOO", "BAR=42"))
         for bad_def in ("", "-I/tmp", "1BAD", "FOO\x00BAR"):
             with self.subTest(bad_def=bad_def), self.assertRaises(ValueError):
@@ -257,15 +269,28 @@ class EvidenceCommandTests(unittest.TestCase):
             parse_function_constants(["notanint=1"])
 
         src = (
-            "constant int FC_GS [[function_constant(0)]];\n"
+            "// constant int COMMENTED [[function_constant(0)]];\n"
+            "constant int FC_GS [[function_constant(0)]] = 32;\n"
             "constant bool FC_FAST [[function_constant(1)]];\n"
+            "constant uint FC_OPT [[function_constant(2)]];\n"
             "constant bool HAS_FAST = is_function_constant_defined(FC_FAST);\n"
+            "constant bool HAS_OPT = is_function_constant_defined(FC_OPT);\n"
         )
         spec, meta = specialize_function_constants(src, {0: 64, 1: True, 9: 1})
         self.assertIn("constant constexpr int FC_GS = 64;", spec)
         self.assertIn("constant constexpr bool FC_FAST = true;", spec)
         self.assertIn("constant bool HAS_FAST = true;", spec)
+        self.assertIn("constant bool HAS_OPT = false;", spec)
+        self.assertNotIn("FC_OPT [[function_constant", spec)
+        self.assertIn("// constant int COMMENTED [[function_constant(0)]];", spec)
         self.assertEqual(meta["unmatched_indices"], [9])
+        with self.assertRaises(ValueError):
+            specialize_function_constants("constant uint FC_U [[function_constant(0)]];", {0: -1})
+        with self.assertRaises(ValueError):
+            specialize_function_constants("constant uint FC_U [[function_constant(0)]];", {0: True})
+
+        if not _has_local_xcrun_metal():
+            self.skipTest("xcrun metal compiler unavailable on this host/sandbox")
 
         # End-to-end local compile with -I, -D, and --fc eliminating dead branch & resolving FCs
         with tempfile.TemporaryDirectory() as directory:
@@ -293,6 +318,7 @@ class EvidenceCommandTests(unittest.TestCase):
             )
             code, out, err = self.invoke([
                 "analyze", str(kernel), "--offline",
+                "--chip", "m2_max_38c",
                 "-I", str(inc),
                 "-D", "MY_SCALE=2",
                 "--fc", "0=8",

@@ -1,10 +1,13 @@
 """Unit & integration tests for P1 features: trace-to-AIR hotspot joining, actionable AIR details, and thermal/clock guards."""
 from __future__ import annotations
 
+import functools
 import io
 import json
 import os
 from pathlib import Path
+import shutil
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -13,8 +16,18 @@ from unittest.mock import patch
 from metal_xray import air_analyzer, cli, engine_profile, reporting, thermal_guard, trace_analyzer
 
 
+@functools.lru_cache(maxsize=1)
+def _has_local_xcrun_metal() -> bool:
+    if sys.platform != "darwin" or shutil.which("xcrun") is None:
+        return False
+    ident = air_analyzer._toolchain_identity()
+    return bool(ident.get("compiler_path") and ident.get("compiler_version"))
+
+
 class AirDiagnosticsAndMatchingTests(unittest.TestCase):
     def test_mangled_prefix_and_glob_matching_and_clean_kernel_errors(self):
+        if not _has_local_xcrun_metal():
+            self.skipTest("xcrun metal compiler unavailable on this host/sandbox")
         with tempfile.TemporaryDirectory() as directory:
             src = (
                 "#include <metal_stdlib>\n"
@@ -73,6 +86,8 @@ class AnalyzeTraceAndSummaryTests(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def test_analyze_trace_joins_xml_and_json_with_metal_sources(self):
+        if not _has_local_xcrun_metal():
+            self.skipTest("xcrun metal compiler unavailable on this host/sandbox")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             src_dir = root / "shaders"
@@ -104,6 +119,7 @@ class AnalyzeTraceAndSummaryTests(unittest.TestCase):
             )
             code, out, err = self.invoke([
                 "analyze-trace", str(xml_path),
+                "--chip", "m2_max_38c",
                 "--start-after", "2.0",
                 "--source-dir", str(src_dir),
                 "--top", "5",
@@ -121,7 +137,7 @@ class AnalyzeTraceAndSummaryTests(unittest.TestCase):
 
             # Also verify analyze --summary returns exit 0 on clean compile
             code2, out2, err2 = self.invoke([
-                "analyze", str(kernel_file), "--function", "hot_demo", "--summary", "--offline",
+                "analyze", str(kernel_file), "--chip", "m2_max_38c", "--function", "hot_demo", "--summary", "--offline",
             ])
             self.assertEqual(code2, 0, err2 or out2)
             parsed2 = json.loads(out2)
@@ -177,6 +193,13 @@ class ThermalGuardTests(unittest.TestCase):
         self.assertFalse(unavail["available"])
         self.assertFalse(unavail["passed"])
 
+        # Sensorless macmon sample (no die temps) returns available=False immediately without looping 180s
+        with patch.object(thermal_guard, "read_macmon_sample", return_value={"gpu_mhz": 1500.0}):
+            no_temp = thermal_guard.wait_thermal_gate(50.0, timeout_s=30.0, poll_s=1.0)
+        self.assertFalse(no_temp["available"])
+        self.assertFalse(no_temp["passed"])
+        self.assertIn("temperature", no_temp["reason"])
+
     def test_cli_llmprobe_forwards_thermal_gate_flags(self):
         seen = {}
 
@@ -203,6 +226,8 @@ class ThermalGuardTests(unittest.TestCase):
 
 class ReportingAndSushiLogTelemetryTests(unittest.TestCase):
     def test_phi_loop_pointer_attributes_buffer_names(self):
+        if not _has_local_xcrun_metal():
+            self.skipTest("xcrun metal compiler unavailable on this host/sandbox")
         src = (
             "#include <metal_stdlib>\n"
             "using namespace metal;\n"
@@ -260,6 +285,40 @@ class ReportingAndSushiLogTelemetryTests(unittest.TestCase):
         self.assertIn("+1B over 8KiB!", reporting.tg_occupancy_tier(8193))
         self.assertIn("2 TG/c", reporting.tg_occupancy_tier(16384))
         self.assertIn("1 TG/c", reporting.tg_occupancy_tier(24064))
+        self.assertIn(">32 KiB limit!", reporting.tg_occupancy_tier(40960))
+        self.assertEqual(reporting.short_kernel_name("__mlx_sdpa"), "__mlx_sdpa")
+        self.assertEqual(reporting.short_kernel_name("__mlx_sdpa__bf16"), "__mlx_sdpa")
+
+        # Verify shader-profile Markdown formatter includes buckets & engine telemetry (runs on Linux CI too)
+        sp_md = reporting.format_shader_profile_report({
+            "ok": True,
+            "total_seconds": 0.98,
+            "matched_rows": 49807,
+            "kernels": [{"name": "sushi_k_sushi_exl3_rows_nax_16_1_2__u8", "share": 0.2628, "seconds": 0.2578, "samples": 3513, "avg_us": 73.4}],
+            "buckets": [{"start_s": 4.0, "end_s": 6.0, "total_ms": 180.0, "samples": 9000, "top_kernels": [{"name": "sushi_k_sushi_exl3_rows_nax_16_1_2__u8", "share": 0.26}]}],
+            "suggested_steady_state_start_s": 4.0,
+            "engine_telemetry": {"gpu_busy_pct": 91, "gpu_busy_ms": 1851, "gpu_idle_ms": 176, "decode_tok_s": 267.6},
+            "telemetry": {"available": True, "gpu_mhz_median": 1619.0, "gpu_mhz_min": 1615.0, "gpu_temp_start_c": 41.0, "gpu_temp_peak_c": 56.0, "cpu_temp_peak_c": 54.0},
+        }, fmt="markdown")
+        self.assertIn("Shader Profile", sp_md)
+
+        # Verify trace_analyzer does not cross-wire mismatched __dtype specializations and marks ok=False when analyzed_count==0
+        with tempfile.TemporaryDirectory() as tmp_idx:
+            troot = Path(tmp_idx)
+            (troot / "mm.metal").write_text("[[kernel]] void my_matmul__fp32() {}\n// kernel void fake_comment() {}\n", encoding="utf-8")
+            idx_map = trace_analyzer.index_metal_sources([troot])
+            self.assertIn("my_matmul__fp32", idx_map)
+            self.assertNotIn("fake_comment", idx_map)
+            p_mismatch, _ = trace_analyzer._resolve_kernel_source("my_matmul__int4", idx_map)
+            self.assertIsNone(p_mismatch)
+            tjson = troot / "t.json"
+            tjson.write_text(json.dumps({"kernels": [{"name": "my_matmul__int4", "share": 1.0, "seconds": 0.1, "samples": 1}]}), encoding="utf-8")
+            unmatched_rep = trace_analyzer.analyze_trace_hotspots(tjson, [troot], chip_id="m2_max_38c")
+            self.assertFalse(unmatched_rep["ok"])
+            self.assertEqual(unmatched_rep["analyzed_count"], 0)
+
+        if not _has_local_xcrun_metal():
+            self.skipTest("xcrun metal compiler unavailable on this host/sandbox")
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -290,6 +349,7 @@ class ReportingAndSushiLogTelemetryTests(unittest.TestCase):
             with redirect_stdout(out):
                 code = cli.main([
                     "analyze-trace", str(trace_json),
+                    "--chip", "m2_max_38c",
                     "--source-dir", str(kernel_file),
                     "--format", "markdown",
                     "--report-md", str(md_out),
@@ -305,21 +365,9 @@ class ReportingAndSushiLogTelemetryTests(unittest.TestCase):
             # Verify analyze --format table exits 0 cleanly
             out2 = io.StringIO()
             with redirect_stdout(out2):
-                code2 = cli.main(["analyze", str(kernel_file), "--function", "demo_hot", "--format", "table", "--offline"])
+                code2 = cli.main(["analyze", str(kernel_file), "--chip", "m2_max_38c", "--function", "demo_hot", "--format", "table", "--offline"])
             self.assertEqual(code2, 0)
             self.assertIn("AIR Analysis: demo_hot__bf16", out2.getvalue())
-
-        # Verify shader-profile Markdown formatter includes buckets & engine telemetry
-        sp_md = reporting.format_shader_profile_report({
-            "ok": True,
-            "total_seconds": 0.98,
-            "matched_rows": 49807,
-            "kernels": [{"name": "sushi_k_sushi_exl3_rows_nax_16_1_2__u8", "share": 0.2628, "seconds": 0.2578, "samples": 3513, "avg_us": 73.4}],
-            "buckets": [{"start_s": 4.0, "end_s": 6.0, "total_ms": 180.0, "samples": 9000, "top_kernels": [{"name": "sushi_k_sushi_exl3_rows_nax_16_1_2__u8", "share": 0.26}]}],
-            "suggested_steady_state_start_s": 4.0,
-            "engine_telemetry": {"gpu_busy_pct": 91, "gpu_busy_ms": 1851, "gpu_idle_ms": 176, "decode_tok_s": 267.6},
-            "telemetry": {"available": True, "gpu_mhz_median": 1619.0, "gpu_mhz_min": 1615.0, "gpu_temp_start_c": 41.0, "gpu_temp_peak_c": 56.0, "cpu_temp_peak_c": 54.0},
-        }, fmt="markdown")
         self.assertIn("### Shader Profile", sp_md)
         self.assertIn("--start-after 4.0", sp_md)
         self.assertIn("GPU busy 91%", sp_md)

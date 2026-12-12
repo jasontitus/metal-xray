@@ -488,7 +488,8 @@ _FC_DECL_RE = re.compile(
     r"(?P<prefix>\b(?:static\s+)?constant\s+)"
     r"(?P<type>(?:(?:unsigned|signed|short|long)\s+)*[A-Za-z_][A-Za-z0-9_:<>]*)\s+"
     r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*"
-    r"\[\[\s*function_constant\s*\(\s*(?P<index>\d+)\s*\)\s*\]\]\s*;"
+    r"\[\[\s*function_constant\s*\(\s*(?P<index>\d+)\s*\)\s*\]\]\s*"
+    r"(?:=\s*(?P<default>[^;]+?)\s*)?;"
 )
 
 
@@ -582,13 +583,58 @@ def parse_function_constants(
     return parsed
 
 
-def _format_msl_fc_literal(msl_type: str, value: bool | int | float) -> str:
-    base_type = msl_type.split()[-1]
-    if base_type == "bool" or isinstance(value, bool):
-        return "true" if bool(value) else "false"
-    if isinstance(value, float):
-        return f"{value!r}f"
-    return str(value)
+_FC_INT_LIMITS: dict[str, tuple[int, int, str]] = {
+    "char": (-128, 127, ""),
+    "signed char": (-128, 127, ""),
+    "int8_t": (-128, 127, ""),
+    "uchar": (0, 255, "u"),
+    "unsigned char": (0, 255, "u"),
+    "uint8_t": (0, 255, "u"),
+    "short": (-32768, 32767, ""),
+    "signed short": (-32768, 32767, ""),
+    "int16_t": (-32768, 32767, ""),
+    "ushort": (0, 65535, "u"),
+    "unsigned short": (0, 65535, "u"),
+    "uint16_t": (0, 65535, "u"),
+    "int": (-(2**31), 2**31 - 1, ""),
+    "signed": (-(2**31), 2**31 - 1, ""),
+    "signed int": (-(2**31), 2**31 - 1, ""),
+    "int32_t": (-(2**31), 2**31 - 1, ""),
+    "uint": (0, 2**32 - 1, "u"),
+    "unsigned": (0, 2**32 - 1, "u"),
+    "unsigned int": (0, 2**32 - 1, "u"),
+    "uint32_t": (0, 2**32 - 1, "u"),
+    "long": (-(2**63), 2**63 - 1, "l"),
+    "signed long": (-(2**63), 2**63 - 1, "l"),
+    "int64_t": (-(2**63), 2**63 - 1, "l"),
+    "ulong": (0, 2**64 - 1, "ul"),
+    "unsigned long": (0, 2**64 - 1, "ul"),
+    "uint64_t": (0, 2**64 - 1, "ul"),
+    "size_t": (0, 2**64 - 1, "ul"),
+}
+
+
+def _format_msl_fc_literal(msl_type: str, value: bool | int | float, name: str = "fc") -> str:
+    norm = " ".join(msl_type.split())
+    if norm.startswith("metal::"):
+        norm = norm[len("metal::"):]
+    if norm == "bool":
+        if not isinstance(value, bool):
+            raise ValueError(f"function constant {name} ({msl_type}) requires a boolean value")
+        return "true" if value else "false"
+    if isinstance(value, bool):
+        raise ValueError(f"function constant {name} ({msl_type}) does not accept a boolean value")
+    if norm in _FC_INT_LIMITS:
+        lo, hi, suffix = _FC_INT_LIMITS[norm]
+        if not isinstance(value, int) or not (lo <= value <= hi):
+            raise ValueError(f"function constant {name} ({msl_type}) requires an integer in [{lo}, {hi}]")
+        return f"{value}{suffix}"
+    if norm in ("float", "half", "bfloat"):
+        max_abs = 65504.0 if norm == "half" else 3.4028234663852886e38
+        if not isinstance(value, (int, float)) or not math.isfinite(float(value)) or abs(float(value)) > max_abs:
+            raise ValueError(f"function constant {name} ({msl_type}) requires a finite representable float")
+        return f"{float(value)!r}f"
+    raise ValueError(f"unsupported function constant type {msl_type!r} on {name}")
 
 
 def specialize_function_constants(
@@ -596,32 +642,107 @@ def specialize_function_constants(
     fc_values: dict[int, bool | int | float],
 ) -> tuple[str, dict[str, Any]]:
     """Materialize `[[function_constant(N)]]` declarations into `constexpr` constants for AIR/PSO analysis."""
+    from .msl_source import mask_noncode
+
     if not fc_values:
         return source, {"requested": {}, "applied": {}, "unmatched_indices": []}
+    tokens = mask_noncode(source)
+    declarations: list[re.Match[str]] = list(_FC_DECL_RE.finditer(tokens))
     applied: dict[str, dict[str, Any]] = {}
     matched_indices: set[int] = set()
+    edits: list[tuple[int, int, str]] = []
+    defined_checks_by_name: dict[str, list[tuple[int, int]]] = {}
 
-    def _replace(match: re.Match[str]) -> str:
+    for chk in re.finditer(r"\bis_function_constant_defined\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)", tokens):
+        defined_checks_by_name.setdefault(chk.group(1), []).append((chk.start(), chk.end()))
+
+    for match in declarations:
         idx = int(match.group("index"))
-        if idx not in fc_values:
-            return match.group(0)
-        val = fc_values[idx]
         typ = match.group("type")
         name = match.group("name")
-        lit = _format_msl_fc_literal(typ, val)
-        matched_indices.add(idx)
-        applied[name] = {"index": idx, "value": val}
-        return f"{match.group('prefix')}constexpr {typ} {name} = {lit};"
+        prefix = match.group("prefix")
+        default_span = match.span("default") if match.group("default") is not None else None
+        if idx in fc_values:
+            val = fc_values[idx]
+            lit = _format_msl_fc_literal(typ, val, name=name)
+            matched_indices.add(idx)
+            applied[name] = {"index": idx, "value": val}
+            edits.append((match.start(), match.end(), f"{prefix}constexpr {typ} {name} = {lit};"))
+            for c_start, c_end in defined_checks_by_name.get(name, ()):
+                edits.append((c_start, c_end, "true"))
+        else:
+            for c_start, c_end in defined_checks_by_name.get(name, ()):
+                edits.append((c_start, c_end, "false"))
+            if default_span is not None:
+                default_expr = source[default_span[0]:default_span[1]].strip()
+                edits.append((match.start(), match.end(), f"{prefix}constexpr {typ} {name} = {default_expr};"))
+            else:
+                # Elide an unset optional FC declaration when its only references are inside
+                # `is_function_constant_defined(name)` checks; keep required unguarded FCs unresolved.
+                excluded_spans = [(match.start(), match.end()), *defined_checks_by_name.get(name, ())]
+                has_other_ref = any(
+                    not any(es <= ref.start() and ref.end() <= ee for es, ee in excluded_spans)
+                    for ref in re.finditer(rf"\b{re.escape(name)}\b", tokens)
+                )
+                if not has_other_ref and defined_checks_by_name.get(name):
+                    edits.append((match.start(), match.end(), ""))
 
-    out = _FC_DECL_RE.sub(_replace, source)
-    for name in applied:
-        out = re.sub(rf"\bis_function_constant_defined\s*\(\s*{re.escape(name)}\s*\)", "true", out)
+    pieces: list[str] = []
+    cursor = 0
+    for start, stop, replacement in sorted(edits, key=lambda e: (e[0], e[1])):
+        if start < cursor:
+            continue
+        pieces.extend((source[cursor:start], replacement))
+        cursor = stop
+    pieces.append(source[cursor:])
+    out = "".join(pieces)
+
     meta = {
         "requested": {str(k): v for k, v in sorted(fc_values.items())},
         "applied": applied,
         "unmatched_indices": sorted(idx for idx in fc_values if idx not in matched_indices),
     }
     return out, meta
+
+
+def _run_single_remote_preprocess(
+    code: str,
+    metal_std: str,
+    *,
+    fast_math: bool = True,
+    defines: Sequence[str] = (),
+    remote_hosts: tuple[str, ...] = DEFAULT_REMOTE_COMPILER_HOSTS,
+) -> tuple[str | None, str | None]:
+    def_flags = [f"-D{d}" for d in defines]
+    opts = [*def_flags, *(_PREPROCESS_OPTIONS if fast_math else ["-fno-fast-math", *_PREPROCESS_OPTIONS])]
+    script = (
+        "import json, os, subprocess, sys\n"
+        "req = json.loads(sys.stdin.read())\n"
+        "env = None\n"
+        "p = subprocess.run(['xcrun', 'metal', '-v'], text=True, capture_output=True, timeout=5)\n"
+        "if p.returncode != 0 and 'missing Metal Toolchain' in (p.stderr or '') + (p.stdout or '') and not os.environ.get('TOOLCHAINS'):\n"
+        "    alt = dict(os.environ, TOOLCHAINS='Metal')\n"
+        "    if subprocess.run(['xcrun', 'metal', '-v'], env=alt, text=True, capture_output=True, timeout=5).returncode == 0:\n"
+        "        env = alt\n"
+        "res = subprocess.run(['nice', '-n', '15', 'xcrun', 'metal', '-std=' + req['std']] + req['opts'], env=env, input=req['code'], text=True, capture_output=True, timeout=15)\n"
+        "sys.stdout.write(json.dumps({'ok': res.returncode == 0, 'out': res.stdout, 'err': res.stderr[-2000:]}))\n"
+    )
+    last_err = "Remote preprocessing unavailable"
+    for host in _select_polite_remote_host(remote_hosts):
+        try:
+            proc = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, f"/usr/bin/python3 -c {shlex.quote(script)}"],
+                input=json.dumps({"code": code, "std": metal_std, "opts": opts}),
+                capture_output=True, text=True, timeout=30,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                resp = json.loads(proc.stdout)
+                if resp.get("ok"):
+                    return str(resp["out"]), None
+                last_err = str(resp.get("err") or "Remote preprocessing failed")
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            last_err = str(exc)
+    return None, last_err
 
 
 def prepare_msl_for_analysis(
@@ -632,6 +753,7 @@ def prepare_msl_for_analysis(
     defines: Sequence[str] = (),
     function_constants: dict[int, bool | int | float] | None = None,
     fast_math: bool = True,
+    allow_remote: bool = False,
 ) -> tuple[str | None, dict[str, Any], str | None]:
     """Expand `-I`/`-D` preprocessor inputs and materialize `--fc` function constants before AIR/PSO analysis."""
     inc = normalize_include_dirs(include_dirs)
@@ -643,6 +765,10 @@ def prepare_msl_for_analysis(
     preprocessed, err = _run_single_local_preprocess(
         code, std, fast_math=fast_math, include_dirs=inc, defines=defs,
     )
+    if preprocessed is None and allow_remote and not inc and os.environ.get("METAL_XRAY_NO_REMOTE") != "1":
+        preprocessed, err = _run_single_remote_preprocess(
+            code, std, fast_math=fast_math, defines=defs,
+        )
     if preprocessed is None:
         return None, {"include_dirs": list(inc), "defines": list(defs)}, err or "Preprocessing failed"
     info: dict[str, Any] = {
@@ -999,8 +1125,9 @@ def compile_msl_batch_to_air(
             "    out.append({'ir':ir, 'err':err, 'toolchain':toolchain, 'specialization_evidence':evidence})\n"
             "sys.stdout.write(json.dumps(out))\n"
         )
-        remote_compile_opts = _COMPILE_OPTIONS if fast_math else ["-fno-fast-math", *_COMPILE_OPTIONS]
-        remote_preprocess_opts = _PREPROCESS_OPTIONS if fast_math else ["-fno-fast-math", *_PREPROCESS_OPTIONS]
+        def_flags = [f"-D{d}" for d in defs]
+        remote_compile_opts = [*def_flags, *(_COMPILE_OPTIONS if fast_math else ["-fno-fast-math", *_COMPILE_OPTIONS])]
+        remote_preprocess_opts = [*def_flags, *(_PREPROCESS_OPTIONS if fast_math else ["-fno-fast-math", *_PREPROCESS_OPTIONS])]
         payload = [
             {"code": code, "std": _detect_metal_std(code, std), "options": remote_compile_opts, "preprocess_options": remote_preprocess_opts}
             for code, std in items
