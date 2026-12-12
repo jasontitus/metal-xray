@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import fnmatch
 import json
 import math
 from pathlib import Path
 import re
+import struct
 from typing import Any
 
 from .air_analyzer import (
@@ -14,6 +16,7 @@ from .air_analyzer import (
     normalize_defines,
     normalize_include_dirs,
     parse_air_llvm_ir,
+    parse_function_constants,
     prepare_msl_for_analysis,
 )
 from .autotuner import reflect_pso_local
@@ -55,10 +58,154 @@ def compact_air_summary(profile: AIRKernelProfile | dict[str, Any]) -> dict[str,
         "metal4_tensor_ops",
         "loop_int_bitops",
         "loop_dtype_conversions",
+        "unspecialized_fc",
+        "unresolved_function_constants",
     )
     return {k: d.get(k) for k in keys if d.get(k) not in (None, [], {}, 0, False) or k in (
         "function_name", "eligible_for_ranking", "static_tg_bytes", "est_live_regs_32b", "max_vec_load_bytes",
     )}
+
+
+# Apple <Metal/MTLArgument.h> scalar MTLDataType codes -> little-endian struct format.
+_MTL_SCALAR_STRUCT_FMT: dict[int, str] = {
+    3: "<f",   # MTLDataTypeFloat
+    16: "<e",  # MTLDataTypeHalf
+    29: "<i",  # MTLDataTypeInt
+    33: "<I",  # MTLDataTypeUInt
+    37: "<h",  # MTLDataTypeShort
+    41: "<H",  # MTLDataTypeUShort
+    45: "<b",  # MTLDataTypeChar
+    49: "<B",  # MTLDataTypeUChar
+    53: "<?",  # MTLDataTypeBool
+    81: "<q",  # MTLDataTypeLong
+    85: "<Q",  # MTLDataTypeULong
+}
+
+
+def decode_capture_function_constants(
+    capture_source: str | Path | dict[str, Any],
+) -> dict[str, dict[int, bool | int | float]]:
+    """Extract live `MTLFunctionConstantValues` per kernel from a capture manifest JSON or capture bundle dir."""
+    if isinstance(capture_source, dict):
+        data = capture_source
+    else:
+        p = Path(capture_source).expanduser().resolve(strict=True)
+        if p.is_dir():
+            for cand in ("capture.json", "manifest.json"):
+                if (p / cand).is_file():
+                    p = p / cand
+                    break
+            else:
+                raise ValueError(
+                    f"capture directory does not contain capture.json or manifest.json: {capture_source}"
+                )
+        data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("capture manifest must be a JSON object")
+
+    raw_pipelines = data.get("pipelines")
+    pipelines_iter: list[dict[str, Any]] = []
+    if isinstance(raw_pipelines, dict):
+        pipelines_iter = [v for v in raw_pipelines.values() if isinstance(v, dict)]
+    elif isinstance(raw_pipelines, list):
+        pipelines_iter = [v for v in raw_pipelines if isinstance(v, dict)]
+    else:
+        raise ValueError("capture manifest does not contain a 'pipelines' object or list")
+
+    per_kernel: dict[str, dict[int, bool | int | float]] = {}
+    for pipe in pipelines_iter:
+        fn = pipe.get("function")
+        consts = pipe.get("constants")
+        if not isinstance(fn, str) or not fn or not isinstance(consts, list) or not consts:
+            continue
+        decoded: dict[int, bool | int | float] = {}
+        for item in consts:
+            if not isinstance(item, dict):
+                continue
+            idx = item.get("index")
+            if type(idx) is not int or idx < 0:
+                continue
+            if "value" in item and isinstance(item["value"], (bool, int, float)):
+                decoded[idx] = item["value"]
+                continue
+            mtl_type = item.get("type")
+            raw_hex = item.get("hex")
+            fmt = _MTL_SCALAR_STRUCT_FMT.get(mtl_type) if type(mtl_type) is int else None
+            if fmt and isinstance(raw_hex, str):
+                raw_bytes = bytes.fromhex(raw_hex)
+                if len(raw_bytes) == struct.calcsize(fmt):
+                    val = struct.unpack(fmt, raw_bytes)[0]
+                    decoded[idx] = bool(val) if fmt == "<?" else val
+        if decoded:
+            per_kernel.setdefault(fn, decoded)
+    return per_kernel
+
+
+def parse_trace_function_constants(
+    fc_items: Sequence[str] | None = None,
+    fc_json: dict[str, Any] | None = None,
+    capture_fc: str | Path | dict[str, Any] | None = None,
+) -> tuple[dict[int, bool | int | float], dict[str, dict[int, bool | int | float]]]:
+    """Parse global `--fc`, flat or per-kernel `--fc-json`, and optional `--capture-fc` manifest.
+
+    Returns `(global_fc, per_kernel_fc)` where `per_kernel_fc` maps kernel name/glob -> `{index: value}`.
+    """
+    per_kernel: dict[str, dict[int, bool | int | float]] = {}
+    if capture_fc is not None:
+        per_kernel.update(decode_capture_function_constants(capture_fc))
+
+    flat_json: dict[str, Any] | None = None
+    if fc_json is not None:
+        if not isinstance(fc_json, dict):
+            raise ValueError("--fc-json must be a JSON object")
+        if "pipelines" in fc_json and isinstance(fc_json["pipelines"], (dict, list)):
+            per_kernel.update(decode_capture_function_constants(fc_json))
+        elif fc_json and all(isinstance(v, dict) for v in fc_json.values()):
+            for kpat, mapping in fc_json.items():
+                if not isinstance(kpat, str) or not kpat.strip():
+                    raise ValueError(f"invalid kernel pattern in --fc-json: {kpat!r}")
+                per_kernel[kpat.strip()] = parse_function_constants(None, mapping)
+        else:
+            flat_json = fc_json
+
+    global_fc = parse_function_constants(fc_items, flat_json)
+    return global_fc, per_kernel
+
+
+def _resolve_kernel_fc(
+    kernel_name: str,
+    target_fn: str,
+    global_fc: dict[int, bool | int | float],
+    per_kernel_fc: dict[str, dict[int, bool | int | float]],
+    *,
+    capture_keys: set[str] | None = None,
+) -> tuple[dict[int, bool | int | float], str | None]:
+    """Resolve effective FC values for one hotspot kernel (per-kernel match merged with global overrides)."""
+    matched_key: str | None = None
+    matched_map: dict[int, bool | int | float] = {}
+    stem = kernel_name.split("__", 1)[0]
+    for candidate in (kernel_name, target_fn, stem):
+        if candidate in per_kernel_fc:
+            matched_key = candidate
+            matched_map = dict(per_kernel_fc[candidate])
+            break
+    if matched_key is None:
+        for pat, mapping in per_kernel_fc.items():
+            if fnmatch.fnmatchcase(kernel_name, pat) or fnmatch.fnmatchcase(target_fn, pat):
+                matched_key = pat
+                matched_map = dict(mapping)
+                break
+    eff = dict(matched_map)
+    eff.update(global_fc)
+    if not eff:
+        return {}, None
+    if matched_key is not None and not global_fc:
+        if capture_keys and matched_key in capture_keys:
+            return eff, "capture"
+        return eff, "per_kernel_json"
+    if matched_key is not None and global_fc:
+        return eff, "capture+cli" if (capture_keys and matched_key in capture_keys) else "per_kernel_json+cli"
+    return eff, "cli"
 
 
 def index_metal_sources(source_dirs: Sequence[str | Path]) -> dict[str, Path]:
@@ -173,6 +320,8 @@ def analyze_trace_hotspots(
     include_dirs: Sequence[str] = (),
     defines: Sequence[str] = (),
     function_constants: dict[int, bool | int | float] | None = None,
+    per_kernel_fc: dict[str, dict[int, bool | int | float]] | None = None,
+    capture_fc: str | Path | dict[str, Any] | None = None,
     reflect_pso: bool = False,
     allow_remote: bool = False,
     pid: int | None = None,
@@ -191,15 +340,27 @@ def analyze_trace_hotspots(
     inc = normalize_include_dirs(include_dirs)
     defs = normalize_defines(defines)
     fc = dict(function_constants or {})
+    pk_fc: dict[str, dict[int, bool | int | float]] = {}
+    capture_keys: set[str] = set()
+    if capture_fc is not None:
+        cap_map = decode_capture_function_constants(capture_fc)
+        pk_fc.update(cap_map)
+        capture_keys.update(cap_map.keys())
+    if per_kernel_fc:
+        for kpat, mapping in per_kernel_fc.items():
+            kstr = str(kpat)
+            pk_fc[kstr] = dict(mapping)
+            capture_keys.discard(kstr)
     symbol_index = index_metal_sources(source_dirs)
 
     selected = [k for k in validated_kernels if k["share"] >= float(min_share)][:top]
 
-    # Cache compiled AIR per source file so multiple hotspots from one .metal compile once!
-    file_cache: dict[Path, tuple[str | None, str | None, str, str | None]] = {}
+    # Cache compiled AIR per (source file, specialized FC tuple) so distinct tiers compile cleanly.
+    file_cache: dict[tuple[Path, tuple[tuple[int, bool | int | float], ...]], tuple[str | None, str | None, str, str | None, dict[str, Any]]] = {}
     entries: list[dict[str, Any]] = []
     analyzed_count = 0
     unmatched_count = 0
+    unspecialized_fc_count = 0
 
     for rank, k in enumerate(selected, 1):
         name = k["name"]
@@ -219,28 +380,31 @@ def analyze_trace_hotspots(
             entries.append(row)
             continue
 
-        if src_path not in file_cache:
+        eff_fc, fc_source = _resolve_kernel_fc(name, target_fn, fc, pk_fc, capture_keys=capture_keys)
+        cache_key = (src_path, tuple(sorted(eff_fc.items())))
+        if cache_key not in file_cache:
             raw_code = src_path.read_text(encoding="utf-8")
             eff_code: str | None = raw_code
+            prep_info: dict[str, Any] = {}
             prep_err: str | None = None
-            if inc or defs or fc:
-                eff_code, _, prep_err = prepare_msl_for_analysis(
+            if inc or defs or eff_fc:
+                eff_code, prep_info, prep_err = prepare_msl_for_analysis(
                     raw_code,
                     metal_std=chip.metal_std,
                     include_dirs=inc,
                     defines=defs,
-                    function_constants=fc,
+                    function_constants=eff_fc,
                     allow_remote=allow_remote,
                 )
             if eff_code is None:
-                file_cache[src_path] = (None, None, "compile_failed", prep_err)
+                file_cache[cache_key] = (None, None, "compile_failed", prep_err, prep_info)
             else:
                 ir_txt, backend, err = compile_msl_to_air(
                     eff_code, metal_std=chip.metal_std, allow_remote=allow_remote,
                 )
-                file_cache[src_path] = (eff_code, ir_txt, backend, err)
+                file_cache[cache_key] = (eff_code, ir_txt, backend, err, prep_info)
 
-        eff_code, ir_txt, backend, err = file_cache[src_path]
+        eff_code, ir_txt, backend, err, prep_info = file_cache[cache_key]
         if not ir_txt:
             row["status"] = "compile_failed"
             row["compile_error"] = err
@@ -261,16 +425,31 @@ def analyze_trace_hotspots(
             entries.append(row)
             continue
 
-        if reflect_pso and eff_code is not None:
-            pso = reflect_pso_local(
-                eff_code,
-                [{"label": "default", "threads": [128, 1, 1]}],
-                function_name=air.function_name,
-            )
-            pso_rows = pso.get("results") or []
-            if pso.get("ok") and pso_rows and pso_rows[0].get("ok"):
-                air.pso_max_threads_per_tg = int(pso_rows[0]["pso_max_threads_per_tg"])
-                air.pso_static_tg_bytes = int(pso_rows[0]["pso_static_tg_bytes"])
+        applied_fc = (prep_info.get("function_constants") or {}).get("applied") or {}
+        if air.unspecialized_fc:
+            unspecialized_fc_count += 1
+            row["fc_status"] = "UNSPECIALIZED_FC"
+            row["unresolved_function_constants"] = list(air.unresolved_function_constants)
+            if reflect_pso:
+                row["pso_skipped_reason"] = "UNSPECIALIZED_FC"
+        else:
+            if applied_fc:
+                row["fc_status"] = "SPECIALIZED"
+                row["applied_function_constants"] = applied_fc
+                if fc_source:
+                    row["fc_source"] = fc_source
+            else:
+                row["fc_status"] = "NONE"
+            if reflect_pso and eff_code is not None:
+                pso = reflect_pso_local(
+                    eff_code,
+                    [{"label": "default", "threads": [128, 1, 1]}],
+                    function_name=air.function_name,
+                )
+                pso_rows = pso.get("results") or []
+                if pso.get("ok") and pso_rows and pso_rows[0].get("ok"):
+                    air.pso_max_threads_per_tg = int(pso_rows[0]["pso_max_threads_per_tg"])
+                    air.pso_static_tg_bytes = int(pso_rows[0]["pso_static_tg_bytes"])
 
         analyzed_count += 1
         row["status"] = "ok"
@@ -286,5 +465,6 @@ def analyze_trace_hotspots(
         "indexed_symbols": len(symbol_index),
         "analyzed_count": analyzed_count,
         "unmatched_count": unmatched_count,
+        "unspecialized_fc_count": unspecialized_fc_count,
         "hotspots": entries,
     }

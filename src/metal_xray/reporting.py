@@ -62,16 +62,29 @@ def _render_table(headers: list[str], rows: list[list[str]], *, markdown: bool) 
     return "\n".join(lines)
 
 
+def _format_unresolved_fc_tag(air: dict[str, Any]) -> str:
+    fcs = air.get("unresolved_function_constants") or []
+    if not fcs:
+        return "UNSPECIALIZED_FC (re-run with --fc)"
+    parts = [f"fc{fc['index']}:{fc['name']}" for fc in fcs[:4]]
+    suffix = f", +{len(fcs) - 4}" if len(fcs) > 4 else ""
+    return f"UNSPECIALIZED_FC ({', '.join(parts)}{suffix}; re-run with --fc)"
+
+
 def _hotspot_findings(air: dict[str, Any]) -> list[str]:
     findings: list[str] = []
+    unspec_fc = bool(air.get("unspecialized_fc"))
+    if unspec_fc:
+        findings.append(_format_unresolved_fc_tag(air))
     tg = int(air.get("static_tg_bytes") or 0)
     reclaim = int(air.get("disjoint_tg_reclaimable_bytes") or 0)
-    if 8192 < tg <= 8320:
-        findings.append(f"TG SRAM +{tg - 8192} B over 8 KiB cliff")
-    elif tg > 16384:
-        findings.append(f"TG SRAM {tg:,} B (>16 KiB = 1 TG/core)")
-    if reclaim > 0:
-        findings.append(f"reclaim {reclaim:,} B disjoint TG")
+    if not unspec_fc:
+        if 8192 < tg <= 8320:
+            findings.append(f"TG SRAM +{tg - 8192} B over 8 KiB cliff")
+        elif tg > 16384:
+            findings.append(f"TG SRAM {tg:,} B (>16 KiB = 1 TG/core)")
+        if reclaim > 0:
+            findings.append(f"reclaim {reclaim:,} B disjoint TG")
     bc = air.get("bank_conflict_details") or []
     if bc:
         names = ", ".join(str(b.get("array", b.get("raw_name", "?"))) for b in bc[:2])
@@ -88,7 +101,7 @@ def _hotspot_findings(air: dict[str, Any]) -> list[str]:
         buf_note = f" ({','.join(bufs[:3])})" if bufs else ""
         findings.append(f"scalar {max_vec}B loads{buf_note}")
     alloca = int(air.get("private_alloca_bytes") or 0)
-    if alloca >= 128:
+    if not unspec_fc and alloca >= 128:
         findings.append(f"alloca {alloca} B")
     bar_loop = int(air.get("barriers_in_loop") or 0)
     if bar_loop >= 2:
@@ -113,21 +126,37 @@ def format_analyze_report(payload: dict[str, Any], fmt: str = "markdown") -> str
             return "\n".join(lines)
         lines.append("")
 
+    unspec_fc = bool(ap.get("unspecialized_fc"))
+    tg_val = (
+        f"~{int(ap.get('static_tg_bytes') or 0):,} B (unspec FC)"
+        if unspec_fc
+        else tg_occupancy_tier(ap.get("static_tg_bytes"))
+    )
+    reg_val = f"~{ap.get('est_live_regs_32b', 0)} (unspec FC)" if unspec_fc else str(ap.get("est_live_regs_32b", 0))
+    alloca_val = (
+        f"~{int(ap.get('private_alloca_bytes') or 0):,} B (unspec FC)"
+        if unspec_fc
+        else f"{int(ap.get('private_alloca_bytes') or 0):,} B"
+    )
     metric_rows = [
         ["Backend / Std", f"{payload.get('backend', '?')} / {ap.get('metal_std', '?')}"],
         ["Ranking Eligible", str(bool(ap.get("eligible_for_ranking", False)))],
-        ["Static TG SRAM", tg_occupancy_tier(ap.get("static_tg_bytes"))],
+        ["Static TG SRAM", tg_val],
         ["Disjoint TG Reclaimable", f"{int(ap.get('disjoint_tg_reclaimable_bytes') or 0):,} B"],
-        ["Est Live Regs (32b)", str(ap.get("est_live_regs_32b", 0))],
-        ["Private Alloca", f"{int(ap.get('private_alloca_bytes') or 0):,} B"],
+        ["Est Live Regs (32b)", reg_val],
+        ["Private Alloca", alloca_val],
         ["Max Vec Load", f"{int(ap.get('max_vec_load_bytes') or 0)} B"],
         ["Barriers (total / loop)", f"{ap.get('barriers_total', 0)} / {ap.get('barriers_in_loop', 0)}"],
         ["MMA / Metal4 Tensor Ops", f"{ap.get('mma_ops', 0)} / {ap.get('metal4_tensor_ops', 0)}"],
     ]
+    if unspec_fc:
+        metric_rows.append(["FC Specialization", _format_unresolved_fc_tag(ap)])
     if ap.get("pso_max_threads_per_tg") is not None:
         metric_rows.append(["PSO Max Threads/TG", str(ap["pso_max_threads_per_tg"])])
     if ap.get("pso_static_tg_bytes") is not None:
         metric_rows.append(["PSO Static TG SRAM", tg_occupancy_tier(ap["pso_static_tg_bytes"])])
+    elif payload.get("pso_skipped_reason") == "UNSPECIALIZED_FC":
+        metric_rows.append(["PSO Reflection", "skipped (UNSPECIALIZED_FC — supply --fc)"])
 
     lines.append(_render_table(["Metric", "Value"], metric_rows, markdown=markdown))
 
@@ -155,6 +184,14 @@ def format_analyze_report(payload: dict[str, Any], fmt: str = "markdown") -> str
         fc_str = ", ".join(f"{name}={info['value']} (fc{info['index']})" for name, info in fc.items())
         lines.append("")
         lines.append(f"Specialized FCs: {fc_str}")
+    if unspec_fc:
+        unres = ap.get("unresolved_function_constants") or []
+        hint = " ".join(f"--fc {item['index']}=<val>" for item in unres[:8])
+        lines.append("")
+        lines.append(
+            f"Note: UNSPECIALIZED_FC — TG SRAM, register, and alloca figures reflect unspecialized branches/tiers "
+            f"(TG-cliff and spill alarms suppressed). Re-run with `{hint or '--fc INDEX=VALUE'}`."
+        )
     return "\n".join(lines)
 
 
@@ -172,6 +209,7 @@ def format_trace_analysis_report(report: dict[str, Any], fmt: str = "markdown") 
 
     headers = ["#", "Share", "Avg µs", "Kernel", "TG SRAM", "Regs", "Alloca", "MaxVec", "Bar(L)", "Findings"]
     rows: list[list[str]] = []
+    unspec_notes: list[str] = []
     for h in report.get("hotspots", []):
         kname = short_kernel_name(str(h.get("name", "?")), max_len=38)
         if markdown:
@@ -182,20 +220,43 @@ def format_trace_analysis_report(report: dict[str, Any], fmt: str = "markdown") 
             rows.append([str(h["rank"]), share_s, avg_s, kname, "—", "—", "—", "—", "—", str(h.get("status"))])
             continue
         air = h.get("air") or {}
+        unspec = bool(air.get("unspecialized_fc")) or h.get("fc_status") == "UNSPECIALIZED_FC"
+        if unspec and not air.get("unspecialized_fc"):
+            air = {**air, "unspecialized_fc": True, "unresolved_function_constants": h.get("unresolved_function_constants") or []}
         findings = "; ".join(_hotspot_findings(air)) or "clean"
+        if unspec:
+            tg_cell = f"~{int(air.get('static_tg_bytes') or 0):,} B (unspec FC)"
+            reg_cell = f"~{air.get('est_live_regs_32b', 0)}"
+            alloca_cell = f"~{int(air.get('private_alloca_bytes') or 0)} B"
+            unres = air.get("unresolved_function_constants") or []
+            fc_args = " ".join(f"--fc {item['index']}=<val>" for item in unres[:6])
+            unspec_notes.append(f"{short_kernel_name(str(h.get('name', '?')), 44)}: `{fc_args or '--fc INDEX=VALUE'}`")
+        else:
+            tg_cell = tg_occupancy_tier(air.get("static_tg_bytes"))
+            reg_cell = str(air.get("est_live_regs_32b", 0))
+            alloca_cell = f"{int(air.get('private_alloca_bytes') or 0)} B"
         rows.append([
             str(h["rank"]),
             share_s,
             avg_s,
             kname,
-            tg_occupancy_tier(air.get("static_tg_bytes")),
-            str(air.get("est_live_regs_32b", 0)),
-            f"{int(air.get('private_alloca_bytes') or 0)} B",
+            tg_cell,
+            reg_cell,
+            alloca_cell,
             f"{int(air.get('max_vec_load_bytes') or 0)} B",
             f"{air.get('barriers_total', 0)}({air.get('barriers_in_loop', 0)})",
             findings,
         ])
     lines.append(_render_table(headers, rows, markdown=markdown))
+    if unspec_notes:
+        lines.append("")
+        lines.append(
+            "Note: `UNSPECIALIZED_FC` rows suppress TG-cliff/register-spill/alloca alarms because unspecialized "
+            "`[[function_constant]]` branches can union-sum TG memory or inflate switch spills. "
+            "Pass `--capture-fc <capture.json>`, per-kernel `--fc-json`, or `--fc` to specialize:"
+        )
+        for note in unspec_notes:
+            lines.append(f"- {note}")
     return "\n".join(lines)
 
 

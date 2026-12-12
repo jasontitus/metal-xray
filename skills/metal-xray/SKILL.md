@@ -54,7 +54,7 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, `read_pick`, `diff-test`, and a
      --zig-symbol MY_SOURCE --function my_kernel --chips m2_max_38c,m4_pro_14c --offline
    ```
    Check four mechanism numbers in `air_profile` / `cost_estimate.bottleneck_flags` before writing any candidate:
-   - `pso_max_threads_per_tg`: `< 1024` (`384`, `448`, `512`, `640`) on `Apple7/8` signals register-spill occupancy capping. (Function-constant-specialized kernels must be compiled with concrete `--fc` or `pick` constants to read their specialized PSO caps.)
+   - `pso_max_threads_per_tg`: `< 1024` (`384`, `448`, `512`, `640`) on `Apple7/8` signals register-spill occupancy capping. Kernels with unresolved `[[function_constant]]`s are tagged `UNSPECIALIZED_FC` (TG-cliff/spill alarms and unspecialized PSO reflection are suppressed) until specialized with `--fc`, per-kernel `--fc-json`, or `--capture-fc <capture.json>`.
    - `pso_static_tg_bytes`: `<= 8,192 B` allows **4 TGs/core** (`<= 10,922 B` for 3, `<= 16,384 B` for 2, `> 16,384 B` serializes to **1 TG/core** out of the 32 KiB pool). Check `disjoint_tg_reclaimable_bytes` / `disjoint_tg_peak_bytes` (flag `DISJOINT_BRANCH_TG_ALIASING`) for runtime non-overlapping branch allocations (`if (MODE_A) { threadgroup ... } else { ... }`) that Metal sums linearly unless explicitly aliased into one shared buffer.
    - `bank_conflict_arrays` (flag `SMEM_POW2_BANK_CONFLICT`), `loop_strided_or_gather_loads`, `loop_scalar_coalesced_loads`, `loop_vec_coalesced_loads`, and `max_vec_load_bytes`: stride-32 / stride-16 32-bit bank conflicts or scalar byte/nibble table lookups (`max_vec_load_bytes < 8`).
    - `barriers_total` (`barriers_in_loop`): redundant `threadgroup_barrier` inside K-loops or single-simdgroup reductions.

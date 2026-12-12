@@ -115,12 +115,16 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         parse_air_llvm_ir(ir_txt, function_name=args.function, backend_tag=backend, metal_std=chip.metal_std, original_msl=effective_code)
         if ir_txt else analyze_msl_source_fallback(effective_code, args.function or "kernel_fn", backend_tag=backend, metal_std=chip.metal_std, compile_error=err)
     )
+    pso_skipped_reason: str | None = None
     if args.reflect_pso:
-        pso = reflect_pso_local(effective_code, [{"label": "default", "threads": dispatch.get("threads", [128, 1, 1])}], function_name=air.function_name)
-        rows = pso.get("results") or []
-        if pso.get("ok") and rows and rows[0].get("ok"):
-            air.pso_max_threads_per_tg = int(rows[0]["pso_max_threads_per_tg"])
-            air.pso_static_tg_bytes = int(rows[0]["pso_static_tg_bytes"])
+        if air.unspecialized_fc:
+            pso_skipped_reason = "UNSPECIALIZED_FC"
+        else:
+            pso = reflect_pso_local(effective_code, [{"label": "default", "threads": dispatch.get("threads", [128, 1, 1])}], function_name=air.function_name)
+            rows = pso.get("results") or []
+            if pso.get("ok") and rows and rows[0].get("ok"):
+                air.pso_max_threads_per_tg = int(rows[0]["pso_max_threads_per_tg"])
+                air.pso_static_tg_bytes = int(rows[0]["pso_static_tg_bytes"])
 
     est = evaluate_kernel_cost(air, dispatch, workloads, chip, family=args.family)
     if getattr(args, "summary", False) or out_fmt != "json":
@@ -133,6 +137,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         }
         if prep_info:
             out["preprocessing"] = prep_info
+        if pso_skipped_reason:
+            out["pso_skipped_reason"] = pso_skipped_reason
         if out_fmt == "json":
             print(json.dumps(out, indent=2))
         else:
@@ -146,15 +152,20 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     }
     if prep_info:
         out["preprocessing"] = prep_info
+    if pso_skipped_reason:
+        out["pso_skipped_reason"] = pso_skipped_reason
     print(json.dumps(out, indent=2))
     return 0 if air.available and est.eligible_for_ranking else 2
 
 
 def cmd_analyze_trace(args: argparse.Namespace) -> int:
     from .reporting import format_trace_analysis_report
-    from .trace_analyzer import analyze_trace_hotspots
+    from .trace_analyzer import analyze_trace_hotspots, parse_trace_function_constants
     fc_json = _load_optional_json_arg(getattr(args, "fc_json", None), "--fc-json")
-    fc_values = parse_function_constants(getattr(args, "fc_items", None), fc_json)
+    fc_values, per_kernel_fc = parse_trace_function_constants(
+        getattr(args, "fc_items", None),
+        fc_json,
+    )
     out_fmt = getattr(args, "output_format", "json")
     report = analyze_trace_hotspots(
         args.trace,
@@ -165,6 +176,8 @@ def cmd_analyze_trace(args: argparse.Namespace) -> int:
         include_dirs=args.include_dirs,
         defines=args.defines,
         function_constants=fc_values or None,
+        per_kernel_fc=per_kernel_fc or None,
+        capture_fc=getattr(args, "capture_fc", None),
         reflect_pso=args.reflect_pso,
         allow_remote=not args.offline,
         pid=args.pid,
@@ -627,7 +640,8 @@ def build_parser() -> argparse.ArgumentParser:
     pat.add_argument("-I", "--include-dir", action="append", default=[], dest="include_dirs", help="Include directory passed to `xcrun metal` (repeatable)")
     pat.add_argument("-D", "--define", action="append", default=[], dest="defines", help="Preprocessor macro definition NAME or NAME=VALUE (repeatable)")
     pat.add_argument("--fc", action="append", default=[], dest="fc_items", help="Materialize function_constant INDEX=VALUE (repeatable)")
-    pat.add_argument("--fc-json", default=None, help="JSON object or file of function_constant index -> value pairs")
+    pat.add_argument("--fc-json", default=None, help="JSON object or file of global {idx: val}, per-kernel {pattern: {idx: val}}, or capture manifest pipelines")
+    pat.add_argument("--capture-fc", default=None, help="Path to a metal-xray capture manifest JSON (or bundle dir) to pull live MTLFunctionConstantValues per kernel")
     pat.add_argument("--pid", type=int, default=None, help="Process PID filter when input is shader-intervals.xml")
     pat.add_argument("--start-after", type=float, default=None, help="Trace window start in seconds (for shader-intervals.xml)")
     pat.add_argument("--end-before", type=float, default=None, help="Trace window end in seconds (for shader-intervals.xml)")

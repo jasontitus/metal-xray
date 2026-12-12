@@ -11,6 +11,7 @@ from .air_analyzer import (
     analyze_msl_source_fallback,
     compile_msl_batch_to_air,
     compile_msl_to_air,
+    extract_function_constants,
     parse_air_llvm_ir,
     wrap_mlx_fast_kernel,
 )
@@ -93,6 +94,7 @@ __all__ = [
     "eval_grid_dim_checked",
     "evaluate_kernel_cost",
     "evaluate_search",
+    "extract_function_constants",
     "local_gpu_lock_is_free",
     "pack_params_struct_hex",
     "parse_air_llvm_ir",
