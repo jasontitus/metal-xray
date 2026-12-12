@@ -77,14 +77,17 @@ from metal_xray.pick import read_pick
 
 entry = read_pick("sushi_hc_read_d8_rows7.json")  # None if unmeasured on this device, else {"winner": "...", ...}
 ```
-`read_pick` returns `None` when the current device+toolchain has no verified pick (never guesses), and `~/.metal-xray/pick.json` can be copied across Macs safely because cache keys embed `registryID`, GPU family flags, compiler SHA-256, and SDK build.
+`read_pick` returns `None` when the current device+toolchain+runner verification contract has no verified pick (never guesses), and `~/.metal-xray/pick.json` can be copied across Macs safely because cache keys embed `registryID`, GPU family flags, compiler SHA-256, SDK build, `runner_source_sha256`, and `verification_contract`.
 
-For symbolic aligned + odd-tail canary verification before timing:
+For symbolic aligned + odd-tail canary verification before timing (pass `--atol 0 --rtol 0` for bit-exact kernels; CLI defaults are `0.01`):
 ```bash
 ./scripts/metal-xray diff-test --baseline ref.metal --candidate cand.metal --function rms_norm \
-  --dims M,N --output-elements 'M*N' --buffer-elements '{"0":"M*N","1":"N"}' \
-  --workload '{"M":5,"N":37,"eps":0.00001}' \
-  --params-abi '[{"name":"M","metal_type":"uint"},{"name":"N","metal_type":"uint"},{"name":"eps","metal_type":"float"}]'
+  --base-dispatch '{"threads":[128,1,1],"grid":["M",1,1]}' \
+  --dims M,N --output-elements 'M*N' --buffer-elements '{"0":"M*N","1":"N","2":"M*N"}' \
+  --workload '{"M":64,"N":4096,"eps":0.00001}' \
+  --cases '[{"M":1,"N":4096,"eps":0.00001},{"M":5,"N":37,"eps":0.00001}]' \
+  --params-abi '[{"name":"M","metal_type":"uint"},{"name":"N","metal_type":"uint"},{"name":"eps","metal_type":"float"}]' \
+  --atol 0 --rtol 0
 ```
 
 ### 1.3 Capture & replay live Sushi Cooler dispatches

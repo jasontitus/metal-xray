@@ -319,17 +319,24 @@ def extract_llmprobe_metrics(report: dict[str, Any], server_log_text: str = "") 
         rungs_raw = []
 
     def _stat(key: str) -> dict[str, float | None]:
-        blk = bench.get(key)
-        if isinstance(blk, dict):
-            med = _finite_pos_float(blk.get("median"))
-            if med is not None:
-                mn = _finite_pos_float(blk.get("min"))
-                mx = _finite_pos_float(blk.get("max"))
-                return {
-                    "median": med,
-                    "min": mn if mn is not None else med,
-                    "max": mx if mx is not None else med,
-                }
+        for container in (bench, report):
+            if not isinstance(container, dict) or key not in container:
+                continue
+            blk = container.get(key)
+            if isinstance(blk, dict):
+                med = _finite_pos_float(blk.get("median"))
+                if med is not None:
+                    mn = _finite_pos_float(blk.get("min"))
+                    mx = _finite_pos_float(blk.get("max"))
+                    return {
+                        "median": med,
+                        "min": mn if mn is not None else med,
+                        "max": mx if mx is not None else med,
+                    }
+            else:
+                scalar_med = _finite_pos_float(blk)
+                if scalar_med is not None:
+                    return {"median": scalar_med, "min": scalar_med, "max": scalar_med}
         return {"median": None, "min": None, "max": None}
 
     def _scalar_or_stat_median(val: Any) -> float | None:
@@ -341,6 +348,9 @@ def extract_llmprobe_metrics(report: dict[str, Any], server_log_text: str = "") 
     prefill = _stat("prefillTokPerSec")
     prefill_unseen = _stat("prefillUnseenTokPerSec")
     ttft = _stat("ttftMs")
+    has_top_level_decode = decode["median"] is not None
+    has_top_level_prefill = prefill["median"] is not None
+    has_top_level_ttft = ttft["median"] is not None
 
     if rungs_raw and isinstance(rungs_raw[0], dict):
         r0 = rungs_raw[0]
@@ -358,13 +368,14 @@ def extract_llmprobe_metrics(report: dict[str, Any], server_log_text: str = "") 
                 ttft = {"median": v, "min": v, "max": v}
 
     spec = bench.get("speculative") if isinstance(bench.get("speculative"), dict) else {}
+    top_tps = _finite_pos_float(spec.get("tokensPerStep"))
+    has_top_level_tokens_per_step = top_tps is not None
     r0_spec = (
         rungs_raw[0].get("speculative")
         if rungs_raw and isinstance(rungs_raw[0], dict) and isinstance(rungs_raw[0].get("speculative"), dict)
         else {}
     )
-    tps_raw = spec.get("tokensPerStep") if spec.get("tokensPerStep") is not None else r0_spec.get("tokensPerStep")
-    tokens_per_step = _finite_pos_float(tps_raw)
+    tokens_per_step = top_tps if top_tps is not None else _finite_pos_float(r0_spec.get("tokensPerStep"))
 
     raw_modes = [
         m for m in (_SPEC_MODE_RE.findall(server_log_text) if server_log_text else [])
@@ -389,8 +400,11 @@ def extract_llmprobe_metrics(report: dict[str, Any], server_log_text: str = "") 
             else (str(tok_int) if tok_int is not None else "unknown")
         )
         label = pt.get("label") or pt.get("sizeLabel") or pt.get("rung") or default_lbl
+        scenario_raw = pt.get("scenario")
+        scenario = str(scenario_raw).strip() if isinstance(scenario_raw, str) and scenario_raw.strip() else None
         rungs.append({
             "label": str(label),
+            "scenario": scenario,
             "tokens": tok_int,
             "input_tokens": _parse_int_tokens(pt.get("inputTokens")),
             "decode_tok_per_sec": _scalar_or_stat_median(pt.get("decodeTokPerSec")),
@@ -401,7 +415,18 @@ def extract_llmprobe_metrics(report: dict[str, Any], server_log_text: str = "") 
         })
 
     batching = bench.get("batching") if isinstance(bench.get("batching"), dict) else {}
+    raw_model = (
+        report.get("model")
+        or (report.get("target") if isinstance(report.get("target"), dict) else {}).get("model")
+        or bench.get("model")
+    )
+    model_id = str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() else None
     return {
+        "model": model_id,
+        "has_top_level_decode": has_top_level_decode,
+        "has_top_level_prefill": has_top_level_prefill,
+        "has_top_level_ttft": has_top_level_ttft,
+        "has_top_level_tokens_per_step": has_top_level_tokens_per_step,
         "decode_tok_per_sec": decode,
         "predictable_tok_per_sec": _finite_pos_float(spec.get("predictableTokPerSec")),
         "novel_tok_per_sec": _finite_pos_float(spec.get("novelTokPerSec")),
@@ -611,8 +636,34 @@ def _summarize_metric_pair(
 
 def summarize_abba_passes(passes: list[dict[str, Any]], *, expected_per_arm: int | None = None) -> dict[str, Any]:
     by_arm: dict[str, list[dict[str, Any]]] = {"baseline": [], "candidate": []}
+    arm_models: dict[str, set[str]] = {"baseline": set(), "candidate": set()}
     for p in passes:
-        by_arm[p["arm"]].append(p["metrics"])
+        arm = p["arm"]
+        m = p["metrics"]
+        by_arm[arm].append(m)
+        p_mod = p.get("model")
+        m_mod = m.get("model")
+        p_mod_s = p_mod.strip() if isinstance(p_mod, str) and p_mod.strip() else None
+        m_mod_s = m_mod.strip() if isinstance(m_mod, str) and m_mod.strip() else None
+        if p_mod_s and m_mod_s and p_mod_s != m_mod_s:
+            raise ValueError(f"ABBA {arm} pass model {p_mod_s!r} disagrees with report model {m_mod_s!r}")
+        mod = m_mod_s or p_mod_s
+        if mod:
+            arm_models[arm].add(mod)
+
+    for arm in ("baseline", "candidate"):
+        if len(arm_models[arm]) > 1:
+            raise ValueError(f"ABBA {arm} passes measured inconsistent model identities: {sorted(arm_models[arm])}")
+    if bool(arm_models["baseline"]) != bool(arm_models["candidate"]):
+        raise ValueError(
+            "ABBA model identity is missing on one arm while present on the other: "
+            f"baseline={sorted(arm_models['baseline'])}, candidate={sorted(arm_models['candidate'])}"
+        )
+    if arm_models["baseline"] and arm_models["candidate"] and arm_models["baseline"] != arm_models["candidate"]:
+        raise ValueError(
+            f"ABBA baseline and candidate measured different models: "
+            f"{sorted(arm_models['baseline'])} vs {sorted(arm_models['candidate'])}"
+        )
 
     def _collect(key: str) -> tuple[list[float], list[float]]:
         bv = [m[key]["median"] for m in by_arm["baseline"] if m.get(key, {}).get("median") is not None]
@@ -634,54 +685,153 @@ def summarize_abba_passes(passes: list[dict[str, Any]], *, expected_per_arm: int
     b_bsum = [m["batching_decode_sum_tok_per_sec"] for m in by_arm["baseline"] if m.get("batching_decode_sum_tok_per_sec") is not None]
     c_bsum = [m["batching_decode_sum_tok_per_sec"] for m in by_arm["candidate"] if m.get("batching_decode_sum_tok_per_sec") is not None]
 
-    rung_order: list[str] = []
-    rung_vals: dict[str, dict[str, dict[str, list[float]]]] = {}
+    # Pair contextScaling rungs by canonical (scenario, token_count, label), independent of rung array order.
+    rung_key_order: list[tuple[str, int | None, str]] = []
+    rung_label_by_key: dict[tuple[str, int | None, str], str] = {}
+    rung_vals: dict[tuple[str, int | None, str], dict[str, dict[str, list[float]]]] = {}
     for arm in ("baseline", "candidate"):
         for m in by_arm[arm]:
+            seen_in_pass: set[tuple[str, int | None, str]] = set()
             for r in m.get("context_scaling") or []:
-                lbl = r["label"]
-                if lbl not in rung_vals:
-                    rung_order.append(lbl)
-                    rung_vals[lbl] = {
+                scen_k = str(r.get("scenario") or "").strip()
+                tok_k = r.get("tokens") if type(r.get("tokens")) is int else None
+                lbl_k = str(r.get("label") or (f"{tok_k // 1024}k" if tok_k and tok_k >= 1024 and tok_k % 1024 == 0 else tok_k or "unknown"))
+                out_lbl = f"{scen_k}:{lbl_k}" if scen_k and not lbl_k.startswith(f"{scen_k}:") else lbl_k
+                rkey = (scen_k, tok_k, "" if tok_k is not None else lbl_k)
+                if rkey in seen_in_pass:
+                    raise ValueError(f"Duplicate contextScaling rung {out_lbl!r} (tokens={tok_k}) within one llmprobe pass")
+                seen_in_pass.add(rkey)
+                if rkey not in rung_vals:
+                    rung_key_order.append(rkey)
+                    rung_label_by_key[rkey] = out_lbl
+                    rung_vals[rkey] = {
                         "decode_tok_per_sec": {"baseline": [], "candidate": []},
                         "predictable_tok_per_sec": {"baseline": [], "candidate": []},
                         "prefill_tok_per_sec": {"baseline": [], "candidate": []},
                         "ttft_ms": {"baseline": [], "candidate": []},
+                        "tokens_per_step": {"baseline": [], "candidate": []},
                     }
-                for mk in ("decode_tok_per_sec", "predictable_tok_per_sec", "prefill_tok_per_sec", "ttft_ms"):
+                for mk in ("decode_tok_per_sec", "predictable_tok_per_sec", "prefill_tok_per_sec", "ttft_ms", "tokens_per_step"):
                     if r.get(mk) is not None:
-                        rung_vals[lbl][mk][arm].append(float(r[mk]))
+                        rung_vals[rkey][mk][arm].append(float(r[mk]))
 
-    rungs_summary = {}
-    for lbl in rung_order:
+    sorted_rung_keys = sorted(
+        rung_key_order,
+        key=lambda k: (k[0], 0, k[1], "") if k[1] is not None else (k[0], 1, 0, k[2]),
+    )
+    req_b = expected_per_arm if expected_per_arm is not None else len(by_arm["baseline"])
+    req_c = expected_per_arm if expected_per_arm is not None else len(by_arm["candidate"])
+
+    def _summarize_rung_metric(bv: list[float], cv: list[float], *, lower_is_better: bool = False) -> dict[str, Any]:
+        missing_b = max(0, req_b - len(bv))
+        missing_c = max(0, req_c - len(cv))
+        pair = _summarize_metric_pair(bv, cv, lower_is_better=lower_is_better)
+        pair["missing_baseline_samples"] = missing_b
+        pair["missing_candidate_samples"] = missing_c
+        if missing_b > 0 or missing_c > 0 or len(bv) != len(cv):
+            pair["speedup_x"] = None
+            pair["pct_gain"] = None
+            pair["incomplete"] = True
+        return pair
+
+    rungs_summary: dict[str, dict[str, Any]] = {}
+    used_labels: set[str] = set()
+    key_to_out_label: dict[tuple[str, int | None, str], str] = {}
+    for rkey in sorted_rung_keys:
+        lbl = rung_label_by_key[rkey]
+        if lbl in used_labels and rkey[1] is not None:
+            lbl = f"{lbl}({rkey[1]})"
+        used_labels.add(lbl)
+        key_to_out_label[rkey] = lbl
         rungs_summary[lbl] = {
-            "decode_tok_per_sec": _summarize_metric_pair(
-                rung_vals[lbl]["decode_tok_per_sec"]["baseline"],
-                rung_vals[lbl]["decode_tok_per_sec"]["candidate"],
+            "tokens": rkey[1],
+            "scenario": rkey[0] or None,
+            "decode_tok_per_sec": _summarize_rung_metric(
+                rung_vals[rkey]["decode_tok_per_sec"]["baseline"],
+                rung_vals[rkey]["decode_tok_per_sec"]["candidate"],
             ),
-            "predictable_tok_per_sec": _summarize_metric_pair(
-                rung_vals[lbl]["predictable_tok_per_sec"]["baseline"],
-                rung_vals[lbl]["predictable_tok_per_sec"]["candidate"],
+            "predictable_tok_per_sec": _summarize_rung_metric(
+                rung_vals[rkey]["predictable_tok_per_sec"]["baseline"],
+                rung_vals[rkey]["predictable_tok_per_sec"]["candidate"],
             ),
-            "prefill_tok_per_sec": _summarize_metric_pair(
-                rung_vals[lbl]["prefill_tok_per_sec"]["baseline"],
-                rung_vals[lbl]["prefill_tok_per_sec"]["candidate"],
+            "prefill_tok_per_sec": _summarize_rung_metric(
+                rung_vals[rkey]["prefill_tok_per_sec"]["baseline"],
+                rung_vals[rkey]["prefill_tok_per_sec"]["candidate"],
             ),
-            "ttft_ms": _summarize_metric_pair(
-                rung_vals[lbl]["ttft_ms"]["baseline"],
-                rung_vals[lbl]["ttft_ms"]["candidate"],
+            "ttft_ms": _summarize_rung_metric(
+                rung_vals[rkey]["ttft_ms"]["baseline"],
+                rung_vals[rkey]["ttft_ms"]["candidate"],
                 lower_is_better=True,
             ),
         }
 
+    def _headline(
+        metric_key: str,
+        top_flag: str,
+        bv: list[float],
+        cv: list[float],
+        *,
+        lower_is_better: bool = False,
+    ) -> dict[str, Any]:
+        all_have_top = all(m.get(top_flag, True) for m in (*by_arm["baseline"], *by_arm["candidate"]))
+        if all_have_top:
+            if expected_per_arm is not None and (bv or cv) and (len(bv) != expected_per_arm or len(cv) != expected_per_arm):
+                pair = _summarize_metric_pair(bv, cv, lower_is_better=lower_is_better)
+                pair["speedup_x"] = None
+                pair["pct_gain"] = None
+                pair["omitted_reason"] = "incomplete top-level arm samples"
+                return pair
+            return _summarize_metric_pair(bv, cv, lower_is_better=lower_is_better)
+        # Never synthesize a headline from order-dependent contextScaling[0]!
+        complete_matched = [
+            rkey for rkey in sorted_rung_keys
+            if len(rung_vals[rkey][metric_key]["baseline"]) == req_b > 0
+            and len(rung_vals[rkey][metric_key]["candidate"]) == req_c > 0
+        ]
+        if len(complete_matched) == 1 and len(sorted_rung_keys) == 1:
+            only_key = complete_matched[0]
+            return _summarize_metric_pair(
+                rung_vals[only_key][metric_key]["baseline"],
+                rung_vals[only_key][metric_key]["candidate"],
+                lower_is_better=lower_is_better,
+            )
+        return {
+            "baseline_samples": [],
+            "candidate_samples": [],
+            "baseline_median": None,
+            "baseline_min": None,
+            "baseline_max": None,
+            "candidate_median": None,
+            "candidate_min": None,
+            "candidate_max": None,
+            "speedup_x": None,
+            "pct_gain": None,
+            "omitted_reason": (
+                "no top-level benchmark aggregate across multiple or unmatched contextScaling rungs; "
+                "use matched context_scaling entries"
+            ),
+        }
+
+    b_pu, c_pu = _collect("prefill_unseen_tok_per_sec")
+    pu_complete = len(b_pu) == len(c_pu) and (expected_per_arm is None or not (b_pu or c_pu) or len(b_pu) == expected_per_arm)
+    pred_complete = len(b_pred) == len(c_pred) and (expected_per_arm is None or not (b_pred or c_pred) or len(b_pred) == expected_per_arm)
+    bsum_complete = len(b_bsum) == len(c_bsum) and (expected_per_arm is None or not (b_bsum or c_bsum) or len(b_bsum) == expected_per_arm)
+
     return {
-        "decode_tok_per_sec": _summarize_metric_pair(b_dec, c_dec),
-        "predictable_tok_per_sec": _summarize_metric_pair(b_pred, c_pred),
-        "batching_decode_sum_tok_per_sec": _summarize_metric_pair(b_bsum, c_bsum),
-        "prefill_tok_per_sec": _summarize_metric_pair(*_collect("prefill_tok_per_sec")),
-        "prefill_unseen_tok_per_sec": _summarize_metric_pair(*_collect("prefill_unseen_tok_per_sec")),
-        "ttft_ms": _summarize_metric_pair(*_collect("ttft_ms"), lower_is_better=True),
-        "tokens_per_step": _summarize_metric_pair(b_tps, c_tps),
+        "model": next(iter(arm_models["baseline"] or arm_models["candidate"]), None),
+        "decode_tok_per_sec": _headline("decode_tok_per_sec", "has_top_level_decode", b_dec, c_dec),
+        "predictable_tok_per_sec": _summarize_metric_pair(b_pred, c_pred) if pred_complete else {
+            **_summarize_metric_pair(b_pred, c_pred), "speedup_x": None, "pct_gain": None
+        },
+        "batching_decode_sum_tok_per_sec": _summarize_metric_pair(b_bsum, c_bsum) if bsum_complete else {
+            **_summarize_metric_pair(b_bsum, c_bsum), "speedup_x": None, "pct_gain": None
+        },
+        "prefill_tok_per_sec": _headline("prefill_tok_per_sec", "has_top_level_prefill", *_collect("prefill_tok_per_sec")),
+        "prefill_unseen_tok_per_sec": _summarize_metric_pair(b_pu, c_pu) if pu_complete else {
+            **_summarize_metric_pair(b_pu, c_pu), "speedup_x": None, "pct_gain": None
+        },
+        "ttft_ms": _headline("ttft_ms", "has_top_level_ttft", *_collect("ttft_ms"), lower_is_better=True),
+        "tokens_per_step": _headline("tokens_per_step", "has_top_level_tokens_per_step", b_tps, c_tps),
         "baseline_spec_modes": sorted({m["engaged_spec_mode"] for m in by_arm["baseline"] if m.get("engaged_spec_mode")}),
         "candidate_spec_modes": sorted({m["engaged_spec_mode"] for m in by_arm["candidate"] if m.get("engaged_spec_mode")}),
         "context_scaling": rungs_summary,

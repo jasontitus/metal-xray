@@ -23,62 +23,25 @@ from typing import Any
 from .air_analyzer import AIRKernelProfile, analyze_msl_source_fallback, compile_msl_to_air, parse_air_llvm_ir
 from .chip_profiles import ChipProfile, render_chip_idiom_sheet, resolve_chip_profile
 
-_C_CAST_RE = re.compile(r"\(\s*(?:const\s+)?(?:unsigned\s+|signed\s+)?(?:u?int(?:8|16|32|64)?(?:_t)?|size_t|long|short|float|double)\s*\)")
-
-
-def _c_ternary_to_py(expr: str) -> str:
-    """Convert C ternary `cond ? tr : fa` into Python `(tr if cond else fa)`."""
-    while "?" in expr and ":" in expr:
-        q_idx = expr.rfind("?")
-        rest = expr[q_idx + 1 :]
-        depth = 0
-        c_idx = -1
-        for i, ch in enumerate(rest):
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                if depth == 0:
-                    break
-                depth -= 1
-            elif ch == ":" and depth == 0:
-                c_idx = i
-                break
-        if c_idx < 0:
-            break
-        left = expr[:q_idx]
-        p_depth = 0
-        start_idx = 0
-        for i in range(len(left) - 1, -1, -1):
-            ch = left[i]
-            if ch == ")":
-                p_depth += 1
-            elif ch == "(":
-                if p_depth == 0:
-                    start_idx = i + 1
-                    break
-                p_depth -= 1
-            elif ch in ",?:" and p_depth == 0:
-                # `?`/`:` belong to an enclosing (right-associative) ternary, not this condition.
-                start_idx = i + 1
-                break
-        cond = left[start_idx:].strip()
-        after_colon = rest[c_idx + 1 :]
-        r_depth = 0
-        end_rel = len(after_colon)
-        for i, ch in enumerate(after_colon):
-            if ch == "(":
-                r_depth += 1
-            elif ch in "),":
-                if r_depth == 0:
-                    end_rel = i
-                    break
-                if ch == ")":
-                    r_depth -= 1
-        tr_branch = rest[:c_idx].strip()
-        fa_branch = after_colon[:end_rel].strip()
-        py_piece = f"(({tr_branch}) if ({cond}) else ({fa_branch}))"
-        expr = left[:start_idx] + py_piece + after_colon[end_rel:]
-    return expr
+_C_FLOAT_CAST_RE = re.compile(r"\(\s*(?:const\s+)?(?:float|double|half|bfloat)\s*\)")
+_C_INT_CAST_TYPES = {
+    "int", "uint", "unsigned", "signed", "long", "ulong", "short", "ushort",
+    "char", "uchar", "size_t", "ssize_t", "ptrdiff_t",
+    "int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t",
+}
+_DISPATCH_TOKEN_RE = re.compile(
+    r"""
+    \s*(?:
+        (?P<hex>0[xX][0-9a-fA-F]+[uUlL]*)
+      | (?P<float>\d+\.\d*|\.\d+)
+      | (?P<int>\d+[uUlL]*)
+      | (?P<op><<|>>|<=|>=|==|!=|&&|\|\||[+\-*/%&|^~!<>?:(),])
+      | (?P<ident>(?:std|metal)::[A-Za-z_]\w*|[A-Za-z_]\w*)
+      | (?P<bad>.)
+    )
+    """,
+    re.VERBOSE,
+)
 
 
 class _UnresolvedDispatch(ValueError):
@@ -88,13 +51,25 @@ class _UnresolvedDispatch(ValueError):
 
 
 def eval_grid_dim_strict(expr: Any, env: dict[str, int], *, allow_zero: bool = False) -> int:
-    """Evaluate integer dispatch syntax without aliases, guessed variables or eval."""
+    """Evaluate C/MSL integer dispatch syntax with exact C precedence and truncated `/` and `%`."""
     def integer(value: Any) -> int:
         if isinstance(value, bool) or not isinstance(value, int):
             raise ValueError("Dispatch values must be integers")
         if value.bit_length() > 64:
             raise ValueError("Dispatch intermediate exceeds the 64-bit integer range")
         return value
+
+    def c_trunc_div(a: int, b: int) -> int:
+        if b == 0:
+            raise ZeroDivisionError("integer division by zero")
+        q = abs(a) // abs(b)
+        return integer(-q if (a < 0) != (b < 0) else q)
+
+    def c_trunc_mod(a: int, b: int) -> int:
+        if b == 0:
+            raise ZeroDivisionError("integer modulo by zero")
+        r = abs(a) % abs(b)
+        return integer(-r if a < 0 else r)
 
     def ceil_div(a: int, b: int) -> int:
         if b <= 0:
@@ -104,106 +79,297 @@ def eval_grid_dim_strict(expr: Any, env: dict[str, int], *, allow_zero: bool = F
     functions = {
         "ceil_div": ceil_div, "div_up": ceil_div, "cdiv": ceil_div,
         "min": lambda *args: min(args), "max": lambda *args: max(args),
-        "abs": abs, "int": integer, "uint": integer, "ceil": integer,
+        "abs": lambda x: integer(abs(x)), "int": integer, "uint": integer, "ceil": integer,
     }
     if isinstance(expr, int) and not isinstance(expr, bool):
         value = integer(expr)
     else:
         if not isinstance(expr, str) or not expr.strip() or len(expr) > 4096:
             raise ValueError("Dispatch expression must be a nonempty integer expression")
-        if re.search(r"\(\s*(?:float|double)\s*\)", expr):
+        if _C_FLOAT_CAST_RE.search(expr):
             raise ValueError("Floating-point casts are unsupported in integer dispatch expressions")
-        cleaned = _C_CAST_RE.sub("", expr.strip())
-        cleaned = cleaned.replace("std::max", "max").replace("std::min", "min").replace("metal::max", "max").replace("metal::min", "min")
-        cleaned = cleaned.replace("&&", " and ").replace("||", " or ")
-        cleaned = re.sub(r"\b(\d+)[uUlL]+\b", r"\1", cleaned)
-        cleaned = _c_ternary_to_py(cleaned)
-        try:
-            tree = ast.parse(cleaned, mode="eval")
-        except (SyntaxError, RecursionError) as exc:
-            raise ValueError(f"Invalid dispatch expression: {expr!r}") from exc
-        nodes = list(ast.walk(tree))
-        if len(nodes) > 256:
-            raise ValueError("Dispatch expression is too complex")
-        names = sorted({node.id for node in nodes if isinstance(node, ast.Name) and node.id not in env and node.id not in functions})
-        if names:
-            raise _UnresolvedDispatch(names)
 
-        def evaluate(node: ast.AST) -> int:
-            if isinstance(node, ast.Constant):
-                return integer(node.value)
-            if isinstance(node, ast.Name) and node.id in env:
-                return integer(env[node.id])
-            if isinstance(node, ast.UnaryOp):
-                arg = evaluate(node.operand)
-                if isinstance(node.op, ast.UAdd):
-                    return arg
-                if isinstance(node.op, ast.USub):
-                    return -arg
-                if isinstance(node.op, ast.Not):
-                    return int(not arg)
-                if isinstance(node.op, ast.Invert):
-                    return integer(~arg)
-            if isinstance(node, ast.BinOp):
-                left, right = evaluate(node.left), evaluate(node.right)
-                if isinstance(node.op, ast.Add):
+        tokens: list[tuple[str, Any]] = []
+        pos = 0
+        src = expr.strip()
+        while pos < len(src):
+            m = _DISPATCH_TOKEN_RE.match(src, pos)
+            if m is None or m.group("bad") is not None or m.group("float") is not None:
+                raise ValueError(f"Invalid dispatch expression: {expr!r}")
+            pos = m.end()
+            if m.group("hex") is not None:
+                raw_n = m.group("hex").rstrip("uUlL")
+                tokens.append(("int", int(raw_n, 16)))
+            elif m.group("int") is not None:
+                raw_n = m.group("int").rstrip("uUlL")
+                tokens.append(("int", int(raw_n, 10)))
+            elif m.group("op") is not None:
+                tokens.append(("op", m.group("op")))
+            elif m.group("ident") is not None:
+                ident = m.group("ident")
+                if ident in ("std::max", "metal::max"):
+                    ident = "max"
+                elif ident in ("std::min", "metal::min"):
+                    ident = "min"
+                if ident == "and":
+                    tokens.append(("op", "&&"))
+                elif ident == "or":
+                    tokens.append(("op", "||"))
+                elif ident == "not":
+                    tokens.append(("op", "!"))
+                else:
+                    tokens.append(("ident", ident))
+        if not tokens:
+            raise ValueError(f"Invalid dispatch expression: {expr!r}")
+
+        idx = 0
+        node_count = 0
+        unresolved: set[str] = set()
+
+        def bump() -> None:
+            nonlocal node_count
+            node_count += 1
+            if node_count > 256:
+                raise ValueError("Dispatch expression is too complex")
+
+        def peek() -> tuple[str, Any] | None:
+            return tokens[idx] if idx < len(tokens) else None
+
+        def consume(expected_op: str | None = None) -> tuple[str, Any]:
+            nonlocal idx
+            tok = peek()
+            if tok is None or (expected_op is not None and tok != ("op", expected_op)):
+                raise ValueError(f"Invalid dispatch expression: {expr!r}")
+            idx += 1
+            return tok
+
+        def try_consume_cast() -> bool:
+            nonlocal idx
+            if peek() != ("op", "("):
+                return False
+            j = idx + 1
+            words: list[str] = []
+            while j < len(tokens) and tokens[j][0] == "ident":
+                w = tokens[j][1]
+                if w == "const":
+                    j += 1
+                    continue
+                words.append(w)
+                j += 1
+            if words and j < len(tokens) and tokens[j] == ("op", ")"):
+                if all(w in _C_INT_CAST_TYPES for w in words):
+                    idx = j + 1
+                    return True
+            return False
+
+        def parse_ternary() -> tuple:
+            node = parse_logical_or()
+            if peek() == ("op", "?"):
+                bump()
+                consume("?")
+                tr = parse_ternary()
+                consume(":")
+                fa = parse_ternary()
+                return ("ternary", node, tr, fa)
+            return node
+
+        def parse_logical_or() -> tuple:
+            node = parse_logical_and()
+            while peek() == ("op", "||"):
+                bump()
+                consume("||")
+                node = ("||", node, parse_logical_and())
+            return node
+
+        def parse_logical_and() -> tuple:
+            node = parse_bitor()
+            while peek() == ("op", "&&"):
+                bump()
+                consume("&&")
+                node = ("&&", node, parse_bitor())
+            return node
+
+        def parse_bitor() -> tuple:
+            node = parse_bitxor()
+            while peek() == ("op", "|"):
+                bump()
+                consume("|")
+                node = ("bin", "|", node, parse_bitxor())
+            return node
+
+        def parse_bitxor() -> tuple:
+            node = parse_bitand()
+            while peek() == ("op", "^"):
+                bump()
+                consume("^")
+                node = ("bin", "^", node, parse_bitand())
+            return node
+
+        def parse_bitand() -> tuple:
+            node = parse_equality()
+            while peek() == ("op", "&"):
+                bump()
+                consume("&")
+                node = ("bin", "&", node, parse_equality())
+            return node
+
+        def parse_equality() -> tuple:
+            node = parse_relational()
+            while peek() in (("op", "=="), ("op", "!=")):
+                bump()
+                op = consume()[1]
+                node = ("bin", op, node, parse_relational())
+            return node
+
+        def parse_relational() -> tuple:
+            node = parse_shift()
+            while peek() in (("op", "<"), ("op", "<="), ("op", ">"), ("op", ">=")):
+                bump()
+                op = consume()[1]
+                node = ("bin", op, node, parse_shift())
+            return node
+
+        def parse_shift() -> tuple:
+            node = parse_additive()
+            while peek() in (("op", "<<"), ("op", ">>")):
+                bump()
+                op = consume()[1]
+                node = ("bin", op, node, parse_additive())
+            return node
+
+        def parse_additive() -> tuple:
+            node = parse_multiplicative()
+            while peek() in (("op", "+"), ("op", "-")):
+                bump()
+                op = consume()[1]
+                node = ("bin", op, node, parse_multiplicative())
+            return node
+
+        def parse_multiplicative() -> tuple:
+            node = parse_unary()
+            while peek() in (("op", "*"), ("op", "/"), ("op", "%")):
+                bump()
+                op = consume()[1]
+                node = ("bin", op, node, parse_unary())
+            return node
+
+        def parse_unary() -> tuple:
+            if try_consume_cast():
+                bump()
+                return ("unary", "+", parse_unary())
+            if peek() in (("op", "+"), ("op", "-"), ("op", "!"), ("op", "~")):
+                bump()
+                op = consume()[1]
+                return ("unary", op, parse_unary())
+            return parse_primary()
+
+        def parse_primary() -> tuple:
+            bump()
+            tok = peek()
+            if tok is None:
+                raise ValueError(f"Invalid dispatch expression: {expr!r}")
+            if tok[0] == "int":
+                consume()
+                return ("const", tok[1])
+            if tok == ("op", "("):
+                consume("(")
+                inner = parse_ternary()
+                consume(")")
+                return inner
+            if tok[0] == "ident":
+                name = consume()[1]
+                if peek() == ("op", "("):
+                    if name not in functions:
+                        raise ValueError(f"Unsupported dispatch function: {name}")
+                    consume("(")
+                    args: list[tuple] = []
+                    if peek() != ("op", ")"):
+                        args.append(parse_ternary())
+                        while peek() == ("op", ","):
+                            consume(",")
+                            args.append(parse_ternary())
+                    consume(")")
+                    if not args:
+                        raise ValueError(f"Dispatch function {name} requires arguments")
+                    return ("call", name, args)
+                if name not in env:
+                    unresolved.add(name)
+                return ("var", name)
+            raise ValueError(f"Invalid dispatch expression: {expr!r}")
+
+        try:
+            root = parse_ternary()
+        except RecursionError as exc:
+            raise ValueError(f"Invalid dispatch expression: {expr!r}") from exc
+        if idx != len(tokens):
+            raise ValueError(f"Invalid dispatch expression: {expr!r}")
+        if unresolved:
+            raise _UnresolvedDispatch(sorted(unresolved))
+
+        def eval_node(node: tuple) -> int:
+            kind = node[0]
+            if kind == "const":
+                return integer(node[1])
+            if kind == "var":
+                return integer(env[node[1]])
+            if kind == "unary":
+                op, val = node[1], eval_node(node[2])
+                if op == "+":
+                    return val
+                if op == "-":
+                    return integer(-val)
+                if op == "!":
+                    return int(not val)
+                if op == "~":
+                    return integer(~val)
+            if kind == "&&":
+                return 1 if (eval_node(node[1]) != 0 and eval_node(node[2]) != 0) else 0
+            if kind == "||":
+                return 1 if (eval_node(node[1]) != 0 or eval_node(node[2]) != 0) else 0
+            if kind == "ternary":
+                return eval_node(node[2]) if eval_node(node[1]) != 0 else eval_node(node[3])
+            if kind == "call":
+                fn_args = [eval_node(a) for a in node[2]]
+                return integer(functions[node[1]](*fn_args))
+            if kind == "bin":
+                op = node[1]
+                left, right = eval_node(node[2]), eval_node(node[3])
+                if op == "+":
                     return integer(left + right)
-                if isinstance(node.op, ast.Sub):
+                if op == "-":
                     return integer(left - right)
-                if isinstance(node.op, ast.Mult):
+                if op == "*":
                     return integer(left * right)
-                if isinstance(node.op, ast.Div):
-                    quotient = abs(left) // abs(right)
-                    return -quotient if (left < 0) != (right < 0) else quotient
-                if isinstance(node.op, ast.FloorDiv):
-                    return left // right
-                if isinstance(node.op, ast.Mod):
-                    return left % right
-                if isinstance(node.op, (ast.LShift, ast.RShift)):
+                if op == "/":
+                    return c_trunc_div(left, right)
+                if op == "%":
+                    return c_trunc_mod(left, right)
+                if op in ("<<", ">>"):
                     if not 0 <= right < 64:
                         raise ValueError("Dispatch shift count must be between 0 and 63")
-                    return integer(left << right if isinstance(node.op, ast.LShift) else left >> right)
-                if isinstance(node.op, ast.BitAnd):
+                    return integer(left << right if op == "<<" else left >> right)
+                if op == "&":
                     return integer(left & right)
-                if isinstance(node.op, ast.BitOr):
-                    return integer(left | right)
-                if isinstance(node.op, ast.BitXor):
+                if op == "^":
                     return integer(left ^ right)
-            if isinstance(node, ast.IfExp):
-                return evaluate(node.body if evaluate(node.test) else node.orelse)
-            if isinstance(node, ast.BoolOp):
-                if isinstance(node.op, ast.And):
-                    return int(all(evaluate(child) for child in node.values))
-                if isinstance(node.op, ast.Or):
-                    return int(any(evaluate(child) for child in node.values))
-            if isinstance(node, ast.Compare):
-                left = evaluate(node.left)
-                for op, child in zip(node.ops, node.comparators):
-                    right = evaluate(child)
-                    if isinstance(op, ast.Lt):
-                        matched = left < right
-                    elif isinstance(op, ast.LtE):
-                        matched = left <= right
-                    elif isinstance(op, ast.Gt):
-                        matched = left > right
-                    elif isinstance(op, ast.GtE):
-                        matched = left >= right
-                    elif isinstance(op, ast.Eq):
-                        matched = left == right
-                    elif isinstance(op, ast.NotEq):
-                        matched = left != right
-                    else:
-                        raise ValueError("Unsupported dispatch comparison")
-                    if not matched:
-                        return 0
-                    left = right
-                return 1
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in functions and not node.keywords:
-                return functions[node.func.id](*(evaluate(arg) for arg in node.args))
+                if op == "|":
+                    return integer(left | right)
+                if op == "==":
+                    return int(left == right)
+                if op == "!=":
+                    return int(left != right)
+                if op == "<":
+                    return int(left < right)
+                if op == "<=":
+                    return int(left <= right)
+                if op == ">":
+                    return int(left > right)
+                if op == ">=":
+                    return int(left >= right)
             raise ValueError("Unsupported dispatch expression syntax")
 
         try:
-            value = evaluate(tree.body)
+            value = eval_node(root)
         except (ArithmeticError, TypeError, RecursionError) as exc:
             raise ValueError(f"Invalid dispatch expression: {expr!r}: {exc}") from exc
     if value < (0 if allow_zero else 1) or value > (1 << 63) - 1:
@@ -444,7 +610,11 @@ def evaluate_kernel_cost(
         coalescing_eff = 0.72
 
     coalescing_eff = max(0.12, min(0.97, coalescing_eff))
-    smem_penalty = 1.28 if air.bank_conflict_arrays else 1.0
+    verified_smem_conflict = any(
+        isinstance(d, dict) and d.get("stride_verified")
+        for d in getattr(air, "bank_conflict_details", ())
+    )
+    smem_penalty = 1.28 if verified_smem_conflict else 1.0
 
     wls = workloads if workloads else [{"M": 64, "N": 1024, "K": 1024}]
     wl_costs: list[WorkloadCost] = []
@@ -478,7 +648,10 @@ def evaluate_kernel_cost(
     if air.multi_pass_buffers:
         flags.add(f"MULTI_PASS_GLOBAL_REREAD({','.join(air.multi_pass_buffers[:2])})")
     if air.bank_conflict_arrays:
-        flags.add(f"SMEM_POW2_BANK_CONFLICT({air.bank_conflict_arrays[0]})")
+        if verified_smem_conflict:
+            flags.add(f"SMEM_POW2_BANK_CONFLICT({air.bank_conflict_arrays[0]})")
+        else:
+            flags.add(f"SMEM_POW2_LAYOUT_HINT({air.bank_conflict_arrays[0]})")
     if air.uses_bf16 and not chip_prof.native_bf16:
         flags.add("EMULATED_BF16_ON_APPLE7")
     if air.global_atomics > 0:

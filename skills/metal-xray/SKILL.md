@@ -63,7 +63,14 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, `read_pick`, `diff-test`, and a
    Put the original and candidate side by side as two kernel functions in one scratch `.metal` source (or one function specialized by `constants`) **outside the user's repository**. Edit the user's project sources only after a winner is proven or when the user asks for the patch. Pick one lever from [references/REGIME_PLAYBOOK.md](references/REGIME_PLAYBOOK.md) / [references/PLAYBOOK.md](references/PLAYBOOK.md) per candidate.
 
 5. **Prove bit-exactness and time with symmetric ABBA (`pick` / `diff-test` / `capture-*`).**
-   - **Tiny + odd-tail canary parity:** `./scripts/metal-xray diff-test --baseline ref.metal --candidate cand.metal --function my_kernel --dims M,N --output-elements 'M*N' --buffer-elements '{"0":"M*N","1":"N"}'` checks poison guards, unwritten outputs, and read-only input mutation before timing.
+   - **Tiny + odd-tail canary parity:**
+     ```bash
+     ./scripts/metal-xray diff-test --baseline ref.metal --candidate cand.metal --function my_kernel \
+       --base-dispatch '{"threads":[64,1,1],"grid":["ceil_div(M*N, 64)",1,1]}' \
+       --workload '{"M":64,"N":128}' --cases '[{"M":64,"N":128},{"M":33,"N":65}]' \
+       --dims M,N --output-elements 'M*N' --buffer-elements '{"0":"M*N","1":"N"}' --atol 0 --rtol 0
+     ```
+     Checks poison guards, unwritten outputs, and read-only input mutation before timing (CLI defaults are `--atol 0.01 --rtol 0.01`; pass `--atol 0 --rtol 0` for exact parity, and `--params-abi` when the kernel takes a `constant Params&` struct).
    - **Isolated sub-millisecond kernels (`20–500 µs`) & cross-generation variant selection:** Run `./scripts/metal-xray pick spec.json [--hosts local,m4-mini.local]` (`repeats >= 20`, `rounds >= 5`). `pick` refuses any variant that is not bit-identical to the baseline, writes out of bounds, or mutates a read-only input (exit 2 = refused; do not loosen `atol`/`rtol` without user agreement), runs paired ABBA (2 variants) or **4-way palindromic ABBA** (`0,1,2,3, 3,2,1,0` for 3–4 variants), and writes a `flock`-safe device+toolchain-scoped cache (`~/.metal-xray/pick.json`).
    - **Captured real engine dispatches:** Use `capture-prepare --backend sushi-cooler|mlx`, `capture-run` / `engine-capture`, `capture-validate`, and `capture-benchmark` (byte-for-byte GPU oracle on actual model weights and KV state).
 

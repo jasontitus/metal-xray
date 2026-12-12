@@ -61,6 +61,9 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     defines = normalize_defines(getattr(args, "defines", None))
     fc_json = _load_optional_json_arg(getattr(args, "fc_json", None), "--fc-json")
     capture_fc_arg = getattr(args, "capture_fc", None)
+    fc_source: str | None = None
+    capture_fc_detail: dict[str, Any] | None = None
+    global_fc_override: dict[int, bool | int | float] = {}
     if capture_fc_arg is not None or (
         isinstance(fc_json, dict) and (
             ("pipelines" in fc_json and isinstance(fc_json.get("pipelines"), (dict, list)))
@@ -68,36 +71,64 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         )
     ):
         from .msl_source import mask_noncode
-        from .trace_analyzer import _KERNEL_DEF_RE, _resolve_kernel_fc, parse_trace_function_constants
+        from .trace_analyzer import (
+            _KERNEL_DEF_RE,
+            _resolve_kernel_fc,
+            inspect_capture_function_constants,
+            parse_trace_function_constants,
+        )
+        cap_inspected: dict[str, dict[str, Any]] = {}
+        if capture_fc_arg is not None:
+            cap_inspected.update(inspect_capture_function_constants(capture_fc_arg))
+        elif isinstance(fc_json, dict) and "pipelines" in fc_json and isinstance(fc_json.get("pipelines"), (dict, list)):
+            cap_inspected.update(inspect_capture_function_constants(fc_json))
         global_fc, per_kernel_fc = parse_trace_function_constants(
             getattr(args, "fc_items", None),
             fc_json,
             capture_fc=capture_fc_arg,
         )
+        global_fc_override = dict(global_fc)
+        cap_keys = {k for k, info in cap_inspected.items() if not info.get("ambiguous_tie") and info.get("selected_constants") is not None}
         target_name = args.function
         if not target_name:
             k_names = [m.group(1) for m in _KERNEL_DEF_RE.finditer(mask_noncode(code))]
             if len(k_names) == 1:
                 target_name = k_names[0]
         if target_name:
-            fc_values, _ = _resolve_kernel_fc(target_name, target_name, global_fc, per_kernel_fc)
+            sep_i = target_name.find("__", 1)
+            stem_t = target_name[:sep_i] if sep_i > 0 else target_name
+            capture_fc_detail = next((cap_inspected[ck] for ck in (target_name, stem_t) if ck in cap_inspected), None)
+            fc_values, fc_source = _resolve_kernel_fc(target_name, target_name, global_fc, per_kernel_fc, capture_keys=cap_keys)
+        elif len(cap_inspected) == 1 and not global_fc:
+            only_fn, only_detail = next(iter(cap_inspected.items()))
+            capture_fc_detail = only_detail
+            if only_fn in per_kernel_fc:
+                fc_values = dict(per_kernel_fc[only_fn])
+                fc_source = "capture"
+            else:
+                fc_values = {}
         elif len(per_kernel_fc) == 1 and not global_fc:
             fc_values = dict(next(iter(per_kernel_fc.values())))
+            fc_source = "per_kernel_json"
         else:
             fc_values = global_fc
+            fc_source = "cli" if global_fc else None
     else:
         fc_values = parse_function_constants(getattr(args, "fc_items", None), fc_json)
+        global_fc_override = dict(fc_values)
+        fc_source = "cli" if fc_values else None
 
     prep_info: dict[str, Any] = {}
     effective_code = code
     out_fmt = getattr(args, "output_format", "json")
-    if include_dirs or defines or fc_values:
+    if include_dirs or defines or fc_values or fc_source is not None:
         prepared, prep_info, prep_err = prepare_msl_for_analysis(
             code,
             metal_std=chip.metal_std,
             include_dirs=include_dirs,
             defines=defines,
             function_constants=fc_values,
+            materialize_unset_optionals=(fc_source is not None),
             allow_remote=not args.offline,
         )
         if prepared is None:
@@ -141,16 +172,35 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         parse_air_llvm_ir(ir_txt, function_name=args.function, backend_tag=backend, metal_std=chip.metal_std, original_msl=effective_code)
         if ir_txt else analyze_msl_source_fallback(effective_code, args.function or "kernel_fn", backend_tag=backend, metal_std=chip.metal_std, compile_error=err)
     )
+    if capture_fc_detail is not None and capture_fc_detail.get("ambiguous_tie") and not global_fc_override:
+        air.eligible_for_ranking = False
+        air.limitations.append(
+            "CAPTURE_FC_AMBIGUOUS_TIE: capture contains tied top specialization dispatch counts; "
+            "pass --fc explicitly before ranking."
+        )
     pso_skipped_reason: str | None = None
     if args.reflect_pso:
         if air.unspecialized_fc:
             pso_skipped_reason = "UNSPECIALIZED_FC"
         else:
-            pso = reflect_pso_local(effective_code, [{"label": "default", "threads": dispatch.get("threads", [128, 1, 1])}], function_name=air.function_name)
-            rows = pso.get("results") or []
-            if pso.get("ok") and rows and rows[0].get("ok"):
-                air.pso_max_threads_per_tg = int(rows[0]["pso_max_threads_per_tg"])
-                air.pso_static_tg_bytes = int(rows[0]["pso_static_tg_bytes"])
+            from .autotuner import apply_verified_pso_reflection
+            eff_fast_math = bool(air.compile_provenance.get("fast_math", True))
+            pso = reflect_pso_local(
+                effective_code,
+                [{"label": "default", "threads": dispatch.get("threads", [128, 1, 1])}],
+                function_name=air.function_name,
+                metal_std=air.metal_std,
+                fast_math=eff_fast_math,
+                defines=defines,
+            )
+            pso_skipped_reason = apply_verified_pso_reflection(
+                air,
+                pso,
+                expected_metal_std=air.metal_std,
+                expected_fast_math=eff_fast_math,
+                expected_defines=defines,
+                target_chip_family=chip.gpu_family,
+            )
 
     est = evaluate_kernel_cost(air, dispatch, workloads, chip, family=args.family)
     if getattr(args, "summary", False) or out_fmt != "json":
@@ -163,13 +213,18 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         }
         if prep_info:
             out["preprocessing"] = prep_info
+        if capture_fc_detail is not None:
+            out["capture_fc"] = capture_fc_detail
         if pso_skipped_reason:
             out["pso_skipped_reason"] = pso_skipped_reason
+        if air.pso_reflection_device:
+            out["pso_reflection_device"] = air.pso_reflection_device
         if out_fmt == "json":
             print(json.dumps(out, indent=2))
         else:
             print(format_analyze_report(out, fmt=out_fmt))
-        return 0 if air.available else 2
+        tie_blocked = bool(capture_fc_detail and capture_fc_detail.get("ambiguous_tie") and not global_fc_override)
+        return 0 if (air.available and not tie_blocked and not (pso_skipped_reason and pso_skipped_reason != "UNSPECIALIZED_FC")) else 2
     out = {
         "backend": backend,
         "compile_error": err if not ir_txt else None,
@@ -178,8 +233,12 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     }
     if prep_info:
         out["preprocessing"] = prep_info
+    if capture_fc_detail is not None:
+        out["capture_fc"] = capture_fc_detail
     if pso_skipped_reason:
         out["pso_skipped_reason"] = pso_skipped_reason
+    if air.pso_reflection_device:
+        out["pso_reflection_device"] = air.pso_reflection_device
     print(json.dumps(out, indent=2))
     return 0 if air.available and est.eligible_for_ranking else 2
 
@@ -315,6 +374,8 @@ def cmd_diff_test(args: argparse.Namespace) -> int:
         work_contract=_load_json_arg(args.work, None),
     )
     print(json.dumps(verdict.to_dict(), indent=2))
+    if not verdict.ok:
+        return 130 if verdict.bug_category == "INTERRUPTED" else 2
     return 0 if verdict.parity_passed else 2
 
 

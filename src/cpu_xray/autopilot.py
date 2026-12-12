@@ -321,6 +321,189 @@ def _clean_files(paths: list[Path]) -> None:
         safe_unlink_regular(p)
 
 
+_MAX_PROTECTED_INPUT_COPY_BYTES = 256 * 1024 * 1024
+_INPUT_PROTECTION_LIMITATION = (
+    "Static argv path inspection only covers positional file arguments and standard -o/--output flags; "
+    "pre-existing regular inputs up to 256 MiB are copied in full (larger inputs use a same-directory hardlink "
+    "backup that recovers unlinks/renames, not in-place byte overwrites), and files discovered indirectly via "
+    "config files, environment variables, directory traversal, or hardcoded paths are not backed up. "
+    "Use disposable copies and keep-original flags (-k / -o) for arbitrary commands."
+)
+_DEFAULT_DELETE_COMPRESSORS = frozenset({
+    "gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "lzma", "unlzma", "compress", "uncompress",
+})
+_EXPLICIT_RM_COMPRESSORS = frozenset({"zstd", "unzstd", "lz4", "unlz4", "brotli"})
+_ALWAYS_DESTRUCTIVE_BINS = frozenset({"rm", "unlink", "shred", "truncate", "mv"})
+
+
+def _reject_known_destructive_argv(argv: list[str], *, context: str = "workload") -> None:
+    """Reject well-known destructive CLI invocations before launching the process."""
+    if not argv:
+        return
+    exe_name = Path(argv[0]).name.lower()
+    args = argv[1:]
+    flags: list[str] = []
+    positionals: list[str] = []
+    after_ddash = False
+    for tok in args:
+        if after_ddash:
+            positionals.append(tok)
+        elif tok == "--":
+            after_ddash = True
+        elif tok.startswith("-") and tok != "-":
+            flags.append(tok)
+        else:
+            positionals.append(tok)
+
+    if exe_name in _ALWAYS_DESTRUCTIVE_BINS:
+        raise ValueError(
+            f"{context}: refusing known destructive command `{exe_name}` before launch. "
+            "Wrap disposable scratch copies instead of mutating live inputs."
+        )
+    if any(f == "--remove-files" for f in flags):
+        raise ValueError(
+            f"{context}: refusing destructive `--remove-files` flag before launch."
+        )
+    if exe_name in {"sed", "gsed"}:
+        for f in flags:
+            if f == "--in-place" or f.startswith("--in-place=") or (
+                f.startswith("-") and not f.startswith("--") and "i" in f[1:]
+            ):
+                raise ValueError(
+                    f"{context}: refusing in-place `{exe_name} {f}` before launch; write to stdout or a separate output file."
+                )
+    if exe_name in {"perl", "ruby"}:
+        for f in flags:
+            if f.startswith("-") and not f.startswith("--") and "i" in f[1:]:
+                raise ValueError(
+                    f"{context}: refusing in-place `{exe_name} {f}` before launch; write to stdout or a separate output file."
+                )
+    if exe_name in _EXPLICIT_RM_COMPRESSORS:
+        if "--rm" in flags or (exe_name == "brotli" and any(
+            f == "-j" or (f.startswith("-") and not f.startswith("--") and "j" in f[1:]) for f in flags
+        )):
+            raise ValueError(
+                f"{context}: refusing destructive `--rm`/`-j` mode on `{exe_name}` before launch; "
+                "use `-k` or `-o <out>` for repeatable benchmarking."
+            )
+    if exe_name in _DEFAULT_DELETE_COMPRESSORS and any(p != "-" for p in positionals):
+        safe_long = {"--keep", "--stdout", "--to-stdout", "--test", "--list", "--help", "--version"}
+        has_safe = any(f in safe_long for f in flags) or any(
+            f.startswith("-") and not f.startswith("--") and any(ch in f[1:] for ch in "kctlhV")
+            for f in flags
+        )
+        if not has_safe:
+            raise ValueError(
+                f"{context}: refusing known destructive command `{exe_name}` without `-k`/`--keep` or `-c`/`--stdout` "
+                "before launch; pass `-k` or `-c` so input files are preserved."
+            )
+
+
+class _ProtectedInputs:
+    """Stage pre-existing regular input files before a baseline dry-run and restore them on deletion/mutation."""
+
+    def __init__(self, candidates: list[Path], explicit_outputs: set[Path]) -> None:
+        self._candidates = candidates
+        self._explicit = explicit_outputs
+        self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._sibling_links: list[Path] = []
+        self._backups: dict[Path, tuple[Path, int, int, int, int, str | None]] = {}
+
+    def __enter__(self) -> _ProtectedInputs:
+        to_protect: list[tuple[Path, os.stat_result]] = []
+        for p in self._candidates:
+            if p in self._explicit:
+                continue
+            try:
+                st = os.lstat(p)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode):
+                to_protect.append((p, st))
+        if not to_protect:
+            return self
+        self._temp_dir = tempfile.TemporaryDirectory(prefix="cpu-xray-input-guard-")
+        stage_root = Path(self._temp_dir.name)
+        for idx, (p, st) in enumerate(to_protect):
+            bpath = stage_root / f"in_{idx}.bak"
+            digest: str | None = None
+            if st.st_size <= _MAX_PROTECTED_INPUT_COPY_BYTES:
+                shutil.copy2(p, bpath)
+                digest = _sha256(bpath)
+            else:
+                linked = False
+                try:
+                    os.link(p, bpath)
+                    linked = True
+                except OSError:
+                    sib = p.parent / f".cpu-xray-guard-{os.getpid()}-{idx}.bak"
+                    try:
+                        os.link(p, sib)
+                        bpath = sib
+                        self._sibling_links.append(sib)
+                        linked = True
+                    except OSError:
+                        linked = False
+                if not linked:
+                    continue
+            self._backups[p] = (bpath, st.st_size, st.st_mtime_ns, st.st_atime_ns, st.st_mode, digest)
+        return self
+
+    def changed_content(self, path: Path) -> bool:
+        rec = self._backups.get(path)
+        if rec is None or rec[5] is None:
+            return False
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return True
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return True
+        return _sha256(path) != rec[5]
+
+    def restore_all(self) -> list[Path]:
+        restored: list[Path] = []
+        for p, (bpath, exp_size, mtime_ns, atime_ns, mode, exp_sha) in self._backups.items():
+            needs_restore = False
+            try:
+                st = os.lstat(p)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    needs_restore = True
+                elif st.st_size != exp_size or st.st_mtime_ns != mtime_ns:
+                    needs_restore = True
+                elif exp_sha is not None and _sha256(p) != exp_sha:
+                    needs_restore = True
+            except FileNotFoundError:
+                needs_restore = True
+            if needs_restore and bpath.is_file():
+                if os.path.lexists(p):
+                    try:
+                        st_cur = os.lstat(p)
+                        if stat.S_ISLNK(st_cur.st_mode):
+                            p.unlink()
+                    except OSError:
+                        pass
+                _copy_file_atomic(bpath, p)
+                try:
+                    os.chmod(p, stat.S_IMODE(mode))
+                    os.utime(p, ns=(atime_ns, mtime_ns))
+                except OSError:
+                    pass
+                restored.append(p)
+        return restored
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        for sib in self._sibling_links:
+            try:
+                sib.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._sibling_links.clear()
+        if self._temp_dir is not None:
+            self._temp_dir.cleanup()
+            self._temp_dir = None
+
+
 def _check_local_dynamic_deps(exe_path: Path, repo: Path | None) -> list[str]:
     """Detect in-repo or relative-loader shared libraries that break frozen-baseline isolation."""
     hazards: list[str] = []
@@ -538,6 +721,95 @@ def _git_info(repo: Path | None) -> tuple[bool, Path | None, bool, str | None, l
     head = hd.stdout.strip() if hd.returncode == 0 else None
     untracked = [ln.strip() for ln in ut.stdout.splitlines() if ln.strip()] if ut.returncode == 0 else []
     return True, git_root, tracked_clean, head, untracked
+
+
+def _git_head_sha(git_root: Path | None) -> str | None:
+    if git_root is None:
+        return None
+    git = shutil.which("git")
+    if not git:
+        return None
+    try:
+        hd = _exec_runner([git, "rev-parse", "HEAD"], 15, cwd=git_root)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return hd.stdout.strip() if hd.returncode == 0 and hd.stdout.strip() else None
+
+
+def _capture_git_tracked_state(git_root: Path | None) -> dict[str, str] | None:
+    """Snapshot HEAD, staged diff, unstaged diff, and tracked status so rollback never discards concurrent edits."""
+    if git_root is None:
+        return None
+    git = shutil.which("git")
+    if not git:
+        return None
+    try:
+        hd = _exec_runner([git, "--no-optional-locks", "rev-parse", "HEAD"], 15, cwd=git_root)
+        st = _exec_runner([git, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no"], 15, cwd=git_root)
+        staged = _exec_runner([git, "--no-optional-locks", "diff", "--binary", "--no-color", "--cached", "HEAD"], 15, cwd=git_root)
+        unstaged = _exec_runner([git, "--no-optional-locks", "diff", "--binary", "--no-color"], 15, cwd=git_root)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if any(p.returncode != 0 for p in (hd, st, staged, unstaged)):
+        return None
+    return {
+        "head": hd.stdout.strip(),
+        "status_sha256": _sha256_text(st.stdout),
+        "staged_sha256": _sha256_text(staged.stdout),
+        "unstaged_sha256": _sha256_text(unstaged.stdout),
+    }
+
+
+def _run_verify_oracle(
+    verify_cmd: str,
+    *,
+    timeout_s: float,
+    cwd: Path,
+    cand_stdout: Path,
+    case_kind: str,
+    case_index: int,
+    case_args: str,
+    output_files: list[Path] | None = None,
+    base_stdout: Path | None = None,
+) -> tuple[bool, str | None, dict[str, Any]]:
+    """Execute `--verify` before outputs are cleaned, providing uniform case metadata in the environment."""
+    out_list = [str(p) for p in (output_files or [])]
+    extra_env = {
+        "CPU_XRAY_CANDIDATE_STDOUT": str(cand_stdout),
+        "CPU_XRAY_BASELINE_STDOUT": str(base_stdout) if (base_stdout is not None and base_stdout.is_file()) else "",
+        "CPU_XRAY_CASE_KIND": case_kind,
+        "CPU_XRAY_CASE_INDEX": str(case_index),
+        "CPU_XRAY_CASE_ARGS": case_args,
+        "CPU_XRAY_OUTPUT_FILES": os.pathsep.join(out_list),
+        "CPU_XRAY_OUTPUT_FILES_JSON": json.dumps(out_list),
+    }
+    t0 = time.monotonic()
+    try:
+        proc = _run_shell_cmd(verify_cmd, timeout_s, cwd=cwd, extra_env=extra_env)
+    except subprocess.TimeoutExpired:
+        elapsed = round((time.monotonic() - t0) * 1000.0, 1)
+        rec = {
+            "kind": case_kind, "index": case_index, "args": case_args, "output_files": out_list,
+            "verified": True, "passed": False, "exit_code": 124, "timed_out": True, "wall_ms": elapsed,
+        }
+        return False, f"--verify timed out: {verify_cmd}", rec
+    except OSError as exc:
+        elapsed = round((time.monotonic() - t0) * 1000.0, 1)
+        rec = {
+            "kind": case_kind, "index": case_index, "args": case_args, "output_files": out_list,
+            "verified": True, "passed": False, "exit_code": 127, "timed_out": False, "wall_ms": elapsed,
+        }
+        return False, str(exc), rec
+    elapsed = round((time.monotonic() - t0) * 1000.0, 1)
+    passed = proc.returncode == 0
+    detail = "" if passed else ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-400:]
+    rec = {
+        "kind": case_kind, "index": case_index, "args": case_args, "output_files": out_list,
+        "verified": True, "passed": passed, "exit_code": proc.returncode, "timed_out": False, "wall_ms": elapsed,
+    }
+    if not passed:
+        return False, f"--verify failed (exit={proc.returncode}): {detail}", rec
+    return True, None, rec
 
 
 def _git_diff_vs_head(git_root: Path | None) -> tuple[str, list[str], list[str]]:
@@ -1497,6 +1769,7 @@ def _record_cases(raw_cases: list[str], *, primary_args: list[str], frozen_exe: 
         seen.add(tuple(args))
         index = len(records) + 1
         argv = [str(frozen_exe), *args]
+        _reject_known_destructive_argv([argv[0], *args], context=f"--case #{index} ({raw})")
         candidates, _, flagged = _candidate_output_paths(argv, work_cwd, None)
         collisions = sorted(str(p) for p in candidates if p in set(primary_outputs))
         if collisions:
@@ -1509,21 +1782,28 @@ def _record_cases(raw_cases: list[str], *, primary_args: list[str], frozen_exe: 
                 raise ValueError(f"--case #{index} ({raw}): output path already exists: {path}")
         created = [p for p in candidates if not before[p][0]]
         runs = []
-        for attempt in range(2):
-            if attempt == 1:
-                # Record only paths the baseline really created (not inputs a failing case named).
-                created = [p for p in created if os.path.lexists(p)]
-            run = _run_case(argv, cwd=work_cwd, stdin_path=stdin_path, timeout_s=timeout_s, outputs=created,
-                            stdout_path=scratch / f"case_{index}_{attempt}.out", exe_paths=(str(frozen_exe),))
-            if "error" in run:
-                _clean_files(created)
-                raise ValueError(f"--case #{index} ({raw}) {run['error']} on the baseline")
-            after = _snapshot_paths(candidates)
-            for path in candidates:
-                existed, size0, mtime0, inode0, _ = before[path]
-                if existed and (not after[path][0] or (size0, mtime0, inode0) != after[path][1:4]):
-                    raise ValueError(f"--case #{index} ({raw}) deleted or modified pre-existing file {path}")
-            runs.append(run)
+        with _ProtectedInputs(candidates, set()) as guard:
+            for attempt in range(2):
+                if attempt == 1:
+                    # Record only paths the baseline really created (not inputs a failing case named).
+                    created = [p for p in created if os.path.lexists(p)]
+                run = _run_case(argv, cwd=work_cwd, stdin_path=stdin_path, timeout_s=timeout_s, outputs=created,
+                                stdout_path=scratch / f"case_{index}_{attempt}.out", exe_paths=(str(frozen_exe),))
+                if "error" in run:
+                    guard.restore_all()
+                    _clean_files(created)
+                    raise ValueError(f"--case #{index} ({raw}) {run['error']} on the baseline")
+                after = _snapshot_paths(candidates)
+                for path in candidates:
+                    existed, size0, mtime0, inode0, _ = before[path]
+                    if existed and (
+                        not after[path][0]
+                        or (size0, mtime0, inode0) != after[path][1:4]
+                        or guard.changed_content(path)
+                    ):
+                        guard.restore_all()
+                        raise ValueError(f"--case #{index} ({raw}) deleted or modified pre-existing file {path}")
+                runs.append(run)
         _clean_files(created)
         for attempt in range(2):
             (scratch / f"case_{index}_{attempt}.out").unlink(missing_ok=True)
@@ -1548,7 +1828,8 @@ def _record_cases(raw_cases: list[str], *, primary_args: list[str], frozen_exe: 
 
 def _check_cases(session: dict[str, Any], *, cand_exe: str, work_cwd: Path, stdin_path: str | None,
                  timeout_s: float, scratch: Path, tol: dict[str, Any] | None, allow_different_output: bool,
-                 verify_cmd: str | None, verify_cases: bool) -> tuple[str | None, dict[str, Any]]:
+                 verify_cmd: str | None, verify_cases: bool,
+                 verify_records: list[dict[str, Any]] | None = None) -> tuple[str | None, dict[str, Any]]:
     """Parity-check every recorded case on the candidate. Returns (error or None, summary)."""
     cases = session.get("cases") or []
     if allow_different_output:
@@ -1563,6 +1844,7 @@ def _check_cases(session: dict[str, Any], *, cand_exe: str, work_cwd: Path, stdi
         outputs = [Path(p) for p in case.get("created_outputs") or []]
         _clean_files(primary_outputs)
         out = scratch / f"case_{index}_cand.out"
+        base_out = scratch / f"case_{index}_base.out"
         try:
             run = _run_case([cand_exe, *case["args"]], cwd=work_cwd, stdin_path=stdin_path, timeout_s=timeout_s,
                             outputs=outputs, stdout_path=out, exe_paths=(cand_exe, frozen))
@@ -1580,30 +1862,53 @@ def _check_cases(session: dict[str, Any], *, cand_exe: str, work_cwd: Path, stdi
                     if run["stdout_sha256"] != case["stdout_sha256"]:
                         return f"{label}: candidate stdout differs from the frozen baseline", summary
                 else:
-                    base_out = scratch / f"case_{index}_base.out"
-                    try:
-                        base = _run_case([frozen, *case["args"]], cwd=work_cwd, stdin_path=stdin_path,
-                                         timeout_s=timeout_s, outputs=outputs, stdout_path=base_out,
-                                         exe_paths=(frozen,))
-                        if "error" in base:
-                            return f"{label}: frozen baseline {base['error']}", summary
-                        comparison = compare_stdout(_read_stdout_for_tolerance(base_out),
-                                                    _read_stdout_for_tolerance(out), tol)
-                    finally:
-                        base_out.unlink(missing_ok=True)
+                    base = _run_case([frozen, *case["args"]], cwd=work_cwd, stdin_path=stdin_path,
+                                     timeout_s=timeout_s, outputs=outputs, stdout_path=base_out,
+                                     exe_paths=(frozen,))
+                    if "error" in base:
+                        return f"{label}: frozen baseline {base['error']}", summary
+                    comparison = compare_stdout(_read_stdout_for_tolerance(base_out),
+                                                _read_stdout_for_tolerance(out), tol)
                     if not comparison["ok"]:
                         return f"{label}: candidate stdout exceeds typed tolerance: {comparison['detail']}", summary
                 if case.get("stderr_sha256") and case.get("stderr_stable") \
                         and run["stderr_sha256"] != case["stderr_sha256"]:
                     return f"{label}: candidate error output (stderr) differs from the frozen baseline", summary
+                if verify_cmd and case.get("exit_code") == 0:
+                    if verify_cases:
+                        v_ok, v_err, v_rec = _run_verify_oracle(
+                            verify_cmd, timeout_s=timeout_s, cwd=work_cwd, cand_stdout=out,
+                            case_kind="recorded", case_index=index, case_args=case["raw"],
+                            output_files=outputs, base_stdout=base_out if base_out.is_file() else None,
+                        )
+                        if verify_records is not None:
+                            verify_records.append(v_rec)
+                        if not v_ok:
+                            return f"{label}: {v_err}", summary
+                    elif verify_records is not None:
+                        verify_records.append({
+                            "kind": "recorded", "index": index, "args": case["raw"],
+                            "output_files": [str(p) for p in outputs],
+                            "verified": False, "passed": None, "reason": "oracle_disabled_for_recorded_cases",
+                        })
             elif verify_cases and verify_cmd:
-                proc = _run_shell_cmd(verify_cmd, timeout_s, cwd=work_cwd, extra_env={
-                    "CPU_XRAY_CANDIDATE_STDOUT": str(out), "CPU_XRAY_CASE_INDEX": str(index),
-                    "CPU_XRAY_CASE_ARGS": case["raw"]})
-                if proc.returncode != 0:
-                    detail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-400:]
-                    return f"{label}: --verify failed (exit={proc.returncode}): {detail}", summary
+                v_ok, v_err, v_rec = _run_verify_oracle(
+                    verify_cmd, timeout_s=timeout_s, cwd=work_cwd, cand_stdout=out,
+                    case_kind="recorded", case_index=index, case_args=case["raw"],
+                    output_files=outputs,
+                )
+                if verify_records is not None:
+                    verify_records.append(v_rec)
+                if not v_ok:
+                    return f"{label}: {v_err}", summary
+            elif verify_records is not None:
+                verify_records.append({
+                    "kind": "recorded", "index": index, "args": case["raw"],
+                    "output_files": [str(p) for p in outputs],
+                    "verified": False, "passed": None, "reason": "oracle_disabled_for_recorded_cases",
+                })
         finally:
+            base_out.unlink(missing_ok=True)
             out.unlink(missing_ok=True)
             _clean_files(outputs)
         summary["checked"] += 1
@@ -1648,6 +1953,9 @@ def hunt_command(
         )
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be finite and positive")
+    if verify_cmd is not None and not verify_cmd.strip():
+        raise ValueError("--verify command must not be empty")
+    _reject_known_destructive_argv(argv, context="hunt")
     work_cwd = Path(cwd).resolve(strict=True) if cwd is not None else Path.cwd().resolve()
     exe_path, invoked_name = _resolve_executable(argv[0], work_cwd)
 
@@ -1725,36 +2033,43 @@ def hunt_command(
         # 2. Baseline dry-run on FROZEN binary (smoke-tests frozen copy + captures exact oracles).
         _clean_files(list(explicit_outs))
         stdout_file = base_dir / "baseline_stdout.bin"
-        sample = exec_with_counters(
-            baseline_argv, label="baseline_hunt", cwd=work_cwd,
-            stdout_path=stdout_file, timeout_s=timeout_seconds, stdin_path=frozen_stdin,
-        )
-        if sample.timed_out or sample.exit_code != 0:
-            raise ValueError(
-                f"baseline command failed (exit={sample.exit_code}, timed_out={sample.timed_out}): "
-                f"{sample.error or 'check arguments or remove pre-existing output file'}"
+        with _ProtectedInputs(cand_outs, explicit_outs) as input_guard:
+            sample = exec_with_counters(
+                baseline_argv, label="baseline_hunt", cwd=work_cwd,
+                stdout_path=stdout_file, timeout_s=timeout_seconds, stdin_path=frozen_stdin,
             )
-        stdout_sha = _sha256(stdout_file)
-        stdout_size = stdout_file.stat().st_size
+            if sample.timed_out or sample.exit_code != 0:
+                input_guard.restore_all()
+                raise ValueError(
+                    f"baseline command failed (exit={sample.exit_code}, timed_out={sample.timed_out}): "
+                    f"{sample.error or 'check arguments or remove pre-existing output file'}"
+                )
+            stdout_sha = _sha256(stdout_file)
+            stdout_size = stdout_file.stat().st_size
 
-        # Check for destructive input removal or unexpected in-place mutation BEFORE cleaning anything!
-        post_snap = _snapshot_paths(cand_outs)
-        for p in cand_outs:
-            existed_before, sz0, mt0, ino0, _ = pre_snap[p]
-            exists_after, sz1, mt1, ino1, is_lnk1 = post_snap[p]
-            if existed_before and p not in explicit_outs:
-                if not exists_after:
-                    raise ValueError(
-                        f"workload deleted pre-existing input file `{p}` (e.g. `gzip`/`zstd --rm`). "
-                        "Use a non-destructive command (e.g. `gzip -k` or `zstd -o out.zst`) for repeatable benchmarking."
-                    )
-                if (sz0, mt0, ino0) != (sz1, mt1, ino1):
-                    raise ValueError(
-                        f"workload modified pre-existing file `{p}` in place. "
-                        "Remove pre-existing outputs before `hunt` or pass `--output-file` explicitly."
-                    )
-            if not existed_before and exists_after and is_lnk1:
-                raise ValueError(f"workload created a symlink at output path `{p}`; refusing to track symlinks.")
+            # Check for destructive input removal or unexpected in-place mutation BEFORE cleaning anything!
+            post_snap = _snapshot_paths(cand_outs)
+            for p in cand_outs:
+                existed_before, sz0, mt0, ino0, _ = pre_snap[p]
+                exists_after, sz1, mt1, ino1, is_lnk1 = post_snap[p]
+                if existed_before and p not in explicit_outs:
+                    if not exists_after:
+                        input_guard.restore_all()
+                        raise ValueError(
+                            f"workload deleted pre-existing input file `{p}` (e.g. `gzip`/`zstd --rm`); "
+                            "original file was restored from staging backup. "
+                            "Use a non-destructive command (e.g. `gzip -k` or `zstd -o out.zst`) for repeatable benchmarking."
+                        )
+                    if (sz0, mt0, ino0) != (sz1, mt1, ino1) or input_guard.changed_content(p):
+                        input_guard.restore_all()
+                        raise ValueError(
+                            f"workload modified pre-existing file `{p}` in place; "
+                            "original file was restored from staging backup. "
+                            "Remove pre-existing outputs before `hunt` or pass `--output-file` explicitly."
+                        )
+                if not existed_before and exists_after and is_lnk1:
+                    input_guard.restore_all()
+                    raise ValueError(f"workload created a symlink at output path `{p}`; refusing to track symlinks.")
 
         recorded_outputs: list[dict[str, Any]] = []
         clean_outputs: list[Path] = []
@@ -1774,13 +2089,13 @@ def hunt_command(
                 clean_outputs.append(p)
 
         if verify_cmd:
-            v_proc = _run_shell_cmd(
-                verify_cmd, timeout_seconds, cwd=work_cwd,
-                extra_env={"CPU_XRAY_CANDIDATE_STDOUT": str(stdout_file)},
+            v_ok, v_err, _ = _run_verify_oracle(
+                verify_cmd, timeout_s=timeout_seconds, cwd=work_cwd, cand_stdout=stdout_file,
+                case_kind="primary", case_index=0, case_args=shlex.join(argv[1:]),
+                output_files=clean_outputs,
             )
-            if v_proc.returncode != 0:
-                detail = (v_proc.stderr or v_proc.stdout).strip()[-400:]
-                raise ValueError(f"baseline --verify command failed (exit={v_proc.returncode}): {detail}")
+            if not v_ok:
+                raise ValueError(f"baseline {v_err}")
         stdout_file.unlink(missing_ok=True)
         case_records = _record_cases(
             list(cases or []), primary_args=list(argv[1:]), frozen_exe=frozen_exe, work_cwd=work_cwd,
@@ -1959,6 +2274,7 @@ def hunt_command(
             # Locale variables change what many tools do (grep's [a-z] in UTF-8 is 6x slower
             # than in C); iterate and confirm refuse to measure under different ones.
             "workload_env": workload_env(),
+            "input_protection_limitations": _INPUT_PROTECTION_LIMITATION,
             "warnings": warnings,
             "baseline": {
                 "exit_code": sample.exit_code,
@@ -2060,18 +2376,50 @@ def _verify_contained_binary(path: Path, expected_parent: Path, expected_sha: st
         raise ValueError(f"{label} binary SHA-256 changed since recording: {path}")
 
 
-def _safe_revert_repo(git_root: Path, session_dir: Path, session: dict[str, Any]) -> tuple[bool, str]:
-    """Restore tracked repo files to the last promoted state (only if repo was tracked-clean & HEAD unchanged)."""
+def _safe_revert_repo(
+    git_root: Path,
+    session_dir: Path,
+    session: dict[str, Any],
+    *,
+    expected_git_state: dict[str, str] | None = None,
+    require_expected_state: bool = False,
+) -> tuple[bool, str]:
+    """Restore tracked repo files to the last promoted state without discarding concurrent edits."""
     if not session.get("is_git_repo") or not session.get("git_clean_at_start"):
         return False, "revert skipped: repository had modified tracked files when `hunt` started"
     git = shutil.which("git")
     if not git:
         return False, "revert skipped: git not found"
-    hd = _exec_runner([git, "rev-parse", "HEAD"], 15, cwd=git_root)
+    hd = _exec_runner([git, "--no-optional-locks", "rev-parse", "HEAD"], 15, cwd=git_root)
     if hd.returncode != 0 or hd.stdout.strip() != session.get("git_head_at_start"):
         return False, "revert skipped: git HEAD changed since `hunt` started"
 
-    # Reset both staged index and tracked working-tree edits back to initial HEAD.
+    if require_expected_state and expected_git_state is None:
+        return False, "revert skipped: pre-iteration git tracked state snapshot was unavailable"
+    if expected_git_state is not None:
+        current_state = _capture_git_tracked_state(git_root)
+        if current_state is None or current_state != expected_git_state:
+            return (
+                False,
+                "revert skipped: tracked working-tree or index state drifted during iteration "
+                "(concurrent staged or unstaged edit detected; use an isolated `git worktree` for concurrent work)",
+            )
+
+    promoted_patch = session_dir / "best" / "promoted.patch"
+    has_promoted_patch = promoted_patch.is_file() and not promoted_patch.is_symlink() and promoted_patch.stat().st_size > 0
+    # Preflight the full restoration in a temporary git index BEFORE resetting or checking out any tracked files.
+    with tempfile.TemporaryDirectory(prefix="cpu-xray-revert-preflight-") as tmp_idx_dir:
+        tmp_index = Path(tmp_idx_dir) / "index"
+        idx_env = {**os.environ, "GIT_INDEX_FILE": str(tmp_index)}
+        rt = _exec_runner([git, "read-tree", "HEAD"], 30, cwd=git_root, env=idx_env)
+        if rt.returncode != 0:
+            return False, f"revert skipped: git read-tree preflight failed: {rt.stderr.strip()[-200:]}"
+        if has_promoted_patch:
+            chk = _exec_runner([git, "apply", "--cached", "--check", str(promoted_patch)], 30, cwd=git_root, env=idx_env)
+            if chk.returncode != 0:
+                return False, f"revert skipped: promoted.patch failed preflight apply check: {chk.stderr.strip()[-200:]}"
+
+    # Reset both staged index and tracked working-tree edits back to initial HEAD, then apply verified promoted.patch.
     rs = _exec_runner([git, "reset", "--quiet", "HEAD"], 30, cwd=git_root)
     if rs.returncode != 0:
         return False, f"git reset failed: {rs.stderr.strip()[-200:]}"
@@ -2079,11 +2427,7 @@ def _safe_revert_repo(git_root: Path, session_dir: Path, session: dict[str, Any]
     if co.returncode != 0:
         return False, f"git checkout failed: {co.stderr.strip()[-200:]}"
 
-    promoted_patch = session_dir / "best" / "promoted.patch"
-    if promoted_patch.is_file() and promoted_patch.stat().st_size > 0:
-        chk = _exec_runner([git, "apply", "--check", str(promoted_patch)], 30, cwd=git_root)
-        if chk.returncode != 0:
-            return False, f"promoted.patch failed apply check: {chk.stderr.strip()[-200:]}"
+    if has_promoted_patch:
         ap = _exec_runner([git, "apply", str(promoted_patch)], 30, cwd=git_root)
         if ap.returncode != 0:
             return False, f"git apply of promoted patch failed: {ap.stderr.strip()[-200:]}"
@@ -2143,7 +2487,7 @@ def iterate_session(
     evidence: str = "hardware",
     max_rounds: int | None = None,
     simulate: str = "auto",
-    verify_cases: bool = False,
+    verify_cases: bool | None = None,
     file_access_check: bool = True,
     allow_file_access: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -2224,7 +2568,7 @@ def _iterate_session_locked(
     evidence: str = "hardware",
     max_rounds: int | None = None,
     simulate: str = "auto",
-    verify_cases: bool = False,
+    verify_cases: bool | None = None,
     file_access_check: bool = True,
     allow_file_access: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -2262,7 +2606,11 @@ def _iterate_session_locked(
     tol = normalize_tolerance(tolerance)
     if tol is not None and allow_different_output:
         raise ValueError("--tolerance and --allow-different-output are mutually exclusive")
-    correctness_mode = "typed_tolerance" if tol is not None else "byte_exact"
+    correctness_mode = (
+        "semantic_verify" if allow_different_output
+        else ("typed_tolerance" if tol is not None else "byte_exact")
+    )
+    effective_verify_cases = bool(effective_verify) if verify_cases is None else bool(verify_cases)
     effective_build_sha = _sha256_text(effective_build) if effective_build else None
     reference_build_sha = session.get("build_cmd_sha256")
     if against == "incumbent" and incumbent_iter > 0:
@@ -2292,6 +2640,8 @@ def _iterate_session_locked(
     iter_dir = sdir / "iterations" / f"iter_{iter_num:04d}"
     iter_dir.mkdir(parents=True, exist_ok=False)
 
+    recorded_git_state = _capture_git_tracked_state(git_root)
+    current_git_head = (recorded_git_state or {}).get("head") or _git_head_sha(git_root)
     patch_text, changed_files, cur_untracked = _git_diff_vs_head(git_root)
     init_untracked_set = set(session.get("initial_untracked") or [])
     new_untracked = sorted(u for u in cur_untracked if u not in init_untracked_set)
@@ -2300,6 +2650,7 @@ def _iterate_session_locked(
     patch_sha = _sha256(patch_path)
     tolerance_evidence: dict[str, Any] | None = None
     case_summary: dict[str, Any] | None = None
+    verify_records: list[dict[str, Any]] = []
     file_access_result: dict[str, Any] | None = None
 
     def finish(
@@ -2316,13 +2667,23 @@ def _iterate_session_locked(
         tier_gate: dict[str, Any] | None = None,
         simulation: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        unverified_oracle_cases = [r for r in verify_records if not r.get("verified")]
+        if ok and (allow_different_output or effective_verify) and unverified_oracle_cases:
+            ok = False
+            verdict = "UNVERIFIED_CASES"
+            error = (
+                f"--verify oracle left {len(unverified_oracle_cases)} recorded case(s) unverified "
+                "(--no-verify-cases); enable case verification before accepting or promoting"
+            )
         if ok and accepted_tier is None:
             accepted_tier = "hardware"
         reverted = False
         revert_note = ""
         promoted = False
         if not ok and revert_on_reject and git_root is not None:
-            reverted, revert_note = _safe_revert_repo(git_root, sdir, session)
+            reverted, revert_note = _safe_revert_repo(
+                git_root, sdir, session, expected_git_state=recorded_git_state, require_expected_state=True
+            )
             if reverted and exe_path.is_file() and not exe_path.is_symlink():
                 try:
                     if _sha256(exe_path) != incumbent_sha:
@@ -2334,11 +2695,15 @@ def _iterate_session_locked(
             best_dir.mkdir(exist_ok=True)
             best_bin = best_dir / (session.get("invoked_name") or exe_path.name)
             _copy_file_atomic(exe_path, best_bin)
-            _write_text_atomic(best_dir / "promoted.patch", patch_text)
+            promoted_patch_path = best_dir / "promoted.patch"
+            _write_text_atomic(promoted_patch_path, patch_text)
             session["best_iteration"] = iter_num
             session["incumbent_iteration"] = iter_num
             session["incumbent_binary"] = str(best_bin)
             session["incumbent_sha256"] = cand_sha or _sha256(best_bin)
+            session["incumbent_patch_sha256"] = _sha256(promoted_patch_path)
+            session["incumbent_base_commit"] = current_git_head
+            session["incumbent_changed_files"] = list(changed_files)
             session["incumbent_build_cmd"] = effective_build
             session["incumbent_build_cmd_sha256"] = effective_build_sha
             session["incumbent_correctness_mode"] = correctness_mode
@@ -2421,6 +2786,14 @@ def _iterate_session_locked(
             "simulation": simulation,
             "resource_checks": resource_checks,
             "cases": case_summary,
+            "verification": {
+                "mode": correctness_mode,
+                "verify_cmd_configured": bool(effective_verify),
+                "all_cases_covered": bool(verify_records) and all(
+                    r.get("verified") is True and r.get("passed") is True for r in verify_records
+                ),
+                "cases": verify_records,
+            } if (effective_verify or allow_different_output) else None,
             "file_access": file_access_result,
             "iter_dir": str(iter_dir),
         }
@@ -2590,27 +2963,17 @@ def _iterate_session_locked(
                         cand_sha=cand_sha,
                     )
         if effective_verify:
-            try:
-                v_proc = _run_shell_cmd(
-                    effective_verify, timeout_seconds, cwd=work_cwd,
-                    extra_env={"CPU_XRAY_CANDIDATE_STDOUT": str(cand_stdout)},
-                )
-            except subprocess.TimeoutExpired:
+            v_ok, v_err, v_rec = _run_verify_oracle(
+                effective_verify, timeout_s=timeout_seconds, cwd=work_cwd, cand_stdout=cand_stdout,
+                case_kind="primary", case_index=0, case_args=shlex.join(session["baseline_argv"][1:]),
+                output_files=clean_outputs,
+            )
+            verify_records.append(v_rec)
+            if not v_ok:
+                v_verdict = "VERIFY_TIMEOUT" if v_rec.get("timed_out") else "VERIFY_FAILED"
                 return finish(
-                    ok=False, verdict="VERIFY_TIMEOUT", build_ok=True, build_ms=build_ms,
-                    parity_ok=False, error=f"--verify timed out: {effective_verify}", cand_sha=cand_sha,
-                )
-            except OSError as exc:
-                return finish(
-                    ok=False, verdict="VERIFY_FAILED", build_ok=True, build_ms=build_ms,
-                    parity_ok=False, error=str(exc), cand_sha=cand_sha,
-                )
-            if v_proc.returncode != 0:
-                detail = ((v_proc.stderr or "") + "\n" + (v_proc.stdout or "")).strip()[-600:]
-                return finish(
-                    ok=False, verdict="VERIFY_FAILED", build_ok=True, build_ms=build_ms,
-                    parity_ok=False, error=f"--verify failed (exit={v_proc.returncode}): {detail}",
-                    cand_sha=cand_sha,
+                    ok=False, verdict=v_verdict, build_ok=True, build_ms=build_ms,
+                    parity_ok=False, error=v_err, cand_sha=cand_sha,
                 )
     finally:
         cand_stdout.unlink(missing_ok=True)
@@ -2620,7 +2983,8 @@ def _iterate_session_locked(
         case_error, case_summary = _check_cases(
             session, cand_exe=session["candidate_argv"][0], work_cwd=work_cwd, stdin_path=stdin_path,
             timeout_s=timeout_seconds, scratch=iter_dir, tol=tol, allow_different_output=allow_different_output,
-            verify_cmd=effective_verify, verify_cases=verify_cases)
+            verify_cmd=effective_verify, verify_cases=effective_verify_cases,
+            verify_records=verify_records)
         _clean_files(clean_outputs)
         if case_error:
             return finish(ok=False, verdict="PARITY_FAILED", build_ok=True, build_ms=build_ms, parity_ok=False,
@@ -2643,6 +3007,10 @@ def _iterate_session_locked(
         file_access_result = {"available": False, "findings": [], "reason": "disabled (--no-file-access-check)"}
 
     # 3. Palindromic hardware-counter ABBA directly on incumbent/baseline vs rebuilt candidate.
+    expected_iter_files = (
+        ({rec["path"]: rec["sha256"] for rec in session.get("output_files", [])} or None)
+        if not allow_different_output else None
+    )
     try:
         abba = run_abba_comparison(
             compare_argv, session["candidate_argv"],
@@ -2653,6 +3021,7 @@ def _iterate_session_locked(
             stdin_path=stdin_path, batch=batch, max_rounds=max_rounds,
             expected_stdout_sha256=(session["baseline"]["stdout_sha256"]
                                     if tol is None and not allow_different_output else None),
+            expected_output_files=expected_iter_files,
         )
     finally:
         _clean_files(clean_outputs)
@@ -2867,6 +3236,7 @@ def confirm_session(
     allow_build_change: bool = False,
     evidence: str = "hardware",
     recorded_cases: int = 3,
+    verify_cases: bool | None = None,
     file_access_check: bool = True,
     allow_file_access: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -2905,6 +3275,7 @@ def confirm_session(
                 allow_build_change=allow_build_change,
                 evidence=evidence,
                 recorded_cases=recorded_cases,
+                verify_cases=verify_cases,
                 file_access_check=file_access_check,
                 allow_file_access=allow_file_access,
             )
@@ -2930,6 +3301,7 @@ def _confirm_session_locked(
     allow_build_change: bool,
     evidence: str = "hardware",
     recorded_cases: int = 3,
+    verify_cases: bool | None = None,
     file_access_check: bool = True,
     allow_file_access: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -2947,13 +3319,20 @@ def _confirm_session_locked(
 
     work_cwd = Path(session["cwd"]).resolve(strict=True)
     repo = Path(session["repo"]).resolve(strict=True) if session.get("repo") else None
+    git_root = Path(session["git_root"]).resolve(strict=True) if session.get("git_root") else None
     effective_verify = verify_cmd if verify_cmd is not None else session.get("verify_cmd")
+    if effective_verify is not None and not effective_verify.strip():
+        raise ValueError("--verify command must not be empty")
     if allow_different_output and not effective_verify:
         raise ValueError("--allow-different-output requires --verify as correctness oracle")
     tol = normalize_tolerance(tolerance)
     if tol is not None and allow_different_output:
         raise ValueError("--tolerance and --allow-different-output are mutually exclusive")
-    correctness_mode = "typed_tolerance" if tol is not None else "byte_exact"
+    correctness_mode = (
+        "semantic_verify" if allow_different_output
+        else ("typed_tolerance" if tol is not None else "byte_exact")
+    )
+    effective_verify_cases = bool(effective_verify) if verify_cases is None else bool(verify_cases)
 
     incumbent_iter = int(session.get("incumbent_iteration", 0))
     if use_current_binary:
@@ -2975,6 +3354,29 @@ def _confirm_session_locked(
 
     confirm_dir = sdir / "confirm"
     confirm_dir.mkdir(exist_ok=True)
+    confirmed_patch_path = confirm_dir / "confirmed.patch"
+    confirmed_patch_sha: str | None = None
+    confirmed_base_commit: str | None = None
+    if use_current_binary:
+        confirmed_base_commit = _git_head_sha(git_root) or session.get("git_head_at_start")
+        if git_root is not None:
+            cur_patch_text, _, _ = _git_diff_vs_head(git_root)
+            _write_text_atomic(confirmed_patch_path, cur_patch_text)
+            confirmed_patch_sha = _sha256(confirmed_patch_path)
+        else:
+            confirmed_patch_path.unlink(missing_ok=True)
+    else:
+        confirmed_base_commit = session.get("incumbent_base_commit") or session.get("git_head_at_start")
+        best_patch = sdir / "best" / "promoted.patch"
+        if best_patch.is_file() and not best_patch.is_symlink():
+            rec_patch_sha = session.get("incumbent_patch_sha256")
+            actual_best_sha = _sha256(best_patch)
+            if rec_patch_sha and actual_best_sha != rec_patch_sha:
+                raise ValueError("best/promoted.patch SHA-256 changed since promotion")
+            _copy_file_atomic(best_patch, confirmed_patch_path)
+            confirmed_patch_sha = _sha256(confirmed_patch_path)
+        else:
+            confirmed_patch_path.unlink(missing_ok=True)
     clean_outputs = [Path(p) for p in session.get("clean_outputs", [])]
     for cp in clean_outputs:
         _assert_not_symlink_path(cp, label="clean_outputs entry")
@@ -3026,12 +3428,15 @@ def _confirm_session_locked(
         advisories.append("Confirmation ran with weakened timing gates (--no-control or rounds < 5); cannot reach SHIP_READY.")
 
     # --- Gate 1: Fresh independent cumulative confirmation on original workload ---
+    confirm_verify_records: list[dict[str, Any]] = []
     prim_cand_argv = [str(cand_exe), *session["baseline_argv"][1:]]
     prim_stdout = confirm_dir / "primary_stdout.bin"
     prim_parity_ok = False
+    prim_parity_error: str | None = None
     prim_error: str | None = None
     prim_tolerance_evidence: dict[str, Any] | None = None
     prim_base_bytes: bytes | None = None
+    prim_verify_record: dict[str, Any] | None = None
     if tol is not None and not allow_different_output:
         prim_base_path = confirm_dir / "primary_base_stdout.bin"
         try:
@@ -3042,6 +3447,7 @@ def _confirm_session_locked(
             )
             if pbs.timed_out or pbs.exit_code != session["baseline"]["exit_code"]:
                 prim_error = "frozen baseline re-run failed under typed tolerance"
+                prim_parity_error = prim_error
             else:
                 prim_base_bytes = _read_stdout_for_tolerance(prim_base_path)
         finally:
@@ -3054,12 +3460,14 @@ def _confirm_session_locked(
         )
         if ps.timed_out or ps.exit_code != session["baseline"]["exit_code"]:
             prim_error = f"candidate exited with {ps.exit_code} (timed_out={ps.timed_out}): {ps.error or ''}"
+            prim_parity_error = prim_error
         else:
             out_ok = True
             if not allow_different_output:
                 if tol is None:
                     if _sha256(prim_stdout) != session["baseline"]["stdout_sha256"]:
                         prim_error = "candidate stdout differs from frozen baseline"
+                        prim_parity_error = prim_error
                         out_ok = False
                 elif prim_base_bytes is None:
                     out_ok = False
@@ -3068,6 +3476,7 @@ def _confirm_session_locked(
                         prim_base_bytes, _read_stdout_for_tolerance(prim_stdout), tol)
                     if not comparison["ok"]:
                         prim_error = f"candidate stdout exceeds typed tolerance: {comparison['detail']}"
+                        prim_parity_error = prim_error
                         out_ok = False
                     else:
                         prim_tolerance_evidence = comparison["observed_error"]
@@ -3076,15 +3485,19 @@ def _confirm_session_locked(
                     p = Path(out_rec["path"])
                     if not p.is_file() or p.is_symlink() or _sha256(p) != out_rec["sha256"]:
                         prim_error = f"candidate output file differs from frozen baseline: {out_rec['path']}"
+                        prim_parity_error = prim_error
                         out_ok = False
                         break
             if out_ok and effective_verify:
-                vp = _run_shell_cmd(
-                    effective_verify, timeout_seconds, cwd=work_cwd,
-                    extra_env={"CPU_XRAY_CANDIDATE_STDOUT": str(prim_stdout)},
+                v_ok, v_err, prim_verify_record = _run_verify_oracle(
+                    effective_verify, timeout_s=timeout_seconds, cwd=work_cwd, cand_stdout=prim_stdout,
+                    case_kind="primary", case_index=0, case_args=shlex.join(session["baseline_argv"][1:]),
+                    output_files=clean_outputs,
                 )
-                if vp.returncode != 0:
-                    prim_error = f"--verify failed (exit={vp.returncode}): {(vp.stderr or vp.stdout).strip()[-400:]}"
+                confirm_verify_records.append(prim_verify_record)
+                if not v_ok:
+                    prim_error = v_err
+                    prim_parity_error = v_err
                     out_ok = False
             prim_parity_ok = out_ok
     finally:
@@ -3117,9 +3530,14 @@ def _confirm_session_locked(
         case_error, confirm_cases = _check_cases(
             session, cand_exe=str(cand_exe), work_cwd=work_cwd, stdin_path=stdin_path, timeout_s=timeout_seconds,
             scratch=confirm_dir, tol=tol, allow_different_output=allow_different_output,
-            verify_cmd=effective_verify, verify_cases=False)
+            verify_cmd=effective_verify, verify_cases=effective_verify_cases,
+            verify_records=confirm_verify_records)
         confirm_cases["error"] = case_error
         _clean_files(clean_outputs)
+    expected_prim_files = (
+        ({rec["path"]: rec["sha256"] for rec in session.get("output_files", [])} or None)
+        if not allow_different_output else None
+    )
     if prim_parity_ok:
         try:
             prim_abba = run_abba_comparison(
@@ -3131,6 +3549,7 @@ def _confirm_session_locked(
                 stdin_path=stdin_path, batch=batch,
                 expected_stdout_sha256=(session["baseline"]["stdout_sha256"]
                                         if tol is None and not allow_different_output else None),
+                expected_output_files=expected_prim_files,
             )
         finally:
             _clean_files(clean_outputs)
@@ -3159,6 +3578,7 @@ def _confirm_session_locked(
         "passed": prim_passed,
         "cpu_time_gate": prim_cpu_gate,
         "error": prim_error,
+        "verification": prim_verify_record,
         "resource_stats": prim_res_stats,
         "abba": prim_abba.to_dict() if prim_abba else None,
         "file_access": prim_file_access,
@@ -3186,6 +3606,7 @@ def _confirm_session_locked(
         extra_args = shlex.split(raw_args)
         ho_base_argv = [str(frozen_exe), *extra_args]
         ho_cand_argv = [str(cand_exe), *extra_args]
+        _reject_known_destructive_argv([str(session["original_argv"][0]), *extra_args], context=f"held-out #{idx}")
         ho_cands, _, ho_flagged = _candidate_output_paths(ho_base_argv, work_cwd, None)
         ho_pre = _snapshot_paths(ho_cands)
         for fp in ho_flagged:
@@ -3195,8 +3616,11 @@ def _confirm_session_locked(
         b_out_f = confirm_dir / f"ho_{idx}_base_stdout.bin"
         c_out_f = confirm_dir / f"ho_{idx}_cand_stdout.bin"
         ho_clean: list[Path] = []
+        ho_out_hashes: dict[Path, str] = {}
         ho_parity = False
+        ho_parity_err: str | None = None
         ho_err: str | None = None
+        ho_verify_rec: dict[str, Any] | None = None
         ho_abba: ABBAResult | None = None
         ho_passed = False
         ho_cpu_gate: dict[str, Any] | None = None
@@ -3204,17 +3628,23 @@ def _confirm_session_locked(
         ho_stdout_sha: str | None = None
         ho_verdict = "PARITY_FAILED"
         try:
-            bs = exec_with_counters(ho_base_argv, label=f"ho_{idx}_base", cwd=work_cwd, stdout_path=b_out_f,
-                                    timeout_s=timeout_seconds, stdin_path=stdin_path)
-            ho_post = _snapshot_paths(ho_cands)
-            for p in ho_cands:
-                ex0, sz0, mt0, ino0, _ = ho_pre[p]
-                ex1, sz1, mt1, ino1, lnk1 = ho_post[p]
-                if ex0 and (not ex1 or (sz0, mt0, ino0) != (sz1, mt1, ino1)):
-                    raise ValueError(f"held-out #{idx} deleted or mutated pre-existing file: {p}")
-                if not ex0 and ex1 and lnk1:
-                    raise ValueError(f"held-out #{idx} created a symlink output: {p}")
-            ho_out_hashes: dict[Path, str] = {}
+            with _ProtectedInputs(ho_cands, set()) as ho_guard:
+                bs = exec_with_counters(ho_base_argv, label=f"ho_{idx}_base", cwd=work_cwd, stdout_path=b_out_f,
+                                        timeout_s=timeout_seconds, stdin_path=stdin_path)
+                ho_post = _snapshot_paths(ho_cands)
+                for p in ho_cands:
+                    ex0, sz0, mt0, ino0, _ = ho_pre[p]
+                    ex1, sz1, mt1, ino1, lnk1 = ho_post[p]
+                    if ex0 and (
+                        not ex1
+                        or (sz0, mt0, ino0) != (sz1, mt1, ino1)
+                        or ho_guard.changed_content(p)
+                    ):
+                        ho_guard.restore_all()
+                        raise ValueError(f"held-out #{idx} deleted or mutated pre-existing file: {p}")
+                    if not ex0 and ex1 and lnk1:
+                        ho_guard.restore_all()
+                        raise ValueError(f"held-out #{idx} created a symlink output: {p}")
             for p in ho_cands:
                 if not ho_pre[p][0] and ho_post[p][0] and not ho_post[p][4]:
                     ho_out_hashes[p] = _sha256(p)
@@ -3222,6 +3652,7 @@ def _confirm_session_locked(
 
             if bs.timed_out or bs.exit_code != 0:
                 ho_err = f"held-out baseline failed (exit={bs.exit_code}, timed_out={bs.timed_out})"
+                ho_parity_err = ho_err
             else:
                 # Batch per case: one session-wide N could make a long held-out case time out.
                 ho_batch = _auto_batch(bs.wall_ms) if batch > 1 else 1
@@ -3234,31 +3665,57 @@ def _confirm_session_locked(
                 )
                 if cs.timed_out or cs.exit_code != bs.exit_code:
                     ho_err = f"held-out candidate failed (exit={cs.exit_code}, timed_out={cs.timed_out})"
+                    ho_parity_err = ho_err
                 else:
-                    parity_ok = True
+                    stdout_ok = True
                     if not allow_different_output:
                         if tol is None:
-                            parity_ok = _sha256(c_out_f) == base_stdout_sha
+                            stdout_ok = _sha256(c_out_f) == base_stdout_sha
                         else:
                             comparison = compare_stdout(
                                 _read_stdout_for_tolerance(b_out_f),
                                 _read_stdout_for_tolerance(c_out_f), tol)
-                            parity_ok = comparison["ok"]
-                            if not parity_ok:
+                            stdout_ok = bool(comparison["ok"])
+                            if not stdout_ok:
                                 ho_err = (
                                     "held-out candidate stdout exceeds typed tolerance: "
                                     + str(comparison["detail"])
                                 )
-                        if not parity_ok and ho_err is None:
+                        if not stdout_ok and ho_err is None:
                             ho_err = "held-out candidate stdout differs from frozen baseline"
                     files_ok = True
-                    if parity_ok and not allow_different_output:
+                    if stdout_ok and not allow_different_output:
                         for p, exp_sha in ho_out_hashes.items():
                             if not p.is_file() or p.is_symlink() or _sha256(p) != exp_sha:
                                 ho_err = f"held-out candidate output differs: {p}"
                                 files_ok = False
                                 break
-                    ho_parity = files_ok
+                    verify_ok = True
+                    if stdout_ok and files_ok and effective_verify and effective_verify_cases:
+                        v_ok, v_err, ho_verify_rec = _run_verify_oracle(
+                            effective_verify, timeout_s=timeout_seconds, cwd=work_cwd, cand_stdout=c_out_f,
+                            case_kind=item_kind, case_index=idx, case_args=raw_args,
+                            output_files=ho_clean, base_stdout=b_out_f,
+                        )
+                        confirm_verify_records.append(ho_verify_rec)
+                        if not v_ok:
+                            verify_ok = False
+                            ho_err = f"held-out #{idx} {v_err}"
+                            ho_verdict = "VERIFY_FAILED"
+                    elif stdout_ok and files_ok and (allow_different_output or effective_verify):
+                        ho_verify_rec = {
+                            "kind": item_kind, "index": idx, "args": raw_args,
+                            "output_files": [str(p) for p in ho_clean],
+                            "verified": False, "passed": None, "reason": "oracle_disabled_for_cases",
+                        }
+                        confirm_verify_records.append(ho_verify_rec)
+                        if allow_different_output:
+                            verify_ok = False
+                            ho_err = f"held-out #{idx}: semantic --verify oracle did not cover this case"
+                            ho_verdict = "VERIFY_SKIPPED"
+                    ho_parity = bool(stdout_ok and files_ok and verify_ok)
+                    if not ho_parity:
+                        ho_parity_err = ho_err or "held-out parity check failed"
         finally:
             b_out_f.unlink(missing_ok=True)
             c_out_f.unlink(missing_ok=True)
@@ -3274,7 +3731,12 @@ def _confirm_session_locked(
                 ho_parity = False
                 ho_err = ("candidate touches files the baseline does not: "
                           + describe_findings(ho_file_access["findings"]))
+                ho_parity_err = ho_err
         if ho_parity:
+            expected_ho_files = (
+                ({str(p): h for p, h in ho_out_hashes.items()} or None)
+                if not allow_different_output else None
+            )
             try:
                 ho_abba = run_abba_comparison(
                     ho_base_argv, ho_cand_argv,
@@ -3285,6 +3747,7 @@ def _confirm_session_locked(
                     stdin_path=stdin_path, batch=ho_batch,
                     expected_stdout_sha256=(ho_stdout_sha if tol is None and not allow_different_output
                                             else None),
+                    expected_output_files=expected_ho_files,
                 )
             finally:
                 _clean_files(ho_clean)
@@ -3320,6 +3783,8 @@ def _confirm_session_locked(
             "kind": item_kind,
             "file_access": ho_file_access,
             "parity_ok": ho_parity,
+            "parity_error": ho_parity_err,
+            "verification": ho_verify_rec,
             "passed": ho_passed,
             "cpu_time_gate": ho_cpu_gate,
             "batch": ho_batch,
@@ -3365,13 +3830,30 @@ def _confirm_session_locked(
             "detail": detail,
         })
 
-    ho_pass_count = sum(1 for h in held_out_results if h["passed"])
+    ho_pass_count = sum(1 for h in held_out_results if h["passed"] and h["parity_ok"] and not h.get("parity_error"))
     test_pass_count = sum(1 for t in test_results if t["passed"])
     file_access_ok = (not file_access_check) or bool(prim_file_access and prim_file_access.get("available"))
-    gates_ok = bool(
-        test_pass_count == len(test_results)
-        and not (build_recipe_changed and not allow_build_change)
+    unverified_confirm_cases = [r for r in confirm_verify_records if not r.get("verified")]
+    all_verify_cases_covered = bool(confirm_verify_records) and not unverified_confirm_cases and all(
+        r.get("passed") is True for r in confirm_verify_records
+    )
+    oracle_coverage_ok = (not allow_different_output and not effective_verify) or all_verify_cases_covered
+    if (allow_different_output or effective_verify) and unverified_confirm_cases:
+        advisories.append(
+            f"--verify oracle did not cover {len(unverified_confirm_cases)} case(s); "
+            "shipping verdict is withheld until every case is verified."
+        )
+    all_parity_ok = bool(
+        prim_parity_ok
+        and prim_parity_error is None
+        and all(h["parity_ok"] and not h.get("parity_error") for h in held_out_results)
         and not (confirm_cases and confirm_cases.get("error"))
+    )
+    gates_ok = bool(
+        all_parity_ok
+        and oracle_coverage_ok
+        and test_pass_count == len(test_results)
+        and not (build_recipe_changed and not allow_build_change)
         and file_access_ok
     )
     if confirm_cases and confirm_cases.get("error"):
@@ -3386,7 +3868,11 @@ def _confirm_session_locked(
     ship_ready_cpu_time = bool(
         not ship_ready and evidence == "cpu-time" and gates_ok
         and prim_cpu_gate is not None and prim_cpu_gate["passed"]
-        and all(h["passed"] or (h.get("cpu_time_gate") or {}).get("passed") for h in held_out_results)
+        and all(
+            h["parity_ok"] and not h.get("parity_error")
+            and (h["passed"] or (h.get("cpu_time_gate") or {}).get("passed"))
+            for h in held_out_results
+        )
     )
     ship_ready_tier = "hardware" if ship_ready else ("cpu_time" if ship_ready_cpu_time else None)
     if ship_ready_cpu_time:
@@ -3410,7 +3896,16 @@ def _confirm_session_locked(
         "candidate_binary": str(cand_exe),
         "candidate_sha256": cand_sha,
         "candidate_source": cand_source,
+        "base_commit": confirmed_base_commit,
+        "patch_path": str(confirmed_patch_path) if confirmed_patch_sha is not None else None,
+        "patch_sha256": confirmed_patch_sha,
         "correctness_mode": correctness_mode,
+        "verification": {
+            "mode": correctness_mode,
+            "verify_cmd_configured": bool(effective_verify),
+            "all_cases_covered": all_verify_cases_covered,
+            "cases": confirm_verify_records,
+        } if (effective_verify or allow_different_output) else None,
         "tolerance": tol,
         "tolerance_evidence": prim_tolerance_evidence,
         "build_recipe": {

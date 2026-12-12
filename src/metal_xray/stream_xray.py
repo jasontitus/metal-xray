@@ -166,17 +166,40 @@ def _size_bucket(nbytes: int) -> str:
     return ">=1MiB"
 
 
+class _WindowedTimeline(list):
+    """Event list carrying requested (trace-clipped) `[start_ns, end_ns]` window boundaries."""
+
+    def __init__(
+        self,
+        iterable=(),
+        *,
+        window_bounds_ns: tuple[int, int] | None = None,
+        window_requested: bool = False,
+    ) -> None:
+        super().__init__(iterable)
+        self.window_bounds_ns = window_bounds_ns
+        self.window_requested = window_requested
+
+
 def _window_normalize_events(
     raw_events: list[dict[str, Any]],
     *,
     start_s: float | None = None,
     end_s: float | None = None,
+    origin_ns: int | None = None,
+    trace_end_ns: int | None = None,
 ) -> list[dict[str, Any]]:
-    if not raw_events:
-        return []
-    origin = min(ev["ts_ns"] for ev in raw_events)
+    window_requested = start_s is not None or end_s is not None
+    if not raw_events and (trace_end_ns is None or trace_end_ns <= 0):
+        return _WindowedTimeline(window_requested=window_requested)
+    origin = origin_ns if origin_ns is not None else min(ev["ts_ns"] for ev in raw_events)
+    obs_max_end = max(((ev["ts_ns"] - origin) + ev["dur_ns"] for ev in raw_events), default=0)
+    raw_max_end = max(obs_max_end, (trace_end_ns - origin) if trace_end_ns is not None else 0)
     start_ns = None if start_s is None else int(round(start_s * 1e9))
     end_ns = None if end_s is None else int(round(end_s * 1e9))
+    win_lo = min(max(0, start_ns), raw_max_end) if start_ns is not None else 0
+    win_hi = min(end_ns, raw_max_end) if end_ns is not None else raw_max_end
+    bounds = (win_lo, win_hi) if win_hi > win_lo else None
 
     normalized: list[dict[str, Any]] = []
     for ev in raw_events:
@@ -202,7 +225,7 @@ def _window_normalize_events(
             ev_copy["bytes"] = int(round(ev_copy["bytes"] * (new_dur / dur)))
         normalized.append(ev_copy)
     normalized.sort(key=lambda e: (e["ts_ns"], e["lane"], e["event"]))
-    return normalized
+    return _WindowedTimeline(normalized, window_bounds_ns=bounds, window_requested=window_requested)
 
 
 def parse_timeline_jsonl(
@@ -350,10 +373,17 @@ def analyze_stream_timeline(
     events: list[dict[str, Any]],
     *,
     nvme_ceiling_gbs: float = 6.5,
+    window_bounds_ns: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     """Compute 3-lane CPU/GPU/SSD critical-path decomposition, forensics, and actionable findings."""
     ceiling_gbs = _validate_nvme_ceiling(nvme_ceiling_gbs)
-    if not events:
+    bounds = window_bounds_ns if window_bounds_ns is not None else getattr(events, "window_bounds_ns", None)
+    if bounds is not None and (
+        not isinstance(bounds, tuple) or len(bounds) != 2
+        or type(bounds[0]) is not int or type(bounds[1]) is not int or bounds[1] <= bounds[0]
+    ):
+        bounds = None
+    if not events and bounds is None:
         return {
             "ok": False,
             "kind": "stream_xray",
@@ -392,14 +422,28 @@ def analyze_stream_timeline(
     for idx, ev in enumerate(events):
         if not isinstance(ev, dict):
             raise ValueError(f"event[{idx}] must be a dict")
-        a = _as_nonneg_int(ev.get("ts_ns"), f"event[{idx}].ts_ns")
-        d = _as_nonneg_int(ev.get("dur_ns", 0), f"event[{idx}].dur_ns")
-        b = a + d
+        raw_a = _as_nonneg_int(ev.get("ts_ns"), f"event[{idx}].ts_ns")
+        raw_d = _as_nonneg_int(ev.get("dur_ns", 0), f"event[{idx}].dur_ns")
+        raw_b = raw_a + raw_d
+        raw_nbytes = _as_nonneg_int(ev.get("bytes", 0), f"event[{idx}].bytes") if ev.get("bytes") is not None else 0
+        if bounds is not None:
+            if raw_d == 0:
+                if raw_a < bounds[0] or raw_a >= bounds[1]:
+                    continue
+                a, b, d, nbytes = raw_a, raw_a, 0, raw_nbytes
+            else:
+                a = max(raw_a, bounds[0])
+                b = min(raw_b, bounds[1])
+                if b <= a:
+                    continue
+                d = b - a
+                nbytes = int(round(raw_nbytes * (d / raw_d))) if (d != raw_d and raw_nbytes > 0) else raw_nbytes
+        else:
+            a, b, d, nbytes = raw_a, raw_b, raw_d, raw_nbytes
         all_spans.append((a, b))
         lane = str(ev.get("lane", "")).lower()
         name = str(ev.get("event", "")).strip()
         layer = _as_int(ev.get("layer", -1), f"event[{idx}].layer") if ev.get("layer") is not None else -1
-        nbytes = _as_nonneg_int(ev.get("bytes", 0), f"event[{idx}].bytes") if ev.get("bytes") is not None else 0
         meta = ev.get("meta") or {}
         if not isinstance(meta, dict):
             raise ValueError(f"event[{idx}].meta must be a dict")
@@ -455,8 +499,18 @@ def analyze_stream_timeline(
             if name == "cpu.engram_wait" and layer >= 0:
                 layer_stats[layer]["engram_ns"] += d
 
-    win_start = min(a for a, _ in all_spans)
-    win_end = max(b for _, b in all_spans)
+    obs_start = min((a for a, _ in all_spans), default=bounds[0] if bounds is not None else 0)
+    obs_end = max((b for _, b in all_spans), default=bounds[1] if bounds is not None else 0)
+    if bounds is not None:
+        win_start, win_end = bounds[0], bounds[1]
+        is_req = window_bounds_ns is not None or bool(getattr(events, "window_requested", True))
+        window_scope = "requested_clipped_to_trace" if is_req else "full_trace"
+        edge_unobserved_ns = max(0, (obs_start - win_start)) + max(0, (win_end - obs_end)) if all_spans else (win_end - win_start)
+    else:
+        win_start = obs_start
+        win_end = obs_end
+        window_scope = "observed_event_span"
+        edge_unobserved_ns = 0
     window_ns = max(1, win_end - win_start)
 
     gpu_busy = _merge_intervals(gpu_pass_spans)
@@ -503,7 +557,10 @@ def analyze_stream_timeline(
 
     critical_path = {
         "attribution_mode": attribution_mode,
+        "window_scope": window_scope,
         "window_ms": round(window_ns / 1e6, 3),
+        "observed_event_span_ms": round(max(0, obs_end - obs_start) / 1e6, 3) if all_spans else 0.0,
+        "unobserved_edge_ms": round(edge_unobserved_ns / 1e6, 3),
         "gpu_busy_ms": round(gpu_busy_ns / 1e6, 3),
         "gpu_busy_pct": round(100.0 * gpu_busy_ns / window_ns, 2),
         "gpu_idle_ms": round(gpu_idle_ns / 1e6, 3),
@@ -781,10 +838,11 @@ def stream_profile(
 
     events: list[dict[str, Any]] = []
     if timeline_file.is_file() and timeline_file.stat().st_size > 0:
-        events.extend(parse_timeline_jsonl(timeline_file, start_after=start_after, end_before=end_before))
+        events = parse_timeline_jsonl(timeline_file, start_after=start_after, end_before=end_before)
     elif use_xctrace and trace_path.exists():
         target = _launched_process(trace_path, out)
         raw_xc_events: list[dict[str, Any]] = []
+        max_xc_end_ns = int(target.get("duration_ns") or 0)
         for schema, fname, kind in (
             ("metal-gpu-intervals", "gpu-intervals.xml", "gpu"),
             ("syscall", "file-activity.xml", "ssd"),
@@ -799,14 +857,21 @@ def stream_profile(
                 if kind == "gpu":
                     parsed_gpu = parse_metal_intervals(exp.stdout, target["pid"])
                     for row in parsed_gpu.get("intervals", []):
+                        max_xc_end_ns = max(max_xc_end_ns, int(row.get("end_ns") or 0))
                         if row.get("gpu_active") and row["end_ns"] > row["start_ns"]:
                             raw_xc_events.append({
                                 "v": 1, "ts_ns": row["start_ns"], "dur_ns": row["end_ns"] - row["start_ns"],
                                 "lane": "gpu", "event": "gpu.pass", "tid": "gpu0", "layer": -1, "bytes": 0, "meta": {},
                             })
                 else:
-                    raw_xc_events.extend(parse_xctrace_file_activity(exp.stdout, pid=target["pid"]))
-        events = _window_normalize_events(raw_xc_events, start_s=start_s, end_s=end_s)
+                    file_evs = parse_xctrace_file_activity(exp.stdout, pid=target["pid"])
+                    for fe in file_evs:
+                        max_xc_end_ns = max(max_xc_end_ns, int(fe["ts_ns"]) + int(fe["dur_ns"]))
+                    raw_xc_events.extend(file_evs)
+        events = _window_normalize_events(
+            raw_xc_events, start_s=start_s, end_s=end_s,
+            origin_ns=0, trace_end_ns=max_xc_end_ns if max_xc_end_ns > 0 else None,
+        )
 
     report = analyze_stream_timeline(events, nvme_ceiling_gbs=ceiling_gbs)
     report["output_dir"] = str(out)

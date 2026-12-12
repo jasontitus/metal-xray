@@ -907,7 +907,7 @@ def cmd_iterate(args: argparse.Namespace) -> int:
         evidence=args.evidence,
         max_rounds=args.max_rounds,
         simulate=args.simulate,
-        verify_cases=args.verify_cases,
+        verify_cases=False if getattr(args, "no_verify_cases", False) else (True if args.verify_cases else None),
         file_access_check=not args.no_file_access_check,
         allow_file_access=args.allow_file_access,
     )
@@ -945,6 +945,7 @@ def cmd_confirm(args: argparse.Namespace) -> int:
         allow_build_change=args.allow_build_change,
         evidence=args.evidence,
         recorded_cases=args.recorded_cases,
+        verify_cases=False if getattr(args, "no_verify_cases", False) else (True if getattr(args, "verify_cases", False) else None),
         file_access_check=not args.no_file_access_check,
         allow_file_access=args.allow_file_access,
     )
@@ -1409,8 +1410,9 @@ def build_parser() -> argparse.ArgumentParser:
     piter.add_argument("--allow-file-access", action="append", default=None, metavar="GLOB",
                      help="Repeatable: a path the candidate may touch although the baseline does not")
     piter.add_argument("--verify-cases", action="store_true",
-                       help="With --allow-different-output, also run --verify on each recorded case "
-                            "($CPU_XRAY_CASE_INDEX, $CPU_XRAY_CASE_ARGS, $CPU_XRAY_CANDIDATE_STDOUT)")
+                       help="Also run --verify on each recorded case (enabled automatically with --allow-different-output)")
+    piter.add_argument("--no-verify-cases", action="store_true",
+                       help="Skip --verify on recorded cases (withholds acceptance under --allow-different-output)")
     piter.add_argument("--simulate", choices=["auto", "always", "never"], default="auto", help="Diagnostic Cachegrind instruction/branch/cache deltas vs the compared binary (never changes the verdict). auto: only without hardware counters and when one run takes <= 2 s")
     piter.add_argument("--max-rounds", type=_positive_int, default=None,
                        help="Sequential stopping between --rounds and this many rounds (Bonferroni-corrected looks)")
@@ -1449,6 +1451,10 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Repeatable: a path the candidate may touch although the baseline does not")
     pconf.add_argument("--recorded-cases", type=_nonnegative_int, default=3,
                        help="Time up to N recorded `hunt --case` workloads that exit 0 (default 3; 0 skips)")
+    pconf.add_argument("--verify-cases", action="store_true",
+                       help="Also run --verify on recorded and held-out cases (enabled automatically with --allow-different-output)")
+    pconf.add_argument("--no-verify-cases", action="store_true",
+                       help="Skip --verify on recorded/held-out cases (withholds SHIP_READY under --allow-different-output)")
     pconf.add_argument("--json", action="store_true", help="Print full confirm_report.json instead of markdown brief")
     pconf.set_defaults(func=cmd_confirm)
 

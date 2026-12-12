@@ -37,13 +37,13 @@ class AirDiagnosticsAndMatchingTests(unittest.TestCase):
                 "device const bfloat* x [[buffer(1)]], device bfloat* y [[buffer(2)]], "
                 "constant uint& n [[buffer(3)]], uint tid [[thread_position_in_grid]]) {\n"
                 "  threadgroup float tgm[2048];\n"
-                "  tgm[tid & 2047u] = float(x[tid]);\n"
+                "  tgm[(tid * 32u) & 2047u] = float(x[tid]);\n"
                 "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
                 "  float acc = 0.0f;\n"
                 "  for (uint i = 0; i < n; ++i) {\n"
                 "    acc = helper_add(acc, float(w[tid + i]) * float(x[tid + i]));\n"
                 "  }\n"
-                "  y[tid] = bfloat(acc + tgm[tid & 2047u]);\n"
+                "  y[tid] = bfloat(acc + tgm[(tid * 32u) & 2047u]);\n"
                 "}\n"
             )
             ir, backend, err = air_analyzer.compile_msl_to_air(src, metal_std="metal3.1", allow_remote=False)

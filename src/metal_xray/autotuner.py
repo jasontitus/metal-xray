@@ -13,6 +13,7 @@ Supports:
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import contextmanager
 import base64
 import hashlib
@@ -620,10 +621,123 @@ def reflect_pso_local(
     candidates: list[dict[str, Any]],
     *,
     function_name: str = "kernel_main",
+    metal_std: str | None = None,
+    fast_math: bool = True,
+    defines: Sequence[str] | tuple[str, ...] | list[str] = (),
 ) -> dict[str, Any]:
-    """Run CPU-only pipeline reflection through the structured runner path."""
-    return run_probe_local({"mode": "reflect", "source": source,
-                            "function_name": function_name, "candidates": candidates})
+    """Run CPU-only pipeline reflection with explicit language standard and compile options."""
+    payload: dict[str, Any] = {
+        "mode": "reflect",
+        "source": source,
+        "function_name": function_name,
+        "candidates": candidates,
+        "fast_math": bool(fast_math),
+    }
+    if metal_std:
+        payload["metal_std"] = str(metal_std).strip().lower()
+    if defines:
+        payload["defines"] = list(defines)
+    return run_probe_local(payload)
+
+
+def apply_verified_pso_reflection(
+    air: Any,
+    pso: dict[str, Any] | None,
+    *,
+    expected_metal_std: str | None = None,
+    expected_fast_math: bool = True,
+    expected_defines: Sequence[str] | tuple[str, ...] | list[str] = (),
+    target_chip_family: str | None = None,
+) -> str | None:
+    """Validate PSO reflection options and device identity before merging with AIR static metrics."""
+    if not isinstance(pso, dict):
+        air.eligible_for_ranking = False
+        air.limitations.append("PSO_REFLECTION_FAILED: reflection returned no response; mixed estimates withheld.")
+        return "REFLECTION_FAILED"
+
+    dev = pso.get("device") if isinstance(pso.get("device"), dict) else None
+    actual_family: str | None = None
+    if dev is not None:
+        for fam in ("apple10", "apple9", "apple8", "apple7"):
+            if dev.get(fam) is True:
+                actual_family = fam
+                break
+        dev_name = str(dev.get("name") or "unknown")
+        air.pso_reflection_device = f"{dev_name} ({actual_family})" if actual_family else dev_name
+
+    rows = pso.get("results") or []
+    if not pso.get("ok") or not isinstance(rows, list) or not rows or not isinstance(rows[0], dict) or not rows[0].get("ok"):
+        err = (
+            (rows[0].get("error") if isinstance(rows, list) and rows and isinstance(rows[0], dict) else None)
+            or pso.get("compile_error")
+            or pso.get("error")
+            or "reflection failed"
+        )
+        air.eligible_for_ranking = False
+        air.limitations.append(f"PSO_REFLECTION_FAILED: {err}; mixed static/reflected estimates withheld.")
+        return f"REFLECTION_FAILED({err})"
+
+    row0 = rows[0]
+    ev_list = row0.get("evidence")
+    if not isinstance(ev_list, list) or not ev_list or not isinstance(ev_list[0], dict):
+        air.eligible_for_ranking = False
+        air.limitations.append("PSO_REFLECTION_UNVERIFIED: reflection response omitted compile_options evidence; mixed estimates withheld.")
+        return "REFLECTION_MISSING_COMPILE_OPTIONS"
+    co = ev_list[0].get("compile_options")
+    if not isinstance(co, dict):
+        air.eligible_for_ranking = False
+        air.limitations.append("PSO_REFLECTION_UNVERIFIED: reflection response omitted compile_options dict; mixed estimates withheld.")
+        return "REFLECTION_MISSING_COMPILE_OPTIONS"
+
+    ret_fast = co.get("fast_math")
+    ret_std = co.get("metal_std")
+    if not isinstance(ret_std, str) and type(co.get("language_version")) is int and co["language_version"] > 0:
+        lv = int(co["language_version"])
+        ret_std = f"metal{lv >> 16}.{lv & 0xFFFF}"
+    ret_std_norm = ret_std.strip().lower() if isinstance(ret_std, str) and ret_std.strip() else None
+    exp_std = expected_metal_std.strip().lower() if isinstance(expected_metal_std, str) and expected_metal_std.strip() else None
+    has_defines = isinstance(co.get("defines"), list)
+    ret_defs = [str(d) for d in co["defines"]] if has_defines else []
+    if (
+        type(ret_fast) is not bool
+        or ret_fast != bool(expected_fast_math)
+        or (exp_std is not None and ret_std_norm != exp_std)
+        or not has_defines
+        or ret_defs != list(expected_defines)
+    ):
+        air.eligible_for_ranking = False
+        air.limitations.append(
+            f"PSO_COMPILE_OPTIONS_MISMATCH: reflected with std={ret_std_norm!r}, fast_math={ret_fast!r}, "
+            f"defines={ret_defs if has_defines else None!r} vs AIR std={exp_std!r}, fast_math={bool(expected_fast_math)!r}, "
+            f"defines={list(expected_defines)!r}; mixed estimates withheld."
+        )
+        return "COMPILE_OPTIONS_MISMATCH"
+
+    if isinstance(target_chip_family, str) and target_chip_family.strip():
+        req_fam = target_chip_family.strip().lower()
+        if actual_family is None:
+            air.eligible_for_ranking = False
+            air.limitations.append(
+                f"PSO_DEVICE_UNKNOWN: reflection device family unavailable for target family {req_fam}; mixed estimates withheld."
+            )
+            return "DEVICE_UNKNOWN"
+        if actual_family.lower() != req_fam:
+            air.eligible_for_ranking = False
+            air.limitations.append(
+                f"PSO_DEVICE_MISMATCH: reflected locally on {air.pso_reflection_device} vs requested target family "
+                f"{target_chip_family}; mixed static/reflected estimates withheld."
+            )
+            return f"DEVICE_MISMATCH({actual_family}!={req_fam})"
+
+    raw_max_t = row0.get("pso_max_threads_per_tg", row0.get("max_total_threads_per_threadgroup"))
+    raw_tg_b = row0.get("pso_static_tg_bytes", row0.get("static_threadgroup_memory_length"))
+    if type(raw_max_t) is not int or raw_max_t <= 0 or type(raw_tg_b) is not int or raw_tg_b < 0:
+        air.eligible_for_ranking = False
+        air.limitations.append("PSO_REFLECTION_FAILED: reflection response missing valid integer threadgroup limits; mixed estimates withheld.")
+        return "REFLECTION_INCOMPLETE"
+    air.pso_max_threads_per_tg = raw_max_t
+    air.pso_static_tg_bytes = raw_tg_b
+    return None
 
 
 def _local_lock_supports_run(lock_sh: Path = DEFAULT_LOCK_SH) -> bool:

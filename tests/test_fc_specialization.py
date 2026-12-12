@@ -376,7 +376,16 @@ entry:
 
             # 1) Unspecialized analyze-trace --reflect-pso: skips bogus PSO reflection on k_tiered_tg,
             #    runs PSO reflection normally on k_clean_sibling.
-            fake_pso = {"ok": True, "results": [{"ok": True, "pso_max_threads_per_tg": 1024, "pso_static_tg_bytes": 4096}]}
+            fake_pso = {
+                "ok": True,
+                "device": {"name": "Apple M2 Max", "apple8": True},
+                "results": [{
+                    "ok": True,
+                    "pso_max_threads_per_tg": 1024,
+                    "pso_static_tg_bytes": 4096,
+                    "evidence": [{"compile_options": {"metal_std": "metal3.1", "fast_math": True, "defines": []}}],
+                }],
+            }
             with mock.patch.object(trace_analyzer, "reflect_pso_local", return_value=fake_pso) as m_pso:
                 rep = trace_analyzer.analyze_trace_hotspots(
                     trace_json, [root], chip_id="m2_max_38c", reflect_pso=True, allow_remote=False, summary_only=True,
@@ -437,7 +446,16 @@ entry:
             self.assertIn("--fc 0=<val>", out)
 
             buf2 = io.StringIO()
-            fake_pso = {"ok": True, "results": [{"ok": True, "pso_max_threads_per_tg": 1024, "pso_static_tg_bytes": 4096}]}
+            fake_pso = {
+                "ok": True,
+                "device": {"name": "Apple M2 Max", "apple8": True},
+                "results": [{
+                    "ok": True,
+                    "pso_max_threads_per_tg": 1024,
+                    "pso_static_tg_bytes": 4096,
+                    "evidence": [{"compile_options": {"metal_std": "metal3.1", "fast_math": True, "defines": []}}],
+                }],
+            }
             with mock.patch.object(cli, "reflect_pso_local", return_value=fake_pso) as m_pso2, contextlib.redirect_stdout(buf2):
                 rc2 = cli.main([
                     "analyze", str(msl), "--function", "k_tiered_tg", "--chip", "m2_max_38c",

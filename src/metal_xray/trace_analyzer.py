@@ -19,7 +19,7 @@ from .air_analyzer import (
     parse_function_constants,
     prepare_msl_for_analysis,
 )
-from .autotuner import reflect_pso_local
+from .autotuner import apply_verified_pso_reflection, reflect_pso_local
 from .chip_profiles import resolve_chip_profile
 from .engine_profile import parse_shader_intervals
 from .msl_source import mask_noncode
@@ -42,6 +42,7 @@ def compact_air_summary(profile: AIRKernelProfile | dict[str, Any]) -> dict[str,
         "static_tg_bytes",
         "pso_static_tg_bytes",
         "pso_max_threads_per_tg",
+        "pso_reflection_device",
         "disjoint_tg_reclaimable_bytes",
         "est_live_regs_32b",
         "private_alloca_bytes",
@@ -82,10 +83,10 @@ _MTL_SCALAR_STRUCT_FMT: dict[int, str] = {
 }
 
 
-def decode_capture_function_constants(
+def inspect_capture_function_constants(
     capture_source: str | Path | dict[str, Any],
-) -> dict[str, dict[int, bool | int | float]]:
-    """Extract live `MTLFunctionConstantValues` per kernel from a capture manifest JSON or capture bundle dir."""
+) -> dict[str, dict[str, Any]]:
+    """Rank all capture pipelines per kernel (including default `constants: []`), preserving counts, IDs, and ambiguity."""
     if isinstance(capture_source, dict):
         data = capture_source
     else:
@@ -125,49 +126,110 @@ def decode_capture_function_constants(
                 pid = step["pipeline"]
                 step_counts[pid] = step_counts.get(pid, 0) + 1
 
-    best_by_kernel: dict[str, tuple[int, dict[int, bool | int | float]]] = {}
+    grouped: dict[str, dict[tuple[tuple[int, type, bool | int | float], ...], dict[str, Any]]] = {}
     for pid, pipe in pipelines_iter:
         fn = pipe.get("function")
-        consts = pipe.get("constants")
-        if not isinstance(fn, str) or not fn or not isinstance(consts, list) or not consts:
+        if not isinstance(fn, str) or not fn.strip():
             continue
+        consts = pipe.get("constants", [])
+        if consts is None:
+            consts = []
+        if not isinstance(consts, list):
+            raise ValueError(f"capture pipeline {pid or fn!r} 'constants' must be a list")
         decoded: dict[int, bool | int | float] = {}
         for item in consts:
             if not isinstance(item, dict):
-                continue
+                raise ValueError(f"capture pipeline {pid or fn!r} constant entry must be an object")
             idx = item.get("index")
             if type(idx) is not int or idx < 0:
-                continue
-            if "value" in item and isinstance(item["value"], (bool, int, float)):
+                raise ValueError(f"capture pipeline {pid or fn!r} has invalid constant index: {idx!r}")
+            if "value" in item:
                 val = item["value"]
+                if not isinstance(val, (bool, int, float)):
+                    raise ValueError(f"unsupported function constant value type on {fn}[{idx}]")
                 if isinstance(val, float) and not math.isfinite(val):
                     raise ValueError(f"non-finite function constant value on {fn}[{idx}]")
                 decoded[idx] = val
                 continue
             mtl_type = item.get("type")
             raw_hex = item.get("hex")
-            if mtl_type == 121 and isinstance(raw_hex, str):
-                raw_bytes = bytes.fromhex(raw_hex)
-                if len(raw_bytes) == 2:
-                    bf_val = struct.unpack("<f", b"\x00\x00" + raw_bytes)[0]
-                    if not math.isfinite(bf_val):
-                        raise ValueError(f"non-finite bfloat16 function constant on {fn}[{idx}]")
-                    decoded[idx] = bf_val
+            if not isinstance(raw_hex, str):
+                raise ValueError(f"capture pipeline {pid or fn!r} constant {idx} missing hex payload")
+            raw_bytes = bytes.fromhex(raw_hex)
+            if mtl_type == 121:
+                if len(raw_bytes) != 2:
+                    raise ValueError(f"bfloat16 function constant on {fn}[{idx}] requires 2 bytes, got {len(raw_bytes)}")
+                bf_val = struct.unpack("<f", b"\x00\x00" + raw_bytes)[0]
+                if not math.isfinite(bf_val):
+                    raise ValueError(f"non-finite bfloat16 function constant on {fn}[{idx}]")
+                decoded[idx] = bf_val
                 continue
             fmt = _MTL_SCALAR_STRUCT_FMT.get(mtl_type) if type(mtl_type) is int else None
-            if fmt and isinstance(raw_hex, str):
-                raw_bytes = bytes.fromhex(raw_hex)
-                if len(raw_bytes) == struct.calcsize(fmt):
-                    val = struct.unpack(fmt, raw_bytes)[0]
-                    if isinstance(val, float) and not math.isfinite(val):
-                        raise ValueError(f"non-finite float function constant on {fn}[{idx}]")
-                    decoded[idx] = bool(val) if fmt == "<?" else val
-        if decoded:
-            weight = step_counts.get(pid, 0) if pid is not None else 0
-            prev = best_by_kernel.get(fn)
-            if prev is None or weight > prev[0]:
-                best_by_kernel[fn] = (weight, decoded)
-    return {fn: mapping for fn, (_, mapping) in best_by_kernel.items()}
+            if fmt is None:
+                raise ValueError(f"unsupported MTLDataType {mtl_type!r} on {fn}[{idx}]")
+            if len(raw_bytes) != struct.calcsize(fmt):
+                raise ValueError(
+                    f"function constant byte length mismatch on {fn}[{idx}] (type={mtl_type}): "
+                    f"expected {struct.calcsize(fmt)}, got {len(raw_bytes)}"
+                )
+            val = struct.unpack(fmt, raw_bytes)[0]
+            if isinstance(val, float) and not math.isfinite(val):
+                raise ValueError(f"non-finite float function constant on {fn}[{idx}]")
+            decoded[idx] = bool(val) if fmt == "<?" else val
+
+        sig = tuple((k, type(v), v) for k, v in sorted(decoded.items()))
+        weight = step_counts.get(pid, 0) if pid is not None else 0
+        fn_groups = grouped.setdefault(fn, {})
+        bucket = fn_groups.get(sig)
+        if bucket is None:
+            bucket = {
+                "constants": decoded,
+                "step_count": 0,
+                "pipeline_ids": [],
+                "order": len(fn_groups),
+            }
+            fn_groups[sig] = bucket
+        bucket["step_count"] += weight
+        if pid is not None and pid not in bucket["pipeline_ids"]:
+            bucket["pipeline_ids"].append(pid)
+
+    details: dict[str, dict[str, Any]] = {}
+    for fn, fn_groups in grouped.items():
+        ranked = sorted(fn_groups.values(), key=lambda b: (-b["step_count"], b["order"]))
+        top_count = ranked[0]["step_count"]
+        tied_top = [b for b in ranked if b["step_count"] == top_count]
+        ambiguous = len(tied_top) > 1
+        total_steps = sum(b["step_count"] for b in ranked)
+        details[fn] = {
+            "selected_constants": None if ambiguous else dict(ranked[0]["constants"]),
+            "selected_pipeline_ids": [] if ambiguous else list(ranked[0]["pipeline_ids"]),
+            "selected_step_count": top_count,
+            "total_step_count": total_steps,
+            "ambiguous_tie": ambiguous,
+            "alternatives": [
+                {
+                    "pipeline_ids": list(b["pipeline_ids"]),
+                    "step_count": b["step_count"],
+                    "constants": dict(b["constants"]),
+                }
+                for b in ranked
+            ],
+            "note": "Dispatch count does not establish GPU time share.",
+        }
+    return details
+
+
+def decode_capture_function_constants(
+    capture_source: str | Path | dict[str, Any],
+) -> dict[str, dict[int, bool | int | float]]:
+    """Extract unambiguous top-ranked `MTLFunctionConstantValues` per kernel from a capture manifest."""
+    inspected = inspect_capture_function_constants(capture_source)
+    out: dict[str, dict[int, bool | int | float]] = {}
+    for fn, info in inspected.items():
+        if info["ambiguous_tie"] or info["selected_constants"] is None:
+            continue
+        out[fn] = dict(info["selected_constants"])
+    return out
 
 
 def parse_trace_function_constants(
@@ -227,7 +289,7 @@ def _resolve_kernel_fc(
                 break
     eff = dict(matched_map)
     eff.update(global_fc)
-    if not eff:
+    if matched_key is None and not eff:
         return {}, None
     if matched_key is not None and not global_fc:
         if capture_keys and matched_key in capture_keys:
@@ -372,10 +434,13 @@ def analyze_trace_hotspots(
     fc = dict(function_constants or {})
     pk_fc: dict[str, dict[int, bool | int | float]] = {}
     capture_keys: set[str] = set()
+    capture_details: dict[str, dict[str, Any]] = {}
     if capture_fc is not None:
-        cap_map = decode_capture_function_constants(capture_fc)
-        pk_fc.update(cap_map)
-        capture_keys.update(cap_map.keys())
+        capture_details = inspect_capture_function_constants(capture_fc)
+        for k_fn, c_info in capture_details.items():
+            if not c_info["ambiguous_tie"] and c_info["selected_constants"] is not None:
+                pk_fc[k_fn] = dict(c_info["selected_constants"])
+                capture_keys.add(k_fn)
     if per_kernel_fc:
         for kpat, mapping in per_kernel_fc.items():
             kstr = str(kpat)
@@ -411,19 +476,29 @@ def analyze_trace_hotspots(
             continue
 
         eff_fc, fc_source = _resolve_kernel_fc(name, target_fn, fc, pk_fc, capture_keys=capture_keys)
-        cache_key = (src_path, tuple((idx_k, type(val_k), val_k) for idx_k, val_k in sorted(eff_fc.items())))
+        sep_idx_c = name.find("__", 1)
+        stem_c = name[:sep_idx_c] if sep_idx_c > 0 else name
+        cap_detail = next((capture_details[ck] for ck in (name, target_fn, stem_c) if ck in capture_details), None)
+        if cap_detail is not None:
+            row["capture_fc"] = cap_detail
+        cache_key = (
+            src_path,
+            fc_source is not None,
+            tuple((idx_k, type(val_k), val_k) for idx_k, val_k in sorted(eff_fc.items())),
+        )
         if cache_key not in file_cache:
             raw_code = src_path.read_text(encoding="utf-8")
             eff_code: str | None = raw_code
             prep_info: dict[str, Any] = {}
             prep_err: str | None = None
-            if inc or defs or eff_fc:
+            if inc or defs or eff_fc or fc_source is not None:
                 eff_code, prep_info, prep_err = prepare_msl_for_analysis(
                     raw_code,
                     metal_std=chip.metal_std,
                     include_dirs=inc,
                     defines=defs,
                     function_constants=eff_fc,
+                    materialize_unset_optionals=(fc_source is not None),
                     allow_remote=allow_remote,
                 )
             if eff_code is None:
@@ -449,6 +524,12 @@ def analyze_trace_hotspots(
                 metal_std=chip.metal_std,
                 original_msl=eff_code,
             )
+            if cap_detail is not None and cap_detail.get("ambiguous_tie") and not fc:
+                air.eligible_for_ranking = False
+                air.limitations.append(
+                    "CAPTURE_FC_AMBIGUOUS_TIE: capture contains tied top specialization dispatch counts; "
+                    "pass --fc explicitly before ranking."
+                )
         except ValueError as exc:
             row["status"] = "parse_failed"
             row["error"] = str(exc)
@@ -475,11 +556,22 @@ def analyze_trace_hotspots(
                     eff_code,
                     [{"label": "default", "threads": [128, 1, 1]}],
                     function_name=air.function_name,
+                    metal_std=air.metal_std,
+                    fast_math=bool(air.compile_provenance.get("fast_math", True)),
+                    defines=defs,
                 )
-                pso_rows = pso.get("results") or []
-                if pso.get("ok") and pso_rows and pso_rows[0].get("ok"):
-                    air.pso_max_threads_per_tg = int(pso_rows[0]["pso_max_threads_per_tg"])
-                    air.pso_static_tg_bytes = int(pso_rows[0]["pso_static_tg_bytes"])
+                pso_skip = apply_verified_pso_reflection(
+                    air,
+                    pso,
+                    expected_metal_std=air.metal_std,
+                    expected_fast_math=bool(air.compile_provenance.get("fast_math", True)),
+                    expected_defines=defs,
+                    target_chip_family=chip.gpu_family,
+                )
+                if pso_skip:
+                    row["pso_skipped_reason"] = pso_skip
+                if air.pso_reflection_device:
+                    row["pso_reflection_device"] = air.pso_reflection_device
 
         analyzed_count += 1
         row["status"] = "ok"

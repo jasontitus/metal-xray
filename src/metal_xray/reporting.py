@@ -88,9 +88,10 @@ def _hotspot_findings(air: dict[str, Any]) -> list[str]:
     bc = air.get("bank_conflict_details") or []
     if bc:
         names = ", ".join(str(b.get("array", b.get("raw_name", "?"))) for b in bc[:2])
-        findings.append(f"bank conflict: {names}")
+        tag = "bank conflict" if any(isinstance(b, dict) and b.get("stride_verified") for b in bc) else "pow2 TG layout hint"
+        findings.append(f"{tag}: {names}")
     elif air.get("bank_conflict_arrays"):
-        findings.append(f"bank conflict: {', '.join(air['bank_conflict_arrays'][:2])}")
+        findings.append(f"pow2 TG layout hint: {', '.join(air['bank_conflict_arrays'][:2])}")
     max_vec = int(air.get("max_vec_load_bytes") or 0)
     scalar_loads = int(air.get("loop_scalar_coalesced_loads") or 0) + int(air.get("loop_strided_or_gather_loads") or 0)
     if 0 < max_vec <= 2 and scalar_loads > 0:
@@ -157,22 +158,29 @@ def format_analyze_report(payload: dict[str, Any], fmt: str = "markdown") -> str
     ]
     if unspec_fc:
         metric_rows.append(["FC Specialization", _format_unresolved_fc_tag(ap)])
+    if ap.get("pso_reflection_device") or payload.get("pso_reflection_device"):
+        metric_rows.append(["PSO Reflection Device", str(ap.get("pso_reflection_device") or payload.get("pso_reflection_device"))])
     if ap.get("pso_max_threads_per_tg") is not None:
         metric_rows.append(["PSO Max Threads/TG", str(ap["pso_max_threads_per_tg"])])
     if ap.get("pso_static_tg_bytes") is not None:
         metric_rows.append(["PSO Static TG SRAM", tg_occupancy_tier(ap["pso_static_tg_bytes"])])
     elif payload.get("pso_skipped_reason") == "UNSPECIALIZED_FC":
         metric_rows.append(["PSO Reflection", "skipped (UNSPECIALIZED_FC — supply --fc)"])
+    elif payload.get("pso_skipped_reason"):
+        metric_rows.append(["PSO Reflection", f"withheld ({payload['pso_skipped_reason']})"])
 
     lines.append(_render_table(["Metric", "Value"], metric_rows, markdown=markdown))
 
     bc_details = ap.get("bank_conflict_details") or []
     if bc_details:
         lines.append("")
-        lines.append("#### Bank-Conflict Candidates" if markdown else "Bank-Conflict Candidates:")
+        has_verified_bc = any(isinstance(b, dict) and b.get("stride_verified") for b in bc_details)
+        heading = "Bank-Conflict Candidates" if has_verified_bc else "Threadgroup Power-of-Two Layout Hints"
+        lines.append(f"#### {heading}" if markdown else f"{heading}:")
         for item in bc_details:
-            lines.append(f"- `{item['array']}` ({item['bytes']:,} B): {item['suggestion']}" if markdown
-                         else f"  - {item['array']} ({item['bytes']:,} B): {item['suggestion']}")
+            vtag = "stride-verified" if item.get("stride_verified") else "layout hint"
+            lines.append(f"- `{item['array']}` ({item['bytes']:,} B, {vtag}): {item['suggestion']}" if markdown
+                         else f"  - {item['array']} ({item['bytes']:,} B, {vtag}): {item['suggestion']}")
 
     load_details = ap.get("loop_load_details") or []
     if load_details:
@@ -190,6 +198,20 @@ def format_analyze_report(payload: dict[str, Any], fmt: str = "markdown") -> str
         fc_str = ", ".join(f"{name}={info['value']} (fc{info['index']})" for name, info in fc.items())
         lines.append("")
         lines.append(f"Specialized FCs: {fc_str}")
+    cap_fc = payload.get("capture_fc")
+    if isinstance(cap_fc, dict):
+        lines.append("")
+        if cap_fc.get("ambiguous_tie"):
+            lines.append(
+                f"Capture FC tie: top dispatch count {cap_fc.get('selected_step_count')}/{cap_fc.get('total_step_count')} "
+                "is tied across multiple specializations; pass `--fc` explicitly."
+            )
+        else:
+            pids = ", ".join(cap_fc.get("selected_pipeline_ids") or []) or "?"
+            lines.append(
+                f"Capture FC selection: pipeline `{pids}` ({cap_fc.get('selected_step_count')}/{cap_fc.get('total_step_count')} dispatches; "
+                f"{cap_fc.get('note', '')})"
+            )
     if unspec_fc:
         unres = ap.get("unresolved_function_constants") or []
         hint = " ".join(f"--fc {item['index']}=<val>" for item in unres[:8])
@@ -229,7 +251,10 @@ def format_trace_analysis_report(report: dict[str, Any], fmt: str = "markdown") 
         unspec = bool(air.get("unspecialized_fc")) or h.get("fc_status") == "UNSPECIALIZED_FC"
         if unspec and not air.get("unspecialized_fc"):
             air = {**air, "unspecialized_fc": True, "unresolved_function_constants": h.get("unresolved_function_constants") or []}
-        findings = "; ".join(_hotspot_findings(air)) or "clean"
+        row_findings = _hotspot_findings(air)
+        if isinstance(h.get("capture_fc"), dict) and h["capture_fc"].get("ambiguous_tie"):
+            row_findings.append("capture FC tie (pass --fc)")
+        findings = "; ".join(row_findings) or "clean"
         if unspec:
             tg_cell = f"~{int(air.get('static_tg_bytes') or 0):,} B (unspec FC)"
             reg_cell = f"~{int(air.get('est_live_regs_32b') or 0)}"

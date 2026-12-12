@@ -121,6 +121,7 @@ class AIRKernelProfile:
     est_live_regs_32b: int = 0
     pso_max_threads_per_tg: int | None = None
     pso_static_tg_bytes: int | None = None
+    pso_reflection_device: str | None = None
 
     # Unspecialized [[function_constant(...)]] detection (prevents union-summed TG / switch-spill false alarms)
     unspecialized_fc: bool = False
@@ -464,7 +465,11 @@ _DEFAULT_TOOLCHAIN_IDENTITY = _toolchain_identity
 
 
 def _preprocessed_specialization_evidence(preprocessed: str | None, error: str | None = None) -> dict[str, Any]:
-    """Inspect active compiler-expanded declarations, never inactive raw source."""
+    """Inspect active compiler-expanded declarations, never inactive raw source.
+
+    Must stay self-contained (stdlib `hashlib` + `re` only) because remote batch compilation
+    embeds `inspect.getsource(_preprocessed_specialization_evidence)` over SSH.
+    """
     evidence: dict[str, Any] = {
         "status": "unavailable", "origin": "compiler_preprocessor",
         "preprocessed_sha256": None, "error": error,
@@ -480,7 +485,37 @@ def _preprocessed_specialization_evidence(preprocessed: str | None, error: str |
     )
     if re.search(r"(?m)^\s*(?:#|%:|\?\?=)\s*(?!pragma\b)[A-Za-z_]", tokens):
         evidence["error"] = "Compiler output still contains unexpanded preprocessor directives"
-    elif re.search(r"\bfunction_constant\s*\(", tokens):
+        return evidence
+
+    fc_decl_re = re.compile(
+        r"\b(?:static\s+)?constant\s+"
+        r"(?:(?:unsigned|signed|short|long)\s+)*[A-Za-z_][A-Za-z0-9_:<>]*\s+"
+        r"[A-Za-z_][A-Za-z0-9_]*\s*"
+        r"\[\[\s*function_constant\s*\(\s*\d+\s*\)\s*\]\]"
+    )
+    has_unmaterialized_decl = bool(
+        fc_decl_re.search(tokens)
+        or re.search(r"\[\[\s*function_constant\s*\(\s*\d+\s*\)\s*\]\]", tokens)
+    )
+    # Distinguish `[[function_constant(N)]]` declarations from conditional binding references
+    # like `[[buffer(1), function_constant(flag)]]`. Once `flag` is materialized into a `constant` /
+    # `constexpr` declaration, the conditional binding is fully specialized.
+    has_unresolved_cond_ref = False
+    if not has_unmaterialized_decl and "function_constant" in tokens:
+        materialized_names = {
+            m.group(1)
+            for m in re.finditer(
+                r"\b(?:static\s+)?(?:constant\s+(?:constexpr\s+)?|constexpr\s+(?:constant\s+)?)"
+                r"(?:(?:unsigned|signed|short|long)\s+)*[A-Za-z_][A-Za-z0-9_:<>]*\s+([A-Za-z_]\w*)\s*=",
+                tokens,
+            )
+        }
+        for cm in re.finditer(r"\bfunction_constant\s*\(\s*([A-Za-z_]\w*)\s*\)", tokens):
+            if cm.group(1) not in materialized_names:
+                has_unresolved_cond_ref = True
+                break
+
+    if has_unmaterialized_decl or has_unresolved_cond_ref:
         evidence["status"] = "unresolved"
     else:
         evidence["status"] = "materialized_or_absent"
@@ -662,11 +697,13 @@ def _format_msl_fc_literal(msl_type: str, value: bool | int | float, name: str =
 def specialize_function_constants(
     source: str,
     fc_values: dict[int, bool | int | float],
+    *,
+    materialize_unset_optionals: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """Materialize `[[function_constant(N)]]` declarations into `constexpr` constants for AIR/PSO analysis."""
     from .msl_source import mask_noncode
 
-    if not fc_values:
+    if not fc_values and not materialize_unset_optionals:
         return source, {"requested": {}, "applied": {}, "unmatched_indices": []}
     tokens = mask_noncode(source)
     declarations: list[re.Match[str]] = list(_FC_DECL_RE.finditer(tokens))
@@ -777,6 +814,7 @@ def prepare_msl_for_analysis(
     include_dirs: Sequence[str] = (),
     defines: Sequence[str] = (),
     function_constants: dict[int, bool | int | float] | None = None,
+    materialize_unset_optionals: bool = False,
     fast_math: bool = True,
     allow_remote: bool = False,
 ) -> tuple[str | None, dict[str, Any], str | None]:
@@ -784,7 +822,7 @@ def prepare_msl_for_analysis(
     inc = normalize_include_dirs(include_dirs)
     defs = normalize_defines(defines)
     fc = dict(function_constants or {})
-    if not inc and not defs and not fc:
+    if not inc and not defs and not fc and not materialize_unset_optionals:
         return code, {}, None
     std = _detect_metal_std(code, metal_std)
     preprocessed, err = _run_single_local_preprocess(
@@ -801,8 +839,10 @@ def prepare_msl_for_analysis(
         "defines": list(defs),
         "preprocessed_std": std,
     }
-    if fc:
-        preprocessed, fc_meta = specialize_function_constants(preprocessed, fc)
+    if fc or materialize_unset_optionals:
+        preprocessed, fc_meta = specialize_function_constants(
+            preprocessed, fc, materialize_unset_optionals=materialize_unset_optionals,
+        )
         info["function_constants"] = fc_meta
     return preprocessed, info, None
 
@@ -2682,12 +2722,40 @@ def _extract_air_unresolved_function_constants(
                         )
 
         # Conditional buffer/argument bindings: `[[buffer(N), function_constant(flag)]]`
+        def _resolve_fc_token(tok: str) -> set[int]:
+            found: set[int] = set()
+            if tok in fc_by_name:
+                found.add(fc_by_name[tok])
+            if tok in global_taint:
+                found |= global_taint[tok]
+            for gsym_k, idx_set in global_taint.items():
+                if gsym_k == tok or re.search(rf"(?:^|_){len(tok)}{re.escape(tok)}(?:$|[^A-Za-z0-9_])", gsym_k):
+                    found |= idx_set
+            return found
+
         for arg_md in kernel_arg_mds.get(chosen_fn, ()):
+            if "air.function_constant" not in arg_md:
+                continue
+            before_arg = len(used_indices)
             for pred_id in re.findall(r'!"air\.function_constant"\s*,\s*!(\d+)', arg_md):
                 pred_body = md_nodes.get(pred_id, "")
                 for s_tok in re.findall(r'!"([^"]+)"', pred_body):
-                    if s_tok in fc_by_name:
-                        used_indices.add(fc_by_name[s_tok])
+                    used_indices |= _resolve_fc_token(s_tok)
+                for idx_tok in re.findall(r"\b(?:i32|i64)\s+(\d+)\b", pred_body):
+                    if int(idx_tok) in fc_by_idx:
+                        used_indices.add(int(idx_tok))
+                for g_ref in _extract_ir_globals(pred_body):
+                    used_indices |= _resolve_fc_token(g_ref)
+                    if g_ref in fc_by_init:
+                        used_indices.add(fc_by_init[g_ref])
+            for s_inline in re.findall(r'!"air\.function_constant"\s*,\s*!"([^"]+)"', arg_md):
+                used_indices |= _resolve_fc_token(s_inline)
+            for idx_inline in re.findall(r'!"air\.function_constant"\s*,\s*(?:i32|i64)\s+(\d+)\b', arg_md):
+                if int(idx_inline) in fc_by_idx:
+                    used_indices.add(int(idx_inline))
+            if len(used_indices) == before_arg and fc_by_idx:
+                # Unknown AIR conditional-argument encoding: fail closed across module FCs.
+                used_indices |= set(fc_by_idx.keys())
         return [fc_by_idx[i] for i in sorted(used_indices)]
 
     # Do not scan unpreprocessed source when compiler preprocessing already proved all active FCs are materialized or absent
@@ -2700,7 +2768,7 @@ def _extract_air_unresolved_function_constants(
         decls = extract_function_constants(original_msl)
         if decls:
             _, chosen_body = func_blocks[chosen_fn]
-            chosen_ir_text = "\n".join(chosen_body)
+            chosen_ir_text = "\n".join(chosen_body) + " " + " ".join(kernel_arg_mds.get(chosen_fn, ()))
             ir_globals_joined = " ".join(chosen_reachable_globals) + " " + chosen_ir_text
             matched = [
                 d for d in decls
@@ -2713,10 +2781,17 @@ def _extract_air_unresolved_function_constants(
             if matched:
                 return matched
             masked_msl = mask_noncode(original_msl)
-            k_defs = re.findall(r"(?:\b(?:kernel|__kernel)|\[\[\s*kernel\s*\]\])\s+void\s+([A-Za-z_]\w*)\s*\(", masked_msl)
+            k_defs = list(re.finditer(r"(?:\b(?:kernel|__kernel)|\[\[\s*kernel\s*\]\])\s+void\s+([A-Za-z_]\w*)\s*\(", masked_msl))
             if len(k_defs) <= 1:
                 body_only = _FC_DECL_RE.sub(" ", masked_msl)
                 return [d for d in decls if re.search(rf"\b{re.escape(d['name'])}\b", body_only)]
+            for idx_k, km in enumerate(k_defs):
+                if km.group(1) == chosen_fn:
+                    next_start = k_defs[idx_k + 1].start() if idx_k + 1 < len(k_defs) else len(masked_msl)
+                    fn_slice = _FC_DECL_RE.sub(" ", masked_msl[km.start():next_start])
+                    slice_matched = [d for d in decls if re.search(rf"\b{re.escape(d['name'])}\b", fn_slice)]
+                    if slice_matched:
+                        return slice_matched
     return []
 
 
@@ -2862,12 +2937,12 @@ def parse_air_llvm_ir(
     source_hash = hashlib.sha256(original_msl.encode("utf-8")).hexdigest() if original_msl else None
     if source_hash and provenance.get("source_sha256") and source_hash != provenance["source_sha256"]:
         raise ValueError("Supplied MSL does not match the compiled AIR source identity")
-    if specialization["status"] != "materialized_or_absent":
+    if specialization["status"] == "unavailable":
         prof.eligible_for_ranking = False
-        if specialization["status"] == "unresolved":
-            prof.limitations.append("Unresolved function constants: specialize before ranking this pipeline.")
-        else:
-            prof.limitations.append("Specialization evidence unavailable: " + str(specialization.get("error") or "successful compiler preprocessing is required"))
+        prof.limitations.append(
+            "Specialization evidence unavailable: "
+            + str(specialization.get("error") or "successful compiler preprocessing is required")
+        )
 
     # Collect globals reachable from `chosen_fn` (covers `[[host_name]]` template manglings
     # and transitively called helpers) plus module-level constant-initializer escapes.
@@ -2927,6 +3002,128 @@ def parse_air_llvm_ir(
             f"({fc_labels}); static_tg_bytes may union-sum mutually exclusive FC tiers and live_regs/alloca "
             f"may reflect unspecialized FC switches. Re-run with {fc_hint}."
         )
+    elif specialization["status"] == "unresolved":
+        sibling_owns_all_fcs = False
+        if len(func_blocks) > 1 and chosen_fn in kernel_arg_mds:
+            if provenance.get("compile_succeeded") and any(l.startswith("!air.function_constants") for l in lines):
+                sibling_owns_all_fcs = True
+            else:
+                from .msl_source import mask_noncode
+
+                sibling_indices: set[int] = set()
+                for other_fn in func_blocks:
+                    if other_fn == chosen_fn or other_fn not in kernel_arg_mds:
+                        continue
+                    other_visited = {other_fn}
+                    other_queue = [other_fn]
+                    other_refs: set[str] = set()
+                    while other_queue:
+                        cur_o = other_queue.pop()
+                        _, cur_obody = func_blocks[cur_o]
+                        orefs = _extract_ir_globals("\n".join(cur_obody))
+                        other_refs |= orefs
+                        for osym in orefs:
+                            if osym in func_blocks and osym not in other_visited:
+                                other_visited.add(osym)
+                                other_queue.append(osym)
+                    c_work = [s for s in other_refs if s in module_const_refs]
+                    c_seen = set(c_work)
+                    while c_work:
+                        cs = c_work.pop()
+                        for tr in module_const_refs.get(cs, ()):
+                            other_refs.add(tr)
+                            if tr in module_const_refs and tr not in c_seen:
+                                c_seen.add(tr)
+                                c_work.append(tr)
+                    other_fcs = _extract_air_unresolved_function_constants(
+                        lines, md_nodes, kernel_arg_mds, func_blocks, other_fn, other_refs, original_msl,
+                        visited_fns=other_visited,
+                        compiler_provenance=provenance,
+                        specialization_status="unresolved",
+                    )
+                    for fc_item in other_fcs:
+                        if isinstance(fc_item.get("index"), int):
+                            sibling_indices.add(int(fc_item["index"]))
+                if sibling_indices:
+                    masked_orig = mask_noncode(re.sub(r"\\\r?\n", "", original_msl or ""))
+                    declared_indices = {int(m.group("index")) for m in _FC_DECL_RE.finditer(masked_orig)}
+                    if not declared_indices or declared_indices.issubset(sibling_indices):
+                        sibling_owns_all_fcs = True
+        if sibling_owns_all_fcs:
+            prof.specialization_identity["function_constants"] = "materialized_or_absent"
+        else:
+            prof.eligible_for_ranking = False
+            prof.limitations.append("Unresolved function constants: specialize before ranking this pipeline.")
+
+    # Detect verified strided `addrspace(3)` accesses across `chosen_fn` and transitive helpers
+    # so 1D adjacent-lane threadgroup arrays (e.g. `a[t]` / `a[(t+1)%128]`) are not falsely flagged.
+    # Opaque-pointer AIR lowers `float a[t]` to an `i8` byte GEP with `shl %t, 2` (`* sizeof(float)`),
+    # which is element stride 1 (unit stride), NOT a multi-element bank stride.
+    max_gep_byte_stride: dict[str, int] = {}
+    max_gep_elem_stride: dict[str, int] = {}
+    for fn_n in visited_fns:
+        if fn_n not in func_blocks:
+            continue
+        reg_scale: dict[str, int] = {}
+        fn_body = func_blocks[fn_n][1]
+        for _sp in range(3):
+            for raw_l in fn_body:
+                sl = raw_l.strip()
+                dm = re.match(r"^%([A-Za-z0-9_$.]+)\s*=\s*(.+)$", sl)
+                if not dm:
+                    continue
+                lhs_r, rhs_r = dm.group(1), dm.group(2)
+                op_word = rhs_r.split()[0] if rhs_r.split() else ""
+                if op_word in ("shl", "mul"):
+                    op_args = _split_top_level_commas(rhs_r)
+                    if len(op_args) >= 2:
+                        src_regs = re.findall(r"%([A-Za-z0-9_$.]+)", op_args[0])
+                        c_matches = re.findall(r"(?<![A-Za-z0-9_$.%@-])(\d+)\b", op_args[-1])
+                        if src_regs and c_matches:
+                            base_s = max(reg_scale.get(r, 1) for r in src_regs)
+                            c_val = int(c_matches[-1])
+                            factor = (1 << min(c_val, 30)) if op_word == "shl" else c_val
+                            if factor >= 1:
+                                reg_scale[lhs_r] = max(reg_scale.get(lhs_r, 1), base_s * factor)
+                elif op_word in ("zext", "sext", "trunc", "freeze", "add", "sub", "or", "xor", "select", "phi"):
+                    src_regs = re.findall(r"%([A-Za-z0-9_$.]+)", rhs_r)
+                    if src_regs:
+                        reg_scale[lhs_r] = max(reg_scale.get(r, 1) for r in src_regs)
+                elif op_word == "and":
+                    op_args = _split_top_level_commas(rhs_r)
+                    src_regs = re.findall(r"%([A-Za-z0-9_$.]+)", op_args[0]) if op_args else []
+                    if src_regs:
+                        s0 = max(reg_scale.get(r, 1) for r in src_regs)
+                        c_matches = re.findall(r"(?<![A-Za-z0-9_$.%@-])(\d+)\b", op_args[-1]) if len(op_args) >= 2 else []
+                        if not c_matches or (int(c_matches[-1]) & s0) == s0 or int(c_matches[-1]) >= s0:
+                            reg_scale[lhs_r] = max(reg_scale.get(lhs_r, 1), s0)
+        for raw_l in fn_body:
+            sl = raw_l.strip()
+            if "getelementptr" not in sl or "addrspace(3)" not in sl:
+                continue
+            gep_syms = _extract_ir_globals(sl)
+            if not gep_syms:
+                continue
+            gep_rhs = sl.split("getelementptr", 1)[1]
+            gparts = _split_top_level_commas(gep_rhs)
+            if not gparts:
+                continue
+            is_byte_gep = bool(re.search(r"\bi8\b", gparts[0]))
+            last_regs = re.findall(r"%([A-Za-z0-9_$.]+)", gparts[-1])
+            last_scale = max((reg_scale.get(r, 1) for r in last_regs), default=0)
+            if is_byte_gep:
+                for gsym in gep_syms:
+                    max_gep_byte_stride[gsym] = max(max_gep_byte_stride.get(gsym, 0), last_scale)
+            else:
+                # Typed GEP: 1D `[N x T]` has 4 parts `(ty, ptr, 0, idx)`; 2D `[R x [C x T]]` has >=5 `(ty, ptr, 0, row, col)`.
+                has_col_major_2d = (
+                    len(gparts) >= 5
+                    and bool(re.search(r"%[A-Za-z0-9_$.]+", gparts[3]))
+                    and (not last_regs or last_scale >= 2)
+                )
+                est_elem_s = max(last_scale, 2 if has_col_major_2d else 0)
+                for gsym in gep_syms:
+                    max_gep_elem_stride[gsym] = max(max_gep_elem_stride.get(gsym, 0), est_elem_s)
 
     tg_globals_owned: list[dict[str, Any]] = []
     seen_tg_clean_names: dict[str, int] = {}
@@ -2954,7 +3151,14 @@ def parse_air_llvm_ir(
             tg_globals_owned.append({"sym": sym, "name": disp_name, "bytes": nbytes, "align": align_val})
             inner = dims[-1] if len(dims) >= 2 else (dims[0] if dims else 0)
             eb, _ = _ir_type_bytes(elem_ty)
-            if nbytes >= 512 and inner >= 32 and (inner & (inner - 1)) == 0 and eb in (2, 4):
+            obs_elem_stride = max(
+                max_gep_elem_stride.get(sym, 0),
+                max_gep_byte_stride.get(sym, 0) // max(1, eb),
+            )
+            stride_verified = obs_elem_stride >= 2 and (obs_elem_stride % 2 == 0)
+            is_2d_pow2_tile = len(dims) >= 2 and inner >= 32 and (inner & (inner - 1)) == 0
+            is_1d_strided = len(dims) == 1 and inner >= 32 and (inner & (inner - 1)) == 0 and stride_verified
+            if nbytes >= 512 and eb in (2, 4) and (is_2d_pow2_tile or is_1d_strided):
                 prof.bank_conflict_arrays.append(f"{clean_name}{dims}")
                 pad_elems = max(1, 16 // eb)
                 prof.bank_conflict_details.append({
@@ -2966,6 +3170,7 @@ def parse_air_llvm_ir(
                     "inner_dim": inner,
                     "bytes": nbytes,
                     "bank_stride_bytes": inner * eb,
+                    "stride_verified": stride_verified,
                     "suggestion": (
                         f"Inner dim {inner} ({inner * eb} B) is a power-of-two multiple of 32 banks; "
                         f"pad inner dim by +{pad_elems} elements or XOR-swizzle indices."

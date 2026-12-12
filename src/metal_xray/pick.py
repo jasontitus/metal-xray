@@ -138,6 +138,14 @@ def _contended(hygiene: dict[str, Any] | None) -> bool:
     )
 
 
+PICK_VERIFICATION_CONTRACT = "pick-verify-v2"
+
+
+def _runner_source_sha256() -> str:
+    runner_src = Path(__file__).resolve().parent / "native" / "metal_runner.mm"
+    return hashlib.sha256(runner_src.read_bytes()).hexdigest()
+
+
 def device_identity(host: str | None = None) -> dict:
     """What makes a pick valid only here: the device, its family, and the toolchain."""
     host = _normalize_host(host)
@@ -152,6 +160,8 @@ def device_identity(host: str | None = None) -> dict:
             receipt = _autotuner._verified_runner_receipt(runner)
             cache_key_tuple = (
                 "local",
+                PICK_VERIFICATION_CONTRACT,
+                receipt.get("runner_source_sha256") or _runner_source_sha256(),
                 receipt.get("fingerprint"),
                 receipt.get("compiler_sha256"),
                 receipt.get("sdk_build"),
@@ -179,6 +189,8 @@ def device_identity(host: str | None = None) -> dict:
         "max_threadgroup_memory_bytes": device.get("max_threadgroup_memory_bytes"),
         "compiler_sha256": provenance.get("compiler_sha256"),
         "sdk_build": provenance.get("sdk_build"),
+        "runner_source_sha256": provenance.get("runner_source_sha256") or _runner_source_sha256(),
+        "verification_contract": PICK_VERIFICATION_CONTRACT,
     }
     if cache_key_tuple is not None:
         with _PICK_CACHE_LOCK:
@@ -523,17 +535,30 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
                 "refusing to collide (wait for idle or pass --allow-contended)"
             )
     # A busy lock-aware box queues under its own GPU lock (FIFO, released on exit) unless require_free_lock=True.
+    used_real_runner = False
     if host is None:
-        result = (
-            run_probe_local(payload, require_free_lock=require_free_lock, max_lock_min=lock_max_min, timeout_s=timeout_s)
-            if (probe is run_probe_local or probe is _DEFAULT_RUN_PROBE_LOCAL) else probe(payload)
-        )
+        if (probe is run_probe_local or probe is _DEFAULT_RUN_PROBE_LOCAL):
+            used_real_runner = (run_probe_local is _DEFAULT_RUN_PROBE_LOCAL and _autotuner._run_owned is _autotuner._DEFAULT_RUN_OWNED)
+            result = run_probe_local(payload, require_free_lock=require_free_lock, max_lock_min=lock_max_min, timeout_s=timeout_s)
+        else:
+            result = probe(payload)
     else:
         eff_remote = run_probe_on_remote_mac if remote_probe is _DEFAULT_RUN_PROBE_REMOTE else remote_probe
+        used_real_runner = (eff_remote is _DEFAULT_RUN_PROBE_REMOTE and _autotuner._run_owned is _autotuner._DEFAULT_RUN_OWNED)
         result = eff_remote(
             host, payload, require_free_lock=require_free_lock, lock_max_min=lock_max_min, timeout_s=timeout_s
         )
     _raise_if_interrupted(result)
+    returned_prov = result.get("provenance")
+    if isinstance(returned_prov, dict):
+        for pfield in ("compiler_sha256", "sdk_build", "runner_source_sha256"):
+            if identity.get(pfield) and (used_real_runner or pfield in returned_prov):
+                if not returned_prov.get(pfield) or returned_prov[pfield] != identity[pfield]:
+                    raise ValueError(
+                        f"probe provenance mismatch on {pfield}: identity={identity[pfield]!r} vs probe={returned_prov.get(pfield)!r}"
+                    )
+    elif used_real_runner and any(identity.get(k) for k in ("compiler_sha256", "sdk_build", "runner_source_sha256")):
+        raise ValueError("probe result is missing runner provenance; refusing to cache unverified pick")
     rows = result.get("results") or []
     if len(rows) != len(variants):
         raise ValueError("probe failed: " + str(result.get("error") or result.get("error_kind") or "no results"))

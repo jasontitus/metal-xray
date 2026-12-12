@@ -1022,9 +1022,18 @@ def _launched_process(trace, output=None):
         raise ValueError("trace lacks a launched target process")
     pid = _parse_positive_pid(node.get("pid"), "launched target")
     end_reason = runs[0].findtext("info/summary/end-reason")
+    dur_txt = runs[0].findtext("info/summary/duration")
+    duration_ns: int | None = None
+    if dur_txt:
+        try:
+            dur_f = float(dur_txt.strip())
+            if math.isfinite(dur_f) and dur_f > 0:
+                duration_ns = int(round(dur_f * 1e9))
+        except ValueError:
+            pass
     return {"pid": pid, "exit_status": node.get("return-exit-status"),
             "termination_reason": node.get("termination-reason"), "name": node.get("name"),
-            "end_reason": end_reason}
+            "end_reason": end_reason, "duration_ns": duration_ns}
 
 
 def shader_profile(

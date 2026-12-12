@@ -289,16 +289,36 @@ int main(int argc, const char* argv[]) {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         comp_opts.fastMathEnabled = fast_math_val;
 #pragma clang diagnostic pop
+        NSString* requested_std_name = nil;
         if (nonnull_json(req[@"metal_std"])) {
             if (![nonnull_json(req[@"metal_std"]) isKindOfClass:[NSString class]])
                 fail(@"metal_std must be a string");
             NSString* std_name = [(NSString*)nonnull_json(req[@"metal_std"]) lowercaseString];
+            requested_std_name = std_name;
             if ([std_name isEqual:@"metal2.4"]) comp_opts.languageVersion = (MTLLanguageVersion)((2 << 16) + 4);
             else if ([std_name isEqual:@"metal3.0"]) comp_opts.languageVersion = (MTLLanguageVersion)((3 << 16) + 0);
             else if ([std_name isEqual:@"metal3.1"]) comp_opts.languageVersion = (MTLLanguageVersion)((3 << 16) + 1);
             else if ([std_name isEqual:@"metal3.2"]) comp_opts.languageVersion = (MTLLanguageVersion)((3 << 16) + 2);
             else if ([std_name isEqual:@"metal4.0"]) comp_opts.languageVersion = (MTLLanguageVersion)((4 << 16) + 0);
             else fail(@"unsupported metal_std");
+        }
+        NSMutableArray<NSString*>* applied_defines = [NSMutableArray array];
+        if (nonnull_json(req[@"defines"])) {
+            id raw_defs = nonnull_json(req[@"defines"]);
+            if (![raw_defs isKindOfClass:[NSArray class]]) fail(@"defines must be an array of strings");
+            NSMutableDictionary<NSString*, NSObject*>* macros = [NSMutableDictionary dictionary];
+            for (id entry in (NSArray*)raw_defs) {
+                if (![entry isKindOfClass:[NSString class]]) fail(@"each define must be a string");
+                NSString* s = (NSString*)entry;
+                NSRange eq = [s rangeOfString:@"="];
+                if (eq.location == NSNotFound) {
+                    macros[s] = @1;
+                } else {
+                    macros[[s substringToIndex:eq.location]] = [s substringFromIndex:eq.location + 1];
+                }
+                [applied_defines addObject:s];
+            }
+            comp_opts.preprocessorMacros = macros;
         }
 
         id raw_src = nonnull_json(req[@"source"]) ?: @"";
@@ -645,8 +665,12 @@ int main(int argc, const char* argv[]) {
                     @"function_name": fn_name, @"constants": consts,
                     @"grid": @[@(gd[0]), @(gd[1]), @(gd[2])],
                     @"threads": @[@(tx), @(ty), @(tz)], @"dynamic_tg_bytes": @(dyn_tg),
-                    @"compile_options": @{@"fast_math": @(fast_math_val),
-                        @"language_version": @(comp_opts.languageVersion)},
+                    @"compile_options": @{
+                        @"fast_math": @(fast_math_val),
+                        @"language_version": @(comp_opts.languageVersion),
+                        @"metal_std": requested_std_name ?: (id)[NSNull null],
+                        @"defines": applied_defines
+                    },
                     @"buffer_indices": bmap ?: (id)[NSNull null]
                 }];
                 plan.steps.push_back(bs_item);
