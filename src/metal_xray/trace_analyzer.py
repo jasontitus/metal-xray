@@ -89,6 +89,8 @@ def decode_capture_function_constants(
     if isinstance(capture_source, dict):
         data = capture_source
     else:
+        if not isinstance(capture_source, (str, Path)) or not str(capture_source).strip():
+            raise ValueError("--capture-fc path must not be empty")
         p = Path(capture_source).expanduser().resolve(strict=True)
         if p.is_dir():
             for cand in ("capture.json", "manifest.json"):
@@ -104,16 +106,27 @@ def decode_capture_function_constants(
         raise ValueError("capture manifest must be a JSON object")
 
     raw_pipelines = data.get("pipelines")
-    pipelines_iter: list[dict[str, Any]] = []
+    pipelines_iter: list[tuple[str | None, dict[str, Any]]] = []
     if isinstance(raw_pipelines, dict):
-        pipelines_iter = [v for v in raw_pipelines.values() if isinstance(v, dict)]
+        pipelines_iter = [(str(pid), v) for pid, v in raw_pipelines.items() if isinstance(v, dict)]
     elif isinstance(raw_pipelines, list):
-        pipelines_iter = [v for v in raw_pipelines if isinstance(v, dict)]
+        pipelines_iter = [
+            (str(v["id"]) if isinstance(v.get("id"), str) else None, v)
+            for v in raw_pipelines if isinstance(v, dict)
+        ]
     else:
         raise ValueError("capture manifest does not contain a 'pipelines' object or list")
 
-    per_kernel: dict[str, dict[int, bool | int | float]] = {}
-    for pipe in pipelines_iter:
+    step_counts: dict[str, int] = {}
+    raw_steps = data.get("steps")
+    if isinstance(raw_steps, list):
+        for step in raw_steps:
+            if isinstance(step, dict) and isinstance(step.get("pipeline"), str):
+                pid = step["pipeline"]
+                step_counts[pid] = step_counts.get(pid, 0) + 1
+
+    best_by_kernel: dict[str, tuple[int, dict[int, bool | int | float]]] = {}
+    for pid, pipe in pipelines_iter:
         fn = pipe.get("function")
         consts = pipe.get("constants")
         if not isinstance(fn, str) or not fn or not isinstance(consts, list) or not consts:
@@ -126,19 +139,35 @@ def decode_capture_function_constants(
             if type(idx) is not int or idx < 0:
                 continue
             if "value" in item and isinstance(item["value"], (bool, int, float)):
-                decoded[idx] = item["value"]
+                val = item["value"]
+                if isinstance(val, float) and not math.isfinite(val):
+                    raise ValueError(f"non-finite function constant value on {fn}[{idx}]")
+                decoded[idx] = val
                 continue
             mtl_type = item.get("type")
             raw_hex = item.get("hex")
+            if mtl_type == 121 and isinstance(raw_hex, str):
+                raw_bytes = bytes.fromhex(raw_hex)
+                if len(raw_bytes) == 2:
+                    bf_val = struct.unpack("<f", b"\x00\x00" + raw_bytes)[0]
+                    if not math.isfinite(bf_val):
+                        raise ValueError(f"non-finite bfloat16 function constant on {fn}[{idx}]")
+                    decoded[idx] = bf_val
+                continue
             fmt = _MTL_SCALAR_STRUCT_FMT.get(mtl_type) if type(mtl_type) is int else None
             if fmt and isinstance(raw_hex, str):
                 raw_bytes = bytes.fromhex(raw_hex)
                 if len(raw_bytes) == struct.calcsize(fmt):
                     val = struct.unpack(fmt, raw_bytes)[0]
+                    if isinstance(val, float) and not math.isfinite(val):
+                        raise ValueError(f"non-finite float function constant on {fn}[{idx}]")
                     decoded[idx] = bool(val) if fmt == "<?" else val
         if decoded:
-            per_kernel.setdefault(fn, decoded)
-    return per_kernel
+            weight = step_counts.get(pid, 0) if pid is not None else 0
+            prev = best_by_kernel.get(fn)
+            if prev is None or weight > prev[0]:
+                best_by_kernel[fn] = (weight, decoded)
+    return {fn: mapping for fn, (_, mapping) in best_by_kernel.items()}
 
 
 def parse_trace_function_constants(
@@ -183,7 +212,8 @@ def _resolve_kernel_fc(
     """Resolve effective FC values for one hotspot kernel (per-kernel match merged with global overrides)."""
     matched_key: str | None = None
     matched_map: dict[int, bool | int | float] = {}
-    stem = kernel_name.split("__", 1)[0]
+    sep_idx = kernel_name.find("__", 1)
+    stem = kernel_name[:sep_idx] if sep_idx > 0 else kernel_name
     for candidate in (kernel_name, target_fn, stem):
         if candidate in per_kernel_fc:
             matched_key = candidate
@@ -355,8 +385,8 @@ def analyze_trace_hotspots(
 
     selected = [k for k in validated_kernels if k["share"] >= float(min_share)][:top]
 
-    # Cache compiled AIR per (source file, specialized FC tuple) so distinct tiers compile cleanly.
-    file_cache: dict[tuple[Path, tuple[tuple[int, bool | int | float], ...]], tuple[str | None, str | None, str, str | None, dict[str, Any]]] = {}
+    # Cache compiled AIR per (source file, typed specialized FC tuple) so bool/int/float tiers never collide.
+    file_cache: dict[tuple[Path, tuple[tuple[int, type, bool | int | float], ...]], tuple[str | None, str | None, str, str | None, dict[str, Any]]] = {}
     entries: list[dict[str, Any]] = []
     analyzed_count = 0
     unmatched_count = 0
@@ -381,7 +411,7 @@ def analyze_trace_hotspots(
             continue
 
         eff_fc, fc_source = _resolve_kernel_fc(name, target_fn, fc, pk_fc, capture_keys=capture_keys)
-        cache_key = (src_path, tuple(sorted(eff_fc.items())))
+        cache_key = (src_path, tuple((idx_k, type(val_k), val_k) for idx_k, val_k in sorted(eff_fc.items())))
         if cache_key not in file_cache:
             raw_code = src_path.read_text(encoding="utf-8")
             eff_code: str | None = raw_code

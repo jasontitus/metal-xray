@@ -439,14 +439,20 @@ class CompilerProcessTests(unittest.TestCase):
             "fcntl.flock(lock, fcntl.LOCK_EX)\n"
             "child = os.fork()\n"
             "if child:\n"
-            "    pathlib.Path(sys.argv[2]).write_text(json.dumps([os.getpid(), child]))\n"
+            "    target = pathlib.Path(sys.argv[2])\n"
+            "    tmp = pathlib.Path(sys.argv[2] + '.tmp')\n"
+            "    tmp.write_text(json.dumps([os.getpid(), child]))\n"
+            "    os.replace(tmp, target)\n"
             "time.sleep(30)\n")
         self.argv = [sys.executable, str(self.script), str(self.lock), str(self.ready)]
         self.addCleanup(self.cleanup_processes)
 
     def cleanup_processes(self):
         if self.ready.exists():
-            for pid in json.loads(self.ready.read_text()):
+            raw = self.ready.read_text().strip()
+            if not raw:
+                return
+            for pid in json.loads(raw):
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:

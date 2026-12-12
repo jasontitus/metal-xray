@@ -60,7 +60,33 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     include_dirs = normalize_include_dirs(getattr(args, "include_dirs", None))
     defines = normalize_defines(getattr(args, "defines", None))
     fc_json = _load_optional_json_arg(getattr(args, "fc_json", None), "--fc-json")
-    fc_values = parse_function_constants(getattr(args, "fc_items", None), fc_json)
+    capture_fc_arg = getattr(args, "capture_fc", None)
+    if capture_fc_arg is not None or (
+        isinstance(fc_json, dict) and (
+            ("pipelines" in fc_json and isinstance(fc_json.get("pipelines"), (dict, list)))
+            or (fc_json and all(isinstance(v, dict) for v in fc_json.values()))
+        )
+    ):
+        from .msl_source import mask_noncode
+        from .trace_analyzer import _KERNEL_DEF_RE, _resolve_kernel_fc, parse_trace_function_constants
+        global_fc, per_kernel_fc = parse_trace_function_constants(
+            getattr(args, "fc_items", None),
+            fc_json,
+            capture_fc=capture_fc_arg,
+        )
+        target_name = args.function
+        if not target_name:
+            k_names = [m.group(1) for m in _KERNEL_DEF_RE.finditer(mask_noncode(code))]
+            if len(k_names) == 1:
+                target_name = k_names[0]
+        if target_name:
+            fc_values, _ = _resolve_kernel_fc(target_name, target_name, global_fc, per_kernel_fc)
+        elif len(per_kernel_fc) == 1 and not global_fc:
+            fc_values = dict(next(iter(per_kernel_fc.values())))
+        else:
+            fc_values = global_fc
+    else:
+        fc_values = parse_function_constants(getattr(args, "fc_items", None), fc_json)
 
     prep_info: dict[str, Any] = {}
     effective_code = code
@@ -625,7 +651,8 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("-I", "--include-dir", action="append", default=[], dest="include_dirs", help="Include directory passed to `xcrun metal` (repeatable)")
     pa.add_argument("-D", "--define", action="append", default=[], dest="defines", help="Preprocessor macro definition NAME or NAME=VALUE (repeatable)")
     pa.add_argument("--fc", action="append", default=[], dest="fc_items", help="Materialize Metal function_constant INDEX=VALUE before AIR/PSO analysis (repeatable, e.g. --fc 0=64 --fc 1=8)")
-    pa.add_argument("--fc-json", default=None, help="JSON object or file of function_constant index -> value pairs")
+    pa.add_argument("--fc-json", default=None, help="JSON object or file of global {idx: val}, per-kernel {pattern: {idx: val}}, or capture manifest pipelines")
+    pa.add_argument("--capture-fc", default=None, help="Path to a metal-xray capture manifest JSON (or bundle dir) to pull live MTLFunctionConstantValues")
     pa.add_argument("--summary", action="store_true", help="Emit compact high-signal AIR summary JSON and exit 0 on clean compile")
     pa.add_argument("--format", choices=["json", "table", "markdown"], default="json", dest="output_format", help="Output format (default: json)")
     pa.add_argument("--offline", action="store_true", help="Disable remote SSH `xcrun metal` compiler fallback")

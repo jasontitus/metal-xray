@@ -16,12 +16,20 @@ from metal_xray import engine_adapter as adapter
 from test_capture import make_bundle
 
 SERVER = r'''
-import http.server, json, os, pathlib, shutil, sys
+import http.server, json, os, pathlib, shutil, socketserver, sys
 port, fixture, mode = sys.argv[1:]
 root = pathlib.Path(os.environ["METAL_XRAY_CAPTURE_DIR"]).parent
 (root / "pid").write_text(str(os.getpid()))
+class FastHTTPServer(http.server.HTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, bound_port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = bound_port
 class Handler(http.server.BaseHTTPRequestHandler):
     warmed = False
+    def log_message(self, fmt, *args):
+        pass
     def reply(self, code, value):
         data = json.dumps(value).encode()
         self.send_response(code)
@@ -55,7 +63,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.reply(200, {"model": "fixture-model", "usage": {"prompt_tokens": 3,
             "completion_tokens": 0 if mode == "badusage" and armed else 1},
             "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "x"}}]})
-http.server.HTTPServer(("127.0.0.1", int(port)), Handler).serve_forever()
+FastHTTPServer(("127.0.0.1", int(port)), Handler).serve_forever()
 '''
 
 
@@ -77,7 +85,7 @@ class EngineAdapterTests(unittest.TestCase):
                          "launch": {"argv": [sys.executable, str(self.server), str(self.port), str(self.fixture), "ok"]},
                          "base_url": "http://127.0.0.1:" + str(self.port), "model": "fixture-model",
                          "request": {"model": "fixture-model", "messages": [{"role": "user", "content": "x"}], "max_tokens": 2},
-                         "timeouts": {"ready": 3, "request": 1, "capture": 0.1}}
+                         "timeouts": {"ready": 15, "request": 5, "capture": 0.1}}
         self.path = self.root / "engine.json"
 
     def store(self):

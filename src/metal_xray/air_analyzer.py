@@ -499,16 +499,13 @@ _FC_DECL_RE = re.compile(
 
 def extract_function_constants(source: str) -> list[dict[str, Any]]:
     """Extract sorted `[[function_constant(N)]]` declarations from MSL source."""
+    from .msl_source import mask_noncode
+
     if not source or "function_constant" not in source:
         return []
-    stripped = re.sub(
-        r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*.*?\*/',
-        " ",
-        re.sub(r"\\\r?\n", "", source),
-        flags=re.S,
-    )
+    tokens = mask_noncode(source)
     found: dict[int, dict[str, Any]] = {}
-    for m in _FC_DECL_RE.finditer(stripped):
+    for m in _FC_DECL_RE.finditer(tokens):
         idx = int(m.group("index"))
         found.setdefault(idx, {
             "index": idx,
@@ -602,7 +599,7 @@ def parse_function_constants(
             raise ValueError(f"invalid function constant index: {lhs!r}")
         idx = int(lhs)
         val = _coerce_fc_value(rhs, lhs)
-        if idx in parsed and parsed[idx] != val:
+        if idx in parsed and (type(parsed[idx]) is not type(val) or parsed[idx] != val):
             raise ValueError(f"conflicting function constant values for index {idx}")
         parsed[idx] = val
     return parsed
@@ -696,20 +693,23 @@ def specialize_function_constants(
             for c_start, c_end in defined_checks_by_name.get(name, ()):
                 edits.append((c_start, c_end, "true"))
         else:
-            for c_start, c_end in defined_checks_by_name.get(name, ()):
-                edits.append((c_start, c_end, "false"))
             if default_span is not None:
+                for c_start, c_end in defined_checks_by_name.get(name, ()):
+                    edits.append((c_start, c_end, "false"))
                 default_expr = source[default_span[0]:default_span[1]].strip()
                 edits.append((match.start(), match.end(), f"{prefix}constexpr {typ} {name} = {default_expr};"))
             else:
-                # Elide an unset optional FC declaration when its only references are inside
-                # `is_function_constant_defined(name)` checks; keep required unguarded FCs unresolved.
+                # Elide an unset optional FC declaration only when its sole references are inside
+                # `is_function_constant_defined(name)` checks; keep required/referenced FCs (and their
+                # `is_function_constant_defined` predicates) intact so partial specialization stays honest.
                 excluded_spans = [(match.start(), match.end()), *defined_checks_by_name.get(name, ())]
                 has_other_ref = any(
                     not any(es <= ref.start() and ref.end() <= ee for es, ee in excluded_spans)
                     for ref in re.finditer(rf"\b{re.escape(name)}\b", tokens)
                 )
                 if not has_other_ref and defined_checks_by_name.get(name):
+                    for c_start, c_end in defined_checks_by_name.get(name, ()):
+                        edits.append((c_start, c_end, "false"))
                     edits.append((match.start(), match.end(), ""))
 
     pieces: list[str] = []
@@ -2468,6 +2468,33 @@ def _analyze_disjoint_tg_aliasing(
     return effective_peak, total_static - effective_peak, alias_groups
 
 
+def _fc_indices_from_defined_intrinsic(
+    stmt: str,
+    md_nodes: dict[str, str],
+    fc_by_name: dict[str, int],
+    fc_by_init: dict[str, int],
+    fc_by_idx: dict[int, dict[str, Any]],
+) -> set[int]:
+    if "is_function_constant_defined" not in stmt:
+        return set()
+    found: set[int] = set()
+    for g in _extract_ir_globals(stmt):
+        if g in fc_by_init:
+            found.add(fc_by_init[g])
+    for s_tok in re.findall(r'!"([^"]+)"', stmt):
+        if s_tok in fc_by_name:
+            found.add(fc_by_name[s_tok])
+    for mid in re.findall(r"!(\d+)", stmt):
+        for s_tok in re.findall(r'!"([^"]+)"', md_nodes.get(mid, "")):
+            if s_tok in fc_by_name:
+                found.add(fc_by_name[s_tok])
+    for idx_m in re.findall(r"\bi32\s+(\d+)\b", stmt):
+        iv = int(idx_m)
+        if iv in fc_by_idx and not found:
+            found.add(iv)
+    return found
+
+
 def _extract_air_unresolved_function_constants(
     lines: list[str],
     md_nodes: dict[str, str],
@@ -2476,8 +2503,14 @@ def _extract_air_unresolved_function_constants(
     chosen_fn: str,
     chosen_reachable_globals: set[str],
     original_msl: str = "",
+    *,
+    visited_fns: set[str] | None = None,
+    compiler_provenance: dict[str, Any] | None = None,
+    specialization_status: str = "unavailable",
 ) -> list[dict[str, Any]]:
     """Return sorted unresolved `[[function_constant(N)]]` descriptors actually used by `chosen_fn`."""
+    from .msl_source import mask_noncode
+
     fc_md_ids: list[str] = []
     for line in lines:
         if line.startswith("!air.function_constants"):
@@ -2501,38 +2534,136 @@ def _extract_air_unresolved_function_constants(
 
     if fc_by_idx:
         global_taint: dict[str, set[int]] = {sym: {idx} for sym, idx in fc_by_init.items()}
-        for fn_name, (_, body_lines) in func_blocks.items():
-            if not (fn_name.startswith("_GLOBAL__sub_I") or "air.static_init" in fn_name):
-                continue
-            reg_taint: dict[str, set[int]] = {}
-            for bline in body_lines:
-                s = bline.strip()
-                if not s or s.startswith(";"):
-                    continue
-                tainted: set[int] = set()
-                # Check rhs globals and rhs SSA registers.
-                if s.startswith("store "):
-                    # store <ty> <val>, <ptrty> @dst_global ...
-                    parts = s.split(",", 1)
-                    val_part = parts[0]
-                    dst_part = parts[1] if len(parts) > 1 else ""
-                    for g in _extract_ir_globals(val_part):
-                        tainted |= global_taint.get(g, set())
-                    for reg in re.findall(r"%([A-Za-z0-9_$.]+)", val_part):
-                        tainted |= reg_taint.get(reg, set())
-                    if tainted:
-                        for dst_g in _extract_ir_globals(dst_part):
-                            global_taint.setdefault(dst_g, set()).update(tainted)
-                    continue
-                def_m = re.match(r"^%([A-Za-z0-9_$.]+)\s*=\s*(.+)$", s)
-                if def_m:
-                    lhs_reg, rhs = def_m.group(1), def_m.group(2)
-                    for g in _extract_ir_globals(rhs):
-                        tainted |= global_taint.get(g, set())
-                    for reg in re.findall(r"%([A-Za-z0-9_$.]+)", rhs):
-                        tainted |= reg_taint.get(reg, set())
-                    if tainted:
-                        reg_taint[lhs_reg] = tainted
+        label_re = re.compile(r'^("[^"]+"|[A-Za-z0-9_$.]+):\s*(?:;.*)?$')
+        target_lbl_re = re.compile(r'label\s+%("[^"]+"|[A-Za-z0-9_$.]+)')
+        init_fns = [
+            fn_name for fn_name in func_blocks
+            if fn_name.startswith(("_GLOBAL__sub_I", "__cxx_global_var_init")) or "air.static_init" in fn_name
+        ]
+        # Run two passes so `_GLOBAL__sub_I` calls to `__cxx_global_var_init*` see helper taint regardless of dict order.
+        fn_taint: dict[str, set[int]] = {}
+        for _ in range(2):
+            for fn_name in init_fns:
+                _, body_lines = func_blocks[fn_name]
+                blocks: list[str] = ["entry"]
+                bb_stmts: dict[str, list[str]] = {"entry": []}
+                cur_bb = "entry"
+                in_multiline_switch = False
+                for bline in body_lines:
+                    s = bline.strip()
+                    if not s or s.startswith(";"):
+                        continue
+                    if in_multiline_switch:
+                        bb_stmts[cur_bb][-1] += " " + s
+                        if s.endswith("]") or "]" in s:
+                            in_multiline_switch = False
+                        continue
+                    lm = label_re.match(s)
+                    if lm:
+                        cur_bb = _unquote_ir_sym(lm.group(1))
+                        if cur_bb not in bb_stmts:
+                            blocks.append(cur_bb)
+                            bb_stmts[cur_bb] = []
+                        continue
+                    bb_stmts[cur_bb].append(s)
+                    if s.startswith("switch ") and "[" in s and "]" not in s.split("[", 1)[1]:
+                        in_multiline_switch = True
+
+                succs: dict[str, list[str]] = {}
+                for b in blocks:
+                    stmts = bb_stmts[b]
+                    term = stmts[-1] if stmts else ""
+                    if term.startswith(("br ", "switch ")):
+                        succs[b] = [_unquote_ir_sym(t) for t in target_lbl_re.findall(term) if _unquote_ir_sym(t) in bb_stmts]
+                    else:
+                        succs[b] = []
+
+                exits = [b for b in blocks if not succs[b]] or [blocks[-1]]
+                all_blocks = set(blocks)
+                pdom: dict[str, set[str]] = {b: ({b} if b in exits else set(all_blocks)) for b in blocks}
+                changed = True
+                while changed:
+                    changed = False
+                    for b in reversed(blocks):
+                        if b in exits:
+                            continue
+                        s_list = [x for x in succs[b] if x in pdom]
+                        new_p = ({b} | set.intersection(*(pdom[x] for x in s_list))) if s_list else {b}
+                        if new_p != pdom[b]:
+                            pdom[b] = new_p
+                            changed = True
+
+                reg_taint: dict[str, set[int]] = {}
+                ptr_globals: dict[str, set[str]] = {}
+                block_ctrl_taint: dict[str, set[int]] = {b: set() for b in blocks}
+
+                for _pass in range(2):
+                    for b in blocks:
+                        ctrl = set(block_ctrl_taint[b])
+                        for s in bb_stmts[b]:
+                            if s.startswith("store "):
+                                st_parts = _split_top_level_commas(s[len("store "):])
+                                val_part = st_parts[0] if st_parts else s
+                                dst_part = st_parts[1] if len(st_parts) > 1 else ""
+                                tainted = set(ctrl)
+                                tainted |= _fc_indices_from_defined_intrinsic(val_part, md_nodes, fc_by_name, fc_by_init, fc_by_idx)
+                                for g in _extract_ir_globals(val_part):
+                                    tainted |= global_taint.get(g, set())
+                                for reg in re.findall(r"%([A-Za-z0-9_$.]+)", val_part):
+                                    tainted |= reg_taint.get(reg, set())
+                                if tainted:
+                                    dst_gs = set(_extract_ir_globals(dst_part))
+                                    for reg in re.findall(r"%([A-Za-z0-9_$.]+)", dst_part):
+                                        dst_gs |= ptr_globals.get(reg, set())
+                                    for dst_g in dst_gs:
+                                        global_taint.setdefault(dst_g, set()).update(tainted)
+                                        fn_taint.setdefault(fn_name, set()).update(tainted)
+                                continue
+
+                            if s.startswith(("call ", "tail call ")):
+                                for callee in _extract_ir_globals(s):
+                                    if callee in fn_taint:
+                                        fn_taint.setdefault(fn_name, set()).update(fn_taint[callee])
+                                continue
+
+                            if s.startswith(("br ", "switch ")) and len(set(succs[b])) > 1:
+                                head = s.split(",", 1)[0]
+                                cond_taint = set(ctrl)
+                                for reg in re.findall(r"%([A-Za-z0-9_$.]+)", head):
+                                    cond_taint |= reg_taint.get(reg, set())
+                                if cond_taint:
+                                    work = list(succs[b])
+                                    seen_sub: set[str] = set()
+                                    while work:
+                                        nb = work.pop()
+                                        if nb in seen_sub or nb in pdom.get(b, set()):
+                                            continue
+                                        seen_sub.add(nb)
+                                        block_ctrl_taint[nb].update(cond_taint)
+                                        work.extend(succs.get(nb, ()))
+                                continue
+
+                            def_m = re.match(r"^%([A-Za-z0-9_$.]+)\s*=\s*(.+)$", s)
+                            if def_m:
+                                lhs_reg, rhs = def_m.group(1), def_m.group(2)
+                                if rhs.startswith(("getelementptr", "bitcast", "addrspacecast")):
+                                    p_gs = set(_extract_ir_globals(rhs))
+                                    for reg in re.findall(r"%([A-Za-z0-9_$.]+)", rhs):
+                                        p_gs |= ptr_globals.get(reg, set())
+                                    if p_gs:
+                                        ptr_globals[lhs_reg] = p_gs
+                                tainted = set(ctrl)
+                                tainted |= _fc_indices_from_defined_intrinsic(rhs, md_nodes, fc_by_name, fc_by_init, fc_by_idx)
+                                for g in _extract_ir_globals(rhs):
+                                    tainted |= global_taint.get(g, set())
+                                    tainted |= fn_taint.get(g, set())
+                                for reg in re.findall(r"%([A-Za-z0-9_$.]+)", rhs):
+                                    tainted |= reg_taint.get(reg, set())
+                                if rhs.startswith("phi "):
+                                    for pred_lbl in re.findall(r',\s*%("[^"]+"|[A-Za-z0-9_$.]+)\s*\]', rhs):
+                                        tainted |= block_ctrl_taint.get(_unquote_ir_sym(pred_lbl), set())
+                                if tainted:
+                                    reg_taint.setdefault(lhs_reg, set()).update(tainted)
 
         used_indices: set[int] = set()
         for gsym in chosen_reachable_globals:
@@ -2540,6 +2671,15 @@ def _extract_air_unresolved_function_constants(
                 used_indices |= global_taint[gsym]
             elif ".MTL_FC_INIT_" in gsym and gsym in fc_by_init:
                 used_indices.add(fc_by_init[gsym])
+
+        # Direct `is_function_constant_defined` calls inside `chosen_fn` or transitive helpers.
+        for fn_name in (visited_fns or {chosen_fn}):
+            if fn_name in func_blocks:
+                for bline in func_blocks[fn_name][1]:
+                    if "is_function_constant_defined" in bline:
+                        used_indices |= _fc_indices_from_defined_intrinsic(
+                            bline, md_nodes, fc_by_name, fc_by_init, fc_by_idx,
+                        )
 
         # Conditional buffer/argument bindings: `[[buffer(N), function_constant(flag)]]`
         for arg_md in kernel_arg_mds.get(chosen_fn, ()):
@@ -2550,7 +2690,12 @@ def _extract_air_unresolved_function_constants(
                         used_indices.add(fc_by_name[s_tok])
         return [fc_by_idx[i] for i in sorted(used_indices)]
 
-    # Fallback when synthetic/stripped IR omits `!air.function_constants`: inspect original MSL.
+    # Do not scan unpreprocessed source when compiler preprocessing already proved all active FCs are materialized or absent
+    # (prevents inactive `#if 0` FC declarations from falsely tainting clean compiled AIR).
+    if compiler_provenance and compiler_provenance.get("compile_succeeded") and specialization_status == "materialized_or_absent":
+        return []
+
+    # Fallback when synthetic/stripped IR omits `!air.function_constants`: inspect active masked MSL.
     if original_msl:
         decls = extract_function_constants(original_msl)
         if decls:
@@ -2560,14 +2705,17 @@ def _extract_air_unresolved_function_constants(
             matched = [
                 d for d in decls
                 if re.search(rf"\b{re.escape(d['name'])}\b", ir_globals_joined)
-                or any(d["name"] in g for g in chosen_reachable_globals)
+                or any(
+                    g == d["name"] or re.search(rf"(?:^|_){len(d['name'])}{re.escape(d['name'])}(?:$|[^A-Za-z0-9_])", g)
+                    for g in chosen_reachable_globals
+                )
             ]
             if matched:
                 return matched
-            # If only one kernel is defined in the source, attribute declared FCs if referenced in body.
-            k_defs = re.findall(r"\b(?:kernel|__kernel)\s+void\s+([A-Za-z_]\w*)\s*\(", original_msl)
+            masked_msl = mask_noncode(original_msl)
+            k_defs = re.findall(r"(?:\b(?:kernel|__kernel)|\[\[\s*kernel\s*\]\])\s+void\s+([A-Za-z_]\w*)\s*\(", masked_msl)
             if len(k_defs) <= 1:
-                body_only = _FC_DECL_RE.sub(" ", original_msl)
+                body_only = _FC_DECL_RE.sub(" ", masked_msl)
                 return [d for d in decls if re.search(rf"\b{re.escape(d['name'])}\b", body_only)]
     return []
 
@@ -2763,6 +2911,9 @@ def parse_air_llvm_ir(
 
     unresolved_fcs = _extract_air_unresolved_function_constants(
         lines, md_nodes, kernel_arg_mds, func_blocks, chosen_fn, chosen_reachable_globals, original_msl,
+        visited_fns=visited_fns,
+        compiler_provenance=provenance,
+        specialization_status=str(specialization.get("status") or "unavailable"),
     )
     if unresolved_fcs:
         prof.unspecialized_fc = True
@@ -3197,7 +3348,12 @@ def analyze_msl_source_fallback(
     compile_error: str | None = None,
 ) -> AIRKernelProfile:
     """Source-text hints only: never eligible to rank an uncompiled kernel."""
-    functions = re.findall(r"\b(?:kernel|__kernel)\s+void\s+([A-Za-z_]\w*)\s*\(", code)
+    from .msl_source import mask_noncode
+
+    functions = re.findall(
+        r"(?:\b(?:kernel|__kernel)|\[\[\s*kernel\s*\]\])\s+void\s+([A-Za-z_]\w*)\s*\(",
+        mask_noncode(code),
+    )
     selected = function_name or (functions[0] if len(functions) == 1 else "unknown")
     provenance = dict(getattr(backend_tag, "provenance", {}))
     prof = AIRKernelProfile(

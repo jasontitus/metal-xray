@@ -453,9 +453,9 @@ def evaluate_kernel_cost(
     if not air.eligible_for_ranking:
         flags.add("UNAVAILABLE_COMPILER_OR_SPECIALIZATION_EVIDENCE")
     eff_static_tg_bytes = air.pso_static_tg_bytes if air.pso_static_tg_bytes is not None else air.static_tg_bytes
-    if eff_static_tg_bytes > chip_prof.max_tg_mem_kb * 1024:
+    if not air.unspecialized_fc and eff_static_tg_bytes > chip_prof.max_tg_mem_kb * 1024:
         flags.add("EXCEEDS_THREADGROUP_MEMORY")
-    if air.disjoint_tg_reclaimable_bytes > 0 and air.disjoint_tg_peak_bytes > 0:
+    if not air.unspecialized_fc and air.disjoint_tg_reclaimable_bytes > 0 and air.disjoint_tg_peak_bytes > 0:
         eff_reclaim = max(0, eff_static_tg_bytes - air.disjoint_tg_peak_bytes)
         max_tg_b = int(chip_prof.max_tg_mem_kb * 1024)
         tgs_before = (max_tg_b // eff_static_tg_bytes) if 0 < eff_static_tg_bytes <= max_tg_b else 0

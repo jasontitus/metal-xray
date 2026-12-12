@@ -132,7 +132,13 @@ def format_analyze_report(payload: dict[str, Any], fmt: str = "markdown") -> str
         if unspec_fc
         else tg_occupancy_tier(ap.get("static_tg_bytes"))
     )
-    reg_val = f"~{ap.get('est_live_regs_32b', 0)} (unspec FC)" if unspec_fc else str(ap.get("est_live_regs_32b", 0))
+    reclaim_val = (
+        f"~{int(ap.get('disjoint_tg_reclaimable_bytes') or 0):,} B (unspec FC)"
+        if unspec_fc
+        else f"{int(ap.get('disjoint_tg_reclaimable_bytes') or 0):,} B"
+    )
+    reg_num = int(ap.get("est_live_regs_32b") or 0)
+    reg_val = f"~{reg_num} (unspec FC)" if unspec_fc else str(reg_num)
     alloca_val = (
         f"~{int(ap.get('private_alloca_bytes') or 0):,} B (unspec FC)"
         if unspec_fc
@@ -142,7 +148,7 @@ def format_analyze_report(payload: dict[str, Any], fmt: str = "markdown") -> str
         ["Backend / Std", f"{payload.get('backend', '?')} / {ap.get('metal_std', '?')}"],
         ["Ranking Eligible", str(bool(ap.get("eligible_for_ranking", False)))],
         ["Static TG SRAM", tg_val],
-        ["Disjoint TG Reclaimable", f"{int(ap.get('disjoint_tg_reclaimable_bytes') or 0):,} B"],
+        ["Disjoint TG Reclaimable", reclaim_val],
         ["Est Live Regs (32b)", reg_val],
         ["Private Alloca", alloca_val],
         ["Max Vec Load", f"{int(ap.get('max_vec_load_bytes') or 0)} B"],
@@ -226,14 +232,14 @@ def format_trace_analysis_report(report: dict[str, Any], fmt: str = "markdown") 
         findings = "; ".join(_hotspot_findings(air)) or "clean"
         if unspec:
             tg_cell = f"~{int(air.get('static_tg_bytes') or 0):,} B (unspec FC)"
-            reg_cell = f"~{air.get('est_live_regs_32b', 0)}"
+            reg_cell = f"~{int(air.get('est_live_regs_32b') or 0)}"
             alloca_cell = f"~{int(air.get('private_alloca_bytes') or 0)} B"
             unres = air.get("unresolved_function_constants") or []
             fc_args = " ".join(f"--fc {item['index']}=<val>" for item in unres[:6])
             unspec_notes.append(f"{short_kernel_name(str(h.get('name', '?')), 44)}: `{fc_args or '--fc INDEX=VALUE'}`")
         else:
             tg_cell = tg_occupancy_tier(air.get("static_tg_bytes"))
-            reg_cell = str(air.get("est_live_regs_32b", 0))
+            reg_cell = str(int(air.get("est_live_regs_32b") or 0))
             alloca_cell = f"{int(air.get('private_alloca_bytes') or 0)} B"
         rows.append([
             str(h["rank"]),
