@@ -68,7 +68,10 @@ cpu-xray hunt --repo . -- ./my_tool input.bin
 
 ## Requirements
 
-Core `metal-xray` and `cpu-xray` require **zero external Python packages** (`dependencies = []`), **no `kbench`**, and **no local LLM server**.
+**Worth knowing before you start:**
+- **No full Xcode required:** The core CLI and coding-agent skills run with **zero pip dependencies** (`dependencies = []`) and without installing the ~15 GB Xcode app. `metal-xray dispatch-profile` works with just **Apple Command Line Tools** (`clang++` + `Metal.framework`), and `analyze` / `dossier` use the Metal Toolchain (`xcrun metal`, or `--offline`).
+- **Full Xcode is used when installed:** If Xcode is installed on your Mac, `metal-xray shader-profile` and `stream-profile` automatically use `xcrun xctrace` (Instruments Metal GPU counters & shader timeline) for deeper hardware counter profiling.
+- **No `mlx-serve` or `kbench` needed for core use:** Only the optional autonomous local-LLM search (`optimize-engine`, `export-adapter`) requires `mlx-serve` and extra Python packages.
 
 | Mode | Required Tools & Packages | Not Required |
 |---|---|---|
