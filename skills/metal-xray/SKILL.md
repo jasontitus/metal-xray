@@ -17,6 +17,8 @@ Use [`./scripts/metal-xray`](./scripts/metal-xray) as the shader profiler, `air6
 
 **Prerequisites:** macOS on Apple Silicon (`Apple7`–`Apple10`), Python 3.9+, Apple Command Line Tools (`clang++` + `Metal.framework`), and Apple Metal Toolchain (`xcrun metal`; zero pip dependencies). Symlinking `skills/metal-xray` into `~/.claude/skills/` or `~/.agents/skills/` runs directly from the checkout; if you copy `skills/metal-xray` out of the repo as a standalone folder, install `pip install -e /path/to/metal-xray` once so `metal-xray` is on `PATH`.
 
+**Optional engine exploration.** Only when the user asks for `engine-explore`, architecture alternatives or a check for optimization blind spots, follow [the exploration workflow](references/ENGINE_EXPLORE.md) before opening hotspot rankings. The offline command needs Python 3.9+ and recorded evidence. Continue to use the existing checks below for live profiling, kernel tuning and validation.
+
 ## Fast path: optimizing an engine or kernel
 
 Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, `read_pick`, `diff-test`, and autonomous Inkling adapter search: [references/WORKFLOWS.md](references/WORKFLOWS.md). Bottleneck physics & concrete MSL levers: [references/REGIME_PLAYBOOK.md](references/REGIME_PLAYBOOK.md) and empirically measured wins/losses: [references/PLAYBOOK.md](references/PLAYBOOK.md).

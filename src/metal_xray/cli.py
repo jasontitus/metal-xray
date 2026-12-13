@@ -331,6 +331,21 @@ def cmd_analyze_trace(args: argparse.Namespace) -> int:
     return 0 if report.get("analyzed_count", 0) > 0 else 2
 
 
+def cmd_engine_explore(args: argparse.Namespace) -> int:
+    from .engine_explore import explore, format_markdown, plan_template
+
+    if args.template:
+        if (args.timeline is not None or args.profile is not None or args.start_after is not None
+                or args.end_before is not None or args.output_format != "json"):
+            raise ValueError("--template produces a blank JSON plan without evidence or window options")
+        print(json.dumps(plan_template(), indent=2))
+        return 0
+    report = explore(args.plan, timeline=args.timeline, profile=args.profile,
+                     start_after=args.start_after, end_before=args.end_before)
+    print(format_markdown(report) if args.output_format == "markdown" else json.dumps(report, indent=2, allow_nan=False))
+    return 0
+
+
 def cmd_stream_analyze(args: argparse.Namespace) -> int:
     from .reporting import format_stream_report
     from .stream_xray import analyze_stream_timeline, export_perfetto_trace, parse_timeline_jsonl
@@ -799,6 +814,18 @@ def build_parser() -> argparse.ArgumentParser:
     pat.add_argument("--report-md", default=None, help="Also write a PR-ready Markdown report to this path")
     pat.add_argument("--offline", action="store_true", help="Disable remote SSH `xcrun metal` compiler fallback")
     pat.set_defaults(func=cmd_analyze_trace)
+
+    explore = sub.add_parser("engine-explore", help="Compare an architecture hypothesis with recorded engine evidence (offline, advisory)")
+    plan = explore.add_mutually_exclusive_group(required=True)
+    plan.add_argument("--template", action="store_true", help="Print a blank plan to fill before reading the profile")
+    plan.add_argument("--plan", type=Path, help="Completed JSON plan with an experiment, prediction and falsifier")
+    evidence = explore.add_mutually_exclusive_group()
+    evidence.add_argument("--timeline", type=Path, help="sushi.timeline.v1 JSONL from stream-profile")
+    evidence.add_argument("--profile", type=Path, help="profile.json from engine-profile")
+    explore.add_argument("--start-after", type=float, help="Timeline window start in relative seconds")
+    explore.add_argument("--end-before", type=float, help="Timeline window end in relative seconds")
+    explore.add_argument("--format", choices=["json", "markdown"], default="json", dest="output_format")
+    explore.set_defaults(func=cmd_engine_explore)
 
     psa = sub.add_parser("stream-analyze", help="Analyze a CPU/GPU/SSD timeline JSONL (`SUSHI_TIMELINE_TRACE`) for critical-path stalls and SSD forensics")
     psa.add_argument("timeline", help="Path to sushi.timeline.v1 JSONL file")

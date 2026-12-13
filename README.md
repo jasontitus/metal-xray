@@ -88,6 +88,19 @@ export METAL_XRAY_HOST_CHIPS="m1-mini.local=m1_mini_8c,m4-mini.local=m4_pro_14c"
 
 ---
 
+## Optional engine exploration
+
+Use `engine-explore` to compare an independently proposed architecture change with a local optimization. Before inspecting the rankings, fill in a plan from the request path, a reference implementation or an engine owner's idea. The command reads a saved timeline or `engine-profile` result offline and prints observations, competing explanations and tests. It never launches an engine, changes the optimizer or accepts a speedup.
+
+```bash
+metal-xray engine-explore --template > design.json
+# Fill in the blank fields, then choose one evidence source.
+metal-xray engine-explore --plan design.json --timeline runs/m4-stream/timeline.jsonl --format markdown
+metal-xray engine-explore --plan design.json --profile results/profile/profile.json
+```
+
+See the [worked example](skills/metal-xray/references/ENGINE_EXPLORE.md) and [adversarial review](docs/reviews/engine-explore.md). Existing profiling, tuning and verification commands keep their usual behavior.
+
 ## CLI Quickstart (`metal-xray`)
 
 ```bash
