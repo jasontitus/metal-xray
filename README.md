@@ -27,7 +27,7 @@ Core `metal-xray` (including `skills/metal-xray`) has **zero external Python pac
 
 | Mode | Required Tools & Packages | Not Required |
 |---|---|---|
-| **Core CLI & Coding-Agent Skill** (`analyze`, `dossier`, `diff-test`, `abba`, `pick`, `llmprobe`, `capture-*`, `shader-profile`) | macOS on Apple Silicon (`Apple7`–`Apple10`), Python 3.9+, Apple Command Line Tools (`/usr/bin/clang++` + `Metal.framework`), Apple Metal Toolchain (`xcrun metal` for AIR LLVM-IR; `xcrun xctrace` optional for `shader-profile`; Node.js 18+ / `npx` optional for `llmprobe`) | Zero pip deps, no `kbench`, no Inkling model, no `mlx-serve` |
+| **Core CLI & Coding-Agent Skill** (`analyze`, `dossier`, `diff-test`, `abba`, `pick`, `llmprobe`, `capture-*`, `shader-profile`, `dispatch-profile`) | macOS on Apple Silicon (`Apple7`–`Apple10`), Python 3.9+, Apple Command Line Tools (`/usr/bin/clang++` + `Metal.framework`; sufficient for `dispatch-profile` zero-Xcode fallback when `xctrace` is unavailable), Apple Metal Toolchain (`xcrun metal` for AIR LLVM-IR; `xcrun xctrace` optional for `shader-profile`; Node.js 18+ / `npx` optional for `llmprobe`) | Zero pip deps, no `kbench`, no Inkling model, no `mlx-serve` |
 | **`cpu-xray` Core CLI & Skill** (`doctor`, `hunt`, `iterate`, `confirm`, `discover`, `dossier`, `diff-test`, `abba`, `memory`, `startup`, `syscalls`, `pprof`) | macOS or Linux (`aarch64` / `x86_64`), Python 3.9+, system C/C++/Rust/Zig toolchain (`clang` / `llvm-mca` / `perf` or macOS sampling tools; `pip install -e '.[dependencies]'` optional for `capstone`) | Zero mandatory pip deps (full reference: [`docs/CPU_XRAY_README.md`](docs/CPU_XRAY_README.md)) |
 | **Optional Autonomous Local-LLM Search** (`export-adapter`, `optimize-engine`, `optimize-engines`) | Above + `mlx-serve`, `pip install --isolated -e '.[proposals,export]'` (`transformers`, `mlx`, `numpy`, `safetensors`), and the 140 MB [`sliderforthewin/inkling-2-mini-metal-loop-r6`](https://huggingface.co/sliderforthewin/inkling-2-mini-metal-loop-r6) adapter fused onto `ddalcu/Inkling-2-Mini-MLX-8bit` | No `kbench`, no separate training repo |
 
@@ -335,6 +335,13 @@ metal-xray engine-profile production-engine.json --seconds 2 --native-metal \
 # Rank Metal kernels by sampled GPU shader-profiler share from a prompt-mode run.
 metal-xray shader-profile production-engine.json --prompt "Explain Metal barriers." \
   --seconds 10 --max-tokens 128 --output results/shader-profile
+
+# Zero-Xcode CommandLineTools fallback when `xctrace` is unavailable:
+# injects a cached DYLD_INSERT_LIBRARIES Metal swizzler to capture hardware
+# GPUEndTime - GPUStartTime, grids/TGs, and chip-aware SRAM occupancy notes.
+metal-xray dispatch-profile --per-op --chip m1_mini_8c \
+  --json-out results/dispatch.json --md-out results/dispatch.md -- \
+  python3 bench.py
 
 # Exact frozen allocation state; reset before every timed sample.
 metal-xray capture-benchmark results/owned-capture/capture --rounds 5

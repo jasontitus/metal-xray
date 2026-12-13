@@ -365,6 +365,37 @@ def cmd_stream_analyze(args: argparse.Namespace) -> int:
     return 0 if report.get("ok") else 2
 
 
+def cmd_dispatch_profile(args: argparse.Namespace) -> int:
+    from .dispatch_profile import render_dispatch_markdown, run_dispatch_profile
+
+    cmd = list(args.command or [])
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        raise ValueError("dispatch-profile requires a target command (e.g. metal-xray dispatch-profile -- python3 script.py)")
+
+    report, exit_code = run_dispatch_profile(
+        cmd,
+        per_op=bool(args.per_op),
+        chip=args.chip,
+        keep_raw=bool(args.keep_raw),
+    )
+    md_text = render_dispatch_markdown(report, top_n=args.top)
+    if args.json_out:
+        json_path = Path(args.json_out).expanduser()
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    if args.md_out:
+        md_path = Path(args.md_out).expanduser()
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(md_text, encoding="utf-8")
+    if args.output_format == "json":
+        print(json.dumps(report, indent=2, allow_nan=False))
+    else:
+        print(md_text, end="")
+    return exit_code
+
+
 def cmd_stream_profile(args: argparse.Namespace) -> int:
     from .reporting import format_stream_report
     from .stream_xray import stream_profile
@@ -1056,6 +1087,38 @@ def build_parser() -> argparse.ArgumentParser:
     lp.add_argument("--max-clock-drift-mhz", type=float, default=25.0, help="Flag ABBA clock_valid=false if baseline vs candidate median GPU MHz differs by more than this (default: 25)")
     lp.add_argument("--output", required=True, help="New output directory for saved llmprobe JSONs, server logs, and summary.json")
     lp.set_defaults(func=cmd_llmprobe)
+
+    dp = sub.add_parser(
+        "dispatch-profile",
+        help="Zero-Xcode Metal dispatch profiler via DYLD_INSERT_LIBRARIES (CommandLineTools fallback when xctrace is unavailable)",
+    )
+    dp.add_argument(
+        "--per-op",
+        action="store_true",
+        help="Set MLX_MAX_OPS_PER_BUFFER=1 for exact per-kernel MLX hardware GPU time attribution",
+    )
+    dp.add_argument(
+        "--chip",
+        default=None,
+        help="Target chip profile for SRAM occupancy notes (e.g. m1_mini_8c, m4_pro_14c, local; default: infer from Metal device)",
+    )
+    dp.add_argument("--json-out", default=None, help="Write enriched JSON dispatch profile to this path")
+    dp.add_argument("--md-out", default=None, help="Write Markdown dispatch profile report to this path")
+    dp.add_argument("--keep-raw", action="store_true", help="Keep the raw JSON emitted by the profiler dylib")
+    dp.add_argument("--top", type=int, default=25, help="Max kernels to display in the Markdown table (default: 25)")
+    dp.add_argument(
+        "--format",
+        choices=["markdown", "json"],
+        default="markdown",
+        dest="output_format",
+        help="Stdout output format (default: markdown)",
+    )
+    dp.add_argument(
+        "command",
+        nargs=argparse.REMAINDER,
+        help="Target command to profile (prefix with `--`, e.g. `-- python3 bench.py`)",
+    )
+    dp.set_defaults(func=cmd_dispatch_profile)
 
     ea = sub.add_parser("export-adapter", help="Fuse a 140 MB Inkling Metal-Loop adapter onto a local quantized MLX base using shard symlinks")
     ea.add_argument("--base", default=None, help="Local ddalcu/Inkling-2-Mini-MLX-8bit base directory")
