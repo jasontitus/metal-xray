@@ -8,38 +8,21 @@ This repository ships two zero-dependency CLIs and two plug-and-play agent skill
 - **`metal-xray`** ([`skills/metal-xray/SKILL.md`](skills/metal-xray/SKILL.md)): Profiles and optimizes Apple Silicon Metal GPU kernels (M1–M5) for MLX, llama.cpp, Sushi, and custom Metal code — works even without full Xcode (`dispatch-profile`).
 - **`cpu-xray`** ([`skills/cpu-xray/SKILL.md`](skills/cpu-xray/SKILL.md), full manual: [`docs/CPU_XRAY_README.md`](docs/CPU_XRAY_README.md)): Profiles and optimizes Rust, C, C++, Zig, and Python code on macOS and Linux — finds CPU bottlenecks, checks edge-case correctness, and proves speedups with repeatable benchmarks.
 
-### Under the Hood
-
-- **`air_analyzer.py` — Hardened `air64` LLVM-IR Forensics:** Compiles `.metal` (or wrapped headerless MLX bodies) via `xcrun metal -O2 -S -emit-llvm` and computes **exact CFG Dominators** (`Dom(u)`) for natural-loop detection, **affine lane-stride** dataflow (`uniform`, `unit_coalesced`, `strided`, `indirect`), **backward SSA live-register** pressure, **32-lane simdgroup bank-conflict evaluation** (distinguishing stride-verified `>= 4`-way bank collisions `SMEM_POW2_BANK_CONFLICT` from zero-conflict uniform/sub-simdgroup broadcasts and advisory `SMEM_POW2_LAYOUT_HINT` shapes), and `simdgroup_matrix` / Metal-4 `cooperative_tensor` counts.
-- **`cost_model.py` — 3-Regime AGX Physics Model & Two-Phase Prompting:** Evaluates launch/wave-fill (with **C99/MSL operator precedence, integer promotions, and truncated-toward-zero `/` and `%`** on symbolic dispatch and extent expressions), SLC-vs-DRAM memory traffic (distinguishing `O(MNK)` untiled re-reads from `BM×BN` shared-memory / `simdgroup_matrix` reuse), and Dynamic Caching (`Apple9+`: `64 KiB` unified pool on M3/M4, `96 KiB` on M5) vs. fixed-partition (`Apple7/8`: `32 KiB` threadgroup SRAM) occupancy. Provides **Two-Phase LLM Prompting**:
-  - *Turn 1 (`render_turn1_guardrails`)*: ~85-token numerical guardrails + `#ifndef` parameterization scaffold.
-  - *Turn 2+ (`render_compact_turn2_digest`)*: Post-attempt AIR diagnostics, verified PSO thread/threadgroup limits (`pso_reflection_device`) and mismatch coordinates. PSO limits do not measure register use or occupancy.
-- **`diff_tester.py` — Differential Tiny-Shape Bug Localizer:** Requires declared input/output extents and buffer ABI. Checks typed output parity and independent guards, distinguishes baseline failures, rejects missing execution evidence, and exits `130` on `INTERRUPTED` worker probes. Representative performance cases and work contracts are explicit; tiny-shape parity alone never selects a performance winner.
-- **`fusion_planner.py` — Quotient-DAG Subgraph Fusion Planner:** Determines optimal `S=1` decode vs. `S>>1` prefill fusion boundaries while preventing single-threadgroup core-starvation traps and prefill GEMM fusions.
-- **`native/metal_runner.mm`, `autotuner.py` & `pick.py` — Native Objective-C++ Runner & Per-Device Probe-and-Pick:** Zero-GPU-queue PSO reflection (`maxTotalThreadsPerThreadgroup`, `staticThreadgroupMemoryLength`, `MTLCounterSet` enumeration), dynamic `recommendedMaxWorkingSetSize` memory caps, FIFO `gpu-lock.sh run` coordination, hardware `IOAccelerator` GPU-utilization + CPU-load contention refusal, symmetric **ABBA** command-buffer timing (paired ABBA for 2 variants, rotated palindromic ABBA for 2–4 variants, alternating pass pairs for 5+) across local and SSH Apple Silicon workers, and device + toolchain + runner-contract (`runner_source_sha256`, `PICK_VERIFICATION_CONTRACT = "pick-verify-v2"`) scoped bit-exact `metal-xray pick` / `read_pick` selection.
-- **`measurement.py` & `experiments.py` — Controlled GPU Experiments:** Frozen, integrity-checked source/input bundles, ordered ABBA/BAAB samples, before/after A/A controls, paired uncertainty, representative matrices and independent confirmation.
-- **`workload.py` & `search.py` — Evidence-Bound Search:** Provenance-checked telemetry, preregistered diagnostic probes, scoped rejected-attempt history and held-out search evaluation.
-- **`skills/metal-xray/SKILL.md` & `skills/cpu-xray/SKILL.md` — Installable Coding-Agent Skills:** Plug-and-play GPU and CPU optimization runbooks, regime playbooks, workflows, and zero-install `./scripts/metal-xray` & `./scripts/cpu-xray` launchers for Claude Code, Antigravity, and Codex.
-
 ---
 
-## Installation & Dependencies
+## Quick Start
 
-Core `metal-xray` (including `skills/metal-xray`) has **zero external Python package dependencies** (`dependencies = []`), **does not require `kbench`**, and **does not require Inkling or `mlx-serve`** when driven directly by a human or coding agent (Claude Code, Codex, Antigravity).
-
-| Mode | Required Tools & Packages | Not Required |
-|---|---|---|
-| **Core CLI & Coding-Agent Skill** (`analyze`, `dossier`, `diff-test`, `abba`, `pick`, `llmprobe`, `capture-*`, `shader-profile`, `dispatch-profile`) | macOS on Apple Silicon (`Apple7`–`Apple10`), Python 3.9+, Apple Command Line Tools (`/usr/bin/clang++` + `Metal.framework`; sufficient for `dispatch-profile` zero-Xcode fallback when `xctrace` is unavailable), Apple Metal Toolchain (`xcrun metal` for AIR LLVM-IR; `xcrun xctrace` optional for `shader-profile`; Node.js 18+ / `npx` optional for `llmprobe`) | Zero pip deps, no `kbench`, no Inkling model, no `mlx-serve` |
-| **`cpu-xray` Core CLI & Skill** (`doctor`, `hunt`, `iterate`, `confirm`, `discover`, `dossier`, `diff-test`, `abba`, `memory`, `startup`, `syscalls`, `pprof`) | macOS or Linux (`aarch64` / `x86_64`), Python 3.9+, system C/C++/Rust/Zig toolchain (`clang` / `llvm-mca` / `perf` or macOS sampling tools; `pip install -e '.[dependencies]'` optional for `capstone`) | Zero mandatory pip deps (full reference: [`docs/CPU_XRAY_README.md`](docs/CPU_XRAY_README.md)) |
-| **Optional Autonomous Local-LLM Search** (`export-adapter`, `optimize-engine`, `optimize-engines`) | Above + `mlx-serve`, `pip install --isolated -e '.[proposals,export]'` (`transformers`, `mlx`, `numpy`, `safetensors`), and the 140 MB [`sliderforthewin/inkling-2-mini-metal-loop-r6`](https://huggingface.co/sliderforthewin/inkling-2-mini-metal-loop-r6) adapter fused onto `ddalcu/Inkling-2-Mini-MLX-8bit` | No `kbench`, no separate training repo |
+### 1. Clone and install (zero Python dependencies)
 
 ```bash
+git clone https://github.com/jasontitus/metal-xray.git
+cd metal-xray
 pip install -e .
 ```
 
-### Install the Coding-Agent Skills (Claude Code, Antigravity, Codex)
+### 2. Easiest way: use with your coding agent
 
-Symlink `skills/metal-xray` and `skills/cpu-xray` into your agent's skill directory (the `./scripts/metal-xray` and `./scripts/cpu-xray` wrappers resolve symlinks back to your checkout without requiring a global pip install):
+Symlink the skills into your agent's skill folder (works with Claude Code, Antigravity, or Codex — no global install required):
 
 ```bash
 # Claude Code
@@ -58,7 +41,55 @@ ln -sfn "$(pwd)/skills/metal-xray" ~/.codex/skills/metal-xray
 ln -sfn "$(pwd)/skills/cpu-xray"   ~/.codex/skills/cpu-xray
 ```
 
-With the skill installed, ask the agent to speed up a Metal kernel or engine ("make `my_kernel` in `kernels.zig` faster on this Mac"). It follows [`skills/metal-xray/SKILL.md`](skills/metal-xray/SKILL.md): check GPU contention, inspect compiled AIR and hardware PSO caps, test candidates in a scratch file outside your tree, prove bit-exactness and time via `pick`, verify cross-generation non-regression, and confirm end-to-end with `llmprobe`.
+Then just point your agent at what you want to speed up:
+- *"Use `metal-xray` to profile and speed up our MLX training loop on this Mac."*
+- *"Use `metal-xray` to find the slowest Metal kernels in this inference engine and optimize them."*
+- *"Use `cpu-xray` to find the bottleneck in `./my_tool` and verify a faster version."*
+
+The skill walks the agent through profiling on an idle GPU, inspecting bottlenecks for your exact Mac chip (M1–M5), testing candidates in scratch files, proving bit-exactness, and verifying speedups with paired benchmarks.
+
+### 3. Or run the CLI directly
+
+```bash
+# Profile any Metal or MLX workload on your Mac (no full Xcode needed)
+metal-xray dispatch-profile --per-op -- python3 train.py
+
+# Check a Metal shader for M1–M5 SRAM cliffs, register spills, and memory bottlenecks
+metal-xray analyze path/to/kernel.metal --chip m4_pro_14c
+
+# Prove bit-exactness and pick the fastest kernel variant for this Mac
+metal-xray pick spec.json
+
+# Profile and optimize a CPU binary or script (Rust, C, C++, Zig, Python)
+cpu-xray hunt --repo . -- ./my_tool input.bin
+```
+
+---
+
+## Requirements
+
+Core `metal-xray` and `cpu-xray` require **zero external Python packages** (`dependencies = []`), **no `kbench`**, and **no local LLM server**.
+
+| Mode | Required Tools & Packages | Not Required |
+|---|---|---|
+| **Core CLI & Coding-Agent Skill** (`analyze`, `dossier`, `diff-test`, `abba`, `pick`, `llmprobe`, `capture-*`, `shader-profile`, `dispatch-profile`) | macOS on Apple Silicon (`Apple7`–`Apple10`), Python 3.9+, Apple Command Line Tools (`/usr/bin/clang++` + `Metal.framework`; sufficient for `dispatch-profile` zero-Xcode fallback when `xctrace` is unavailable), Apple Metal Toolchain (`xcrun metal` for AIR LLVM-IR; `xcrun xctrace` optional for `shader-profile`; Node.js 18+ / `npx` optional for `llmprobe`) | Zero pip deps, no `kbench`, no Inkling model, no `mlx-serve` |
+| **`cpu-xray` Core CLI & Skill** (`doctor`, `hunt`, `iterate`, `confirm`, `discover`, `dossier`, `diff-test`, `abba`, `memory`, `startup`, `syscalls`, `pprof`) | macOS or Linux (`aarch64` / `x86_64`), Python 3.9+, system C/C++/Rust/Zig toolchain (`clang` / `llvm-mca` / `perf` or macOS sampling tools; `pip install -e '.[dependencies]'` optional for `capstone`) | Zero mandatory pip deps (full reference: [`docs/CPU_XRAY_README.md`](docs/CPU_XRAY_README.md)) |
+| **Optional Autonomous Local-LLM Search** (`export-adapter`, `optimize-engine`, `optimize-engines`) | Above + `mlx-serve`, `pip install --isolated -e '.[proposals,export]'` (`transformers`, `mlx`, `numpy`, `safetensors`), and the 140 MB [`sliderforthewin/inkling-2-mini-metal-loop-r6`](https://huggingface.co/sliderforthewin/inkling-2-mini-metal-loop-r6) adapter fused onto `ddalcu/Inkling-2-Mini-MLX-8bit` | No `kbench`, no separate training repo |
+
+---
+
+## Under the Hood
+
+- **`air_analyzer.py` — Hardened `air64` LLVM-IR Forensics:** Compiles `.metal` (or wrapped headerless MLX bodies) via `xcrun metal -O2 -S -emit-llvm` and computes **exact CFG Dominators** (`Dom(u)`) for natural-loop detection, **affine lane-stride** dataflow (`uniform`, `unit_coalesced`, `strided`, `indirect`), **backward SSA live-register** pressure, **32-lane simdgroup bank-conflict evaluation** (distinguishing stride-verified `>= 4`-way bank collisions `SMEM_POW2_BANK_CONFLICT` from zero-conflict uniform/sub-simdgroup broadcasts and advisory `SMEM_POW2_LAYOUT_HINT` shapes), and `simdgroup_matrix` / Metal-4 `cooperative_tensor` counts.
+- **`cost_model.py` — 3-Regime AGX Physics Model & Two-Phase Prompting:** Evaluates launch/wave-fill (with **C99/MSL operator precedence, integer promotions, and truncated-toward-zero `/` and `%`** on symbolic dispatch and extent expressions), SLC-vs-DRAM memory traffic (distinguishing `O(MNK)` untiled re-reads from `BM×BN` shared-memory / `simdgroup_matrix` reuse), and Dynamic Caching (`Apple9+`: `64 KiB` unified pool on M3/M4, `96 KiB` on M5) vs. fixed-partition (`Apple7/8`: `32 KiB` threadgroup SRAM) occupancy. Provides **Two-Phase LLM Prompting**:
+  - *Turn 1 (`render_turn1_guardrails`)*: ~85-token numerical guardrails + `#ifndef` parameterization scaffold.
+  - *Turn 2+ (`render_compact_turn2_digest`)*: Post-attempt AIR diagnostics, verified PSO thread/threadgroup limits (`pso_reflection_device`) and mismatch coordinates. PSO limits do not measure register use or occupancy.
+- **`diff_tester.py` — Differential Tiny-Shape Bug Localizer:** Requires declared input/output extents and buffer ABI. Checks typed output parity and independent guards, distinguishes baseline failures, rejects missing execution evidence, and exits `130` on `INTERRUPTED` worker probes. Representative performance cases and work contracts are explicit; tiny-shape parity alone never selects a performance winner.
+- **`fusion_planner.py` — Quotient-DAG Subgraph Fusion Planner:** Determines optimal `S=1` decode vs. `S>>1` prefill fusion boundaries while preventing single-threadgroup core-starvation traps and prefill GEMM fusions.
+- **`native/metal_runner.mm`, `autotuner.py` & `pick.py` — Native Objective-C++ Runner & Per-Device Probe-and-Pick:** Zero-GPU-queue PSO reflection (`maxTotalThreadsPerThreadgroup`, `staticThreadgroupMemoryLength`, `MTLCounterSet` enumeration), dynamic `recommendedMaxWorkingSetSize` memory caps, FIFO `gpu-lock.sh run` coordination, hardware `IOAccelerator` GPU-utilization + CPU-load contention refusal, symmetric **ABBA** command-buffer timing (paired ABBA for 2 variants, rotated palindromic ABBA for 2–4 variants, alternating pass pairs for 5+) across local and SSH Apple Silicon workers, and device + toolchain + runner-contract (`runner_source_sha256`, `PICK_VERIFICATION_CONTRACT = "pick-verify-v2"`) scoped bit-exact `metal-xray pick` / `read_pick` selection.
+- **`measurement.py` & `experiments.py` — Controlled GPU Experiments:** Frozen, integrity-checked source/input bundles, ordered ABBA/BAAB samples, before/after A/A controls, paired uncertainty, representative matrices and independent confirmation.
+- **`workload.py` & `search.py` — Evidence-Bound Search:** Provenance-checked telemetry, preregistered diagnostic probes, scoped rejected-attempt history and held-out search evaluation.
+- **`skills/metal-xray/SKILL.md` & `skills/cpu-xray/SKILL.md` — Installable Coding-Agent Skills:** Plug-and-play GPU and CPU optimization runbooks, regime playbooks, workflows, and zero-install `./scripts/metal-xray` & `./scripts/cpu-xray` launchers for Claude Code, Antigravity, and Codex.
 
 Run the unit and native regression tests. Native tests require an available Metal device:
 
