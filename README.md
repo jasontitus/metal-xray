@@ -1,12 +1,14 @@
-# Metal X-Ray & CPU X-Ray (`metal-xray` + `cpu-xray` v0.2)
+# Metal X-Ray & CPU X-Ray (`metal-xray` + `cpu-xray`)
 
-**Unified Apple Silicon Metal GPU (`metal-xray`, `stream-xray`) and AArch64 / x86_64 CPU (`cpu-xray`) Compiler Forensics, Hardware Counter Profiling, Cost Modeling, Differential Verification & Symmetric ABBA Benchmarking.**
+**Make local AI, inference engines, and Metal GPU code run faster on Macs (M1–M5).**
 
-This repository ships two zero-dependency CLIs and two plug-and-play coding-agent skills in one unified package:
-- **`metal-xray`** ([`skills/metal-xray/SKILL.md`](skills/metal-xray/SKILL.md)): Apple Silicon (`Apple7` M1 – `Apple10` M5) Metal GPU shader profiler, `air64` LLVM-IR forensics, PSO reflection, `pick` / `read_pick` variant selector, `stream-xray` cross-boundary CPU/GPU/SSD timeline analyzer, and `npx llmprobe --bench-only` external ABBA runner.
-- **`cpu-xray`** ([`skills/cpu-xray/SKILL.md`](skills/cpu-xray/SKILL.md), full manual: [`docs/CPU_XRAY_README.md`](docs/CPU_XRAY_README.md)): Rust, C, C++, Zig, and Python CPU optimizer with hardware PMU counters, DWARF hotspot attribution, LLVM-IR / ASM / `llvm-mca` compiler forensics, multi-CPU cache/SIMD cost modeling (`Apple M1–M5`, `Zen 3–5`, `Graviton4`, `Neoverse V2 / Grace`, `Sapphire/Emerald Rapids`), canary edge-case verification, and palindromic ABBA benchmarking.
+Drop in the included coding-agent skill (Claude Code, Codex, Antigravity) or use the CLI directly: point it at an inference engine, training loop, or Metal kernel and it profiles what's slow, explains why on your exact Mac chip, checks correctness, and verifies real speedups.
 
-`metal-xray` bridges Metal Shading Language (`.metal` / MLX `fast::metal_kernel` / `mlx-serve`) and LLM-driven or human kernel optimization across every Apple Silicon GPU generation:
+This repository ships two zero-dependency CLIs and two plug-and-play agent skills in one package:
+- **`metal-xray`** ([`skills/metal-xray/SKILL.md`](skills/metal-xray/SKILL.md)): Profiles and optimizes Apple Silicon Metal GPU kernels (M1–M5) for MLX, llama.cpp, Sushi, and custom Metal code — works even without full Xcode (`dispatch-profile`).
+- **`cpu-xray`** ([`skills/cpu-xray/SKILL.md`](skills/cpu-xray/SKILL.md), full manual: [`docs/CPU_XRAY_README.md`](docs/CPU_XRAY_README.md)): Profiles and optimizes Rust, C, C++, Zig, and Python code on macOS and Linux — finds CPU bottlenecks, checks edge-case correctness, and proves speedups with repeatable benchmarks.
+
+### Under the Hood
 
 - **`air_analyzer.py` — Hardened `air64` LLVM-IR Forensics:** Compiles `.metal` (or wrapped headerless MLX bodies) via `xcrun metal -O2 -S -emit-llvm` and computes **exact CFG Dominators** (`Dom(u)`) for natural-loop detection, **affine lane-stride** dataflow (`uniform`, `unit_coalesced`, `strided`, `indirect`), **backward SSA live-register** pressure, **32-lane simdgroup bank-conflict evaluation** (distinguishing stride-verified `>= 4`-way bank collisions `SMEM_POW2_BANK_CONFLICT` from zero-conflict uniform/sub-simdgroup broadcasts and advisory `SMEM_POW2_LAYOUT_HINT` shapes), and `simdgroup_matrix` / Metal-4 `cooperative_tensor` counts.
 - **`cost_model.py` — 3-Regime AGX Physics Model & Two-Phase Prompting:** Evaluates launch/wave-fill (with **C99/MSL operator precedence, integer promotions, and truncated-toward-zero `/` and `%`** on symbolic dispatch and extent expressions), SLC-vs-DRAM memory traffic (distinguishing `O(MNK)` untiled re-reads from `BM×BN` shared-memory / `simdgroup_matrix` reuse), and Dynamic Caching (`Apple9+`: `64 KiB` unified pool on M3/M4, `96 KiB` on M5) vs. fixed-partition (`Apple7/8`: `32 KiB` threadgroup SRAM) occupancy. Provides **Two-Phase LLM Prompting**:

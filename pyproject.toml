@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "metal-xray"
 version = "0.2.0"
-description = "Unified Apple Silicon Metal GPU (metal-xray, stream-xray) and AArch64/x86_64 CPU (cpu-xray) profiler, compiler-forensics engine, cost model, differential verifier, and ABBA benchmark suite."
+description = "Make local AI and Metal GPU code run faster on Macs (M1-M5), with bundled cpu-xray for CPU optimization."
 readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "MIT"}
