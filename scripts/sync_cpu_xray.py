@@ -59,14 +59,18 @@ def _sync_tree(src_root: Path, dst_root: Path, *, apply: bool) -> list[str]:
 
 
 def _sync_shared_tests(src_tests: Path, dst_tests: Path, *, apply: bool) -> list[str]:
-    """Sync test files that already exist in the standalone cpu-xray repo."""
+    """Sync cpu-xray-only test files that already exist in the standalone cpu-xray repo."""
     dst_files = _iter_files(dst_tests)
     diffs: list[str] = []
     for rel, dst_path in dst_files.items():
         src_path = src_tests / rel
         if not src_path.exists():
             continue
-        if src_path.read_bytes() != dst_path.read_bytes():
+        src_bytes = src_path.read_bytes()
+        # Skip metal-xray tests that happen to share a filename (e.g. test_experiments.py, test_zig_source.py).
+        if b"metal_xray" in src_bytes:
+            continue
+        if src_bytes != dst_path.read_bytes():
             diffs.append(f"UPDATE tests/{rel}")
             if apply:
                 shutil.copy2(src_path, dst_path)
