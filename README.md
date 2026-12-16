@@ -6,7 +6,7 @@ Drop in the included coding-agent skill (Claude Code, Codex, Antigravity) or use
 
 This repository ships two zero-dependency CLIs and two plug-and-play agent skills in one package:
 - **`metal-xray`** ([`skills/metal-xray/SKILL.md`](skills/metal-xray/SKILL.md)): Profiles and optimizes Apple Silicon Metal GPU kernels (M1–M5) for MLX, llama.cpp, Sushi, and custom Metal code — works even without full Xcode (`dispatch-profile`).
-- **`cpu-xray`** ([`skills/cpu-xray/SKILL.md`](skills/cpu-xray/SKILL.md), full manual: [`docs/CPU_XRAY_README.md`](docs/CPU_XRAY_README.md)): Profiles and optimizes Rust, C, C++, Zig, and Python code on macOS and Linux — finds CPU bottlenecks, checks edge-case correctness, and proves speedups with repeatable benchmarks.
+- **`cpu-xray`** ([`skills/cpu-xray/SKILL.md`](skills/cpu-xray/SKILL.md), full manual: [`docs/CPU_XRAY_README.md`](docs/CPU_XRAY_README.md)): Profiles and optimizes Rust, C, C++, Zig (including pinned `./.zig-toolchain/zig` + `-Dstrip=false` DWARF preservation), and Python code on macOS and Linux — finds CPU bottlenecks, checks edge-case correctness, and proves speedups with repeatable benchmarks.
 
 ---
 

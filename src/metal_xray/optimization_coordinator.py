@@ -880,6 +880,25 @@ def _token_counter(proposer):
         raise ValueError("proposer tokenizer could not be loaded locally: %s" % str(exc)[:512]) from exc
     if not tokenizer.chat_template:
         raise ValueError("proposer tokenizer has no chat template")
+    compiled_backend = None
+    try:
+        probe_text = "int main() { return 0; }\n"
+        ref_probe = list(tokenizer.encode(probe_text, add_special_tokens=False))
+        backend_tok = getattr(tokenizer, "backend_tokenizer", None)
+        if backend_tok is not None and callable(getattr(backend_tok, "compile", None)):
+            if callable(getattr(backend_tok, "no_truncation", None)):
+                backend_tok.no_truncation()
+            elif getattr(backend_tok, "truncation", None) is not None:
+                backend_tok.truncation = None
+            if callable(getattr(backend_tok, "no_padding", None)):
+                backend_tok.no_padding()
+            elif getattr(backend_tok, "padding", None) is not None:
+                backend_tok.padding = None
+            cand = backend_tok.compile()
+            if hasattr(cand, "encode") and list(cand.encode(probe_text, add_special_tokens=False).ids) == ref_probe:
+                compiled_backend = cand
+    except Exception:
+        compiled_backend = None
 
     def count(messages, *, reasoning_effort="low", continue_final_message=False):
         # mlx-serve renders with add_generation_prompt always on, then appends
@@ -899,7 +918,11 @@ def _token_counter(proposer):
                 rendered, tokenize=True, return_dict=False,
                 add_generation_prompt=True, reasoning_effort=reasoning_effort)
             if prefill is not None:
-                tokens = list(tokens) + list(tokenizer.encode(prefill, add_special_tokens=False))
+                if compiled_backend is not None and hasattr(compiled_backend, "encode"):
+                    prefill_ids = compiled_backend.encode(prefill, add_special_tokens=False).ids
+                else:
+                    prefill_ids = tokenizer.encode(prefill, add_special_tokens=False)
+                tokens = list(tokens) + list(prefill_ids)
         except Exception as exc:
             raise ValueError("proposer chat template rejected the request: %s" % str(exc)[:512]) from exc
         if not isinstance(tokens, list) or not tokens or any(type(token) is not int for token in tokens):
