@@ -53,7 +53,7 @@ def _load_optional_json_arg(raw: str | None, flag: str) -> Any:
 
 
 def cmd_analyze(args: argparse.Namespace) -> int:
-    code = load_metal_source(args.kernel, zig_symbol=args.zig_symbol)
+    code = load_metal_source(args.kernel, zig_symbol=args.zig_symbol, cpp_symbol=getattr(args, "cpp_symbol", None))
     chip = resolve_chip_profile(args.chip)
     dispatch = _load_json_arg(args.dispatch, {"threads": [128, 1, 1], "grid": [64, 1, 1]})
     workloads = _load_json_arg(args.workloads, [{"M": 64, "N": 1024, "K": 1024}])
@@ -425,9 +425,12 @@ def cmd_stream_profile(args: argparse.Namespace) -> int:
 
 
 def cmd_dossier(args: argparse.Namespace) -> int:
-    code = load_metal_source(args.kernel, zig_symbol=args.zig_symbol) if args.kernel else ""
+    cpp_sym = getattr(args, "cpp_symbol", None)
+    code = load_metal_source(args.kernel, zig_symbol=args.zig_symbol, cpp_symbol=cpp_sym) if args.kernel else ""
     if args.zig_symbol is not None and not args.kernel:
         raise ValueError("--zig-symbol requires --kernel")
+    if cpp_sym is not None and not args.kernel:
+        raise ValueError("--cpp-symbol requires --kernel")
     chips = [c.strip() for c in args.chips.split(",") if c.strip()]
     if not chips:
         raise ValueError("at least one chip is required")
@@ -446,8 +449,8 @@ def cmd_dossier(args: argparse.Namespace) -> int:
 
 
 def cmd_diff_test(args: argparse.Namespace) -> int:
-    base_code = load_metal_source(args.baseline, zig_symbol=args.baseline_zig_symbol)
-    cand_code = load_metal_source(args.candidate, zig_symbol=args.candidate_zig_symbol)
+    base_code = load_metal_source(args.baseline, zig_symbol=args.baseline_zig_symbol, cpp_symbol=getattr(args, "baseline_cpp_symbol", None))
+    cand_code = load_metal_source(args.candidate, zig_symbol=args.candidate_zig_symbol, cpp_symbol=getattr(args, "candidate_cpp_symbol", None))
     base_disp = _load_json_arg(args.base_dispatch, {"threads": [64, 1, 1], "grid": ["ceil_div(N, 64)", 1, 1]})
     cand_disp = _load_json_arg(args.cand_dispatch, base_disp)
     params_abi = _load_json_arg(args.params_abi, None)
@@ -797,9 +800,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"metal-xray {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    pa = sub.add_parser("analyze", help="Compile Metal or Zig-embedded Metal to AIR IR and evaluate AGX cost")
-    pa.add_argument("kernel", help="Path to .metal or .zig source")
+    pa = sub.add_parser("analyze", help="Compile Metal, Zig-embedded Metal, or C++/MLX Metal headers to AIR IR and evaluate AGX cost")
+    pa.add_argument("kernel", help="Path to .metal, .zig, or C++/MLX header source")
     pa.add_argument("--zig-symbol", default=None, help="Unique Zig const containing MSL (auto-select if unambiguous)")
+    pa.add_argument("--cpp-symbol", default=None, help="Unique C++ const/constexpr containing MSL (auto-select if unambiguous)")
     pa.add_argument("--function", default=None, help="Entry kernel function name")
     pa.add_argument("--chip", default="m5_max_40c", help=f"Chip profile (`local`, `<chip>:<N>c` override, or one of: {', '.join(APPLE_SILICON_PROFILES)})")
     pa.add_argument("--family", default="", help="Kernel family hint (e.g. quant, norm, matmul, attention)")
@@ -886,8 +890,9 @@ def build_parser() -> argparse.ArgumentParser:
     psp.set_defaults(func=cmd_stream_profile)
 
     pd = sub.add_parser("dossier", help="Render Two-Phase (`turn1`, `turn2`) or `full` LLM synthesis dossier")
-    pd.add_argument("--kernel", default="", help="Path to .metal or .zig source (required for turn2 and full)")
+    pd.add_argument("--kernel", default="", help="Path to .metal, .zig, or C++/MLX header source (required for turn2 and full)")
     pd.add_argument("--zig-symbol", default=None, help="Unique Zig const containing MSL")
+    pd.add_argument("--cpp-symbol", default=None, help="Unique C++ const/constexpr containing MSL")
     pd.add_argument("--phase", choices=["turn1", "turn2", "full"], default="full", help="Prompt phase (`turn1` lean guardrails, `turn2` forensics, or `full`)")
     pd.add_argument("--chips", default="m4_pro_14c,m5_max_40c", help="Comma-separated chip IDs (supports `local` and `<chip>:<N>c`)")
     pd.add_argument("--function", default=None, help="Entry kernel function name")
@@ -901,10 +906,12 @@ def build_parser() -> argparse.ArgumentParser:
         "diff-test",
         help="Run differential aligned + odd-tail poison-buffer micro-fuzzer against baseline (exits 2 on mismatch/refusal, 130 on INTERRUPTED)",
     )
-    pt.add_argument("--baseline", required=True, help="Path to reference .metal or .zig source")
-    pt.add_argument("--candidate", required=True, help="Path to candidate .metal or .zig source")
+    pt.add_argument("--baseline", required=True, help="Path to reference .metal, .zig, or C++/MLX header source")
+    pt.add_argument("--candidate", required=True, help="Path to candidate .metal, .zig, or C++/MLX header source")
     pt.add_argument("--baseline-zig-symbol", default=None, help="Reference Zig source const")
     pt.add_argument("--candidate-zig-symbol", default=None, help="Candidate Zig source const")
+    pt.add_argument("--baseline-cpp-symbol", default=None, help="Reference C++ source const/constexpr")
+    pt.add_argument("--candidate-cpp-symbol", default=None, help="Candidate C++ source const/constexpr")
     pt.add_argument("--function", required=True, help="Kernel entry function name")
     pt.add_argument("--base-dispatch", default=None, help="Baseline dispatch JSON")
     pt.add_argument("--cand-dispatch", default=None, help="Candidate dispatch JSON")

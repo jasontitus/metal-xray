@@ -132,7 +132,12 @@ def load_manifest(manifest_path: Any) -> dict:
     for spec in [manifest["baseline"]] + manifest["candidates"]:
         source_path = path.parent / spec["source"]
         snapshots = _SourceFiles(files)
-        source = load_metal_source(source_path, zig_symbol=spec.get("zig_symbol"), files=snapshots)
+        source = load_metal_source(
+            source_path,
+            zig_symbol=spec.get("zig_symbol"),
+            cpp_symbol=spec.get("cpp_symbol"),
+            files=snapshots,
+        )
         validate_source(source)
         sources[spec["id"]] = source
         source_paths[spec["id"]] = snapshots.paths
@@ -263,7 +268,9 @@ def run_experiment(manifest_path: Any, output_dir: Any) -> dict:
         for spec in [manifest["baseline"]] + manifest["candidates"]:
             snapshots = _SourceFiles(manifest["_files"], manifest["_source_paths"][spec["id"]])
             load_metal_source(Path(manifest["_base_dir"]) / spec["source"],
-                              zig_symbol=spec.get("zig_symbol"), files=snapshots)
+                              zig_symbol=spec.get("zig_symbol"),
+                              cpp_symbol=spec.get("cpp_symbol"),
+                              files=snapshots)
             if snapshots.paths != snapshots.expected:
                 raise ValueError("original source dependencies changed during experiment: " + spec["id"])
         validation = validate_artifacts(output)

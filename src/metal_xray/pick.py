@@ -87,13 +87,22 @@ def load_spec(spec: Any) -> tuple[dict, Path]:
 
 
 def _source(spec: dict, base: Path) -> str:
-    if isinstance(spec.get("source"), str):
+    has_inline = "source" in spec and spec.get("source") is not None
+    has_file = "source_file" in spec and spec.get("source_file") is not None
+    if has_inline and has_file:
+        raise ValueError("spec cannot set both `source` and `source_file`")
+    if has_inline:
+        if not isinstance(spec.get("source"), str) or not spec["source"]:
+            raise ValueError("spec `source` must be a nonempty string")
+        if spec.get("zig_symbol") is not None or spec.get("cpp_symbol") is not None:
+            raise ValueError("`zig_symbol` and `cpp_symbol` require `source_file`, not inline `source`")
         return spec["source"]
     name = spec.get("source_file")
     if not isinstance(name, str) or not name:
         raise ValueError("spec needs `source` or `source_file`")
+    from .source_loader import load_metal_source
     try:
-        return (base / name).read_text(encoding="utf-8")
+        return load_metal_source(base / name, zig_symbol=spec.get("zig_symbol"), cpp_symbol=spec.get("cpp_symbol"))
     except OSError as exc:
         raise ValueError("source_file unreadable: %s: %s" % (name, exc)) from exc
 
