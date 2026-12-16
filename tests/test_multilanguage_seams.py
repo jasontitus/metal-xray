@@ -140,7 +140,8 @@ kernel void scale2(device float* x [[buffer(0)]], uint gid [[thread_position_in_
             if _has_local_xcrun_metal():
                 ir_txt, _be, err = air_analyzer.compile_msl_to_air(msl1, allow_remote=False)
                 self.assertTrue(bool(ir_txt) and not err, str(err))
-                profs = air_analyzer.parse_air_llvm_ir(ir_txt)
+                raw_prof = air_analyzer.parse_air_llvm_ir(ir_txt)
+                profs = raw_prof if isinstance(raw_prof, (list, tuple)) else [raw_prof]
                 self.assertTrue(any(p.function_name == "scale2" for p in profs))
 
             # 2. Multi-kernel C++ header fails closed without --cpp-symbol and succeeds with cpp_symbol
