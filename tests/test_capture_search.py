@@ -118,6 +118,16 @@ class CaptureSearchTests(unittest.TestCase):
         self.assertEqual(json.loads((output / "search.json").read_text()), report)
         return report
 
+    def test_screen_only_preserves_ranking_without_confirmation(self):
+        report = self.run_search(changes={"screen_only": True})
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["ranking"][0]["id"], "first")
+        self.assertEqual(self.confirmed, [])
+        self.assertIsNone(report["confirmed_kernel_candidate"])
+        self.assertIsNone(report["selected_finalist"])
+        with self.assertRaisesRegex(ValueError, "screen_only"):
+            self.run_search(changes={"screen_only": "false"})
+
     def test_wrong_candidate_does_not_hide_later_correct_candidate(self):
         def native(*args):
             result = self.native(*args)

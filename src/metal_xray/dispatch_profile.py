@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 from typing import Any
 
-from .chip_profiles import ChipProfile, resolve_chip_profile
+from .chip_profiles import ChipProfile, PSO_THREAD_CAP_ADVICE, pso_thread_cap_flag, resolve_chip_profile
 from .reporting import _render_table, short_kernel_name, tg_occupancy_tier
 
 SCHEMA_VERSION = "metal_xray.dispatch_profile.v1"
@@ -324,6 +324,7 @@ def parse_dispatch_report(
                 "avg_tgs_per_call": round(avg_tgs, 2),
                 "static_tg_bytes": static_tg_bytes,
                 "max_threads_per_tg": max_threads_per_tg,
+                "pso_thread_cap": pso_thread_cap_flag(max_threads_per_tg, chip_prof),
                 "simd_width": simd_width,
                 "sample_grid": sample_grid,
                 "sample_tg": sample_tg,
@@ -336,7 +337,7 @@ def parse_dispatch_report(
     enriched.sort(key=lambda k: (-k["gpu_ms"], -k["calls"], k["name"]))
 
     exact_ratio = (float(total_exact_calls) / total_kernel_calls) if total_kernel_calls > 0 else 0.0
-    if per_op or (total_kernel_calls > 0 and exact_ratio >= 0.99):
+    if total_kernel_calls > 0 and total_exact_calls == total_kernel_calls:
         attribution_mode = "exact_per_op"
     elif total_exact_calls > 0:
         attribution_mode = "mixed_cb_weighted"
@@ -478,6 +479,10 @@ def render_dispatch_markdown(report: dict[str, Any], *, top_n: int = 25) -> str:
     lines.append("")
 
     notes = list(report.get("sram_summary_notes") or [])
+    capped = [k for k in kernels[:top_n] if k.get("pso_thread_cap")]
+    if capped:
+        notes.extend(f"`{short_kernel_name(k['name'], 48)}` {k['pso_thread_cap']}" for k in capped)
+        notes.append(PSO_THREAD_CAP_ADVICE)
     if notes:
         lines.append("## Chip-Aware SRAM & Occupancy Notes")
         lines.append("")
@@ -485,10 +490,10 @@ def render_dispatch_markdown(report: dict[str, Any], *, top_n: int = 25) -> str:
             lines.append(f"- {note}")
         lines.append("")
 
-    if not report.get("per_op") and report.get("attribution_mode") != "exact_per_op":
+    if report.get("attribution_mode") != "exact_per_op":
         lines.append(
             "> Note: Multiple dispatches shared command buffers, so GPU time was divided evenly per CB. "
-            "Pass `--per-op` (sets `MLX_MAX_OPS_PER_BUFFER=1`) for exact per-kernel MLX attribution."
+            "For MLX, `--per-op` requests one operation per buffer. Check the observed exact CB ratio."
         )
         lines.append("")
 

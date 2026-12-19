@@ -21,7 +21,7 @@ import re
 from typing import Any
 
 from .air_analyzer import AIRKernelProfile, analyze_msl_source_fallback, compile_msl_to_air, parse_air_llvm_ir
-from .chip_profiles import ChipProfile, render_chip_idiom_sheet, resolve_chip_profile
+from .chip_profiles import ChipProfile, pso_thread_cap_flag, render_chip_idiom_sheet, resolve_chip_profile
 
 _C_FLOAT_CAST_RE = re.compile(r"\(\s*(?:const\s+)?(?:float|double|half|bfloat)\s*\)")
 _C_CAST_SPECS: dict[tuple[str, ...], tuple[int, bool]] = {
@@ -783,9 +783,6 @@ def _compute_occupancy(air: AIRKernelProfile, threads_per_tg: int, chip: ChipPro
         return 0.05
 
     live_regs = max(12, air.est_live_regs_32b)
-    if hw_max_threads is not None and hw_max_threads < 1024:
-        inferred_regs = int(round(1024.0 * 32.0 / max(64, hw_max_threads)))
-        live_regs = max(live_regs, inferred_regs)
 
     max_tgs_by_smem = (
         max(1, int((chip.max_tg_mem_kb * 1024) // smem_bytes))
@@ -796,6 +793,10 @@ def _compute_occupancy(air: AIRKernelProfile, threads_per_tg: int, chip: ChipPro
     max_tgs_by_hw = max(1, hw_max_threads // max(1, threads_per_tg)) if hw_max_threads is not None else max_tgs_by_sg
     hard_tg_cap = min(max_tgs_by_smem, max_tgs_by_sg, max_tgs_by_hw)
 
+    # Avoid penalizing the same pressure twice through both the pipeline
+    # limit and an inferred register count or speculative dynamic pool split.
+    if hw_max_threads is not None:
+        return max(0.05, min(1.0, hard_tg_cap * threads_per_tg / (chip.max_simdgroups_per_core * 32)))
     if not chip.has_dynamic_caching:
         resident_sgs = min(chip.max_simdgroups_per_core, hard_tg_cap * sgs_per_tg)
         occ = resident_sgs / float(chip.max_simdgroups_per_core)
@@ -810,6 +811,59 @@ def _compute_occupancy(air: AIRKernelProfile, threads_per_tg: int, chip: ChipPro
 
     spill_penalty = 1.0 if live_regs <= 112 else max(0.25, 112.0 / float(live_regs))
     return max(0.05, min(1.0, occ * lane_eff * spill_penalty))
+
+
+def dispatch_flags(air: AIRKernelProfile, chip_prof: ChipProfile, threads_per_tg: int, num_tgs: int) -> set[str]:
+    """Geometry diagnostics that do not need workload dimensions or a latency model."""
+    flags: set[str] = set()
+    cap = pso_thread_cap_flag(air.pso_max_threads_per_tg, chip_prof)
+    if cap and not air.unspecialized_fc:
+        flags.add(cap)
+    eff_smem_bytes = air.pso_static_tg_bytes if air.pso_static_tg_bytes is not None else air.static_tg_bytes
+    if 0 < eff_smem_bytes <= chip_prof.max_tg_mem_kb * 1024 and threads_per_tg > 0:
+        core_max_threads = chip_prof.max_simdgroups_per_core * 32
+        live_regs = max(12, air.est_live_regs_32b)
+        sgs_per_tg = max(1, math.ceil(threads_per_tg / 32))
+        sram_tgs = max(1, int((chip_prof.max_tg_mem_kb * 1024) // eff_smem_bytes))
+        if air.pso_max_threads_per_tg is not None:
+            est_reg_threads = air.pso_max_threads_per_tg
+        elif not chip_prof.has_dynamic_caching:
+            est_reg_threads = core_max_threads if live_regs <= 56 else int(core_max_threads * (56.0 / float(live_regs)))
+        else:
+            reg_kb_per_sg = max(1.5, (live_regs * 32 * 4) / 1024.0)
+            no_smem_kb_per_tg = sgs_per_tg * reg_kb_per_sg
+            est_reg_threads = max(
+                threads_per_tg,
+                int(math.floor(chip_prof.sram_pool_per_core_kb / max(2.0, no_smem_kb_per_tg))) * threads_per_tg,
+            )
+        eff_reg_ceiling = min(core_max_threads, est_reg_threads)
+        reg_tgs = max(1, eff_reg_ceiling // max(1, threads_per_tg))
+        sram_active_threads = min(core_max_threads, sram_tgs * threads_per_tg)
+        reg_active_threads = min(core_max_threads, reg_tgs * threads_per_tg)
+        if not air.unspecialized_fc and sram_tgs < reg_tgs and (
+            sram_active_threads <= 256
+            or (sram_tgs == 1 and sram_active_threads * 2 <= reg_active_threads)
+        ):
+            alias_hint = (
+                f",tg_arrays={len(air.tg_arrays)}_check_branch_aliasing"
+                if len(air.tg_arrays) >= 2
+                else ""
+            )
+            flags.add(
+                f"TG_SRAM_OCCUPANCY_CLIFF({eff_smem_bytes}B_caps_core_to_{sram_tgs}x{threads_per_tg}={sram_active_threads}t{alias_hint})"
+            )
+    if threads_per_tg % 32 != 0:
+        flags.add(f"PARTIAL_SIMD_GROUP(threads={threads_per_tg})")
+    if threads_per_tg > chip_prof.max_threads_per_tg or (
+        air.pso_max_threads_per_tg is not None and threads_per_tg > air.pso_max_threads_per_tg
+    ):
+        flags.add(f"EXCEEDS_MAX_THREADS_PER_TG({threads_per_tg})")
+    waves = num_tgs / float(chip_prof.gpu_cores)
+    if waves < 1.0:
+        flags.add(f"SEVERE_CORE_UNDERFILL({num_tgs}_TGs_on_{chip_prof.gpu_cores}_cores)")
+    elif waves < 2.0:
+        flags.add(f"LOW_WAVE_FILL({num_tgs}_TGs)")
+    return flags
 
 
 def evaluate_kernel_cost(
@@ -920,46 +974,6 @@ def evaluate_kernel_cost(
         t_dims += [1] * (3 - len(t_dims))
         threads_per_tg = math.prod(t_dims)
         occ = _compute_occupancy(air, threads_per_tg, chip_prof)
-        eff_smem_bytes = air.pso_static_tg_bytes if air.pso_static_tg_bytes is not None else air.static_tg_bytes
-        if 0 < eff_smem_bytes <= chip_prof.max_tg_mem_kb * 1024 and threads_per_tg > 0:
-            core_max_threads = chip_prof.max_simdgroups_per_core * 32
-            live_regs = max(12, air.est_live_regs_32b)
-            sgs_per_tg = max(1, math.ceil(threads_per_tg / 32))
-            sram_tgs = max(1, int((chip_prof.max_tg_mem_kb * 1024) // eff_smem_bytes))
-            if not chip_prof.has_dynamic_caching:
-                est_reg_threads = core_max_threads if live_regs <= 56 else int(core_max_threads * (56.0 / float(live_regs)))
-            else:
-                reg_kb_per_sg = max(1.5, (live_regs * 32 * 4) / 1024.0)
-                no_smem_kb_per_tg = sgs_per_tg * reg_kb_per_sg
-                est_reg_threads = max(
-                    threads_per_tg,
-                    int(math.floor(chip_prof.sram_pool_per_core_kb / max(2.0, no_smem_kb_per_tg))) * threads_per_tg,
-                )
-            eff_reg_ceiling = min(
-                core_max_threads,
-                air.pso_max_threads_per_tg if air.pso_max_threads_per_tg is not None else est_reg_threads,
-            )
-            reg_tgs = max(1, eff_reg_ceiling // max(1, threads_per_tg))
-            sram_active_threads = min(core_max_threads, sram_tgs * threads_per_tg)
-            reg_active_threads = min(core_max_threads, reg_tgs * threads_per_tg)
-            if not air.unspecialized_fc and sram_tgs < reg_tgs and (
-                sram_active_threads <= 256
-                or (sram_tgs == 1 and sram_active_threads * 2 <= reg_active_threads)
-            ):
-                alias_hint = (
-                    f",tg_arrays={len(air.tg_arrays)}_check_branch_aliasing"
-                    if len(air.tg_arrays) >= 2
-                    else ""
-                )
-                flags.add(
-                    f"TG_SRAM_OCCUPANCY_CLIFF({eff_smem_bytes}B_caps_core_to_{sram_tgs}x{threads_per_tg}={sram_active_threads}t{alias_hint})"
-                )
-        if threads_per_tg % 32 != 0:
-            flags.add(f"PARTIAL_SIMD_GROUP(threads={threads_per_tg})")
-        if threads_per_tg > chip_prof.max_threads_per_tg or (
-            air.pso_max_threads_per_tg is not None and threads_per_tg > air.pso_max_threads_per_tg
-        ):
-            flags.add(f"EXCEEDS_MAX_THREADS_PER_TG({threads_per_tg})")
         g_dims: list[int] = []
         for expr in raw_g:
             gv, unres = eval_grid_dim_checked(expr, wl)
@@ -973,10 +987,7 @@ def evaluate_kernel_cost(
         total_threads = num_tgs * threads_per_tg
         waves = num_tgs / float(chip_prof.gpu_cores)
         core_fill = min(1.0, waves)
-        if waves < 1.0:
-            flags.add(f"SEVERE_CORE_UNDERFILL({num_tgs}_TGs_on_{chip_prof.gpu_cores}_cores)")
-        elif waves < 2.0:
-            flags.add(f"LOW_WAVE_FILL({num_tgs}_TGs)")
+        flags.update(dispatch_flags(air, chip_prof, threads_per_tg, num_tgs))
 
         geom = _estimate_problem_geometry(wl, family)
         comp_bytes = geom["comp_bytes"]

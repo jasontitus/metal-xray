@@ -216,6 +216,9 @@ def evaluate_cpu_cost(
 
     if static_prof.loop_calls > 0:
         flags.append(f"NON_INLINED_CALLS_IN_LOOP({static_prof.loop_calls})")
+        prescriptions.insert(0, "Inspect calls inside the loop and their callers. Hoist repeated work only "
+                             "when inputs are invariant and the call has no observable side effects. "
+                             "Otherwise test inlining a small hot callee.")
 
     has_dep_gather = static_prof.loop_dependent_gather_loads > 0
     is_random_or_chained = (
@@ -281,22 +284,22 @@ def evaluate_cpu_cost(
         regime = "CACHE_OR_DRAM_LATENCY_BOUND"
         prescriptions.insert(
             0,
-            f"Load-latency bound on hash/table/window probes ({ws_kb:.0f} KiB > {prof.l1d_kb} KiB L1D -> {cache_tier}, ~{load_lat_cyc:.0f}c/miss): "
-            "hoist independent hash/table lookups ahead of match comparisons so MSHRs overlap misses, shrink table entries (`u32`->`u16` or smaller `HASH_LOG`), or co-locate tags+offsets in one 64B cache line.",
+            f"Test load latency for the modeled {ws_kb:.0f} KiB working set ({cache_tier}, ~{load_lat_cyc:.0f}c/miss). "
+            "Traverse contiguous elements together, overlap independent loads, or pack frequently used fields together.",
         )
     elif static_prof.has_loop_carried_load_chain or has_dep_gather or (static_prof.mca.available and static_prof.mca.dependency_stall_ratio >= 1.65):
         regime = "SERIAL_DEPENDENCY_LATENCY_BOUND"
         prescriptions.insert(
             0,
-            "Latency-bound on dependent table/window probes or carried cursor chain (`IPC` is load-to-use / chain-latency capped, NOT bandwidth-bound): "
-            "issue independent hash/bucket loads in parallel before branching (`hash4` alongside `hash8`), prune fruitless comparisons early, or precompute L1-resident cursor transitions.",
+            "Inspect the loop-carried dependency. Move independent work ahead of the dependent operation "
+            "or interleave independent iterations where ordering permits.",
         )
     elif high_branchiness or static_prof.loop_bounds_check_edges >= 2:
         regime = "BRANCH_MISPREDICT_OR_BOUNDS_BOUND"
         prescriptions.insert(
             0,
-            f"Eliminate unpredictable inner-loop branches (~{prof.branch_mispredict_cycles:.0f}c mispredict penalty): separate the common fast path "
-            "(e.g. 16B fixed wildcopy when `lit_len < 15 && match_len < 15` with sufficient slack) from the rare continuation slow path, and use branchless `select`/SWAR.",
+            f"Check for unpredictable inner-loop branches (~{prof.branch_mispredict_cycles:.0f}c mispredict penalty). "
+            "Separate common and rare paths or test a branchless select where both operands are safe to evaluate.",
         )
     elif static_prof.loop_max_simd_bits == 0 and static_prof.num_loops > 0:
         regime = "SCALAR_PORT_OR_MISSED_SIMD_BOUND"

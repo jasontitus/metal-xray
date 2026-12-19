@@ -285,29 +285,34 @@ def _outcome(attempt: Mapping) -> str:
 
 
 def compact_feedback(rounds: Iterable[Mapping]) -> str:
-    """Summarize the latest round's direction/outcome counts in one bounded line.
-
-    Read only training attempts' hypothesis/status/screening result. Never include
-    error text, case payloads, held-out evidence, IDs, or full compiler diagnostics.
-    Equivalent direction/whitespace/punctuation and equivalent outcomes merge.
-    """
-    rounds = list(rounds)
-    attempts = rounds[-1].get("attempts", ()) if rounds else ()
+    """Bounded training history, newest directions first. Exclude diagnostics and held-out data."""
     counts: dict[tuple[str, str], int] = {}
     labels: dict[tuple[str, str], str] = {}
-    for attempt in attempts:
-        hypothesis = _one_line(attempt.get("hypothesis", ""), 96)
-        if not hypothesis:
+    peaks: dict[tuple[str, str], float] = {}
+    for receipt in reversed(list(rounds)):
+        if receipt.get("errors"):
             continue
-        direction = _one_line(hypothesis.split(":", 1)[0], 48)
-        outcome = _outcome(attempt)
-        key = (re.sub(r"[\W_]+", " ", direction.casefold()).strip(), outcome)
-        counts[key] = counts.get(key, 0) + 1
-        labels.setdefault(key, direction)
+        for attempt in receipt.get("attempts", ()):
+            hypothesis = _one_line(attempt.get("hypothesis", ""), 96)
+            if not hypothesis:
+                continue
+            direction = _one_line(hypothesis.split(":", 1)[0], 48)
+            outcome = _outcome(attempt)
+            key = (re.sub(r"[\W_]+", " ", direction.casefold()).strip(), outcome)
+            if key not in counts and len(counts) >= 8:
+                continue
+            counts[key] = counts.get(key, 0) + 1
+            labels.setdefault(key, direction)
+            if outcome.startswith("screen "):
+                peaks[key] = max(peaks.get(key, 0), attempt["screening_speedup"])
     parts = []
     for key, count in counts.items():
         part = labels[key] + ": " + key[1]
         if count > 1:
             part += " x%d" % count
+        if key in peaks:
+            part += f" (best {peaks[key]:.4g}x)"
+        if len("; ".join(parts + [part])) > 512:
+            break
         parts.append(part)
-    return _one_line("; ".join(parts), 512)
+    return "; ".join(parts)

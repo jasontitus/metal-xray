@@ -378,6 +378,7 @@ metal-xray shader-profile production-engine.json --prompt "Explain Metal barrier
 metal-xray dispatch-profile --per-op --chip m1_mini_8c \
   --json-out results/dispatch.json --md-out results/dispatch.md -- \
   python3 bench.py
+metal-xray analyze-trace results/dispatch.json --source-dir path/to/shaders --format markdown
 
 # Exact frozen allocation state; reset before every timed sample.
 metal-xray capture-benchmark results/owned-capture/capture --rounds 5
@@ -688,9 +689,11 @@ heartbeats bound uncharged work across interruptions, and resume never resets th
 total active-time budget: input verification and evidence publication count too.
 Interrupted GPU search/finalization phases, incomplete time accounting, or any
 identity/content drift abort cleanly rather than silently repeating measurements.
-Training feedback never contains held-out results. One final candidate is selected
-for fresh held-out confirmation; exploratory rankings and repeated round
-confirmations do not prove an engine improvement.
+Training rounds screen candidates and share bounded speedup summaries with the
+proposer. Standalone capture searches still confirm by default. Failed proposal
+batches and unsuccessful training searches stay in the receipts and cannot supply
+a finalist. The best eligible candidate from successful rounds gets fresh held-out
+confirmation. Held-out results never enter the next prompt.
 
 Optional trusted `finalization` inputs bind an isolated engine build recipe,
 the candidate's source-overlay target/preimage, a candidate launch manifest and

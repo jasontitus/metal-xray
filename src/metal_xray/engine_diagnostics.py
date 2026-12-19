@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .air_analyzer import local_xcrun_env, parse_air_llvm_ir
+from .chip_profiles import pso_thread_cap_flag, resolve_chip_profile
 
 
 _MAX_ERROR = 300
@@ -325,7 +326,7 @@ def air_facts(evidence: dict) -> dict | None:
     return facts
 
 
-def _bottleneck(air):
+def _bottleneck(air, chip=None):
     """Training-aligned bottleneck tag and directive from compiler facts."""
     vectorized = air.loop_vec_coalesced_loads
     scalar = air.loop_scalar_coalesced_loads
@@ -334,14 +335,22 @@ def _bottleneck(air):
     device = getattr(air, "device_barriers", 0) or 0
     convs = getattr(air, "loop_dtype_conversions", 0) or 0
     static_tg, peak_tg, reclaim = _effective_disjoint_tg(air)
-    tgs_before = (32768 // static_tg) if 0 < static_tg <= 32768 else 0
-    tgs_after = (32768 // peak_tg) if 0 < peak_tg <= 32768 else 0
+    profile = resolve_chip_profile(chip) if isinstance(chip, str) else chip
+    limit = int(profile.max_tg_mem_kb * 1024) if profile else 32768
+    tgs_before = limit // static_tg if static_tg > 0 else 0
+    tgs_after = limit // peak_tg if peak_tg > 0 else 0
+    cap = getattr(air, "pso_max_threads_per_tg", None)
+    flag = pso_thread_cap_flag(cap, profile) if profile and not getattr(air, "unspecialized_fc", False) else None
     threadgroup = max(0, barriers - device)
-    if reclaim >= 1024 and (static_tg > 16384 or tgs_after > tgs_before):
+    if flag:
+        tag = flag
+        directive = "Check explicit thread limits. Shorten live ranges and stream inputs while preserving arithmetic order."
+    elif reclaim >= 1024 and (static_tg > limit // 2 or tgs_after > tgs_before):
         tag = "DISJOINT_BRANCH_TG_ALIASING"
         directive = ("Alias mutually-exclusive branch threadgroup arrays onto one shared "
                      "alignas(16) threadgroup byte slab to cut static TG SRAM from %dB to %dB "
-                     "(%d->%d TGs/core)." % (static_tg, peak_tg, tgs_before, tgs_after))
+                     "%s" % (static_tg, peak_tg, "Check Dynamic Caching on device." if profile and profile.has_dynamic_caching
+                             else "(%d->%d TGs/core on fixed 32 KiB SRAM)." % (tgs_before, tgs_after)))
     elif not vectorized and (scalar or gather) and threadgroup:
         tag = "MEMORY_COALESCING_AND_SYNC"
         directive = ("Vectorize hot-loop loads/stores to the natural per-thread width (bfloat4 = 8B for "
@@ -417,5 +426,5 @@ def digest_lines(evidence: dict, *, limit: int = 9, sibling_helpers: list[str] |
     ])
     if helpers:
         lines.append("Sibling helpers in TU: " + "; ".join(helpers))
-    lines.extend(_bottleneck(air))
+    lines.extend(_bottleneck(air, evidence.get("chip")))
     return lines[:limit]

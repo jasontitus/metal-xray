@@ -504,24 +504,35 @@ def summarize_metal4_dispatches(
             for idx, val in sorted(fc.items())
         )
         key = (kernel, fc_sig)
+        grid, tg = meta.get("grid"), meta.get("tg")
+        if meta.get("groups") is False and isinstance(grid, list) and isinstance(tg, list):
+            if len(grid) != len(tg) or any(type(x) is not int or x <= 0 for x in grid + tg):
+                raise ValueError("invalid thread dispatch dimensions")
+            grid = [(n + t - 1) // t for n, t in zip(grid, tg)]
+        raw_pso_thr = meta.get("pso_max_threads")
+        raw_pso_tg = meta.get("pso_tg_bytes")
+        raw_dev_fam = meta.get("device_family") or meta.get("gpu_family")
+        pso = (raw_pso_thr if type(raw_pso_thr) is int and raw_pso_thr > 0 else None,
+               raw_pso_tg if type(raw_pso_tg) is int and raw_pso_tg >= 0 else None,
+               raw_dev_fam.strip().lower() if isinstance(raw_dev_fam, str) and raw_dev_fam.strip() else None)
         b = buckets.get(key)
         if b is None:
-            raw_pso_thr = meta.get("pso_max_threads")
-            raw_pso_tg = meta.get("pso_tg_bytes")
-            raw_dev_fam = meta.get("device_family") or meta.get("gpu_family")
             b = {
                 "name": kernel,
                 "dur_ns": 0,
                 "samples": 0,
                 "fc_values": fc,
-                "pso_max_threads_per_tg": raw_pso_thr if (type(raw_pso_thr) is int and raw_pso_thr > 0) else None,
-                "pso_static_tg_bytes": raw_pso_tg if (type(raw_pso_tg) is int and raw_pso_tg >= 0) else None,
-                "device_family": str(raw_dev_fam).strip().lower() if isinstance(raw_dev_fam, str) and raw_dev_fam.strip() else None,
-                "grid": meta.get("grid") if isinstance(meta.get("grid"), list) else None,
-                "tg": meta.get("tg") if isinstance(meta.get("tg"), list) else None,
+                "pso": pso,
+                "grid": grid if isinstance(grid, list) else None,
+                "tg": tg if isinstance(tg, list) else None,
                 "phases": defaultdict(int),
             }
             buckets[key] = b
+        else:
+            if (grid, tg) != (b["grid"], b["tg"]):
+                b["mixed_geometry"] = True
+            if pso != b["pso"]:
+                b["mixed_pso"] = True
         b["dur_ns"] += dur_ns
         b["samples"] += 1
         if type(ev_phase) is int:
@@ -543,16 +554,18 @@ def summarize_metal4_dispatches(
             "avg_us": round(avg_us, 2),
             "fc_values": b["fc_values"],
         }
-        if b["pso_max_threads_per_tg"] is not None:
-            entry["pso_max_threads_per_tg"] = b["pso_max_threads_per_tg"]
-        if b["pso_static_tg_bytes"] is not None:
-            entry["pso_static_tg_bytes"] = b["pso_static_tg_bytes"]
-        if b.get("device_family") is not None:
-            entry["device_family"] = b["device_family"]
-        if b["grid"] is not None:
-            entry["grid"] = b["grid"]
-        if b["tg"] is not None:
-            entry["tg"] = b["tg"]
+        if b.get("mixed_pso"):
+            entry["mixed_pso"] = True
+        else:
+            for field, value in zip(("pso_max_threads_per_tg", "pso_static_tg_bytes", "device_family"), b["pso"]):
+                if value is not None:
+                    entry[field] = value
+        if b.get("mixed_geometry"):
+            entry["mixed_geometry"] = True
+        else:
+            for field in ("grid", "tg"):
+                if b[field] is not None:
+                    entry[field] = b[field]
         if b["phases"]:
             entry["phases"] = dict(sorted(b["phases"].items()))
         kernels.append(entry)

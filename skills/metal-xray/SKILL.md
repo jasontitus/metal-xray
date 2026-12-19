@@ -32,6 +32,9 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, `read_pick`, `diff-test`, and a
 
 2. **Rank real GPU hotspots before touching code.**
    ```bash
+   # Without xctrace, profile an MLX process and inspect the observed exact CB ratio.
+   ./scripts/metal-xray dispatch-profile --per-op --json-out runs/dispatch.json -- python3 bench.py
+   ./scripts/metal-xray analyze-trace runs/dispatch.json --source-dir path/to/shaders --format markdown
    ./scripts/metal-xray shader-profile engine.json \
      --prompt "Explain Apple Silicon threadgroup memory." \
      --seconds 10 --max-tokens 128 --output runs/profile-01
@@ -60,13 +63,24 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, `read_pick`, `diff-test`, and a
      --zig-symbol MY_SOURCE --function my_kernel --chips m2_max_38c,m4_pro_14c --offline
    ```
    Check four mechanism numbers in `air_profile` / `cost_estimate.bottleneck_flags` before writing any candidate (note: symbolic dispatch/extent arithmetic uses exact C99/MSL precedence, casts, and truncated-toward-zero `/` and `%`):
-   - `pso_max_threads_per_tg`: `< 1024` (`384`, `448`, `512`, `640`) on `Apple7/8` signals register-spill occupancy capping. Kernels with unresolved `[[function_constant]]`s are tagged `UNSPECIALIZED_FC` (TG-cliff/spill alarms and unspecialized PSO reflection are suppressed) until specialized via Metal 4 `timeline.jsonl` (`fc_source="timeline_m4"`), `--fc`, per-kernel `--fc-json`, or `--capture-fc <capture.json>` (which ranks default `constants: []` pipelines alongside specialized ones and sets `ambiguous_tie = true` to withhold ranking on tied top dispatch counts until `--fc` / `--fc-json` covers all differing indices).
+   - `pso_max_threads_per_tg`: `< 1024` (`384`, `448`, `512`, `640`) on `Apple7/8` can indicate register pressure. Check explicit pipeline limits before attributing the cap to spills. Kernels with unresolved `[[function_constant]]`s are tagged `UNSPECIALIZED_FC` (TG-cliff/spill alarms and unspecialized PSO reflection are suppressed) until specialized via Metal 4 `timeline.jsonl` (`fc_source="timeline_m4"`), `--fc`, per-kernel `--fc-json`, or `--capture-fc <capture.json>` (which ranks default `constants: []` pipelines alongside specialized ones and sets `ambiguous_tie = true` to withhold ranking on tied top dispatch counts until `--fc` / `--fc-json` covers all differing indices).
    - `pso_static_tg_bytes`: On `Apple7/8` (fixed 32 KiB TG SRAM), `<= 8,192 B` allows **4 TGs/core** (`<= 10,922 B` for 3, `<= 16,384 B` for 2, `> 16,384 B` serializes to **1 TG/core**). On `Apple9/10` (Dynamic Caching: `64 KiB` unified SRAM pool on M3/M4, `96 KiB` on M5), reports show `% of unified SRAM pool` instead of `Apple7/8` fixed-partition TG caps (while still flagging >32 KiB per-TG hardware limits). Check `disjoint_tg_reclaimable_bytes` / `disjoint_tg_peak_bytes` (`DISJOINT_BRANCH_TG_ALIASING`) for mutually exclusive branch allocations that Metal sums linearly unless aliased.
    - `bank_conflict_arrays` & `bank_conflict_details`: 32-lane simdgroup vector evaluation separates **stride-verified** `>= 4`-way bank collisions (`SMEM_POW2_BANK_CONFLICT`, `1.28×` modeled penalty) from advisory power-of-two shapes (`SMEM_POW2_LAYOUT_HINT`, `1.0×` penalty) and omits zero-conflict uniform/sub-simdgroup broadcasts (`sg * 128 + lane`, `rg * 8 + seg`) and XOR-swizzled vector rows. Also check `loop_strided_or_gather_loads`, `loop_scalar_coalesced_loads`, `loop_vec_coalesced_loads`, and `max_vec_load_bytes`.
    - `barriers_total` (`barriers_in_loop`): redundant `threadgroup_barrier` inside K-loops or single-simdgroup reductions.
 
 4. **Make one falsifiable change in a scratch file outside the user's project.**
    Put the original and candidate side by side as two kernel functions in one scratch `.metal` source (or one function specialized by `constants`) **outside the user's repository**. Edit the user's project sources only after a winner is proven or when the user asks for the patch. Pick one lever from [references/REGIME_PLAYBOOK.md](references/REGIME_PLAYBOOK.md) / [references/PLAYBOOK.md](references/PLAYBOOK.md) per candidate.
+
+   | Observed signal | First experiment |
+   |---|---|
+   | `PSO_THREAD_CAP` on Apple7/8 | Compare full unroll with `unroll(disable)` per shape using `pick`. Keep both PSOs. Disabling unroll regressed on Apple9/10 in the Sushi trial. |
+   | Low wave fill | Sweep legal threads per group and declared function constants. Recompute the grid for equal work. |
+   | Fixed SRAM tier crossed | Alias mutually exclusive tiles or reduce their footprint. |
+   | Stride-verified bank conflicts | Try XOR swizzling without increasing the tile footprint. |
+   | Repeated reads or many small dispatches | Run `plan-fusion graph.json --chip local` and test fusion against the original sequence. |
+   | Inner-loop barriers | Test a SIMD reduction where lane participation and arithmetic order permit it. |
+
+   Dispatch-profile geometry describes a sample. The GPU ceiling assumes removing the entire kernel from the profiled GPU time. Check wall time separately.
 
 5. **Prove bit-exactness and time with symmetric ABBA (`pick` / `diff-test` / `capture-*`).**
    - **Tiny + odd-tail canary parity:**

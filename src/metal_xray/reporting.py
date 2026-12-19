@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .chip_profiles import PSO_THREAD_CAP_ADVICE, pso_thread_cap_flag
+
 
 def short_kernel_name(name: str, max_len: int = 44) -> str:
     """Trim redundant `sushi_k_` prefix and trailing `__dtype` suffix for readable tables."""
@@ -94,6 +96,11 @@ def _format_unresolved_fc_tag(air: dict[str, Any]) -> str:
     return f"UNSPECIALIZED_FC ({', '.join(parts)}{suffix}; re-run with --fc)"
 
 
+def _static_tg_bytes(air: dict[str, Any]) -> int:
+    reflected = air.get("pso_static_tg_bytes")
+    return int(reflected if reflected is not None else air.get("static_tg_bytes") or 0)
+
+
 def _hotspot_findings(air: dict[str, Any], *, chip: Any = None) -> list[str]:
     findings: list[str] = []
     chip_prof = _resolve_reporting_chip(chip)
@@ -102,7 +109,11 @@ def _hotspot_findings(air: dict[str, Any], *, chip: Any = None) -> list[str]:
     unspec_fc = bool(air.get("unspecialized_fc"))
     if unspec_fc:
         findings.append(_format_unresolved_fc_tag(air))
-    tg = int(air.get("static_tg_bytes") or 0)
+    if chip_prof and not unspec_fc:
+        cap = pso_thread_cap_flag(air.get("pso_max_threads_per_tg"), chip_prof)
+        if cap:
+            findings.append(cap)
+    tg = _static_tg_bytes(air)
     reclaim = int(air.get("disjoint_tg_reclaimable_bytes") or 0)
     if not unspec_fc:
         if tg > max_tg_bytes:
@@ -209,6 +220,11 @@ def format_analyze_report(payload: dict[str, Any], fmt: str = "markdown") -> str
 
     lines.append(_render_table(["Metric", "Value"], metric_rows, markdown=markdown))
 
+    profile = _resolve_reporting_chip(chip_ref)
+    if profile and not unspec_fc:
+        cap = pso_thread_cap_flag(ap.get("pso_max_threads_per_tg"), profile)
+        if cap:
+            lines.extend(["", f"{cap} — {PSO_THREAD_CAP_ADVICE}"])
     bc_details = ap.get("bank_conflict_details") or []
     if bc_details:
         lines.append("")
@@ -273,23 +289,32 @@ def format_trace_analysis_report(report: dict[str, Any], fmt: str = "markdown") 
     lines.append(f"### {title}" if markdown else title)
     lines.append("")
 
-    headers = ["#", "Share", "Avg µs", "Kernel", "TG SRAM", "Regs", "Alloca", "MaxVec", "Bar(L)", "Findings"]
+    headers = ["#", "Share", "GPU ceiling", "Avg µs", "Kernel", "TG SRAM", "Regs", "Alloca", "MaxVec", "Bar(L)", "Findings"]
     rows: list[list[str]] = []
     unspec_notes: list[str] = []
+    has_cap = False
     for h in report.get("hotspots", []):
         kname = short_kernel_name(str(h.get("name", "?")), max_len=38)
         if markdown:
             kname = f"`{kname}`"
         share_s = f"{float(h.get('share', 0.0)) * 100:.2f}%"
         avg_s = f"{float(h.get('avg_us', 0.0)):.1f}"
+        ceiling = h.get("max_gpu_speedup")
+        ceiling_s = f"{ceiling:.2f}x" if ceiling is not None else "—"
         if h.get("status") != "ok":
-            rows.append([str(h["rank"]), share_s, avg_s, kname, "—", "—", "—", "—", "—", str(h.get("status"))])
+            rows.append([str(h["rank"]), share_s, ceiling_s, avg_s, kname, "—", "—", "—", "—", "—", str(h.get("status"))])
             continue
         air = h.get("air") or {}
         unspec = bool(air.get("unspecialized_fc")) or h.get("fc_status") == "UNSPECIALIZED_FC"
         if unspec and not air.get("unspecialized_fc"):
             air = {**air, "unspecialized_fc": True, "unresolved_function_constants": h.get("unresolved_function_constants") or []}
         row_findings = _hotspot_findings(air, chip=report.get("chip"))
+        row_findings.extend(flag for flag in h.get("dispatch_flags", []) if flag not in row_findings)
+        has_cap |= any(flag.startswith("PSO_THREAD_CAP(") for flag in row_findings)
+        if h.get("mixed_geometry"):
+            row_findings.append("mixed dispatch shapes")
+        if h.get("mixed_pso"):
+            row_findings.append("mixed pipeline limits")
         if (
             isinstance(h.get("capture_fc"), dict)
             and h["capture_fc"].get("ambiguous_tie")
@@ -308,12 +333,13 @@ def format_trace_analysis_report(report: dict[str, Any], fmt: str = "markdown") 
             fc_args = " ".join(f"--fc {item['index']}=<val>" for item in unres[:6])
             unspec_notes.append(f"{short_kernel_name(str(h.get('name', '?')), 44)}: `{fc_args or '--fc INDEX=VALUE'}`")
         else:
-            tg_cell = tg_occupancy_tier(air.get("static_tg_bytes"), chip=report.get("chip"))
+            tg_cell = tg_occupancy_tier(_static_tg_bytes(air), chip=report.get("chip"))
             reg_cell = str(int(air.get("est_live_regs_32b") or 0))
             alloca_cell = f"{int(air.get('private_alloca_bytes') or 0)} B"
         rows.append([
             str(h["rank"]),
             share_s,
+            ceiling_s,
             avg_s,
             kname,
             tg_cell,
@@ -324,6 +350,12 @@ def format_trace_analysis_report(report: dict[str, Any], fmt: str = "markdown") 
             findings,
         ])
     lines.append(_render_table(headers, rows, markdown=markdown))
+    lines.extend(["", "GPU ceiling assumes eliminating this kernel from the profiled GPU time. "
+                  "End-to-end speedup also depends on CPU work and overlap."])
+    if "attribution_mode" in report:
+        lines.append(f"Dispatch attribution is {report['attribution_mode']}. Geometry flags use a sampled shape.")
+    if has_cap:
+        lines.append(PSO_THREAD_CAP_ADVICE)
     if unspec_notes:
         lines.append("")
         lines.append(

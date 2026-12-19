@@ -1301,7 +1301,7 @@ def _search_result(directory):
     return result
 
 
-def _run_search(manifest, candidates, cases, directory, budget, deadline, maximum):
+def _run_search(manifest, candidates, cases, directory, budget, deadline, maximum, *, screen_only=False):
     search = directory / "search"
     search.mkdir(mode=0o700)
     for index in range(3):
@@ -1318,6 +1318,8 @@ def _run_search(manifest, candidates, cases, directory, budget, deadline, maximu
             raise ValueError("insufficient retained-evidence byte budget for replay")
         request = {"version": 1, "cases": cases, "candidates": candidates, **manifest["search"],
                    "budgets": {"max_seconds": min(3600, remaining), "max_bytes": min(16 * 1024**3, available)}}
+        if screen_only:
+            request["screen_only"] = True
         path = attempt / "search-manifest.json"
         budget.save(path, request)
         with budget.guard(directory, deadline, maximum):
@@ -1325,6 +1327,9 @@ def _run_search(manifest, candidates, cases, directory, budget, deadline, maximu
         receipt = attempt / "replay" / "search.json"
         if not receipt.is_file() or _json(receipt.read_bytes()) != result:
             raise ValueError("capture search did not publish its actual result")
+        if (result.get("screen_only", False) is not screen_only
+                or (screen_only and (result.get("confirmation") or result.get("confirmed_kernel_candidate")))):
+            raise ValueError("capture search mode mismatch")
         # Discard the entire thermal-invalid attempt, never cherry-pick its
         # favorable samples or retry a valid-but-slow measurement.
         if _thermal_retryable(result):
@@ -1575,10 +1580,32 @@ def _inconclusive_served(exc):
                                   "served thermal or power state is unavailable or unsuitable")
 
 
+def _training_complete(rounds):
+    """Allow a failed proposal batch or failed search alongside usable training.
+
+    Budget, artifact and integrity errors still invalidate the run. A failed
+    batch never contributes a candidate, even if it retained partial results.
+    """
+    if not any(not r["errors"] for r in rounds):
+        return False
+    for receipt in rounds:
+        errors = receipt["errors"]
+        if not errors:
+            continue
+        generation = receipt.get("generation", {})
+        if (errors == generation.get("errors") and not receipt.get("search")
+                and not any("candidate" in a for a in receipt["attempts"])
+                and (not generation.get("owned_process_started") or generation.get("owned_process_exited"))):
+            continue
+        if (len(errors) == 1 and errors[0].startswith("training capture search failed: ")
+                and receipt.get("search", {}).get("ok") is False):
+            continue
+        return False
+    return True
+
+
 def _selected(rounds):
-    if any(receipt["errors"] for receipt in rounds):
-        return None
-    valid = [attempt for receipt in rounds for attempt in receipt["attempts"]
+    valid = [attempt for receipt in rounds if not receipt["errors"] for attempt in receipt["attempts"]
              if "candidate" in attempt and type(attempt.get("screening_speedup")) in (int, float)
              and math.isfinite(attempt["screening_speedup"]) and attempt["screening_speedup"] > 1]
     return min(valid, key=lambda attempt: (-attempt["screening_speedup"], attempt["id"]), default=None)
@@ -1594,6 +1621,8 @@ def _verify_receipt(receipt, directory, manifest, runtime_seen):
     candidates = [attempt["candidate"] for attempt in receipt["attempts"] if "candidate" in attempt]
     if request_path.is_file():
         request = _json(request_path.read_bytes())
+        if (result is not None and request.get("screen_only", False) is not result.get("screen_only", False)):
+            raise ValueError("round search mode drift")
         if (request["candidates"] != candidates or request["cases"] != manifest["cases"]
                 or request.get("math_mode") != manifest["search"].get("math_mode")
                 or request.get("tolerance") != manifest["search"].get("tolerance")):
@@ -1676,7 +1705,8 @@ def _verify_terminal(report, rounds, manifest, root):
     held = _search_result(root / "final")
     if held is not None:
         request = _json((root / "final" / "search-manifest.json").read_bytes())
-        if (chosen is None or request["candidates"] != [chosen["candidate"]]
+        if (request.get("screen_only", False) is not False or held.get("screen_only", False) is not False
+                or chosen is None or request["candidates"] != [chosen["candidate"]]
                 or request["cases"] != manifest["held_out_cases"] or selected != ident
                 or request.get("math_mode") != manifest["search"].get("math_mode")
                 or request.get("tolerance") != manifest["search"].get("tolerance")):
@@ -1721,7 +1751,7 @@ def _verify_terminal(report, rounds, manifest, root):
         if report["held_out"] != expected_held:
             raise ValueError("terminal held-out status decision drift")
     if report.get("ok") is True:
-        if (len(rounds) != manifest["iterations"] or any(receipt["errors"] for receipt in rounds)
+        if (len(rounds) != manifest["iterations"] or not _training_complete(rounds)
                 or report["errors"] or (ident is not None and held is None)
                 or (held is not None and not _authoritative(held))
                 or (measured and "finalization" in manifest and served is None)
@@ -1878,7 +1908,7 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                   "confirmed_kernel_candidate": None, "selected_finalist": None, "rounds": rounds,
                   "correctness_mode": "typed_tolerance" if "tolerance" in manifest["search"] else "byte_exact",
                   "errors": [], "verdict": "NO_VERIFIED_GAIN", "limitations": [
-                      "Exploratory round confirmations are not aggregate acceptance evidence.",
+                      "Training rounds screen only. Failed batches are excluded from finalist selection.",
                       "Held-out confirmation concerns captured GPU replay, never served performance.",
                       "Trusted launch/build recipes are not sandboxed; model output never supplies commands."]}
         if "tolerance" in manifest["search"]:
@@ -1969,7 +1999,8 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                         admitted.append(spec)
                     if admitted:
                         search_started = time.monotonic()
-                        result = _run_search(manifest, admitted, manifest["cases"], directory, budget, deadline, manifest["budgets"]["iteration_bytes"])
+                        result = _run_search(manifest, admitted, manifest["cases"], directory, budget,
+                                             deadline, manifest["budgets"]["iteration_bytes"], screen_only=True)
                         heartbeat()
                         receipt["search"] = {"ok": result.get("ok") is True, "receipt": str(directory / "search" / "search.json"),
                                              "exploratory_confirmed_candidate": result.get("confirmed_kernel_candidate")}
@@ -2023,6 +2054,8 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                 if on_progress:
                     on_progress(_round_progress(receipt))
             budget.check()
+            if not _training_complete(rounds):
+                raise ValueError("one or more optimization rounds failed operationally")
             chosen = _selected(rounds)
             if chosen is not None:
                 finalist = chosen["candidate"]
@@ -2064,11 +2097,7 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
             budget.check()
             if _inputs(manifest, identity_cache) != inputs:
                 raise ValueError("input identity drift before publication")
-            report["ok"] = all(not receipt["errors"] for receipt in rounds)
-            if not report["ok"]:
-                report.update(confirmed_kernel_candidate=None, accepted_engine_improvement=False,
-                              accepted_optimization=False, verdict="EVIDENCE_FAILED")
-                report["errors"].append("one or more optimization rounds failed operationally")
+            report["ok"] = True
         except _ResumeIntegrityError:
             raise
         except (*_ERRORS, RuntimeError) as exc:

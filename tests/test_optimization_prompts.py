@@ -188,7 +188,8 @@ class OptimizationPromptTests(unittest.TestCase):
         summary = compact_feedback(rounds)
         self.assertLessEqual(len(summary), 512)
         self.assertIn("direction-999", summary)
-        self.assertNotIn("direction-995", summary)
+        self.assertIn("direction-998", summary)
+        self.assertNotIn("direction-990", summary)
         self.assertNotIn("\n", summary)
 
     def test_budget_pressure_drops_facts_before_the_directive(self):
@@ -218,11 +219,11 @@ class OptimizationPromptTests(unittest.TestCase):
         self.assertIn("drop barrier: failed correctness", summary)
         self.assertNotIn("log", summary)
 
-    def test_feedback_distinguishes_outcomes_without_raw_measurements(self):
+    def test_feedback_distinguishes_outcomes_with_best_training_speedup(self):
         attempts = [{"hypothesis": "reuse loads", "screening_speedup": speedup}
                     for speedup in (1.1, 1.2, 0.9, 0.8)]
         summary = compact_feedback([{"attempts": attempts}])
-        self.assertEqual(summary, "reuse loads: screen faster x2; reuse loads: screen not faster x2")
+        self.assertEqual(summary, "reuse loads: screen faster x2 (best 1.2x); reuse loads: screen not faster x2 (best 0.9x)")
         self.assertEqual(compact_feedback([]), "")
 
     def test_invalid_counts_cannot_bypass_budget(self):

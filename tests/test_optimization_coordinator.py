@@ -159,7 +159,9 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         ranking.sort(key=lambda row: (-row["screening_speedup"], row["id"]))
         result = {"version": 1, "kind": "capture_candidate_search", "ok": True,
                   "publication_complete": True, "database_authority": "evidence_only",
-                  "confirmed_kernel_candidate": ranking[0]["id"], "accepted_optimization": False,
+                  "screen_only": request.get("screen_only", False),
+                  "confirmed_kernel_candidate": None if request.get("screen_only") else ranking[0]["id"],
+                  "accepted_optimization": False,
                   "ranking": ranking, "resources": {"preparation_seconds": 0.01, "native_batches": 1},
                   "candidates": [{"id": spec["id"], "ok": True, "errors": [], "control_only": False,
                                   "artifact_sha256": spec["source"]["sha256"],
@@ -1503,6 +1505,21 @@ class OptimizationCoordinatorTests(unittest.TestCase):
             alias.symlink_to(other)
             with self.assertRaisesRegex(ValueError, "path binding drift"):
                 cache.check()
+
+    def test_failed_training_round_cannot_displace_valid_finalist(self):
+        def failed_second(request, result):
+            if len(self.searches) == 2:
+                result.update(ok=False, errors=["GPU lock timed out"])
+                result["ranking"][0]["screening_speedup"] = 999
+            return result
+        self.result_override = failed_second
+        report = self.run_coordinator()
+        self.assertTrue(report["ok"], report)
+        self.assertTrue(report["rounds"][1]["errors"])
+        self.assertEqual([r.get("screen_only", False) for r in self.searches], [True, True, False])
+        self.assertEqual(report["confirmed_kernel_candidate"], "r000-c01")
+        self.assertFalse(report["accepted_optimization"])
+        self.assertEqual(self.run_coordinator(resume=True), report)
 
     def test_operational_search_failure_is_not_reported_as_completed_no_gain(self):
         def failed(request, result):

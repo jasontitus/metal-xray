@@ -21,6 +21,8 @@ from .air_analyzer import (
 )
 from .autotuner import apply_verified_pso_reflection, reflect_pso_local
 from .chip_profiles import resolve_chip_profile
+from .cost_model import dispatch_flags
+from .dispatch_profile import SCHEMA_VERSION as DISPATCH_SCHEMA, _infer_chip_from_device_name
 from .engine_profile import parse_shader_intervals
 from .stream_xray import parse_timeline_jsonl, summarize_metal4_dispatches
 from .msl_source import mask_noncode
@@ -63,7 +65,8 @@ def compact_air_summary(profile: AIRKernelProfile | dict[str, Any]) -> dict[str,
         "unspecialized_fc",
         "unresolved_function_constants",
     )
-    return {k: d.get(k) for k in keys if d.get(k) not in (None, [], {}, 0, False) or k in (
+    return {k: d.get(k) for k in keys if d.get(k) not in (None, [], {}, 0, False)
+            or (k == "pso_static_tg_bytes" and d.get(k) == 0) or k in (
         "function_name", "eligible_for_ranking", "static_tg_bytes", "est_live_regs_32b", "max_vec_load_bytes",
     )}
 
@@ -502,24 +505,34 @@ def _resolve_kernel_source(kernel_name: str, symbol_index: dict[str, Path]) -> t
     return None, kernel_name
 
 
-def _validate_kernel_row(raw: Any, index: int) -> dict[str, Any]:
+def _validate_kernel_row(raw: Any, index: int, *, dispatch: bool = False) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError(f"trace kernels[{index}] must be a JSON object")
     name = raw.get("name")
     if not isinstance(name, str) or not name.strip():
         raise ValueError(f"trace kernels[{index}] requires a non-empty string 'name'")
 
-    def _num(key: str, default: float = 0.0) -> float:
-        val = raw.get(key, default)
+    def _num(key: str) -> float:
+        val = raw.get(key)
         if val is None or isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) < 0:
             raise ValueError(f"trace kernels[{index}] has invalid numeric field {key!r}")
         return float(val)
 
-    samples_raw = raw.get("samples", 0)
+    if dispatch:
+        share = _num("share_pct") / 100.0
+        seconds = _num("gpu_ms") / 1000.0
+        samples_raw = raw.get("calls")
+        raw = {**raw, "grid": raw.get("sample_grid"), "tg": raw.get("sample_tg"),
+               "pso_max_threads_per_tg": raw.get("max_threads_per_tg"),
+               "pso_static_tg_bytes": raw.get("static_tg_bytes")}
+    else:
+        share = _num("share")
+        seconds = _num("seconds")
+        samples_raw = raw.get("samples", 0)
+    if share > 1:
+        raise ValueError(f"trace kernels[{index}] share exceeds 100%")
     if isinstance(samples_raw, bool) or not isinstance(samples_raw, int) or samples_raw < 0:
         raise ValueError(f"trace kernels[{index}] has invalid integer field 'samples'")
-    share = _num("share", 0.0)
-    seconds = _num("seconds", 0.0)
     avg_us = _num("avg_us") if "avg_us" in raw and raw["avg_us"] is not None else (
         (seconds * 1e6 / samples_raw) if samples_raw > 0 else 0.0
     )
@@ -556,7 +569,15 @@ def _validate_kernel_row(raw: Any, index: int) -> dict[str, Any]:
         out_row["pso_max_threads_per_tg"] = raw["pso_max_threads_per_tg"]
     if type(raw.get("pso_static_tg_bytes")) is int and raw["pso_static_tg_bytes"] >= 0:
         out_row["pso_static_tg_bytes"] = raw["pso_static_tg_bytes"]
-    for opt_k in ("grid", "tg", "phases", "device_family"):
+    for dim in ("grid", "tg"):
+        dims = raw.get(dim)
+        if dims is None or (dispatch and dims == [0, 0, 0]):
+            continue
+        if (not isinstance(dims, list) or not 1 <= len(dims) <= 3
+                or any(type(x) is not int or x <= 0 for x in dims)):
+            raise ValueError(f"trace kernels[{index}] has invalid {dim} dimensions")
+        out_row[dim] = dims
+    for opt_k in ("phases", "device_family", "mixed_geometry", "mixed_pso"):
         if raw.get(opt_k) is not None:
             out_row[opt_k] = raw[opt_k]
     return out_row
@@ -633,7 +654,7 @@ def analyze_trace_hotspots(
     *,
     top: int = 8,
     min_share: float = 0.0,
-    chip_id: str = "m5_max_40c",
+    chip_id: str | None = None,
     include_dirs: Sequence[str] = (),
     defines: Sequence[str] = (),
     function_constants: dict[int, bool | int | float] | None = None,
@@ -653,7 +674,24 @@ def analyze_trace_hotspots(
     if isinstance(min_share, bool) or not isinstance(min_share, (int, float)) or not (0.0 <= float(min_share) <= 1.0):
         raise ValueError("min_share must be in [0.0, 1.0]")
     trace = _load_trace_kernels(trace_path, pid=pid, start_after=start_after, end_before=end_before, phase=phase)
-    validated_kernels = [_validate_kernel_row(k, idx) for idx, k in enumerate(trace.get("kernels", []))]
+    dispatch = trace.get("schema_version") == DISPATCH_SCHEMA
+    recorded_family = None
+    if dispatch:
+        total_ms = trace.get("total_gpu_ms")
+        if type(total_ms) not in (int, float) or not math.isfinite(total_ms) or total_ms < 0:
+            raise ValueError("dispatch profile requires finite nonnegative total_gpu_ms")
+        trace["total_seconds"] = total_ms / 1000.0
+        recorded = trace.get("chip") or {}
+        if not isinstance(recorded, dict):
+            raise ValueError("dispatch profile chip must be an object")
+        device = _infer_chip_from_device_name(str(trace.get("device_name") or ""))
+        recorded_family = device.gpu_family if device else recorded.get("gpu_family")
+        if chip_id is None:
+            chip_id = recorded.get("chip_id") or (device.chip_id if device else None)
+            if chip_id is not None and not isinstance(chip_id, str):
+                raise ValueError("dispatch profile chip_id must be a string")
+    validated_kernels = [_validate_kernel_row(k, idx, dispatch=dispatch)
+                         for idx, k in enumerate(trace["kernels"])]
     chip = resolve_chip_profile(chip_id)
     inc = normalize_include_dirs(include_dirs)
     defs = normalize_defines(defines)
@@ -676,6 +714,7 @@ def analyze_trace_hotspots(
             capture_keys.discard(kstr)
     symbol_index = index_metal_sources(source_dirs)
 
+    validated_kernels.sort(key=lambda k: (-k["share"], -k["seconds"]))
     selected = [k for k in validated_kernels if k["share"] >= float(min_share)][:top]
 
     # Cache compiled AIR per (source file, typed specialized FC tuple) so bool/int/float tiers never collide.
@@ -697,6 +736,18 @@ def analyze_trace_hotspots(
             "avg_us": round(k["avg_us"], 2),
             "source_file": str(src_path) if src_path else None,
         }
+        # Only a ceiling for the profiled GPU time. CPU work and overlap are unknown.
+        row["max_gpu_speedup"] = round(1 / (1 - k["share"]), 3) if k["share"] < 1 else None
+        for key in ("grid", "tg", "mixed_geometry", "mixed_pso"):
+            if key in k:
+                row[key] = k[key]
+        if dispatch:
+            row["geometry_source"] = "sample"
+        if k.get("pso_max_threads_per_tg") is not None or k.get("pso_static_tg_bytes") is not None:
+            row["dispatch_pso" if dispatch else "live_m4_pso"] = {
+                key: k[key] for key in ("pso_max_threads_per_tg", "pso_static_tg_bytes", "grid", "tg", "phases")
+                if key in k
+            }
         if src_path is None:
             row["status"] = "source_not_found"
             unmatched_count += 1
@@ -725,12 +776,6 @@ def analyze_trace_hotspots(
             merged.update(eff_fc)
             eff_fc = merged
             fc_source = f"timeline_m4+{fc_source}"
-        if k.get("pso_max_threads_per_tg") is not None or k.get("pso_static_tg_bytes") is not None:
-            row["live_m4_pso"] = {
-                key_p: k[key_p]
-                for key_p in ("pso_max_threads_per_tg", "pso_static_tg_bytes", "grid", "tg", "phases")
-                if k.get(key_p) is not None
-            }
         mat_unset = bool(fc_source and fc_source.split("+", 1)[0] in ("capture", "per_kernel_json", "timeline_m4"))
         cache_key = (
             src_path,
@@ -835,11 +880,11 @@ def analyze_trace_hotspots(
                 if air.pso_reflection_device:
                     row["pso_reflection_device"] = air.pso_reflection_device
             elif k.get("pso_max_threads_per_tg") is not None or k.get("pso_static_tg_bytes") is not None:
-                rec_dev_fam = k.get("device_family")
-                m4_family_ok = chip.gpu_family in ("apple9", "apple10") and (
-                    not rec_dev_fam or rec_dev_fam == chip.gpu_family
-                )
-                if fc_source in (None, "timeline_m4") and not defs and m4_family_ok:
+                rec_dev_fam = recorded_family if dispatch else k.get("device_family")
+                family_ok = (rec_dev_fam == chip.gpu_family if dispatch else
+                             chip.gpu_family in ("apple9", "apple10") and
+                             (not rec_dev_fam or rec_dev_fam == chip.gpu_family))
+                if fc_source in (None, "timeline_m4") and not defs and family_ok:
                     if k.get("pso_max_threads_per_tg") is not None:
                         air.pso_max_threads_per_tg = int(k["pso_max_threads_per_tg"])
                     if k.get("pso_static_tg_bytes") is not None:
@@ -850,8 +895,11 @@ def analyze_trace_hotspots(
                             "ensure --chip matches the GPU family that recorded the timeline."
                         )
                 else:
-                    row["pso_skipped_reason"] = "TIMELINE_M4_CHIP_OR_OPTION_MISMATCH"
+                    row["pso_skipped_reason"] = ("DISPATCH_CHIP_OR_OPTION_MISMATCH" if dispatch
+                                                 else "TIMELINE_M4_CHIP_OR_OPTION_MISMATCH")
 
+        if "grid" in k and "tg" in k:
+            row["dispatch_flags"] = sorted(dispatch_flags(air, chip, math.prod(k["tg"]), math.prod(k["grid"])))
         analyzed_count += 1
         row["status"] = "ok"
         row["air"] = compact_air_summary(air) if summary_only else air.to_dict()
@@ -863,6 +911,7 @@ def analyze_trace_hotspots(
         "trace_path": str(Path(trace_path).expanduser().resolve()),
         "chip": chip.chip_id,
         "total_seconds": trace.get("total_seconds", 0.0),
+        **({"attribution_mode": trace.get("attribution_mode", "unknown")} if dispatch else {}),
         "indexed_symbols": len(symbol_index),
         "analyzed_count": analyzed_count,
         "unmatched_count": unmatched_count,
