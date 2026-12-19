@@ -43,8 +43,13 @@ Limits:
 - The known-speedups corpus ran while this review's other jobs were loading the same Mac (load
   average 10–46). That load is what tripped the quiet-host gate, so "0 of 5 accepted" shows the
   gate's behaviour under load, not on an idle machine.
-- The full unit suite was started for this review but had not finished when this was written,
-  so no pass/fail result is recorded here.
+- The full unit suite ran 1,960 tests in about 26 minutes with 2 errors and 83 skipped. Both
+  errors were a machine toolchain mismatch, not a code defect: Command Line Tools 27.2 under
+  Xcode 27.3 made `xcrun --show-sdk-version` fail in `_resolve_local_clang_toolchain`
+  (`autotuner.py:247`), which errored `test_native_runner.TestNativeRunner` at class setup and
+  one `test_runtime_safety` test. After updating Command Line Tools to 27.3, those two groups
+  pass (41 native runner tests and the runtime-safety cache test). The full suite was not rerun
+  after the update.
 - Not reviewed in depth: `optimization_report.py`, `capture_corpus.py`, `experiments.py`,
   `workload.py`, `diff_tester.py`, `thermal_guard.py`, `llmprobe_runner.py`.
 
