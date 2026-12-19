@@ -102,6 +102,8 @@ PYTHONPATH=src /usr/bin/python3 -m unittest discover -s tests -p "test_*.py" -v
 
 The [December 2026 correctness review](docs/reviews/2026-12-11/README.md) documents 16 resolved verification findings, standalone regression probes (`docs/reviews/2026-12-11/review_probes.py`), and permanent CI regression tests (`tests/test_review_2026_12_11.py`).
 
+The [optimization review follow-up](docs/reviews/2026-12-18-optimization-fixes.md) explains how to interpret dispatch timing, which training failures a search can recover from, and how macOS attributes library samples.
+
 ### Worker and compiler hosts
 
 Host names are machine-specific, so they come from the environment rather than the source. Host names
@@ -567,10 +569,12 @@ publication can leave a provisional row or stale receipt hash, never a successfu
 history-row verdict. Existing SQLite database and journal files are secured before
 private evidence is appended.
 
-Screening rankings are exploratory, not statistically verified speedups. Only one
-top-ranked candidate is selected for fresh A/A-controlled confirmation across all
-required cases. Failed confirmation does not trigger trying the next ranked
-candidate. A confirmed kernel candidate still has `accepted_optimization: false`:
+Screening rankings are exploratory. By default, a top-ranked candidate with a
+screening speedup above 1× gets fresh A/A-controlled confirmation across all
+required cases. Set `"screen_only": true` in the search manifest to stop after
+ranking. In that mode, `selected_finalist` and `confirmed_kernel_candidate` stay
+null even when the search succeeds. If confirmation fails, the search stops
+without trying the next candidate. A confirmed kernel candidate still has `accepted_optimization: false`:
 build and test it with `engine-benchmark` before claiming an inference improvement.
 Repeated identical recordings do not establish broader correctness. These bundles
 contain private input/weight bytes and require their recorded toolchain for

@@ -85,6 +85,13 @@ Requires macOS or Linux with Clang (`/usr/bin/clang`) and Python 3.9+. Rust anal
 
 Energy and unavailable memory-probe cycle latencies are nullable: unavailable telemetry is not a measured zero. Wall-time memory latency remains usable without PMU cycles. A CPU profile is a static model, not a promise that the host exposes counters. Unknown CPU names are errors; use a listed ID or explicit alias.
 
+On macOS, `hunt --stdin` reopens the frozen input from the beginning for both
+the counter probe and the sampled run. In the hotspot table, a caller's
+exclusive share includes samples spent in system helpers it called. For example,
+if `scan` calls `memcmp`, inspect the call site in `scan` before rewriting its
+loop. The [attribution notes](reviews/2026-12-18-optimization-fixes.md#cpu-hotspots)
+explain how nested calls and blocked stacks affect the estimate.
+
 ```bash
 pip install -e .
 
