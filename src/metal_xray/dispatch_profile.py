@@ -275,6 +275,8 @@ def parse_dispatch_report(
 
     device_name = str(data.get("device_name") or "")
     chip_prof = _resolve_chip(chip, device_name=device_name)
+    device = _infer_chip_from_device_name(device_name)
+    family_matches = device is None or device.gpu_family == chip_prof.gpu_family
 
     total_gpu_ms = float(data.get("total_gpu_ms") or 0.0)
     total_dispatches = int(data.get("total_dispatches", data.get("dispatch_count", 0)) or 0)
@@ -301,6 +303,8 @@ def parse_dispatch_report(
         sample_grid = _coerce_dim3(item.get("sample_grid"))
         sample_tg = _coerce_dim3(item.get("sample_tg"))
 
+        if not 0 <= exact_cb_calls <= calls:
+            raise ValueError("exact_cb_calls must be between zero and calls")
         total_exact_calls += exact_cb_calls
         total_kernel_calls += calls
 
@@ -324,7 +328,9 @@ def parse_dispatch_report(
                 "avg_tgs_per_call": round(avg_tgs, 2),
                 "static_tg_bytes": static_tg_bytes,
                 "max_threads_per_tg": max_threads_per_tg,
-                "pso_thread_cap": pso_thread_cap_flag(max_threads_per_tg, chip_prof),
+                "pso_thread_cap": (pso_thread_cap_flag(max_threads_per_tg, chip_prof)
+                                   if family_matches and not item.get("mixed_pso") else None),
+                **{key: True for key in ("mixed_pso", "mixed_geometry") if item.get(key) is True},
                 "simd_width": simd_width,
                 "sample_grid": sample_grid,
                 "sample_tg": sample_tg,
@@ -345,6 +351,9 @@ def parse_dispatch_report(
         attribution_mode = "cb_weighted"
 
     sram_summary_notes: list[str] = []
+    if not family_matches:
+        sram_summary_notes.append("DEVICE_MISMATCH — requested chip family differs from the recorded device. "
+                                  "Thread-cap advice withheld.")
     if chip_prof.has_dynamic_caching:
         sram_summary_notes.append(
             f"{chip_prof.display_name} ({chip_prof.gpu_family.upper()}) uses Dynamic Caching "
@@ -359,7 +368,7 @@ def parse_dispatch_report(
         )
 
     for k in enriched[:10]:
-        if k["static_tg_bytes"] > 8192:
+        if not k.get("mixed_pso") and k["static_tg_bytes"] > 8192:
             sram_summary_notes.append(
                 f"`{short_kernel_name(k['name'], 48)}` ({k['share_pct']:.1f}% GPU): {k['sram_note']}"
             )
@@ -468,8 +477,8 @@ def render_dispatch_markdown(report: dict[str, Any], *, top_n: int = 25) -> str:
                 f"{k['avg_tgs_per_call']:.1f}",
                 _fmt_dim3(k.get("sample_grid") or [0, 0, 0]),
                 _fmt_dim3(k.get("sample_tg") or [0, 0, 0]),
-                str(k.get("tg_occupancy_tier") or "0 B"),
-                str(k.get("max_threads_per_tg") or 0),
+                "mixed" if k.get("mixed_pso") else str(k.get("tg_occupancy_tier") or "0 B"),
+                "mixed" if k.get("mixed_pso") else str(k.get("max_threads_per_tg") or 0),
             ]
         )
 
@@ -492,8 +501,8 @@ def render_dispatch_markdown(report: dict[str, Any], *, top_n: int = 25) -> str:
 
     if report.get("attribution_mode") != "exact_per_op":
         lines.append(
-            "> Note: Multiple dispatches shared command buffers, so GPU time was divided evenly per CB. "
-            "For MLX, `--per-op` requests one operation per buffer. Check the observed exact CB ratio."
+            "> Some dispatches lack individual timings. Time for shared command buffers was divided evenly. "
+            "For MLX, `--per-op` sets `MLX_MAX_OPS_PER_BUFFER=1`. Check the observed exact CB ratio."
         )
         lines.append("")
 

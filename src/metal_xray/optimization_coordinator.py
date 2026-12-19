@@ -1580,13 +1580,21 @@ def _inconclusive_served(exc):
                                   "served thermal or power state is unavailable or unsuitable")
 
 
+def _published_search_failure(result):
+    """A rejected training search must still have a complete, authoritative receipt."""
+    return (result.get("kind") == "capture_candidate_search" and result.get("ok") is False
+            and result.get("screen_only") is True and result.get("publication_complete") is True
+            and result.get("database_authority") == "evidence_only" and bool(result.get("errors")))
+
+
 def _training_complete(rounds):
     """Allow a failed proposal batch or failed search alongside usable training.
 
     Budget, artifact and integrity errors still invalidate the run. A failed
     batch never contributes a candidate, even if it retained partial results.
     """
-    if not any(not r["errors"] for r in rounds):
+    if any(r["errors"] for r in rounds) and _selected(rounds) is None:
+        # An incomplete campaign cannot establish that there was no gain.
         return False
     for receipt in rounds:
         errors = receipt["errors"]
@@ -1598,7 +1606,7 @@ def _training_complete(rounds):
                 and (not generation.get("owned_process_started") or generation.get("owned_process_exited"))):
             continue
         if (len(errors) == 1 and errors[0].startswith("training capture search failed: ")
-                and receipt.get("search", {}).get("ok") is False):
+                and receipt.get("search", {}).get("published_failure") is True):
             continue
         return False
     return True
@@ -1686,9 +1694,12 @@ def _verify_receipt(receipt, directory, manifest, runtime_seen):
     for stored, actual in zip(receipt["attempts"], expected):
         if any(stored.get(key) != actual.get(key) for key in derived):
             raise ValueError("round ranking/evidence decision drift")
+    if result is None and receipt.get("search"):
+        raise ValueError("missing round search evidence")
     if result is not None:
         summary = receipt.get("search", {})
-        if (summary.get("ok") != (result.get("ok") is True)
+        if (summary.get("published_failure", False) is not _published_search_failure(result)
+                or summary.get("ok") != (result.get("ok") is True)
                 or summary.get("exploratory_confirmed_candidate") != result.get("confirmed_kernel_candidate")
                 or (not _authoritative(result) and not receipt["errors"])):
             raise ValueError("round search status decision drift")
@@ -2009,6 +2020,7 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                         receipt["search"]["wall_seconds"] = time.monotonic() - search_started
                         receipt["search"]["resources"] = result.get("resources", {})
                         if not _authoritative(result):
+                            receipt["search"]["published_failure"] = _published_search_failure(result)
                             receipt["errors"].append("training capture search failed: " + str(result.get("errors", []))[:4096])
                 except _ResumeIntegrityError:
                     raise

@@ -51,6 +51,8 @@ struct DispatchStat {
     NSUInteger simd_width = 0;
     NSUInteger sample_grid[3] = {0, 0, 0};
     NSUInteger sample_tg[3] = {0, 0, 0};
+    bool mixed_pso = false;
+    bool mixed_geometry = false;
     double gpu_ms = 0.0;
 };
 
@@ -263,6 +265,14 @@ static void record_dispatch(id enc, MTLSize grid, MTLSize tg, bool is_threads) {
         ds.sample_tg[0] = tg.width;
         ds.sample_tg[1] = tg.height;
         ds.sample_tg[2] = tg.depth;
+    } else {
+        // Different specializations can share a function name. Retain the
+        // first sample, but do not present its limits as common to them all.
+        const auto &pso = eit->second.cur_pso;
+        ds.mixed_pso |= ds.max_threads != pso.max_threads || ds.static_tg != pso.static_tg ||
+                        ds.simd_width != pso.simd_width;
+        ds.mixed_geometry |= ds.sample_grid[0] != gx || ds.sample_grid[1] != gy || ds.sample_grid[2] != gz ||
+                             ds.sample_tg[0] != tg.width || ds.sample_tg[1] != tg.height || ds.sample_tg[2] != tg.depth;
     }
 }
 
@@ -416,6 +426,7 @@ static bool write_json_report_locked(ProfState *st, const char *path) {
             "    {\"name\": \"%s\", \"gpu_ms\": %.6f, \"share_pct\": %.3f, \"avg_us\": %.3f, "
             "\"calls\": %llu, \"exact_cb_calls\": %llu, \"total_tgs\": %llu, "
             "\"static_tg_bytes\": %lu, \"max_threads_per_tg\": %lu, \"simd_width\": %lu, "
+            "\"mixed_pso\": %s, \"mixed_geometry\": %s, "
             "\"sample_grid\": [%lu, %lu, %lu], \"sample_tg\": [%lu, %lu, %lu]}%s\n",
             json_escape(name).c_str(),
             s.gpu_ms,
@@ -427,6 +438,8 @@ static bool write_json_report_locked(ProfState *st, const char *path) {
             (unsigned long)s.static_tg,
             (unsigned long)s.max_threads,
             (unsigned long)s.simd_width,
+            s.mixed_pso ? "true" : "false",
+            s.mixed_geometry ? "true" : "false",
             (unsigned long)s.sample_grid[0],
             (unsigned long)s.sample_grid[1],
             (unsigned long)s.sample_grid[2],

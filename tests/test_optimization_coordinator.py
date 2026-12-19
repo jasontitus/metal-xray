@@ -1521,6 +1521,19 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertFalse(report["accepted_optimization"])
         self.assertEqual(self.run_coordinator(resume=True), report)
 
+    def test_unpublished_failure_blocks_finalization_even_with_a_clean_winner(self):
+        def failed_second(request, result):
+            if len(self.searches) == 2:
+                result.update(ok=False, publication_complete=False, errors=["database publication failed"])
+            return result
+        self.result_override = failed_second
+        report = self.run_coordinator()
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["verdict"], "EVIDENCE_FAILED")
+        self.assertIsNone(report["selected_finalist"])
+        self.assertEqual(len(self.searches), 2)
+        self.assertEqual(self.run_coordinator(resume=True), report)
+
     def test_operational_search_failure_is_not_reported_as_completed_no_gain(self):
         def failed(request, result):
             result.update(ok=False, confirmed_kernel_candidate=None, errors=["GPU lock timed out"])

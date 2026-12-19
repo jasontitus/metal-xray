@@ -577,7 +577,15 @@ def _validate_kernel_row(raw: Any, index: int, *, dispatch: bool = False) -> dic
                 or any(type(x) is not int or x <= 0 for x in dims)):
             raise ValueError(f"trace kernels[{index}] has invalid {dim} dimensions")
         out_row[dim] = dims
-    for opt_k in ("phases", "device_family", "mixed_geometry", "mixed_pso"):
+    for opt_k in ("mixed_geometry", "mixed_pso"):
+        if type(raw.get(opt_k, False)) is not bool:
+            raise ValueError(f"trace kernels[{index}] has invalid {opt_k} flag")
+        if raw.get(opt_k):
+            out_row[opt_k] = True
+    if out_row.get("mixed_pso"):
+        out_row.pop("pso_max_threads_per_tg", None)
+        out_row.pop("pso_static_tg_bytes", None)
+    for opt_k in ("phases", "device_family"):
         if raw.get(opt_k) is not None:
             out_row[opt_k] = raw[opt_k]
     return out_row
@@ -898,7 +906,7 @@ def analyze_trace_hotspots(
                     row["pso_skipped_reason"] = ("DISPATCH_CHIP_OR_OPTION_MISMATCH" if dispatch
                                                  else "TIMELINE_M4_CHIP_OR_OPTION_MISMATCH")
 
-        if "grid" in k and "tg" in k:
+        if "grid" in k and "tg" in k and not k.get("mixed_geometry"):
             row["dispatch_flags"] = sorted(dispatch_flags(air, chip, math.prod(k["tg"]), math.prod(k["grid"])))
         analyzed_count += 1
         row["status"] = "ok"

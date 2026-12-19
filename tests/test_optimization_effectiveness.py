@@ -76,6 +76,19 @@ class OptimizationEffectivenessTests(unittest.TestCase):
         self.air.pso_static_tg_bytes = 0
         self.assertFalse(reporting._hotspot_findings(self.air.to_dict(), chip="m2_max_38c"))
 
+    def test_mixed_dispatch_metadata_cannot_supply_pipeline_or_geometry_findings(self):
+        (self.root / "k.metal").write_text("kernel void hot() {}")
+        data = self.dispatch()
+        data["kernels"][0].update(mixed_pso=True, mixed_geometry=True)
+        data = dispatch_profile.parse_dispatch_report(data)
+        self.assertNotIn("PSO_THREAD_CAP", dispatch_profile.render_dispatch_markdown(data))
+        row = self.analyze(data)["hotspots"][0]
+        self.assertIsNone(row["air"]["pso_max_threads_per_tg"])
+        self.assertIsNone(row["air"]["pso_static_tg_bytes"])
+        self.assertNotIn("dispatch_flags", row)
+        self.assertTrue(row["mixed_geometry"])
+        self.assertTrue(row["mixed_pso"])
+
     def test_cross_family_dispatch_limits_withheld(self):
         (self.root / "k.metal").write_text("kernel void hot() {}")
         row = self.analyze(self.dispatch(), chip_id="m4_pro_14c")["hotspots"][0]
