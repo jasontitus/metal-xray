@@ -296,8 +296,9 @@ def parse_dispatch_report(
         gpu_ms = float(item.get("gpu_ms", item.get("cb_weighted_gpu_ms", 0.0)) or 0.0)
         calls = int(item.get("calls") or 0)
         exact_cb_calls = int(item.get("exact_cb_calls") or 0)
-        total_tgs = int(item.get("total_tgs") or 0)
-        static_tg_bytes = int(item.get("static_tg_bytes") or 0)
+        # An indirect dispatch makes the aggregate group count unknowable at encode time.
+        total_tgs = int(item["total_tgs"]) if item.get("total_tgs") is not None else None
+        static_tg_bytes = int(item["static_tg_bytes"]) if item.get("static_tg_bytes") is not None else None
         max_threads_per_tg = int(item.get("max_threads_per_tg") or 0)
         simd_width = int(item.get("simd_width") or 0)
         sample_grid = _coerce_dim3(item.get("sample_grid"))
@@ -310,11 +311,12 @@ def parse_dispatch_report(
 
         share_pct = (100.0 * gpu_ms / total_gpu_ms) if total_gpu_ms > 0.0 else 0.0
         avg_us = (gpu_ms * 1000.0 / calls) if calls > 0 else 0.0
-        avg_tgs = (float(total_tgs) / calls) if calls > 0 else 0.0
+        avg_tgs = total_tgs / calls if total_tgs is not None and calls > 0 else None
 
-        sram_tier = tg_occupancy_tier(static_tg_bytes, chip=chip_prof)
-        sram_note = describe_sram_occupancy(static_tg_bytes, chip_prof)
-        low_grid_warning = bool(calls > 0 and avg_tgs > 0.0 and avg_tgs < chip_prof.gpu_cores and share_pct >= 2.0)
+        sram_known = static_tg_bytes is not None and not item.get("mixed_pso")
+        sram_tier = tg_occupancy_tier(static_tg_bytes, chip=chip_prof) if sram_known else None
+        sram_note = describe_sram_occupancy(static_tg_bytes, chip_prof) if sram_known else None
+        low_grid_warning = avg_tgs is not None and 0 < avg_tgs < chip_prof.gpu_cores and share_pct >= 2.0
 
         enriched.append(
             {
@@ -325,7 +327,7 @@ def parse_dispatch_report(
                 "calls": calls,
                 "exact_cb_calls": exact_cb_calls,
                 "total_tgs": total_tgs,
-                "avg_tgs_per_call": round(avg_tgs, 2),
+                "avg_tgs_per_call": round(avg_tgs, 2) if avg_tgs is not None else None,
                 "static_tg_bytes": static_tg_bytes,
                 "max_threads_per_tg": max_threads_per_tg,
                 "pso_thread_cap": (pso_thread_cap_flag(max_threads_per_tg, chip_prof)
@@ -368,7 +370,7 @@ def parse_dispatch_report(
         )
 
     for k in enriched[:10]:
-        if not k.get("mixed_pso") and k["static_tg_bytes"] > 8192:
+        if k["sram_note"] and k["static_tg_bytes"] > 8192:
             sram_summary_notes.append(
                 f"`{short_kernel_name(k['name'], 48)}` ({k['share_pct']:.1f}% GPU): {k['sram_note']}"
             )
@@ -474,10 +476,10 @@ def render_dispatch_markdown(report: dict[str, Any], *, top_n: int = 25) -> str:
                 f"{k['share_pct']:.1f}%",
                 f"{k['calls']:,}",
                 f"{k['avg_us']:.1f}",
-                f"{k['avg_tgs_per_call']:.1f}",
-                _fmt_dim3(k.get("sample_grid") or [0, 0, 0]),
+                f"{k['avg_tgs_per_call']:.1f}" if k.get("avg_tgs_per_call") is not None else "unknown",
+                _fmt_dim3(k["sample_grid"]) if any(k.get("sample_grid") or []) else "unknown",
                 _fmt_dim3(k.get("sample_tg") or [0, 0, 0]),
-                "mixed" if k.get("mixed_pso") else str(k.get("tg_occupancy_tier") or "0 B"),
+                "mixed" if k.get("mixed_pso") else str(k.get("tg_occupancy_tier") or "unknown"),
                 "mixed" if k.get("mixed_pso") else str(k.get("max_threads_per_tg") or 0),
             ]
         )

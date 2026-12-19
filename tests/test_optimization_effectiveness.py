@@ -70,6 +70,23 @@ class OptimizationEffectivenessTests(unittest.TestCase):
         self.assertEqual(report["attribution_mode"], "mixed_cb_weighted")
         self.assertIn("divided evenly", dispatch_profile.render_dispatch_markdown(report))
 
+    def test_indirect_grid_and_missing_sram_stay_unknown(self):
+        (self.root / "k.metal").write_text("kernel void hot() {}")
+        report = dispatch_profile.parse_dispatch_report({
+            "device_name": "Apple M2 Max", "total_gpu_ms": 1,
+            "kernels": [{"name": "hot", "gpu_ms": 1, "calls": 2, "total_tgs": None,
+                         "sample_grid": [0, 0, 0], "sample_tg": [32, 1, 1]}]})
+        kernel = report["kernels"][0]
+        self.assertIsNone(kernel["avg_tgs_per_call"])
+        self.assertFalse(kernel["low_grid_warning"])
+        self.assertIsNone(kernel["sram_note"])
+        self.assertNotIn("0x0x0", dispatch_profile.render_dispatch_markdown(report))
+        row = self.analyze(report)["hotspots"][0]
+        self.assertEqual(row["samples"], 2)
+        self.assertNotIn("grid", row)
+        self.assertNotIn("dispatch_flags", row)
+        self.assertIsNone(row["air"]["pso_static_tg_bytes"])
+
     def test_reflected_zero_and_absent_limits_are_distinct(self):
         self.air.static_tg_bytes = 18000
         self.assertTrue(reporting._hotspot_findings(self.air.to_dict(), chip="m2_max_38c"))
