@@ -4312,15 +4312,51 @@ def parse_air_llvm_ir(
         fp_bitcast_origins: dict[str, set[str]] = {}
         nan_checked: set[str] = set(init_nan_checked)
         and_align_regs: dict[str, tuple[set[str], int]] = {}
-        cmp_align_regs: dict[str, tuple[set[str], int, bool]] = {}  # reg -> (buffers, align_bytes, true_is_aligned)
+        true_align_guards: dict[str, dict[str, int]] = {}
+        false_align_guards: dict[str, dict[str, int]] = {}
         lbl_set = fn_info.label_set
 
-        for _ in range(3):
+        def _merge_al_max(a: dict[str, int], b: dict[str, int]) -> dict[str, int]:
+            out = dict(a)
+            for k_a, v_a in b.items():
+                out[k_a] = max(out.get(k_a, 0), v_a)
+            return out
+
+        def _extract_reg(frag: str) -> str | None:
+            m_er = re.search(r"(%[A-Za-z0-9_$.]+)\s*$", frag.strip())
+            if not m_er:
+                return None
+            r_er = m_er.group(1)
+            return None if (r_er[1:] in lbl_set or r_er in fn_info.type_names) else r_er
+
+        def _is_nan_safe_air(r_chk: str) -> bool:
+            if r_chk in nan_checked:
+                return True
+            roots = fp_roots.get(r_chk, set()) - {r_chk}
+            return bool(roots) and all(rt in nan_checked for rt in roots)
+
+        def _mark_nan_checked_air(r_chk: str) -> None:
+            nan_checked.add(r_chk)
+            roots = fp_roots.get(r_chk, set()) - {r_chk}
+            if len(roots) == 1:
+                nan_checked.update(roots)
+
+        for _ in range(8):
+            snap_b = (
+                sum(len(v) for v in ptr_origins.values()),
+                sum(len(v) for v in int_ptr_origins.values()),
+                len(and_align_regs),
+                sum(len(v) for v in true_align_guards.values()),
+                sum(len(v) for v in false_align_guards.values()),
+                len(nan_checked),
+                sum(len(v) for v in fp_roots.values()),
+                sum(len(v) for v in fp_bitcast_origins.values()),
+            )
             for _, insns_f in fn_info.blocks:
                 for ins_f in insns_f:
                     lm_f = re.match(r"^(%[A-Za-z0-9_$.]+)\s*=\s*(.+)$", ins_f)
                     lhs_f = lm_f.group(1) if lm_f else None
-                    rhs_f = lm_f.group(2) if lm_f else ins_f
+                    rhs_f = (lm_f.group(2) if lm_f else ins_f).split(", !", 1)[0].strip()
                     if rhs_f.startswith("phi "):
                         ops_f = re.findall(r"\[\s*(%[A-Za-z0-9_$.]+)\s*,", rhs_f)
                     else:
@@ -4334,7 +4370,7 @@ def parse_air_llvm_ir(
                             if ops_f and ops_f[0] in ptr_origins:
                                 ptr_origins.setdefault(lhs_f, set()).update(ptr_origins[ops_f[0]])
                         elif rhs_f.startswith(("bitcast ", "addrspacecast ")):
-                            to_m = re.search(r"\bto\s+(.+?)\s*(?:,\s*!.*)?$", rhs_f)
+                            to_m = re.search(r"\bto\s+(.+?)\s*$", rhs_f)
                             if ops_f and to_m and _is_ir_pointer_type(to_m.group(1)) and ops_f[0] in ptr_origins:
                                 ptr_origins.setdefault(lhs_f, set()).update(ptr_origins[ops_f[0]])
                             bm_fp = fp_bitcast_re.match(rhs_f)
@@ -4353,30 +4389,59 @@ def parse_air_llvm_ir(
                                     ptr_origins.setdefault(lhs_f, set()).update(ptr_origins[r_p])
                                 if r_p in int_ptr_origins:
                                     int_ptr_origins.setdefault(lhs_f, set()).update(int_ptr_origins[r_p])
-                            if ops_f and all((r_p in nan_checked) or bool(fp_roots.get(r_p, set()) & nan_checked) for r_p in ops_f):
+                            if ops_f and all(_is_nan_safe_air(r_p) for r_p in ops_f):
                                 nan_checked.add(lhs_f)
                         elif rhs_f.startswith("select "):
-                            val_ops = ops_f[1:] if len(ops_f) >= 3 else ops_f
+                            sel_parts_a = _split_top_level_commas(rhs_f)
+                            cond_a = _extract_reg(sel_parts_a[0]) if len(sel_parts_a) >= 3 else (ops_f[0] if ops_f else None)
+                            if len(sel_parts_a) >= 3 and re.match(r"^i1\b", sel_parts_a[1].strip()):
+                                t_arm_a, f_arm_a = sel_parts_a[1].strip(), sel_parts_a[2].strip()
+                                t_reg_a, f_reg_a = _extract_reg(t_arm_a), _extract_reg(f_arm_a)
+                                c_t = true_align_guards.get(cond_a or "", {})
+                                c_f = false_align_guards.get(cond_a or "", {})
+                                if f_reg_a is None and re.search(r"\b(?:false|0)\s*$", f_arm_a) and t_reg_a:
+                                    comb = _merge_al_max(c_t, true_align_guards.get(t_reg_a, {}))
+                                    if comb:
+                                        true_align_guards[lhs_f] = comb
+                                elif t_reg_a is None and re.search(r"\b(?:true|1|-1)\s*$", t_arm_a) and f_reg_a:
+                                    comb = _merge_al_max(c_f, false_align_guards.get(f_reg_a, {}))
+                                    if comb:
+                                        false_align_guards[lhs_f] = comb
+                            if len(sel_parts_a) >= 3:
+                                val_ops = [r_v for r_v in (_extract_reg(sel_parts_a[1]), _extract_reg(sel_parts_a[2])) if r_v]
+                                has_nonreg = len(val_ops) < 2
+                            else:
+                                val_ops = ops_f[1:] if len(ops_f) >= 3 else ops_f
+                                has_nonreg = False
                             for r_s in val_ops:
                                 if r_s in ptr_origins:
                                     ptr_origins.setdefault(lhs_f, set()).update(ptr_origins[r_s])
                                 if r_s in int_ptr_origins:
                                     int_ptr_origins.setdefault(lhs_f, set()).update(int_ptr_origins[r_s])
-                            if val_ops and all((r_s in nan_checked) or bool(fp_roots.get(r_s, set()) & nan_checked) for r_s in val_ops):
+                            if val_ops and not has_nonreg and all(_is_nan_safe_air(r_s) for r_s in val_ops):
                                 nan_checked.add(lhs_f)
-                        elif rhs_f.startswith(("add ", "sub ", "or ", "and ", "shl ", "lshr ", "ashr ", "zext ", "sext ", "trunc ", "extractelement ")):
+                        elif rhs_f.startswith(("add ", "sub ", "or ", "and ", "shl ", "lshr ", "ashr ", "zext ", "sext ", "trunc ", "extractelement ", "insertelement ")):
                             for r_i in ops_f:
                                 if r_i in int_ptr_origins:
                                     int_ptr_origins.setdefault(lhs_f, set()).update(int_ptr_origins[r_i])
                                 if r_i in fp_bitcast_origins:
                                     fp_bitcast_origins.setdefault(lhs_f, set()).update(fp_bitcast_origins[r_i])
-                            if rhs_f.startswith("and ") and ops_f and ops_f[0] in int_ptr_origins:
-                                mask_m = re.search(r",\s*(\d+)\s*$", rhs_f)
-                                if mask_m:
-                                    mask_v = int(mask_m.group(1))
-                                    align_v = mask_v + 1
-                                    if mask_v > 0 and (align_v & mask_v) == 0:
-                                        and_align_regs[lhs_f] = (set(int_ptr_origins[ops_f[0]]), align_v)
+                            if rhs_f.startswith("and "):
+                                if re.match(r"^and\s+i1\b", rhs_f) and len(ops_f) >= 2:
+                                    comb = _merge_al_max(true_align_guards.get(ops_f[0], {}), true_align_guards.get(ops_f[1], {}))
+                                    if comb:
+                                        true_align_guards[lhs_f] = comb
+                                elif ops_f and ops_f[0] in int_ptr_origins:
+                                    mask_m = re.search(r",\s*(\d+)\s*$", rhs_f)
+                                    if mask_m:
+                                        mask_v = int(mask_m.group(1))
+                                        align_v = mask_v + 1
+                                        if mask_v > 0 and (align_v & mask_v) == 0:
+                                            and_align_regs[lhs_f] = (set(int_ptr_origins[ops_f[0]]), align_v)
+                            elif rhs_f.startswith("or ") and re.match(r"^or\s+i1\b", rhs_f) and len(ops_f) >= 2:
+                                comb = _merge_al_max(false_align_guards.get(ops_f[0], {}), false_align_guards.get(ops_f[1], {}))
+                                if comb:
+                                    false_align_guards[lhs_f] = comb
                             elif rhs_f.startswith("shl ") and ops_f and ops_f[0] in int_ptr_origins:
                                 sh_m = re.match(r"^shl\s+(?:nuw\s+|nsw\s+)*i(32|64)\s+%[A-Za-z0-9_$.]+,\s*(\d+)\s*$", rhs_f)
                                 if sh_m:
@@ -4385,40 +4450,77 @@ def parse_air_llvm_ir(
                                         and_align_regs[lhs_f] = (set(int_ptr_origins[ops_f[0]]), 1 << (bw - sh_v))
                             elif rhs_f.startswith("extractelement ") and ops_f:
                                 fp_roots.setdefault(lhs_f, {lhs_f}).update({ops_f[0]} | fp_roots.get(ops_f[0], set()))
-                                if (ops_f[0] in nan_checked) or bool(fp_roots.get(ops_f[0], set()) & nan_checked):
+                                if _is_nan_safe_air(ops_f[0]):
                                     nan_checked.add(lhs_f)
+                            elif rhs_f.startswith("insertelement "):
+                                ins_p = _split_top_level_commas(rhs_f)
+                                vb_r = _extract_reg(ins_p[0]) if len(ins_p) >= 2 else None
+                                sc_r = _extract_reg(ins_p[1]) if len(ins_p) >= 2 else None
+                                for r_ie in (vb_r, sc_r):
+                                    if r_ie:
+                                        fp_roots.setdefault(lhs_f, {lhs_f}).update({r_ie} | fp_roots.get(r_ie, set()))
+                                if ((vb_r is None) or _is_nan_safe_air(vb_r)) and ((sc_r is None) or _is_nan_safe_air(sc_r)) and (vb_r or sc_r):
+                                    nan_checked.add(lhs_f)
+                        elif rhs_f.startswith("shufflevector "):
+                            sh_p = _split_top_level_commas(rhs_f)
+                            v_rs = [r_sv for r_sv in (_extract_reg(sh_p[0]) if sh_p else None, _extract_reg(sh_p[1]) if len(sh_p) >= 2 else None) if r_sv]
+                            for r_sv in v_rs:
+                                fp_roots.setdefault(lhs_f, {lhs_f}).update({r_sv} | fp_roots.get(r_sv, set()))
+                            if v_rs and all(_is_nan_safe_air(r_sv) for r_sv in v_rs):
+                                nan_checked.add(lhs_f)
                         elif rhs_f.startswith(("fpext ", "fptrunc ", "fneg ")):
                             if ops_f:
                                 fp_roots.setdefault(lhs_f, {lhs_f}).update({ops_f[0]} | fp_roots.get(ops_f[0], set()))
-                                if (ops_f[0] in nan_checked) or bool(fp_roots.get(ops_f[0], set()) & nan_checked):
+                                if _is_nan_safe_air(ops_f[0]):
                                     nan_checked.add(lhs_f)
 
                         if rhs_f.startswith("icmp "):
                             ic_zero = re.match(r"^icmp\s+(eq|ne)\s+i\d+\s+(%[A-Za-z0-9_$.]+),\s*0\b", rhs_f)
                             if ic_zero and ic_zero.group(2) in and_align_regs:
                                 bufs_a, al_bytes = and_align_regs[ic_zero.group(2)]
-                                cmp_align_regs[lhs_f] = (bufs_a, al_bytes, ic_zero.group(1) == "eq")
+                                gm_a = {b_a: al_bytes for b_a in bufs_a}
+                                if ic_zero.group(1) == "eq":
+                                    true_align_guards[lhs_f] = _merge_al_max(true_align_guards.get(lhs_f, {}), gm_a)
+                                else:
+                                    false_align_guards[lhs_f] = _merge_al_max(false_align_guards.get(lhs_f, {}), gm_a)
                             if nan_bitmask_re.search(rhs_f):
                                 for r_ic in ops_f:
                                     if r_ic in fp_bitcast_origins:
                                         for fp_r in fp_bitcast_origins[r_ic]:
-                                            nan_checked.add(fp_r)
-                                            nan_checked.update(fp_roots.get(fp_r, set()))
-                        elif rhs_f.startswith("fcmp ") and re.search(r"\bfcmp\s+(?:fast\s+|nnan\s+|ninf\s+|nsz\s+|arcp\s+|contract\s+|afn\s+|reassoc\s+)*(?:uno|ord)\b", rhs_f):
-                            for r_fc in ops_f:
-                                nan_checked.add(r_fc)
-                                nan_checked.update(fp_roots.get(r_fc, set()))
+                                            _mark_nan_checked_air(fp_r)
+                        elif rhs_f.startswith("fcmp "):
+                            fc_m = re.match(r"^fcmp\s+((?:(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc)\s+)*)(uno|ord)\b", rhs_f)
+                            if fc_m and not any(fl in fc_m.group(1).split() for fl in ("fast", "nnan")):
+                                for r_fc in ops_f:
+                                    _mark_nan_checked_air(r_fc)
 
-                    if "@air.isnan" in rhs_f or "@llvm.is.fpclass" in rhs_f:
+                    if "@air.isnan" in rhs_f:
                         for r_nan in ops_f:
-                            nan_checked.add(r_nan)
-                            nan_checked.update(fp_roots.get(r_nan, set()))
+                            _mark_nan_checked_air(r_nan)
+                    elif "@llvm.is.fpclass" in rhs_f:
+                        fpc_m = re.search(r"@llvm\.is\.fpclass\.[^(]+\((.+),\s*i\d+\s+(-?\d+)\s*\)", rhs_f)
+                        if fpc_m and (int(fpc_m.group(2)) & 3) != 0:
+                            for r_nan in _SSA_REG_RE.findall(fpc_m.group(1)):
+                                if r_nan[1:] not in lbl_set and r_nan not in fn_info.type_names:
+                                    _mark_nan_checked_air(r_nan)
+            snap_a = (
+                sum(len(v) for v in ptr_origins.values()),
+                sum(len(v) for v in int_ptr_origins.values()),
+                len(and_align_regs),
+                sum(len(v) for v in true_align_guards.values()),
+                sum(len(v) for v in false_align_guards.values()),
+                len(nan_checked),
+                sum(len(v) for v in fp_roots.values()),
+                sum(len(v) for v in fp_bitcast_origins.values()),
+            )
+            if snap_a == snap_b:
+                break
 
         block_guarded: dict[str, dict[str, int]] = {lbl_b: {} for lbl_b in fn_info.block_labels}
         for lbl_br, insns_br in fn_info.blocks:
             if not insns_br:
                 continue
-            term_br = insns_br[-1]
+            term_br = insns_br[-1].split(", !", 1)[0].strip()
             bm_br = re.match(
                 r"^br\s+i1\s+(%[A-Za-z0-9_$.]+),\s*label\s+%([A-Za-z0-9_$.]+),\s*label\s+%([A-Za-z0-9_$.]+)",
                 term_br,
@@ -4426,22 +4528,23 @@ def parse_air_llvm_ir(
             if not bm_br:
                 continue
             cond_r, t_lbl, f_lbl = bm_br.group(1), bm_br.group(2), bm_br.group(3)
-            if t_lbl == f_lbl or cond_r not in cmp_align_regs:
+            if t_lbl == f_lbl:
                 continue
-            bufs_g, align_g, true_is_aligned = cmp_align_regs[cond_r]
-            aligned_succ = t_lbl if true_is_aligned else f_lbl
-            if aligned_succ not in lbl_set:
-                continue
-            succ_preds = fn_info.preds.get(aligned_succ, set())
-            if not succ_preds or not all(
-                p == lbl_br or aligned_succ in fn_info.dom.get(p, set()) for p in succ_preds
-            ):
-                continue
-            for blk_t in fn_info.block_labels:
-                if aligned_succ in fn_info.dom.get(blk_t, set()):
-                    bmap = block_guarded[blk_t]
-                    for b_nm in bufs_g:
-                        bmap[b_nm] = max(bmap.get(b_nm, 0), align_g)
+            for aligned_succ, g_dict in ((t_lbl, true_align_guards.get(cond_r, {})), (f_lbl, false_align_guards.get(cond_r, {}))):
+                if not g_dict or aligned_succ not in lbl_set:
+                    continue
+                succ_preds = fn_info.preds.get(aligned_succ, set())
+                if not succ_preds or not all(
+                    p == lbl_br or aligned_succ in fn_info.dom.get(p, set()) for p in succ_preds
+                ):
+                    continue
+                for blk_t in fn_info.block_labels:
+                    if aligned_succ in fn_info.dom.get(blk_t, set()):
+                        block_guarded[blk_t] = _merge_al_max(block_guarded[blk_t], g_dict)
+
+        for r_fp in list(fp_roots):
+            if _is_nan_safe_air(r_fp):
+                nan_checked.add(r_fp)
 
         return ptr_origins, int_ptr_origins, block_guarded, nan_checked
 
