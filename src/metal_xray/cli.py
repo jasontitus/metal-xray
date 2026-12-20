@@ -11,13 +11,16 @@ from typing import Any
 from . import __version__
 from .hosts import worker_hosts
 from .air_analyzer import (
+    _KERNEL_DEF_CHECK_RE,
     analyze_msl_source_fallback,
+    audit_mlx_fast_kernel_seams,
     compile_msl_to_air,
     normalize_defines,
     normalize_include_dirs,
     parse_air_llvm_ir,
     parse_function_constants,
     prepare_msl_for_analysis,
+    wrap_mlx_fast_kernel,
 )
 from .autotuner import check_remote_worker_status, local_gpu_lock_is_free, local_worker_hygiene, reflect_pso_local, run_probe_local, run_probe_on_remote_mac
 from .chip_profiles import APPLE_SILICON_PROFILES, resolve_chip_profile
@@ -53,8 +56,58 @@ def _load_optional_json_arg(raw: str | None, flag: str) -> Any:
 
 
 def cmd_analyze(args: argparse.Namespace) -> int:
-    code = load_metal_source(args.kernel, zig_symbol=args.zig_symbol, cpp_symbol=getattr(args, "cpp_symbol", None))
+    raw_code = load_metal_source(args.kernel, zig_symbol=args.zig_symbol, cpp_symbol=getattr(args, "cpp_symbol", None))
     chip = resolve_chip_profile(args.chip)
+    mlx_in_raw = getattr(args, "mlx_inputs", None)
+    mlx_out_raw = getattr(args, "mlx_outputs", None)
+    mlx_audit_flag = bool(getattr(args, "mlx_audit", False))
+    mlx_targs = _load_optional_json_arg(getattr(args, "mlx_template_args", None), "--mlx-template-args")
+    if mlx_targs is not None and not isinstance(mlx_targs, dict):
+        raise ValueError("--mlx-template-args must be a JSON object")
+    mlx_in_dtypes = _load_optional_json_arg(getattr(args, "mlx_input_dtypes", None), "--mlx-input-dtypes")
+    if mlx_in_dtypes is not None and not isinstance(mlx_in_dtypes, dict):
+        raise ValueError("--mlx-input-dtypes must be a JSON object")
+    mlx_out_dtypes = _load_optional_json_arg(getattr(args, "mlx_output_dtypes", None), "--mlx-output-dtypes")
+    if mlx_out_dtypes is not None and not isinstance(mlx_out_dtypes, dict):
+        raise ValueError("--mlx-output-dtypes must be a JSON object")
+    mlx_hdr_raw = getattr(args, "mlx_header", None)
+    mlx_hdr = ""
+    if mlx_hdr_raw:
+        hdr_p = Path(mlx_hdr_raw)
+        try:
+            mlx_hdr = hdr_p.read_text(encoding="utf-8") if hdr_p.is_file() else str(mlx_hdr_raw)
+        except OSError:
+            mlx_hdr = str(mlx_hdr_raw)
+    has_mlx_wrap = (
+        any(x is not None for x in (mlx_in_raw, mlx_out_raw, mlx_targs, mlx_in_dtypes, mlx_out_dtypes, mlx_hdr_raw))
+        or mlx_audit_flag
+    )
+    mlx_seam_report: dict[str, Any] | None = None
+    in_names: list[str] = []
+    out_names: list[str] = []
+    k_entry: str | None = args.function
+    if has_mlx_wrap:
+        from .msl_source import mask_noncode
+
+        if _KERNEL_DEF_CHECK_RE.search(mask_noncode(raw_code)):
+            raise ValueError("MLX kernel wrapping/auditing expects a headerless MLX body, not standalone MSL")
+        in_names = [s.strip() for s in (mlx_in_raw or "").split(",") if s.strip()]
+        out_names = [s.strip() for s in (mlx_out_raw or "").split(",") if s.strip()]
+        if not out_names:
+            raise ValueError("MLX kernel wrapping/auditing requires --mlx-outputs")
+        k_entry = args.function or "mlx_fast_kernel_entry"
+        code = wrap_mlx_fast_kernel(
+            raw_code,
+            kernel_name=k_entry,
+            input_names=in_names,
+            output_names=out_names,
+            template_args=mlx_targs,
+            header_source=mlx_hdr,
+            input_dtypes=mlx_in_dtypes,
+            output_dtypes=mlx_out_dtypes,
+        )
+    else:
+        code = raw_code
     dispatch = _load_json_arg(args.dispatch, {"threads": [128, 1, 1], "grid": [64, 1, 1]})
     workloads = _load_json_arg(args.workloads, [{"M": 64, "N": 1024, "K": 1024}])
     include_dirs = normalize_include_dirs(getattr(args, "include_dirs", None))
@@ -144,6 +197,24 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     effective_code = code
     out_fmt = getattr(args, "output_format", "json")
     mat_unset_cli = bool(fc_source and fc_source.split("+", 1)[0] in ("capture", "per_kernel_json", "timeline_m4"))
+    target_fn = k_entry if has_mlx_wrap else args.function
+    if has_mlx_wrap and mlx_audit_flag:
+        mlx_seam_report = audit_mlx_fast_kernel_seams(
+            raw_code,
+            kernel_name=k_entry or "mlx_fast_kernel_entry",
+            input_names=in_names,
+            output_names=out_names,
+            template_args=mlx_targs,
+            header_source=mlx_hdr,
+            input_dtypes=mlx_in_dtypes,
+            output_dtypes=mlx_out_dtypes,
+            metal_std=chip.metal_std,
+            allow_remote=not args.offline,
+            include_dirs=include_dirs,
+            defines=defines,
+            function_constants=fc_values,
+            materialize_unset_optionals=mat_unset_cli,
+        )
     if include_dirs or defines or fc_values or fc_source is not None:
         prepared, prep_info, prep_err = prepare_msl_for_analysis(
             code,
@@ -157,7 +228,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         if prepared is None:
             air = analyze_msl_source_fallback(
                 code,
-                args.function or "kernel_fn",
+                target_fn,
                 backend_tag="compile_failed",
                 metal_std=chip.metal_std,
                 compile_error=prep_err,
@@ -173,6 +244,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                 }
                 if prep_info:
                     out_err["preprocessing"] = prep_info
+                if mlx_seam_report is not None:
+                    out_err["mlx_seam_audit"] = mlx_seam_report
                 if out_fmt == "json":
                     print(json.dumps(out_err, indent=2))
                 else:
@@ -186,14 +259,16 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             }
             if prep_info:
                 out["preprocessing"] = prep_info
+            if mlx_seam_report is not None:
+                out["mlx_seam_audit"] = mlx_seam_report
             print(json.dumps(out, indent=2))
             return 2
         effective_code = prepared
 
     ir_txt, backend, err = compile_msl_to_air(effective_code, metal_std=chip.metal_std, allow_remote=not args.offline)
     air = (
-        parse_air_llvm_ir(ir_txt, function_name=args.function, backend_tag=backend, metal_std=chip.metal_std, original_msl=effective_code)
-        if ir_txt else analyze_msl_source_fallback(effective_code, args.function or "kernel_fn", backend_tag=backend, metal_std=chip.metal_std, compile_error=err)
+        parse_air_llvm_ir(ir_txt, function_name=target_fn, backend_tag=backend, metal_std=chip.metal_std, original_msl=effective_code)
+        if ir_txt else analyze_msl_source_fallback(effective_code, target_fn, backend_tag=backend, metal_std=chip.metal_std, compile_error=err)
     )
     tie_blocked = not capture_tie_is_resolved(capture_fc_detail, explicit_fc_override)
     unsup_blocked = not capture_unsupported_is_resolved(capture_fc_detail, explicit_fc_override)
@@ -258,12 +333,16 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             out["pso_skipped_reason"] = pso_skipped_reason
         if air.pso_reflection_device:
             out["pso_reflection_device"] = air.pso_reflection_device
+        if mlx_seam_report is not None:
+            out["mlx_seam_audit"] = mlx_seam_report
         if out_fmt == "json":
             print(json.dumps(out, indent=2))
         else:
             print(format_analyze_report(out, fmt=out_fmt))
+        seam_ok = mlx_seam_report is None or bool(mlx_seam_report.get("ok") and mlx_seam_report.get("all_seams_safe"))
         return 0 if (
             air.available
+            and seam_ok
             and not tie_blocked
             and not unsup_blocked
             and not zero_blocked
@@ -284,8 +363,11 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         out["pso_skipped_reason"] = pso_skipped_reason
     if air.pso_reflection_device:
         out["pso_reflection_device"] = air.pso_reflection_device
+    if mlx_seam_report is not None:
+        out["mlx_seam_audit"] = mlx_seam_report
     print(json.dumps(out, indent=2))
-    return 0 if air.available and est.eligible_for_ranking else 2
+    seam_ok = mlx_seam_report is None or bool(mlx_seam_report.get("ok") and mlx_seam_report.get("all_seams_safe"))
+    return 0 if air.available and est.eligible_for_ranking and seam_ok else 2
 
 
 def cmd_analyze_trace(args: argparse.Namespace) -> int:
@@ -472,6 +554,8 @@ def cmd_diff_test(args: argparse.Namespace) -> int:
         buffer_elements={int(k): v for k, v in _load_json_arg(args.buffer_elements, {}).items()},
         representative_cases=_load_json_arg(args.cases, None),
         work_contract=_load_json_arg(args.work, None),
+        check_nonfinite=bool(getattr(args, "check_nonfinite", False)),
+        check_unaligned_slices=bool(getattr(args, "check_unaligned", False)),
     )
     print(json.dumps(verdict.to_dict(), indent=2))
     if not verdict.ok:
@@ -819,6 +903,13 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--fc", action="append", default=[], dest="fc_items", help="Materialize Metal function_constant INDEX=VALUE before AIR/PSO analysis (repeatable, e.g. --fc 0=64 --fc 1=8)")
     pa.add_argument("--fc-json", default=None, help="JSON object or file of global {idx: val}, per-kernel {pattern: {idx: val}}, or capture manifest pipelines")
     pa.add_argument("--capture-fc", default=None, help="Path to a metal-xray capture manifest JSON (or bundle dir) to pull live MTLFunctionConstantValues")
+    pa.add_argument("--mlx-inputs", default=None, help="Comma-separated input names to wrap a headerless mx.fast.metal_kernel body")
+    pa.add_argument("--mlx-outputs", default=None, help="Comma-separated output names to wrap a headerless mx.fast.metal_kernel body")
+    pa.add_argument("--mlx-template-args", default=None, help="JSON object of template_args for mx.fast.metal_kernel wrapping (e.g. '{\"T\":\"bfloat16\"}')")
+    pa.add_argument("--mlx-input-dtypes", default=None, help="JSON object mapping input names to MLX/MSL dtypes (e.g. '{\"u\":\"bfloat16\",\"idx\":\"uint32\"}')")
+    pa.add_argument("--mlx-output-dtypes", default=None, help="JSON object mapping output names to MLX/MSL dtypes (e.g. '{\"out\":\"float32\"}')")
+    pa.add_argument("--mlx-header", default=None, help="Header MSL text or file path for mx.fast.metal_kernel wrapping")
+    pa.add_argument("--mlx-audit", action="store_true", help="Audit mx.fast.metal_kernel body across <8-element constant-ptr promotion, 0-D scalar-ref promotion, slice alignment, and NaN-swallow seams")
     pa.add_argument("--summary", action="store_true", help="Emit compact high-signal AIR summary JSON and exit 0 on clean compile")
     pa.add_argument("--format", choices=["json", "table", "markdown"], default="json", dest="output_format", help="Output format (default: json)")
     pa.add_argument("--offline", action="store_true", help="Disable remote SSH `xcrun metal` compiler fallback")
@@ -925,6 +1016,8 @@ def build_parser() -> argparse.ArgumentParser:
     pt.add_argument("--buffer-elements", required=True, help="Input binding to exact element-count expression JSON, e.g. {\"0\":\"M*N\",\"1\":\"N\"}")
     pt.add_argument("--cases", default=None, help="Explicit representative workload cases for controlled performance selection")
     pt.add_argument("--work", default=None, help="Equal-work and reset/idempotence contract JSON for timing")
+    pt.add_argument("--check-nonfinite", action="store_true", help="Inject NaN/±Inf and all-(-Inf) canary cases per floating input buffer to verify IEEE non-finite propagation")
+    pt.add_argument("--check-unaligned", action="store_true", help="Bind sub-16B scalar/short-vector device buffers at +elem_bytes offsets to catch unguarded float4*/uint4* slice-view UB")
     pt.set_defaults(func=cmd_diff_test)
 
     pf = sub.add_parser("plan-fusion", help="Plan optimal S=1 decode vs S>>1 prefill subgraph fusion boundaries")

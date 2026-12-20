@@ -144,6 +144,14 @@ def _hotspot_findings(air: dict[str, Any], *, chip: Any = None) -> list[str]:
     bar_loop = int(air.get("barriers_in_loop") or 0)
     if bar_loop >= 2:
         findings.append(f"{bar_loop} loop barriers")
+    oa_list = air.get("unaligned_vec_accesses") or []
+    if oa_list:
+        oa_bufs = sorted({str(x.get("buffer") or "?") for x in oa_list if isinstance(x, dict)})
+        if oa_bufs:
+            findings.append(f"overaligned slice vec cast ({','.join(oa_bufs[:3])})")
+    nan_ops = air.get("nan_swallow_ops") or []
+    if nan_ops:
+        findings.append(f"NaN-swallow ({','.join(str(x) for x in nan_ops[:3])})")
     return findings
 
 
@@ -206,6 +214,17 @@ def format_analyze_report(payload: dict[str, Any], fmt: str = "markdown") -> str
         metric_rows.append(["PSO Reflection", "skipped (UNSPECIALIZED_FC — supply --fc)"])
     elif payload.get("pso_skipped_reason"):
         metric_rows.append(["PSO Reflection", f"withheld ({payload['pso_skipped_reason']})"])
+    oa_ap = ap.get("unaligned_vec_accesses") or []
+    if oa_ap:
+        oa_desc = ", ".join(
+            f"{x.get('buffer', '?')} (align {x.get('required_align', '?')} > {x.get('declared_elem_bytes', '?')} B)"
+            for x in oa_ap[:4] if isinstance(x, dict)
+        )
+        if oa_desc:
+            metric_rows.append(["Overaligned Vec Casts", oa_desc])
+    nan_ap = ap.get("nan_swallow_ops") or []
+    if nan_ap:
+        metric_rows.append(["NaN-Absorbing Ops", ", ".join(str(x) for x in nan_ap)])
 
     lines.append(_render_table(["Metric", "Value"], metric_rows, markdown=markdown))
 
@@ -258,6 +277,34 @@ def format_analyze_report(payload: dict[str, Any], fmt: str = "markdown") -> str
             f"Note: UNSPECIALIZED_FC — TG SRAM, register, and alloca figures reflect unspecialized branches/tiers "
             f"(TG-cliff and spill alarms suppressed). Re-run with `{hint or '--fc INDEX=VALUE'}`."
         )
+    seam_audit = payload.get("mlx_seam_audit")
+    if isinstance(seam_audit, dict):
+        lines.append("")
+        lines.append("#### MLX Seam Audit" if markdown else "MLX Seam Audit:")
+        if not seam_audit.get("available", True):
+            status_str = f"UNAVAILABLE ({seam_audit.get('reason', 'compiler unavailable')})"
+        elif not seam_audit.get("baseline_ok"):
+            status_str = f"BASELINE_COMPILE_FAILED ({seam_audit.get('baseline_compile_error', 'failed')})"
+        elif seam_audit.get("all_seams_safe"):
+            status_str = "SAFE"
+        else:
+            status_str = "UNSAFE"
+        lines.append(f"Status: `{status_str}`" if markdown else f"  Status: {status_str}")
+        seam_inputs = seam_audit.get("inputs") or {}
+        if isinstance(seam_inputs, dict) and seam_inputs:
+            s_rows = [
+                [
+                    str(in_nm),
+                    "PASS" if info.get("constant_ptr_ok") else "FAIL",
+                    "PASS" if info.get("scalar_ref_ok") else "FAIL",
+                ]
+                for in_nm, info in seam_inputs.items()
+                if isinstance(info, dict)
+            ]
+            if s_rows:
+                lines.append(_render_table(["Input", "const constant T* (<8 elems)", "const constant T& (0-D)"], s_rows, markdown=markdown))
+        for rec in seam_audit.get("recommendations") or []:
+            lines.append(f"- {rec}" if markdown else f"  - {rec}")
     return "\n".join(lines)
 
 

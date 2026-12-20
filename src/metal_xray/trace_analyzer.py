@@ -62,6 +62,8 @@ def compact_air_summary(profile: AIRKernelProfile | dict[str, Any]) -> dict[str,
         "loop_dtype_conversions",
         "unspecialized_fc",
         "unresolved_function_constants",
+        "unaligned_vec_accesses",
+        "nan_swallow_ops",
     )
     return {k: d.get(k) for k in keys if d.get(k) not in (None, [], {}, 0, False) or k in (
         "function_name", "eligible_for_ranking", "static_tg_bytes", "est_live_regs_32b", "max_vec_load_bytes",

@@ -899,6 +899,21 @@ def evaluate_kernel_cost(
         flags.add("GLOBAL_ATOMIC_CONTENTION")
     if air.barriers_in_loop > 0:
         flags.add(f"INNER_LOOP_BARRIERS({air.barriers_in_loop})")
+    if air.unaligned_vec_accesses:
+        by_buf_oa: dict[str, tuple[int, int]] = {}
+        for oa in air.unaligned_vec_accesses:
+            if not isinstance(oa, dict):
+                continue
+            b_nm = str(oa.get("buffer") or "<unknown>")
+            req_a = int(oa.get("required_align") or 16)
+            dec_e = int(oa.get("declared_elem_bytes") or 1)
+            prev_oa = by_buf_oa.get(b_nm)
+            by_buf_oa[b_nm] = (req_a, dec_e) if prev_oa is None else (max(prev_oa[0], req_a), min(prev_oa[1], dec_e))
+        for b_nm in sorted(by_buf_oa):
+            req_a, dec_e = by_buf_oa[b_nm]
+            flags.add(f"OVERALIGNED_SLICE_VEC_CAST({b_nm}:align={req_a}>elem={dec_e}B)")
+    if air.nan_swallow_ops:
+        flags.add(f"NAN_SWALLOW_INTRINSIC({','.join(air.nan_swallow_ops)})")
     if air.unspecialized_fc:
         flags.add("UNSPECIALIZED_FC")
     elif air.est_live_regs_32b > 64:

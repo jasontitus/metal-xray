@@ -52,6 +52,7 @@ class AIRBufferArg:
     addrspace: int        # 1=device, 2=constant, 3=threadgroup
     access: str           # "read", "write", "read_write"
     elem_bytes: int
+    elem_align_bytes: int = 0
 
 
 @dataclass
@@ -127,6 +128,10 @@ class AIRKernelProfile:
     unspecialized_fc: bool = False
     unresolved_function_constants: list[dict[str, Any]] = field(default_factory=list)
 
+    # Slice-offset vector alignment & NaN-absorbing intrinsic forensics
+    unaligned_vec_accesses: list[dict[str, Any]] = field(default_factory=list)
+    nan_swallow_ops: list[str] = field(default_factory=list)
+
     available: bool = False
     eligible_for_ranking: bool = False
     evidence_kind: str = "unavailable"
@@ -144,9 +149,12 @@ class AIRKernelProfile:
 # ---------------------------------------------------------------------------
 
 _MLX_TYPE_MAP = {
+    "bool": "bool",
+    "bool_": "bool",
     "float32": "float",
     "float16": "half",
     "bfloat16": "bfloat",
+    "float64": "double",
     "uint32": "uint",
     "int32": "int",
     "uint8": "uchar",
@@ -154,7 +162,37 @@ _MLX_TYPE_MAP = {
     "uint16": "ushort",
     "int16": "short",
     "uint64": "ulong",
+    "int64": "int64_t",
 }
+
+_CPP_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_MSL_TYPE_EXPR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_:\s]*$")
+_KERNEL_DEF_CHECK_RE = re.compile(
+    r"(?:\b(?:kernel|__kernel)|\[\[\s*kernel\s*\]\])\s+void\s+[A-Za-z_]\w*\s*\("
+)
+_MLX_OPTIONAL_THREAD_ATTRS: tuple[tuple[str, str], ...] = (
+    ("uint", "thread_index_in_threadgroup"),
+    ("uint3", "threadgroups_per_grid"),
+    ("uint", "simdgroups_per_threadgroup"),
+    ("uint", "thread_execution_width"),
+    ("uint", "threads_per_simdgroup"),
+    ("uint", "quadgroup_index_in_threadgroup"),
+    ("uint", "quadgroups_per_threadgroup"),
+    ("uint", "thread_index_in_quadgroup"),
+    ("uint3", "grid_origin"),
+    ("uint3", "grid_size"),
+    ("uint", "dispatch_quadgroups_per_threadgroup"),
+    ("uint", "dispatch_simdgroups_per_threadgroup"),
+    ("uint3", "dispatch_threads_per_threadgroup"),
+)
+
+
+def _validate_mlx_msl_type(raw_type: str, label: str) -> str:
+    mapped = _MLX_TYPE_MAP.get(raw_type.strip(), raw_type.strip()) if isinstance(raw_type, str) else ""
+    norm = " ".join(mapped.split())
+    if not norm or not _MSL_TYPE_EXPR_RE.fullmatch(norm):
+        raise ValueError(f"Invalid MSL type for {label}: {raw_type!r}")
+    return norm
 
 
 def wrap_mlx_fast_kernel(
@@ -169,52 +207,115 @@ def wrap_mlx_fast_kernel(
     output_dtypes: dict[str, str] | None = None,
     default_dtype: str = "bfloat",
     contiguous: bool = True,
+    constant_inputs: Sequence[str] = (),
+    scalar_inputs: Sequence[str] = (),
 ) -> str:
-    """Wrap a headerless MLX / `mlx-serve` `fast::metal_kernel` snippet into standalone compilable MSL."""
-    if re.search(r"\bkernel\s+void\s+\w+", body_source):
+    """Wrap a headerless MLX / `mlx-serve` `fast::metal_kernel` snippet into standalone compilable MSL.
+
+    ``constant_inputs`` models MLX's runtime promotion of small (`arr.size < 8`,
+    `max_constant_array_size = 8` elements) contiguous inputs from ``device const T*`` to ``const constant T*``.
+    ``scalar_inputs`` models MLX's runtime promotion of ``0-D`` scalar inputs to ``const constant T&``
+    (which also omits ``{name}_shape``, ``{name}_strides``, and ``{name}_ndim``).
+    """
+    from .msl_source import mask_noncode
+
+    if not isinstance(kernel_name, str) or not _CPP_IDENT_RE.fullmatch(kernel_name):
+        raise ValueError(f"Invalid kernel_name identifier: {kernel_name!r}")
+    for kind_lbl, seq in (("input_names", input_names), ("output_names", output_names)):
+        seen_names: set[str] = set()
+        for nm in seq:
+            if not isinstance(nm, str) or not _CPP_IDENT_RE.fullmatch(nm):
+                raise ValueError(f"Invalid identifier in {kind_lbl}: {nm!r}")
+            if nm in seen_names:
+                raise ValueError(f"Duplicate identifier in {kind_lbl}: {nm!r}")
+            seen_names.add(nm)
+    io_overlap = sorted(set(input_names) & set(output_names))
+    if io_overlap:
+        raise ValueError(f"Identifiers cannot appear in both input_names and output_names: {', '.join(io_overlap)}")
+
+    const_set = set(constant_inputs or ())
+    scalar_set = set(scalar_inputs or ())
+    known_inputs = set(input_names)
+    unknown_special = sorted((const_set | scalar_set) - known_inputs)
+    if unknown_special:
+        raise ValueError(f"Unknown constant_inputs/scalar_inputs not in input_names: {', '.join(unknown_special)}")
+    overlap_special = sorted(const_set & scalar_set)
+    if overlap_special:
+        raise ValueError(f"Inputs cannot be in both constant_inputs and scalar_inputs: {', '.join(overlap_special)}")
+
+    masked_body = mask_noncode(body_source)
+    if _KERNEL_DEF_CHECK_RE.search(masked_body):
+        if const_set or scalar_set:
+            raise ValueError("constant_inputs/scalar_inputs require a headerless MLX body_source, not standalone MSL")
         return body_source  # Already standalone MSL
 
     targs = dict(template_args or {})
     lines: list[str] = [
         "#include <metal_stdlib>",
         "using namespace metal;",
+        "using float16_t = half;",
+        "using bfloat16_t = bfloat;",
     ]
     if header_source.strip():
         lines.append(header_source.strip())
 
     type_aliases: dict[str, str] = {}
     for k, v in targs.items():
+        if not isinstance(k, str) or not _CPP_IDENT_RE.fullmatch(k):
+            raise ValueError(f"Invalid template_args identifier: {k!r}")
         if isinstance(v, str):
-            msl_t = _MLX_TYPE_MAP.get(v, v)
+            msl_t = _validate_mlx_msl_type(v, f"template_args[{k!r}]")
             lines.append(f"using {k} = {msl_t};")
             type_aliases[k] = msl_t
         elif isinstance(v, bool):
             lines.append(f"constant constexpr bool {k} = {'true' if v else 'false'};")
         elif isinstance(v, int):
-            lines.append(f"constant constexpr int {k} = {v};")
+            if not (-2147483648 <= v <= 2147483647):
+                raise ValueError(f"template_args[{k!r}] int {v} out of 32-bit int range")
+            int_lit = "(-2147483647 - 1)" if v == -2147483648 else str(v)
+            lines.append(f"constant constexpr int {k} = {int_lit};")
         elif isinstance(v, float):
-            lines.append(f"constant constexpr float {k} = {v}f;")
+            if not math.isfinite(v) or abs(v) > 3.4028234663852886e38:
+                raise ValueError(f"template_args[{k!r}] float must be finite and representable in float32")
+            lines.append(f"constant constexpr float {k} = {float(v)!r}f;")
+        else:
+            raise ValueError(f"Unsupported template_args[{k!r}] value type: {type(v).__name__}")
 
-    in_dtypes = dict(input_dtypes or {})
-    out_dtypes = dict(output_dtypes or {})
-    in_elem_t = type_aliases.get("T", default_dtype)
+    in_dtypes = {k: _validate_mlx_msl_type(v, f"input_dtypes[{k!r}]") for k, v in (input_dtypes or {}).items()}
+    out_dtypes = {k: _validate_mlx_msl_type(v, f"output_dtypes[{k!r}]") for k, v in (output_dtypes or {}).items()}
+    in_elem_t = type_aliases.get("T", _validate_mlx_msl_type(default_dtype, "default_dtype"))
     params: list[str] = []
     buf_idx = 0
     for name in input_names:
-        inferred_t = _MLX_TYPE_MAP.get(in_dtypes[name], in_dtypes[name]) if name in in_dtypes else (
+        inferred_t = in_dtypes[name] if name in in_dtypes else (
             "float" if name in ("PR", "Y", "RT", "SC", "RB", "sinks", "scale") else in_elem_t
         )
-        params.append(f"    device const {inferred_t}* {name} [[buffer({buf_idx})]]")
+        if name in scalar_set:
+            params.append(f"    const constant {inferred_t}& {name} [[buffer({buf_idx})]]")
+            buf_idx += 1
+            continue
+        if name in const_set:
+            params.append(f"    const constant {inferred_t}* {name} [[buffer({buf_idx})]]")
+        else:
+            params.append(f"    device const {inferred_t}* {name} [[buffer({buf_idx})]]")
         buf_idx += 1
-        if not contiguous or f"{name}_shape" in body_source or f"{name}_strides" in body_source or f"{name}_ndim" in body_source:
+        esc = re.escape(name)
+        uses_shape = bool(re.search(rf"\b{esc}_shape\b", masked_body))
+        uses_strides = bool(re.search(rf"\b{esc}_strides\b", masked_body))
+        uses_ndim = bool(re.search(rf"\b{esc}_ndim\b", masked_body))
+        if not contiguous or uses_shape:
             params.append(f"    constant const int* {name}_shape [[buffer({buf_idx})]]")
             buf_idx += 1
+        if not contiguous or uses_strides:
             params.append(f"    constant const int64_t* {name}_strides [[buffer({buf_idx})]]")
+            buf_idx += 1
+        if uses_ndim:
+            params.append(f"    constant const int& {name}_ndim [[buffer({buf_idx})]]")
             buf_idx += 1
 
     for name in output_names:
         if name in out_dtypes:
-            out_t = _MLX_TYPE_MAP.get(out_dtypes[name], out_dtypes[name])
+            out_t = out_dtypes[name]
         elif name in ("SCORES", "OUT", "RES", "X32", "M", "MSGO", "A", "NORMED", "WTS", "CONF"):
             out_t = "float"
         elif name in ("IDX", "TOKN"):
@@ -235,6 +336,9 @@ def wrap_mlx_fast_kernel(
             "    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]",
         ]
     )
+    for attr_ty, attr_name in _MLX_OPTIONAL_THREAD_ATTRS:
+        if re.search(rf"\b{attr_name}\b", masked_body):
+            params.append(f"    {attr_ty} {attr_name} [[{attr_name}]]")
 
     lines.append(f"kernel void {kernel_name}(")
     lines.append(",\n".join(params))
@@ -242,6 +346,197 @@ def wrap_mlx_fast_kernel(
     lines.append(body_source)
     lines.append("}")
     return "\n".join(lines) + "\n"
+
+
+def audit_mlx_fast_kernel_seams(
+    body_source: str,
+    *,
+    kernel_name: str = "mlx_fast_kernel_entry",
+    input_names: list[str],
+    output_names: list[str],
+    template_args: dict[str, Any] | None = None,
+    header_source: str = "",
+    input_dtypes: dict[str, str] | None = None,
+    output_dtypes: dict[str, str] | None = None,
+    default_dtype: str = "bfloat",
+    contiguous: bool = True,
+    metal_std: str = "metal3.1",
+    allow_remote: bool = False,
+    include_dirs: Sequence[str] = (),
+    defines: Sequence[str] = (),
+    function_constants: dict[int, bool | int | float] | None = None,
+    materialize_unset_optionals: bool = False,
+    fast_math: bool = True,
+) -> dict[str, Any]:
+    """Audit an ``mx.fast.metal_kernel`` snippet across MLX runtime promotion and alignment seams.
+
+    Compiles (CPU-only ``xcrun metal``, 0 GPU contention):
+      1. Baseline ``device const T*`` bindings + AIR alignment / NaN-swallowing forensics,
+      2. Per-input ``const constant T*`` promotion (triggered by MLX on ``arr.size < 8`` contiguous buffers),
+      3. Per-input ``const constant T&`` promotion (triggered by MLX on ``0-D`` scalar tensors, omitting shape/strides/ndim).
+    """
+    from .msl_source import mask_noncode
+
+    if not output_names:
+        raise ValueError("audit_mlx_fast_kernel_seams requires at least one output name")
+    if _KERNEL_DEF_CHECK_RE.search(mask_noncode(body_source)):
+        raise ValueError("audit_mlx_fast_kernel_seams expects a headerless MLX body_source, not standalone MSL")
+
+    inc = normalize_include_dirs(include_dirs)
+    defs = normalize_defines(defines)
+    fc_map = dict(function_constants or {})
+
+    common_kw: dict[str, Any] = {
+        "kernel_name": kernel_name,
+        "input_names": list(input_names),
+        "output_names": list(output_names),
+        "template_args": template_args,
+        "header_source": header_source,
+        "input_dtypes": input_dtypes,
+        "output_dtypes": output_dtypes,
+        "default_dtype": default_dtype,
+        "contiguous": contiguous,
+    }
+    raw_sources: list[str] = [wrap_mlx_fast_kernel(body_source, **common_kw)]
+    probe_tags: list[tuple[str, str]] = []
+    for name in input_names:
+        raw_sources.append(wrap_mlx_fast_kernel(body_source, **common_kw, constant_inputs=[name]))
+        probe_tags.append((name, "constant_ptr"))
+        raw_sources.append(wrap_mlx_fast_kernel(body_source, **common_kw, scalar_inputs=[name]))
+        probe_tags.append((name, "scalar_ref"))
+
+    sources: list[str] = []
+    prep_errors: list[str | None] = []
+    needs_fc_prep = bool(fc_map or materialize_unset_optionals)
+    if needs_fc_prep:
+        for s in raw_sources:
+            prep_s, _, prep_err = prepare_msl_for_analysis(
+                s,
+                metal_std=metal_std,
+                include_dirs=inc,
+                defines=defs,
+                function_constants=fc_map,
+                materialize_unset_optionals=materialize_unset_optionals,
+                fast_math=fast_math,
+                allow_remote=allow_remote,
+            )
+            sources.append(prep_s if prep_s is not None else s)
+            prep_errors.append(prep_err if prep_s is None else None)
+    else:
+        sources = raw_sources
+        prep_errors = [None] * len(raw_sources)
+
+    compiled = compile_msl_batch_to_air(
+        [(s, metal_std) for s in sources],
+        allow_remote=allow_remote,
+        fast_math=fast_math,
+        include_dirs=() if needs_fc_prep else inc,
+        defines=() if needs_fc_prep else defs,
+    )
+    base_ir, base_backend, base_err = compiled[0]
+    if prep_errors[0] is not None:
+        base_ir = None
+        base_err = prep_errors[0]
+
+    base_prov = getattr(base_backend, "provenance", {}) or {}
+    base_tc = base_prov.get("toolchain") or {}
+    toolchain_missing = (
+        str(base_backend) == "static_msl_fallback"
+        or (
+            base_ir is None
+            and isinstance(base_prov, dict)
+            and bool(base_prov)
+            and not base_tc.get("compiler_path")
+            and not base_tc.get("compiler_version")
+        )
+    )
+    if base_ir is None and toolchain_missing:
+        fallback_prof = analyze_msl_source_fallback(
+            raw_sources[0], kernel_name, backend_tag=base_backend, metal_std=metal_std, compile_error=base_err
+        )
+        return {
+            "ok": False,
+            "available": False,
+            "backend": str(base_backend),
+            "reason": str(base_err or "xcrun metal unavailable"),
+            "baseline_ok": False,
+            "all_seams_safe": False,
+            "inputs": {},
+            "unaligned_vec_accesses": fallback_prof.unaligned_vec_accesses,
+            "nan_swallow_ops": fallback_prof.nan_swallow_ops,
+            "recommendations": [],
+        }
+
+    if base_ir is None:
+        return {
+            "ok": True,
+            "available": True,
+            "backend": str(base_backend),
+            "baseline_ok": False,
+            "baseline_compile_error": str(base_err or "baseline compile failed"),
+            "all_seams_safe": False,
+            "inputs": {},
+            "unaligned_vec_accesses": [],
+            "nan_swallow_ops": [],
+            "recommendations": ["Fix baseline Metal compilation error under standard `device const T*` bindings first."],
+        }
+
+    air_prof = parse_air_llvm_ir(
+        base_ir, function_name=kernel_name, backend_tag=base_backend, metal_std=metal_std, original_msl=sources[0]
+    )
+    per_input: dict[str, dict[str, Any]] = {
+        name: {"constant_ptr_ok": True, "constant_ptr_error": None, "scalar_ref_ok": True, "scalar_ref_error": None}
+        for name in input_names
+    }
+    for idx_p, ((name, kind), (ir_txt, _, err_txt)) in enumerate(zip(probe_tags, compiled[1:]), start=1):
+        p_err = prep_errors[idx_p]
+        passed = (ir_txt is not None) and (p_err is None)
+        per_input[name][f"{kind}_ok"] = passed
+        if not passed:
+            per_input[name][f"{kind}_error"] = str(p_err or err_txt or "compile failed")
+
+    failed_const = [n for n, d in per_input.items() if not d["constant_ptr_ok"]]
+    failed_scalar = [n for n, d in per_input.items() if not d["scalar_ref_ok"]]
+    recs: list[str] = []
+    if failed_const:
+        recs.append(
+            f"Inputs {failed_const} fail when MLX promotes `< 8`-element (`max_constant_array_size = 8`) contiguous tensors to `const constant T*`: "
+            "overload pointer helpers on both `device const` and `const constant` (or template `PtrT`), or route tiny tensors (`arr.size < 8`) on the Python host."
+        )
+    if failed_scalar:
+        recs.append(
+            f"Inputs {failed_scalar} fail when MLX promotes `0-D` scalars to `const constant T&` (and omits `*_shape`/`*_strides`/`*_ndim`): "
+            "guard `arr.ndim == 0` (or `arr.reshape(-1)` with `size >= min_elems`) on the Python host before `mx.fast.metal_kernel`."
+        )
+    if air_prof.unaligned_vec_accesses:
+        bufs = sorted({str(u.get("buffer")) for u in air_prof.unaligned_vec_accesses})
+        recs.append(
+            f"Buffers {bufs} perform over-aligned vector loads/stores without a dominating `uintptr_t` alignment guard: "
+            "zero-copy MLX slices (`arr[1:]`) bind non-16B `MTLBuffer` offsets; use `packed_float4`/`packed_float2` or guard `(uintptr_t(ptr) & 15u) == 0`."
+        )
+    if air_prof.nan_swallow_ops:
+        recs.append(
+            f"Kernel uses NaN-absorbing `{air_prof.nan_swallow_ops}` without a surviving per-operand `metal::isnan` guard "
+            "(note `-ffast-math` deletes `v != v`): verify `NaN`/`±Inf` propagation with `diff-test --check-nonfinite`."
+        )
+
+    all_safe = (
+        not failed_const
+        and not failed_scalar
+        and not air_prof.unaligned_vec_accesses
+    )
+    return {
+        "ok": True,
+        "available": True,
+        "backend": str(base_backend),
+        "baseline_ok": True,
+        "baseline_compile_error": None,
+        "all_seams_safe": all_safe,
+        "inputs": per_input,
+        "unaligned_vec_accesses": air_prof.unaligned_vec_accesses,
+        "nan_swallow_ops": air_prof.nan_swallow_ops,
+        "recommendations": recs,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1763,6 +2058,8 @@ class _AnalyzedIRFunction:
     uses_bf16: bool
     type_names: frozenset[str] = frozenset()
     succs: dict[str, list[str]] = field(default_factory=dict)
+    preds: dict[str, set[str]] = field(default_factory=dict)
+    dom: dict[str, set[str]] = field(default_factory=dict)
 
 
 # Named types only: `%0 = type {...}` shares its spelling with the first unnamed SSA value.
@@ -1924,6 +2221,8 @@ def _analyze_ir_function(
         uses_bf16=uses_bf16,
         type_names=type_names,
         succs=succs,
+        preds=preds,
+        dom=dom,
     )
 
 
@@ -3889,8 +4188,11 @@ def parse_air_llvm_ir(
             loc_m = re.search(r'!"air\.location_index",\s*i32\s+(\d+)', arg_md)
             as_m = re.search(r'!"air\.address_space",\s*i32\s+(\d+)', arg_md)
             sz_m = re.search(r'!"air\.arg_type_size",\s*i32\s+(\d+)', arg_md)
+            al_arg_m = re.search(r'!"air\.arg_type_align_size",\s*i32\s+(\d+)', arg_md)
             access = "read_write" if '!"air.read_write"' in arg_md else ("write" if '!"air.write"' in arg_md else "read")
             addr_sp = int(as_m.group(1)) if as_m else 1
+            eb_arg = int(sz_m.group(1)) if sz_m else 4
+            ea_arg = int(al_arg_m.group(1)) if al_arg_m else eb_arg
             b_arg = AIRBufferArg(
                 ir_arg=ir_reg,
                 location_index=int(loc_m.group(1)) if loc_m else arg_i,
@@ -3898,10 +4200,11 @@ def parse_air_llvm_ir(
                 type_name=ty_name,
                 addrspace=addr_sp,
                 access=access,
-                elem_bytes=int(sz_m.group(1)) if sz_m else 4,
+                elem_bytes=eb_arg,
+                elem_align_bytes=ea_arg,
             )
             prof.buffers.append(b_arg)
-            if addr_sp == 1:
+            if addr_sp in (1, 2):
                 buffer_ssa_to_name[ir_reg] = arg_name
         else:
             for attr_key in (
@@ -3970,6 +4273,178 @@ def parse_air_llvm_ir(
         prof=prof,
     )
 
+    buf_by_name: dict[str, AIRBufferArg] = {b.name: b for b in prof.buffers}
+    msl_tensor_type_re = re.compile(
+        r"^(?:packed_)?(?:bool|char|uchar|short|ushort|int|uint|long|ulong|"
+        r"half|bfloat|bfloat16_t|float|float16_t|double|u?int(?:8|16|32|64)_t)(?:2|3|4|8|16)?$"
+    )
+    overaligned_candidates: list[dict[str, Any]] = []
+    nan_swallow_seen: set[str] = set()
+    nan_intrinsic_re = re.compile(
+        r"@(?:air\.(?:fast_)?(fmax|fmin|clamp|saturate)|llvm\.(maxnum|minnum))\."
+    )
+    # Standard IEEE `abs_bits > exp_mask` AND LLVM `-O2` `(bits << 1) > (exp_mask << 1)` thresholds:
+    nan_bitmask_re = re.compile(
+        r"\bicmp\s+(?:ugt|sgt|ult|slt|uge|sge|ule|sle|eq|ne)\b.*"
+        r"(?<!\d)(?:2139095040|2139095041|31744|31745|32640|32641|"
+        r"4278190080|4278190081|-16777216|-16777215|63488|63489|-2048|-2047|65280|65281|-256|-255)\b"
+    )
+    fp_bitcast_re = re.compile(
+        r"^bitcast\s+(?:<\s*\d+\s*x\s*(?:float|half|bfloat|double)\s*>|float|half|bfloat|double)\s+"
+        r"(%[A-Za-z0-9_$.]+)\s+to\s+(?:<\s*\d+\s*x\s*i\d+\s*>|i\d+)\b"
+    )
+    align_attr_re = re.compile(r",\s*align\s+(\d+)\b")
+
+    def _compute_forensics_state(
+        fn_info: _AnalyzedIRFunction,
+        init_ptr_origins: dict[str, set[str]],
+        init_int_ptr_origins: dict[str, set[str]],
+        init_nan_checked: set[str],
+    ) -> tuple[
+        dict[str, set[str]],
+        dict[str, set[str]],
+        dict[str, dict[str, int]],
+        set[str],
+    ]:
+        ptr_origins: dict[str, set[str]] = {k: set(v) for k, v in init_ptr_origins.items() if v}
+        int_ptr_origins: dict[str, set[str]] = {k: set(v) for k, v in init_int_ptr_origins.items() if v}
+        fp_roots: dict[str, set[str]] = {}
+        fp_bitcast_origins: dict[str, set[str]] = {}
+        nan_checked: set[str] = set(init_nan_checked)
+        and_align_regs: dict[str, tuple[set[str], int]] = {}
+        cmp_align_regs: dict[str, tuple[set[str], int, bool]] = {}  # reg -> (buffers, align_bytes, true_is_aligned)
+        lbl_set = fn_info.label_set
+
+        for _ in range(3):
+            for _, insns_f in fn_info.blocks:
+                for ins_f in insns_f:
+                    lm_f = re.match(r"^(%[A-Za-z0-9_$.]+)\s*=\s*(.+)$", ins_f)
+                    lhs_f = lm_f.group(1) if lm_f else None
+                    rhs_f = lm_f.group(2) if lm_f else ins_f
+                    if rhs_f.startswith("phi "):
+                        ops_f = re.findall(r"\[\s*(%[A-Za-z0-9_$.]+)\s*,", rhs_f)
+                    else:
+                        ops_f = [
+                            r for r in _SSA_REG_RE.findall(rhs_f)
+                            if r != lhs_f and r[1:] not in lbl_set and r not in fn_info.type_names
+                        ]
+
+                    if lhs_f:
+                        if rhs_f.startswith("getelementptr"):
+                            if ops_f and ops_f[0] in ptr_origins:
+                                ptr_origins.setdefault(lhs_f, set()).update(ptr_origins[ops_f[0]])
+                        elif rhs_f.startswith(("bitcast ", "addrspacecast ")):
+                            to_m = re.search(r"\bto\s+(.+?)\s*(?:,\s*!.*)?$", rhs_f)
+                            if ops_f and to_m and _is_ir_pointer_type(to_m.group(1)) and ops_f[0] in ptr_origins:
+                                ptr_origins.setdefault(lhs_f, set()).update(ptr_origins[ops_f[0]])
+                            bm_fp = fp_bitcast_re.match(rhs_f)
+                            if bm_fp:
+                                fp_src = bm_fp.group(1)
+                                fp_bitcast_origins.setdefault(lhs_f, set()).update({fp_src} | fp_roots.get(fp_src, set()))
+                        elif rhs_f.startswith("ptrtoint "):
+                            if ops_f and ops_f[0] in ptr_origins:
+                                int_ptr_origins.setdefault(lhs_f, set()).update(ptr_origins[ops_f[0]])
+                        elif rhs_f.startswith("inttoptr "):
+                            if ops_f and ops_f[0] in int_ptr_origins:
+                                ptr_origins.setdefault(lhs_f, set()).update(int_ptr_origins[ops_f[0]])
+                        elif rhs_f.startswith("phi "):
+                            for r_p in ops_f:
+                                if r_p in ptr_origins:
+                                    ptr_origins.setdefault(lhs_f, set()).update(ptr_origins[r_p])
+                                if r_p in int_ptr_origins:
+                                    int_ptr_origins.setdefault(lhs_f, set()).update(int_ptr_origins[r_p])
+                            if ops_f and all((r_p in nan_checked) or bool(fp_roots.get(r_p, set()) & nan_checked) for r_p in ops_f):
+                                nan_checked.add(lhs_f)
+                        elif rhs_f.startswith("select "):
+                            val_ops = ops_f[1:] if len(ops_f) >= 3 else ops_f
+                            for r_s in val_ops:
+                                if r_s in ptr_origins:
+                                    ptr_origins.setdefault(lhs_f, set()).update(ptr_origins[r_s])
+                                if r_s in int_ptr_origins:
+                                    int_ptr_origins.setdefault(lhs_f, set()).update(int_ptr_origins[r_s])
+                            if val_ops and all((r_s in nan_checked) or bool(fp_roots.get(r_s, set()) & nan_checked) for r_s in val_ops):
+                                nan_checked.add(lhs_f)
+                        elif rhs_f.startswith(("add ", "sub ", "or ", "and ", "shl ", "lshr ", "ashr ", "zext ", "sext ", "trunc ", "extractelement ")):
+                            for r_i in ops_f:
+                                if r_i in int_ptr_origins:
+                                    int_ptr_origins.setdefault(lhs_f, set()).update(int_ptr_origins[r_i])
+                                if r_i in fp_bitcast_origins:
+                                    fp_bitcast_origins.setdefault(lhs_f, set()).update(fp_bitcast_origins[r_i])
+                            if rhs_f.startswith("and ") and ops_f and ops_f[0] in int_ptr_origins:
+                                mask_m = re.search(r",\s*(\d+)\s*$", rhs_f)
+                                if mask_m:
+                                    mask_v = int(mask_m.group(1))
+                                    align_v = mask_v + 1
+                                    if mask_v > 0 and (align_v & mask_v) == 0:
+                                        and_align_regs[lhs_f] = (set(int_ptr_origins[ops_f[0]]), align_v)
+                            elif rhs_f.startswith("shl ") and ops_f and ops_f[0] in int_ptr_origins:
+                                sh_m = re.match(r"^shl\s+(?:nuw\s+|nsw\s+)*i(32|64)\s+%[A-Za-z0-9_$.]+,\s*(\d+)\s*$", rhs_f)
+                                if sh_m:
+                                    bw, sh_v = int(sh_m.group(1)), int(sh_m.group(2))
+                                    if 0 < sh_v < bw:
+                                        and_align_regs[lhs_f] = (set(int_ptr_origins[ops_f[0]]), 1 << (bw - sh_v))
+                            elif rhs_f.startswith("extractelement ") and ops_f:
+                                fp_roots.setdefault(lhs_f, {lhs_f}).update({ops_f[0]} | fp_roots.get(ops_f[0], set()))
+                                if (ops_f[0] in nan_checked) or bool(fp_roots.get(ops_f[0], set()) & nan_checked):
+                                    nan_checked.add(lhs_f)
+                        elif rhs_f.startswith(("fpext ", "fptrunc ", "fneg ")):
+                            if ops_f:
+                                fp_roots.setdefault(lhs_f, {lhs_f}).update({ops_f[0]} | fp_roots.get(ops_f[0], set()))
+                                if (ops_f[0] in nan_checked) or bool(fp_roots.get(ops_f[0], set()) & nan_checked):
+                                    nan_checked.add(lhs_f)
+
+                        if rhs_f.startswith("icmp "):
+                            ic_zero = re.match(r"^icmp\s+(eq|ne)\s+i\d+\s+(%[A-Za-z0-9_$.]+),\s*0\b", rhs_f)
+                            if ic_zero and ic_zero.group(2) in and_align_regs:
+                                bufs_a, al_bytes = and_align_regs[ic_zero.group(2)]
+                                cmp_align_regs[lhs_f] = (bufs_a, al_bytes, ic_zero.group(1) == "eq")
+                            if nan_bitmask_re.search(rhs_f):
+                                for r_ic in ops_f:
+                                    if r_ic in fp_bitcast_origins:
+                                        for fp_r in fp_bitcast_origins[r_ic]:
+                                            nan_checked.add(fp_r)
+                                            nan_checked.update(fp_roots.get(fp_r, set()))
+                        elif rhs_f.startswith("fcmp ") and re.search(r"\bfcmp\s+(?:fast\s+|nnan\s+|ninf\s+|nsz\s+|arcp\s+|contract\s+|afn\s+|reassoc\s+)*(?:uno|ord)\b", rhs_f):
+                            for r_fc in ops_f:
+                                nan_checked.add(r_fc)
+                                nan_checked.update(fp_roots.get(r_fc, set()))
+
+                    if "@air.isnan" in rhs_f or "@llvm.is.fpclass" in rhs_f:
+                        for r_nan in ops_f:
+                            nan_checked.add(r_nan)
+                            nan_checked.update(fp_roots.get(r_nan, set()))
+
+        block_guarded: dict[str, dict[str, int]] = {lbl_b: {} for lbl_b in fn_info.block_labels}
+        for lbl_br, insns_br in fn_info.blocks:
+            if not insns_br:
+                continue
+            term_br = insns_br[-1]
+            bm_br = re.match(
+                r"^br\s+i1\s+(%[A-Za-z0-9_$.]+),\s*label\s+%([A-Za-z0-9_$.]+),\s*label\s+%([A-Za-z0-9_$.]+)",
+                term_br,
+            )
+            if not bm_br:
+                continue
+            cond_r, t_lbl, f_lbl = bm_br.group(1), bm_br.group(2), bm_br.group(3)
+            if t_lbl == f_lbl or cond_r not in cmp_align_regs:
+                continue
+            bufs_g, align_g, true_is_aligned = cmp_align_regs[cond_r]
+            aligned_succ = t_lbl if true_is_aligned else f_lbl
+            if aligned_succ not in lbl_set:
+                continue
+            succ_preds = fn_info.preds.get(aligned_succ, set())
+            if not succ_preds or not all(
+                p == lbl_br or aligned_succ in fn_info.dom.get(p, set()) for p in succ_preds
+            ):
+                continue
+            for blk_t in fn_info.block_labels:
+                if aligned_succ in fn_info.dom.get(blk_t, set()):
+                    bmap = block_guarded[blk_t]
+                    for b_nm in bufs_g:
+                        bmap[b_nm] = max(bmap.get(b_nm, 0), align_g)
+
+        return ptr_origins, int_ptr_origins, block_guarded, nan_checked
+
     buf_loops_touched: dict[str, set[int]] = {b.name: set() for b in prof.buffers if b.addrspace == 1}
     loop_load_counts: dict[tuple[str, str, int, str], int] = {}
     helper_cache: dict[str, _AnalyzedIRFunction] = {}
@@ -3980,6 +4455,11 @@ def parse_air_llvm_ir(
         fn_info: _AnalyzedIRFunction,
         fn_stride: dict[str, int],
         fn_ptr_origin: dict[str, str],
+        fn_ptr_origins_multi: dict[str, set[str]],
+        fn_int_ptr_origins: dict[str, set[str]],
+        fn_block_guarded: dict[str, dict[str, int]],
+        caller_guarded_align: dict[str, int],
+        fn_nan_checked: set[str],
         fn_base_buffers: set[str],
         fn_vec_pos: set[str],
         caller_depth: int,
@@ -3997,8 +4477,22 @@ def parse_air_llvm_ir(
                 if call_depth > 0
                 else {li for li, lp in enumerate(fn_info.natural_loops) if lbl in lp}
             )
+            local_guarded = fn_block_guarded.get(lbl, {})
 
             for ins in insns:
+                nm_intr = nan_intrinsic_re.search(ins)
+                if nm_intr:
+                    lhs_nm = re.match(r"^(%[A-Za-z0-9_$.]+)\s*=\s*(.+)$", ins)
+                    rhs_nm = lhs_nm.group(2) if lhs_nm else ins
+                    open_p = rhs_nm.find("(", nm_intr.start())
+                    arg_txt = _extract_paren_contents(rhs_nm, open_p) if open_p >= 0 else rhs_nm
+                    arg_regs = [
+                        r for r in _SSA_REG_RE.findall(arg_txt)
+                        if r[1:] not in fn_info.label_set and r not in fn_info.type_names
+                    ]
+                    if not arg_regs or any(r not in fn_nan_checked for r in arg_regs):
+                        nan_swallow_seen.add(nm_intr.group(1) or nm_intr.group(2))
+
                 if "@air.wg.barrier" in ins:
                     prof.barriers_total += 1
                     if in_loop:
@@ -4031,6 +4525,36 @@ def parse_air_llvm_ir(
                         addr_sp = int(lm.group(2) or lm.group(3))
                         ptr_reg = lm.group(4)
                         nbytes, lanes = _ir_type_bytes(loaded_ty)
+                        if addr_sp in (1, 2):
+                            al_m = align_attr_re.search(rhs)
+                            req_align = int(al_m.group(1)) if al_m is not None else _ir_type_alloc_bytes(loaded_ty)
+                            cand_bufs = fn_ptr_origins_multi.get(ptr_reg) or (
+                                {fn_ptr_origin[ptr_reg]} if ptr_reg in fn_ptr_origin else set()
+                            )
+                            for bname_any in sorted(cand_bufs):
+                                b_meta = buf_by_name.get(bname_any)
+                                if b_meta is None:
+                                    continue
+                                decl_align = b_meta.elem_align_bytes or b_meta.elem_bytes
+                                if (
+                                    decl_align < 16
+                                    and msl_tensor_type_re.match(b_meta.type_name)
+                                    and req_align > decl_align
+                                    and (lanes >= 2 or nbytes > b_meta.elem_bytes)
+                                ):
+                                    eff_guard = max(
+                                        caller_guarded_align.get(b_meta.name, 0),
+                                        local_guarded.get(b_meta.name, 0),
+                                    )
+                                    if eff_guard < req_align:
+                                        overaligned_candidates.append({
+                                            "buffer": b_meta.name,
+                                            "op": "load",
+                                            "addrspace": addr_sp,
+                                            "ir_type": loaded_ty,
+                                            "required_align": req_align,
+                                            "declared_elem_bytes": decl_align,
+                                        })
                         if addr_sp == 1:
                             prof.max_vec_load_bytes = max(prof.max_vec_load_bytes, nbytes)
                             bname = fn_ptr_origin.get(ptr_reg)
@@ -4068,8 +4592,38 @@ def parse_air_llvm_ir(
                     if sm:
                         stored_ty = sm.group(1).strip()
                         addr_sp = int(sm.group(2) or sm.group(3))
-                        nbytes, _ = _ir_type_bytes(stored_ty)
+                        ptr_reg_st = sm.group(4)
+                        nbytes, lanes_st = _ir_type_bytes(stored_ty)
                         if addr_sp == 1:
+                            al_st = align_attr_re.search(ins)
+                            req_align_st = int(al_st.group(1)) if al_st is not None else _ir_type_alloc_bytes(stored_ty)
+                            cand_bufs_st = fn_ptr_origins_multi.get(ptr_reg_st) or (
+                                {fn_ptr_origin[ptr_reg_st]} if ptr_reg_st in fn_ptr_origin else set()
+                            )
+                            for bname_st in sorted(cand_bufs_st):
+                                b_meta_st = buf_by_name.get(bname_st)
+                                if b_meta_st is None:
+                                    continue
+                                decl_align_st = b_meta_st.elem_align_bytes or b_meta_st.elem_bytes
+                                if (
+                                    decl_align_st < 16
+                                    and msl_tensor_type_re.match(b_meta_st.type_name)
+                                    and req_align_st > decl_align_st
+                                    and (lanes_st >= 2 or nbytes > b_meta_st.elem_bytes)
+                                ):
+                                    eff_guard_st = max(
+                                        caller_guarded_align.get(b_meta_st.name, 0),
+                                        local_guarded.get(b_meta_st.name, 0),
+                                    )
+                                    if eff_guard_st < req_align_st:
+                                        overaligned_candidates.append({
+                                            "buffer": b_meta_st.name,
+                                            "op": "store",
+                                            "addrspace": 1,
+                                            "ir_type": stored_ty,
+                                            "required_align": req_align_st,
+                                            "declared_elem_bytes": decl_align_st,
+                                        })
                             if in_loop:
                                 prof.loop_global_stores += 1
                                 prof.loop_store_bytes_per_iter += nbytes
@@ -4130,6 +4684,9 @@ def parse_air_llvm_ir(
                 call_args = _split_top_level_commas(_extract_paren_contents(call_rhs, cm.end() - 1))
                 child_init_stride: dict[str, int] = {}
                 child_ptr_origin: dict[str, str] = {}
+                child_ptr_origins_multi: dict[str, set[str]] = {}
+                child_int_ptr_origins: dict[str, set[str]] = {}
+                child_nan_checked_init: set[str] = set()
                 child_base_buffers: set[str] = set()
                 child_vec_pos: set[str] = set()
                 for arg_i, arg_s in enumerate(call_args):
@@ -4144,10 +4701,22 @@ def parse_air_llvm_ir(
                         child_init_stride[param_name] = fn_stride[arg_reg]
                     if arg_reg in fn_ptr_origin:
                         child_ptr_origin[param_name] = fn_ptr_origin[arg_reg]
+                    if arg_reg in fn_ptr_origins_multi:
+                        child_ptr_origins_multi[param_name] = set(fn_ptr_origins_multi[arg_reg])
+                    elif arg_reg in fn_ptr_origin:
+                        child_ptr_origins_multi[param_name] = {fn_ptr_origin[arg_reg]}
+                    if arg_reg in fn_int_ptr_origins:
+                        child_int_ptr_origins[param_name] = set(fn_int_ptr_origins[arg_reg])
+                    if arg_reg in fn_nan_checked:
+                        child_nan_checked_init.add(param_name)
                     if arg_reg in fn_base_buffers and fn_stride.get(arg_reg, 0) == 0:
                         child_base_buffers.add(param_name)
                     if arg_reg in fn_vec_pos:
                         child_vec_pos.add(param_name)
+
+                merged_caller_guarded = dict(caller_guarded_align)
+                for b_g, al_g in local_guarded.items():
+                    merged_caller_guarded[b_g] = max(merged_caller_guarded.get(b_g, 0), al_g)
 
                 child_stride, child_origin = _compute_stride_state(
                     callee_info,
@@ -4159,10 +4728,26 @@ def parse_air_llvm_ir(
                     prof=prof,
                     caller_depth=effective_depth,
                 )
+                (
+                    child_origins_multi,
+                    child_int_origins,
+                    child_block_guarded,
+                    child_nan_checked,
+                ) = _compute_forensics_state(
+                    callee_info,
+                    child_ptr_origins_multi,
+                    child_int_ptr_origins,
+                    child_nan_checked_init,
+                )
                 _fold_function_metrics(
                     callee_info,
                     child_stride,
                     child_origin,
+                    child_origins_multi,
+                    child_int_origins,
+                    child_block_guarded,
+                    merged_caller_guarded,
+                    child_nan_checked,
                     child_base_buffers,
                     child_vec_pos,
                     effective_depth,
@@ -4171,10 +4756,27 @@ def parse_air_llvm_ir(
                     call_stack | {callee},
                 )
 
+    (
+        kernel_ptr_origins_multi,
+        kernel_int_ptr_origins,
+        kernel_block_guarded,
+        kernel_nan_checked,
+    ) = _compute_forensics_state(
+        kernel_info,
+        {reg: {bname} for reg, bname in buffer_ssa_to_name.items()},
+        {},
+        set(),
+    )
+
     _fold_function_metrics(
         kernel_info,
         kernel_stride,
         kernel_ptr_origin,
+        kernel_ptr_origins_multi,
+        kernel_int_ptr_origins,
+        kernel_block_guarded,
+        {},
+        kernel_nan_checked,
         kernel_base_buffers,
         vec_thread_pos_regs,
         0,
@@ -4182,6 +4784,17 @@ def parse_air_llvm_ir(
         0,
         frozenset({chosen_fn}),
     )
+
+    seen_oa: set[tuple[Any, ...]] = set()
+    for oa in overaligned_candidates:
+        key_oa = (oa["buffer"], oa["op"], oa["addrspace"], oa["ir_type"], oa["required_align"], oa["declared_elem_bytes"])
+        if key_oa not in seen_oa:
+            seen_oa.add(key_oa)
+            prof.unaligned_vec_accesses.append(oa)
+    if nan_swallow_seen:
+        prof.nan_swallow_ops = sorted(nan_swallow_seen)
+    prof.field_evidence["unaligned_vec_accesses"] = "air_llvm_ir"
+    prof.field_evidence["nan_swallow_ops"] = "air_llvm_ir"
 
     prof.called_helpers_analyzed = sorted(analyzed_helpers)
     prof.multi_pass_buffers = sorted(b for b, lset in buf_loops_touched.items() if len(lset) >= 2)
@@ -4197,7 +4810,7 @@ def parse_air_llvm_ir(
 
 _MSL_SCALAR_BYTES = {
     "bool": 1, "char": 1, "uchar": 1, "int8_t": 1, "uint8_t": 1,
-    "short": 2, "ushort": 2, "int16_t": 2, "uint16_t": 2, "half": 2, "bfloat": 2,
+    "short": 2, "ushort": 2, "int16_t": 2, "uint16_t": 2, "half": 2, "float16_t": 2, "bfloat": 2, "bfloat16_t": 2,
     "int": 4, "uint": 4, "int32_t": 4, "uint32_t": 4, "float": 4,
     "long": 8, "ulong": 8, "int64_t": 8, "uint64_t": 8, "size_t": 8, "ptrdiff_t": 8, "double": 8,
 }
@@ -4206,22 +4819,23 @@ _MSL_SCALAR_BYTES = {
 def _msl_type_bytes_fallback(type_tok: str) -> int:
     packed = type_tok.startswith("packed_")
     t = type_tok[len("packed_"):] if packed else type_tok
-    m = re.match(r"^([A-Za-z_]+?)(2|3|4|8|16)?$", t)
-    if not m:
+    if t in _MSL_SCALAR_BYTES:
+        return _MSL_SCALAR_BYTES[t]
+    m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*?)(2|3|4|8|16)$", t)
+    if not m or m.group(1) not in _MSL_SCALAR_BYTES:
         return 4
-    base, lanes_s = m.group(1), m.group(2)
-    sb = _MSL_SCALAR_BYTES.get(base, 4)
-    if not lanes_s:
-        return sb
-    lanes = int(lanes_s)
+    sb = _MSL_SCALAR_BYTES[m.group(1)]
+    lanes = int(m.group(2))
     if lanes == 3 and not packed:
         return sb * 4  # Metal non-packed vec3 aligns to 4 elements
     return sb * lanes
 
 
 def _count_barriers_in_loops_fallback(code: str) -> int:
-    # Strip single/multi-line comments before tracking loop brace scopes
-    clean = re.sub(r"//[^\n]*|/\*.*?\*/", " ", code, flags=re.S)
+    from .msl_source import mask_noncode
+
+    # Mask comments/strings before tracking loop brace scopes
+    clean = mask_noncode(code)
     tokens = re.findall(r"\b(?:for|while)\b|\bthreadgroup_barrier\s*\(|[{}]", clean)
     depth = 0
     loop_depths: list[int] = []
@@ -4296,7 +4910,7 @@ def analyze_msl_source_fallback(
     if len(functions) != 1:
         prof.limitations.append("Multi-function source cannot be isolated reliably without compilation.")
         return prof
-    clean = re.sub(r"//[^\n]*|/\*.*?\*/", " ", code, flags=re.S)
+    clean = mask_noncode(code)
     fallback_fcs = extract_function_constants(code)
     if fallback_fcs:
         prof.unspecialized_fc = True
@@ -4322,6 +4936,44 @@ def analyze_msl_source_fallback(
     prof.barriers_total = len(re.findall(r"\bthreadgroup_barrier\s*\(", clean))
     prof.barriers_in_loop = _count_barriers_in_loops_fallback(clean)
     prof.est_live_regs_32b = 0
+    prof.field_evidence["unaligned_vec_accesses"] = "source_text_heuristic"
+    prof.field_evidence["nan_swallow_ops"] = "source_text_heuristic"
+    for pm_fb in re.finditer(
+        r"\b(?:(const)\s+)?(device|constant)\s+(?:const\s+)?([A-Za-z0-9_]+)\s*(?:const\s+)?\*\s*(?:const\s+)?([A-Za-z_]\w*)\s*\[\[\s*buffer\s*\(\s*\d+\s*\)\s*\]\]",
+        clean,
+    ):
+        addr_fb, bty_fb, bname_fb = pm_fb.group(2), pm_fb.group(3), pm_fb.group(4)
+        eb_fb = _msl_type_bytes_fallback(bty_fb) if not bty_fb.startswith("packed_") else _MSL_SCALAR_BYTES.get(
+            re.sub(r"(?:2|3|4|8|16)$", "", bty_fb[len("packed_"):]), 4
+        )
+        if eb_fb >= 16:
+            continue
+        if re.search(rf"\buintptr_t\b[^;{{\n]*\b{re.escape(bname_fb)}\b", clean):
+            continue
+        cast_m = re.search(
+            rf"(?:reinterpret_cast\s*<[^>]*\b(?<!packed_)((?:float|float16_t|half|bfloat|bfloat16_t|uint|int|ushort|short|ulong)[2348])\s*(?:const\s+)?\*\s*>\s*\(\s*&?\s*{re.escape(bname_fb)}\b"
+            rf"|\(\s*(?:const\s+)?(?:device|constant)\s+(?:const\s+)?(?<!packed_)((?:float|float16_t|half|bfloat|bfloat16_t|uint|int|ushort|short|ulong)[2348])\s*(?:const\s+)?\*\s*\)\s*\(?\s*&?\s*{re.escape(bname_fb)}\b)",
+            clean,
+        )
+        if cast_m:
+            vec_ty_fb = cast_m.group(1) or cast_m.group(2)
+            req_al_fb = min(16, _msl_type_bytes_fallback(vec_ty_fb))
+            if req_al_fb > eb_fb:
+                prof.unaligned_vec_accesses.append({
+                    "buffer": bname_fb,
+                    "op": "cast",
+                    "addrspace": 1 if addr_fb == "device" else 2,
+                    "ir_type": vec_ty_fb,
+                    "required_align": req_al_fb,
+                    "declared_elem_bytes": eb_fb,
+                })
+    has_fp_tokens = bool(re.search(r"\b(?:float|half|bfloat|float16_t|bfloat16_t|float[2348]|half[2348]|bfloat[2348])\b", clean))
+    if has_fp_tokens and not re.search(r"\bisnan\s*\(", clean):
+        swallow_fb: set[str] = set()
+        for fn_tok, canon_tok in (("fmax", "fmax"), ("max", "fmax"), ("fmin", "fmin"), ("min", "fmin"), ("clamp", "clamp"), ("saturate", "saturate")):
+            if re.search(rf"\b(?:metal::)?{fn_tok}\s*\(", clean) and not re.search(rf"numeric_limits[^;]*::\s*{fn_tok}\s*\(", clean):
+                swallow_fb.add(canon_tok)
+        prof.nan_swallow_ops = sorted(swallow_fb)
     for m in re.finditer(r"\bthreadgroup\s+(?:alignas\s*\(\s*\d+\s*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)((?:\s*\[\s*\d+\s*\])+)", clean):
         eb = _msl_type_bytes_fallback(m.group(1))
         name = m.group(2)

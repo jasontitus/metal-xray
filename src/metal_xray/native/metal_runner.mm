@@ -93,6 +93,7 @@ static NSString* thermal_state() {
 }
 
 static uint16_t f32_to_f16(float f) {
+    if (std::isnan(f)) return 0x7E00u;
     __fp16 h = (__fp16)f;
     uint16_t bits = 0;
     std::memcpy(&bits, &h, sizeof(uint16_t));
@@ -106,6 +107,7 @@ static float f16_to_f32(uint16_t bits) {
 }
 
 static uint16_t f32_to_bf16(float f) {
+    if (std::isnan(f)) return 0x7FC0u;
     uint32_t u = 0;
     std::memcpy(&u, &f, sizeof(uint32_t));
     uint32_t lsb = (u >> 16) & 1u;
@@ -146,6 +148,7 @@ struct BuiltStep {
 
 struct BufferState {
     id<MTLBuffer> buffer;
+    NSUInteger pre_guard = GUARD_BYTES;
     NSUInteger size = 0;
     NSUInteger extent = 0;
     bool writable = false;
@@ -177,6 +180,14 @@ static double float_value(const uint8_t* p, NSString* dtype) {
     uint16_t h;
     std::memcpy(&h, p, 2);
     return [dtype isEqual:@"f16"] ? f16_to_f32(h) : bf16_to_f32(h);
+}
+
+static NSString* nonfinite_tag(const uint8_t* p, OutputType type, NSString* dtype) {
+    if (!type.floating) return nil;
+    double f = float_value(p, dtype);
+    if (std::isnan(f)) return @"NaN";
+    if (std::isinf(f)) return std::signbit(f) ? @"-Inf" : @"+Inf";
+    return nil;
 }
 
 static id output_value(const uint8_t* p, OutputType type, NSString* dtype) {
@@ -359,6 +370,11 @@ int main(int argc, const char* argv[]) {
             if (![spec isKindOfClass:[NSDictionary class]] ||
                 !unsigned_number(nonnull_json(spec[@"binding_index"]) ?: @(bi), slot) || slot >= 31)
                 fail(@"buffer binding_index must be an integer in [0, 30]");
+            if (nonnull_json(spec[@"byte_offset"]) != nil) {
+                uint64_t boff = 0;
+                if (!unsigned_number(spec[@"byte_offset"], boff) || boff > 64)
+                    fail(@"buffer byte_offset must be an integer in [0, 64]");
+            }
             if (!buffer_slots.emplace((NSUInteger)slot, bi).second) fail(@"duplicate buffer binding_index");
         }
 
@@ -652,6 +668,17 @@ int main(int argc, const char* argv[]) {
                                     (unsigned long)arg.bufferDataSize];
                                 ok = false; break;
                             }
+                            uint64_t bound_off = 0;
+                            if (nonnull_json(bound_spec[@"byte_offset"]) != nil)
+                                unsigned_number(bound_spec[@"byte_offset"], bound_off);
+                            NSUInteger req_align = std::max<NSUInteger>(arg.bufferAlignment, 1);
+                            if (((GUARD_BYTES + (NSUInteger)bound_off) % req_align) != 0) {
+                                plan.error_msg = [NSString stringWithFormat:
+                                    @"buffer binding %lu byte_offset %llu does not satisfy %lu-byte argument alignment",
+                                    (unsigned long)arg.index, (unsigned long long)bound_off,
+                                    (unsigned long)req_align];
+                                ok = false; break;
+                            }
                         }
                         if (arg.type == MTLArgumentTypeThreadgroupMemory) {
                             // Dynamic threadgroup memory is only ever set at index 0.
@@ -730,6 +757,9 @@ int main(int argc, const char* argv[]) {
         bool bit_exact = false;
         if (!json_bool(req[@"bit_exact"], false, bit_exact))
             fail(@"bit_exact must be a boolean");
+        bool allow_nonfinite = false;
+        if (!json_bool(req[@"allow_nonfinite"], false, allow_nonfinite))
+            fail(@"allow_nonfinite must be a boolean");
 
         struct CheckTarget {
             NSUInteger binding_slot = 0;
@@ -845,10 +875,18 @@ int main(int argc, const char* argv[]) {
         for (NSUInteger bi = 0; bi < buf_specs.count; bi++) {
             NSDictionary* bs = buf_specs[bi];
             uint64_t sz;
-            if (!unsigned_number(bs[@"size_bytes"], sz) || sz > device.maxBufferLength - 2 * GUARD_BYTES ||
-                sz + 2 * GUARD_BYTES > max_alloc_bytes - std::min(max_alloc_bytes, total_alloc_bytes))
+            uint64_t byte_off = 0;
+            if (nonnull_json(bs[@"byte_offset"]) != nil &&
+                (!unsigned_number(bs[@"byte_offset"], byte_off) || byte_off > 64))
+                fail(@"buffer byte_offset must be an integer in [0, 64]");
+            NSUInteger pre_guard = GUARD_BYTES + (NSUInteger)byte_off;
+            uint64_t guard_total = (uint64_t)pre_guard + (uint64_t)GUARD_BYTES;
+            if (!unsigned_number(bs[@"size_bytes"], sz) || device.maxBufferLength < guard_total ||
+                sz > device.maxBufferLength - guard_total ||
+                sz + guard_total > max_alloc_bytes - std::min(max_alloc_bytes, total_alloc_bytes))
                 fail(@"invalid buffer size or safe allocation cap exceeded");
             BufferState& state = buffers[bi];
+            state.pre_guard = pre_guard;
             state.size = (NSUInteger)sz;
             state.extent = state.size;
             auto checked_it = checked_ordinals.find(bi);
@@ -863,27 +901,65 @@ int main(int argc, const char* argv[]) {
                 if (ct.elements > sz / ct.type.bytes) fail(@"check_elements exceeds output buffer size");
                 state.extent = (NSUInteger)ct.elements * ct.type.bytes;
             }
-            total_alloc_bytes += sz + 2 * GUARD_BYTES;
-            state.buffer = [device newBufferWithLength:sz + 2 * GUARD_BYTES options:MTLResourceStorageModeShared];
+            total_alloc_bytes += sz + guard_total;
+            state.buffer = [device newBufferWithLength:sz + (NSUInteger)guard_total options:MTLResourceStorageModeShared];
             if (!state.buffer) fail(@"Metal buffer allocation failed");
             id raw_init = nonnull_json(bs[@"init"]) ?: @"zeros";
             if (![raw_init isKindOfClass:[NSString class]]) fail(@"buffer init must be a string");
             NSString* init_kind = (NSString*)raw_init;
-            uint8_t* ptr = (uint8_t*)state.buffer.contents + GUARD_BYTES;
+            uint8_t* ptr = (uint8_t*)state.buffer.contents + state.pre_guard;
             std::memset(ptr, 0, (size_t)sz);
 
+            auto canary_nonfinite_val = [&](size_t i) -> float {
+                switch (i % 8) {
+                    case 0: return std::numeric_limits<float>::quiet_NaN();
+                    case 1: return std::numeric_limits<float>::infinity();
+                    case 2: return -std::numeric_limits<float>::infinity();
+                    case 3: return -0.0f;
+                    case 4: return 0.0f;
+                    default: return 0.25f * next_rand();
+                }
+            };
+            auto store_f32_unaligned = [&](size_t idx, float val) {
+                std::memcpy(ptr + idx * sizeof(float), &val, sizeof(float));
+            };
+            auto store_u16_unaligned = [&](size_t idx, uint16_t val) {
+                std::memcpy(ptr + idx * sizeof(uint16_t), &val, sizeof(uint16_t));
+            };
+            auto store_u32_unaligned = [&](size_t idx, uint32_t val) {
+                std::memcpy(ptr + idx * sizeof(uint32_t), &val, sizeof(uint32_t));
+            };
+
             if ([init_kind isEqualToString:@"f32_rand"]) {
-                float* fp = (float*)ptr;
                 size_t n = (size_t)sz / sizeof(float);
-                for (size_t i = 0; i < n; i++) fp[i] = 0.25f * next_rand();
+                for (size_t i = 0; i < n; i++) store_f32_unaligned(i, 0.25f * next_rand());
+            } else if ([init_kind isEqualToString:@"f32_nonfinite"]) {
+                size_t n = (size_t)sz / sizeof(float);
+                for (size_t i = 0; i < n; i++) store_f32_unaligned(i, canary_nonfinite_val(i));
+            } else if ([init_kind isEqualToString:@"f32_neg_inf"]) {
+                size_t n = (size_t)sz / sizeof(float);
+                float neg_inf_f = -std::numeric_limits<float>::infinity();
+                for (size_t i = 0; i < n; i++) store_f32_unaligned(i, neg_inf_f);
             } else if ([init_kind isEqualToString:@"f16_rand"]) {
-                uint16_t* hp = (uint16_t*)ptr;
                 size_t n = (size_t)sz / sizeof(uint16_t);
-                for (size_t i = 0; i < n; i++) hp[i] = f32_to_f16(0.25f * next_rand());
+                for (size_t i = 0; i < n; i++) store_u16_unaligned(i, f32_to_f16(0.25f * next_rand()));
+            } else if ([init_kind isEqualToString:@"f16_nonfinite"]) {
+                size_t n = (size_t)sz / sizeof(uint16_t);
+                for (size_t i = 0; i < n; i++) store_u16_unaligned(i, f32_to_f16(canary_nonfinite_val(i)));
+            } else if ([init_kind isEqualToString:@"f16_neg_inf"]) {
+                size_t n = (size_t)sz / sizeof(uint16_t);
+                uint16_t neg_inf_h = f32_to_f16(-std::numeric_limits<float>::infinity());
+                for (size_t i = 0; i < n; i++) store_u16_unaligned(i, neg_inf_h);
             } else if ([init_kind isEqualToString:@"bf16_rand"]) {
-                uint16_t* bp = (uint16_t*)ptr;
                 size_t n = (size_t)sz / sizeof(uint16_t);
-                for (size_t i = 0; i < n; i++) bp[i] = f32_to_bf16(0.25f * next_rand());
+                for (size_t i = 0; i < n; i++) store_u16_unaligned(i, f32_to_bf16(0.25f * next_rand()));
+            } else if ([init_kind isEqualToString:@"bf16_nonfinite"]) {
+                size_t n = (size_t)sz / sizeof(uint16_t);
+                for (size_t i = 0; i < n; i++) store_u16_unaligned(i, f32_to_bf16(canary_nonfinite_val(i)));
+            } else if ([init_kind isEqualToString:@"bf16_neg_inf"]) {
+                size_t n = (size_t)sz / sizeof(uint16_t);
+                uint16_t neg_inf_b = f32_to_bf16(-std::numeric_limits<float>::infinity());
+                for (size_t i = 0; i < n; i++) store_u16_unaligned(i, neg_inf_b);
             } else if ([init_kind isEqualToString:@"u8_quant"]) {
                 for (size_t i = 0; i < (size_t)sz; i++) {
                     rng_state = rng_state * 1664525u + 1013904223u;
@@ -920,24 +996,22 @@ int main(int argc, const char* argv[]) {
                 id raw_vals = nonnull_json(bs[@"values"]) ?: @[];
                 if (![raw_vals isKindOfClass:[NSArray class]]) fail(@"u32_array values must be an array");
                 NSArray* vals = (NSArray*)raw_vals;
-                uint32_t* up = (uint32_t*)ptr;
                 size_t lim = std::min((size_t)vals.count, (size_t)sz / sizeof(uint32_t));
                 for (size_t i = 0; i < (size_t)vals.count; i++) {
                     uint32_t v = 0;
                     if (!u32_number(vals[i], v)) fail(@"u32_array values must be unsigned 32-bit integers");
-                    if (i < lim) up[i] = v;
+                    if (i < lim) store_u32_unaligned(i, v);
                 }
             } else if ([init_kind isEqualToString:@"f32_array"]) {
                 id raw_vals = nonnull_json(bs[@"values"]) ?: @[];
                 if (![raw_vals isKindOfClass:[NSArray class]]) fail(@"f32_array values must be an array");
                 NSArray* vals = (NSArray*)raw_vals;
-                float* fp = (float*)ptr;
                 size_t lim = std::min((size_t)vals.count, (size_t)sz / sizeof(float));
                 for (size_t i = 0; i < (size_t)vals.count; i++) {
                     double dv = 0.0;
                     if (!nonnull_json(vals[i]) || !json_double(vals[i], 0.0, dv))
                         fail(@"f32_array values must be numbers");
-                    if (i < lim) fp[i] = (float)dv;
+                    if (i < lim) store_f32_unaligned(i, (float)dv);
                 }
             } else if ([init_kind isEqual:@"poison"]) {
                 std::memset(ptr, 0xA5, (size_t)sz);
@@ -951,18 +1025,18 @@ int main(int argc, const char* argv[]) {
             for (auto& b : buffers) {
                 uint8_t* base = (uint8_t*)b.buffer.contents;
                 if (!b.initial.empty())
-                    std::memcpy(base + GUARD_BYTES, b.initial.data(), b.initial.size());
-                std::memset(base, GUARD_VALUE, GUARD_BYTES);
-                std::memset(base + GUARD_BYTES + b.extent, GUARD_VALUE,
-                    b.buffer.length - GUARD_BYTES - b.extent);
+                    std::memcpy(base + b.pre_guard, b.initial.data(), b.initial.size());
+                std::memset(base, GUARD_VALUE, b.pre_guard);
+                std::memset(base + b.pre_guard + b.extent, GUARD_VALUE,
+                    b.buffer.length - b.pre_guard - b.extent);
             }
         };
         auto corrupt_guard_bytes = [&]() -> size_t {
             size_t count = 0;
             for (const auto& b : buffers) {
                 const uint8_t* base = (const uint8_t*)b.buffer.contents;
-                for (NSUInteger i = 0; i < GUARD_BYTES; ++i) count += base[i] != GUARD_VALUE;
-                for (NSUInteger i = GUARD_BYTES + b.extent; i < b.buffer.length; ++i)
+                for (NSUInteger i = 0; i < b.pre_guard; ++i) count += base[i] != GUARD_VALUE;
+                for (NSUInteger i = b.pre_guard + b.extent; i < b.buffer.length; ++i)
                     count += base[i] != GUARD_VALUE;
             }
             return count;
@@ -971,7 +1045,7 @@ int main(int argc, const char* argv[]) {
             size_t count = 0;
             for (const auto& b : buffers) {
                 if (b.writable || b.initial.empty()) continue;
-                const uint8_t* current = (const uint8_t*)b.buffer.contents + GUARD_BYTES;
+                const uint8_t* current = (const uint8_t*)b.buffer.contents + b.pre_guard;
                 if (std::memcmp(current, b.initial.data(), b.initial.size()) == 0) continue;
                 for (size_t i = 0; i < b.initial.size(); ++i)
                     count += current[i] != b.initial[i];
@@ -1015,7 +1089,7 @@ int main(int argc, const char* argv[]) {
                         if (!enc) return {false, 0, @"compute encoder allocation failed"};
                         [enc setComputePipelineState:step.pso];
                         for (const auto& binding : step.bindings)
-                            [enc setBuffer:buffers[binding.second].buffer offset:GUARD_BYTES atIndex:binding.first];
+                            [enc setBuffer:buffers[binding.second].buffer offset:buffers[binding.second].pre_guard atIndex:binding.first];
                         if (step.dyn_tg_bytes)
                             [enc setThreadgroupMemoryLength:step.dyn_tg_bytes atIndex:0];
                         if (counter_buffer && !stage_sampling)
@@ -1065,6 +1139,10 @@ int main(int argc, const char* argv[]) {
                     @"abs_diff": std::isfinite(difference) ? (id)@(difference) : (id)[NSNull null],
                     @"kind": kind
                 } mutableCopy];
+                if (NSString* c_nf = nonfinite_tag(cur, ct.type, ct.dtype_name)) entry[@"cand_nonfinite"] = c_nf;
+                if (ref) {
+                    if (NSString* r_nf = nonfinite_tag(ref, ct.type, ct.dtype_name)) entry[@"ref_nonfinite"] = r_nf;
+                }
                 if (nonnull_json(req[@"checks"]) != nil) entry[@"buffer_index"] = @(ct.binding_slot);
                 [pl.first_mismatches addObject:entry];
             }
@@ -1076,13 +1154,28 @@ int main(int argc, const char* argv[]) {
                 return std::memcmp(a, b, ct.type.bytes) == 0;
             }
             double av = float_value(a, ct.dtype_name), bv = float_value(b, ct.dtype_name);
+            if (!std::isfinite(av) || !std::isfinite(bv)) {
+                if (!allow_nonfinite) {
+                    difference = std::abs(av - bv);
+                    return false;
+                }
+                if (std::isnan(av) && std::isnan(bv)) {
+                    difference = 0.0;
+                    return !bit_exact || std::memcmp(a, b, ct.type.bytes) == 0;
+                }
+                if (std::isinf(av) && std::isinf(bv) && std::signbit(av) == std::signbit(bv)) {
+                    difference = 0.0;
+                    return true;
+                }
+                difference = INFINITY;
+                return false;
+            }
             difference = std::abs(av - bv);
-            if (!std::isfinite(av) || !std::isfinite(bv)) return false;
             if (bit_exact && std::memcmp(a, b, ct.type.bytes) != 0) return false;
             return difference <= ct.atol + ct.rtol * std::abs(bv);
         };
         auto compare_target = [&](CandidatePlan& pl, const CheckTarget& ct, const uint8_t* data,
-                                  const std::vector<uint8_t>& expected, NSString* kind) {
+                                  const std::vector<uint8_t>& expected, NSString* kind, bool count_nonfinite) {
             bool matches = true;
             for (size_t i = 0; i < ct.elements; ++i) {
                 const uint8_t* cur = data + i * ct.type.bytes;
@@ -1090,12 +1183,15 @@ int main(int argc, const char* argv[]) {
                 double difference;
                 bool equal = equal_value(ct, cur, ref, difference);
                 if (ct.type.floating) {
-                    if (!std::isfinite(float_value(cur, ct.dtype_name))) ++pl.nan_count;
+                    if (count_nonfinite && !equal && !std::isfinite(float_value(cur, ct.dtype_name))) ++pl.nan_count;
                     if (std::isfinite(difference)) {
                         pl.max_abs_diff = std::max(pl.max_abs_diff, difference);
                         double denominator = std::abs(float_value(ref, ct.dtype_name));
                         double relative = denominator ? difference / denominator : (difference ? INFINITY : 0);
                         pl.max_rel_diff = std::max(pl.max_rel_diff, relative);
+                    } else if (!equal) {
+                        pl.max_abs_diff = INFINITY;
+                        pl.max_rel_diff = INFINITY;
                     }
                 }
                 if (!equal) {
@@ -1111,8 +1207,9 @@ int main(int argc, const char* argv[]) {
             bool matches = true;
             for (size_t ti = 0; ti < check_targets.size(); ++ti) {
                 const CheckTarget& ct = check_targets[ti];
-                const uint8_t* data = (const uint8_t*)buffers[ct.buffer_ordinal].buffer.contents + GUARD_BYTES;
-                if (!compare_target(pl, ct, data, expected[ti], kind)) matches = false;
+                const BufferState& out_b = buffers[ct.buffer_ordinal];
+                const uint8_t* data = (const uint8_t*)out_b.buffer.contents + out_b.pre_guard;
+                if (!compare_target(pl, ct, data, expected[ti], kind, true)) matches = false;
             }
             return matches;
         };
@@ -1153,7 +1250,7 @@ int main(int argc, const char* argv[]) {
                     if (pass) {
                         for (const auto& ct : check_targets) {
                             BufferState& out = buffers[ct.buffer_ordinal];
-                            uint8_t* data = (uint8_t*)out.buffer.contents + GUARD_BYTES;
+                            uint8_t* data = (uint8_t*)out.buffer.contents + out.pre_guard;
                             std::memset(data, pass == 1 ? 0xA5 : 0x5A, out.extent);
                         }
                     }
@@ -1170,35 +1267,50 @@ int main(int argc, const char* argv[]) {
                         passes_ok = false;
                     }
                     if (!pass) {
+                        pl.total_checked_elems = (size_t)total_requested_check_elems;
                         for (size_t ti = 0; ti < check_targets.size(); ++ti) {
-                            const BufferState& out = buffers[check_targets[ti].buffer_ordinal];
-                            const uint8_t* data = (const uint8_t*)out.buffer.contents + GUARD_BYTES;
+                            const CheckTarget& ct = check_targets[ti];
+                            const BufferState& out = buffers[ct.buffer_ordinal];
+                            const uint8_t* data = (const uint8_t*)out.buffer.contents + out.pre_guard;
                             first[ti].assign(data, data + out.extent);
+                            if (ct.type.floating) {
+                                for (size_t i = 0; i < ct.elements; ++i) {
+                                    if (!std::isfinite(float_value(data + i * ct.type.bytes, ct.dtype_name))) {
+                                        if (!nan_seen[ti][i]) {
+                                            nan_seen[ti][i] = 1;
+                                            ++pl.nan_count;
+                                        }
+                                        if (!allow_nonfinite) passes_ok = false;
+                                    }
+                                }
+                            }
                         }
                     } else {
                         pl.total_checked_elems = (size_t)total_requested_check_elems;
                         for (size_t ti = 0; ti < check_targets.size(); ++ti) {
                             const CheckTarget& ct = check_targets[ti];
                             const BufferState& out = buffers[ct.buffer_ordinal];
-                            const uint8_t* data = (const uint8_t*)out.buffer.contents + GUARD_BYTES;
+                            const uint8_t* data = (const uint8_t*)out.buffer.contents + out.pre_guard;
                             for (size_t i = 0; i < ct.elements; ++i) {
                                 const uint8_t* a = first[ti].data() + i * ct.type.bytes;
                                 const uint8_t* b = data + i * ct.type.bytes;
-                                double difference = ct.type.floating
-                                    ? std::abs(float_value(a, ct.dtype_name) - float_value(b, ct.dtype_name)) : 0;
-                                // Coverage must not be weakened by numerical parity tolerances.
-                                if (std::memcmp(a, b, ct.type.bytes) != 0) {
+                                double va = ct.type.floating ? float_value(a, ct.dtype_name) : 0.0;
+                                double vb = ct.type.floating ? float_value(b, ct.dtype_name) : 0.0;
+                                double difference = ct.type.floating ? std::abs(va - vb) : 0.0;
+                                // Coverage must not be weakened by numerical parity tolerances or NaN payload bits:
+                                // a deterministic kernel on identical restored inputs must never leak output poison bytes.
+                                bool same_poison_pass = std::memcmp(a, b, ct.type.bytes) == 0;
+                                if (!same_poison_pass) {
                                     ++pl.unwritten_poison_count;
                                     record_mismatch(pl, ct, i, b, a, @"unwritten_or_initial_value_dependent", difference);
                                     passes_ok = false;
                                 }
-                                if (ct.type.floating && (!std::isfinite(float_value(a, ct.dtype_name)) ||
-                                    !std::isfinite(float_value(b, ct.dtype_name)))) {
+                                if (ct.type.floating && (!std::isfinite(va) || !std::isfinite(vb))) {
                                     if (!nan_seen[ti][i]) {
                                         nan_seen[ti][i] = 1;
                                         ++pl.nan_count;
                                     }
-                                    passes_ok = false;
+                                    if (!allow_nonfinite) passes_ok = false;
                                 }
                             }
                         }
@@ -1217,7 +1329,7 @@ int main(int argc, const char* argv[]) {
                 }
                 pl.parity_ok = true;
                 for (size_t ti = 0; ti < check_targets.size(); ++ti)
-                    compare_target(pl, check_targets[ti], first[ti].data(), references[ti], @"value_mismatch");
+                    compare_target(pl, check_targets[ti], first[ti].data(), references[ti], @"value_mismatch", false);
             }
             if (repeats > 1 && !reset_repetitions) {
                 // An idempotence attestation is not proof: inspect every prefix,
@@ -1440,7 +1552,7 @@ int main(int argc, const char* argv[]) {
                 @"error": pl.error_msg ?: (id)[NSNull null],
                 @"parity_ok": @(pl.parity_ok), @"correctness_checked": @(checking),
                 @"timing_ok": @(timing_ok), @"timing_error": pl.timing_error ?: (id)[NSNull null],
-                @"max_abs_diff": any_floating_check ? (id)@(pl.max_abs_diff) : (id)[NSNull null],
+                @"max_abs_diff": any_floating_check && std::isfinite(pl.max_abs_diff) ? (id)@(pl.max_abs_diff) : (id)[NSNull null],
                 @"max_rel_diff": any_floating_check && std::isfinite(pl.max_rel_diff) ? (id)@(pl.max_rel_diff) : (id)[NSNull null],
                 @"mismatch_count": @(pl.mismatch_count), @"total_checked_elems": @(pl.total_checked_elems),
                 @"nan_count": @(pl.nan_count), @"unwritten_poison_count": @(pl.unwritten_poison_count),
@@ -1470,7 +1582,8 @@ int main(int argc, const char* argv[]) {
                     @"defines": applied_defines},
                 @"check_dtype": check_dtype, @"check_elements": checking ? (id)@(total_requested_check_elems) : (id)[NSNull null],
                 @"check_buffer_index": req[@"check_buffer_index"] ?: (id)[NSNull null],
-                @"checks": req[@"checks"] ?: (id)[NSNull null]},
+                @"checks": req[@"checks"] ?: (id)[NSNull null],
+                @"allow_nonfinite": @(allow_nonfinite), @"bit_exact": @(bit_exact)},
             @"counters": @{@"requested": @(counters_requested), @"available": @(counters_available),
                 @"sets": counter_results, @"reason": counters_available ? (id)[NSNull null] : counter_reason}
         }, 0);

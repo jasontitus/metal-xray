@@ -54,6 +54,9 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, `read_pick`, `diff-test`, and a
      --dispatch '{"threads":[256,1,1],"grid":[128,1,1]}' --reflect-pso --offline --format markdown
    ./scripts/metal-xray analyze path/to/quantized.metal -I path/to/include \
      --fc 0=64 --fc 1=8 --function affine_qmv_fast_fc_bfloat16_t --format table
+   # Audit headerless MLX mx.fast.metal_kernel bodies for <8-element constant-ptr / 0-D scalar promotion, slice alignment & NaN hazards (0 GPU usage):
+   ./scripts/metal-xray analyze path/to/mlx_body.metal --mlx-inputs u --mlx-outputs out \
+     --mlx-template-args '{"T":"bfloat16"}' --mlx-audit --offline --summary
    ./scripts/metal-xray analyze-trace runs/stream-m4/timeline.jsonl \
      --phase 2 --source-dir path/to/generated-metal --top 8 --format markdown
    ./scripts/metal-xray dossier --phase turn2 --kernel path/to/kernel.zig \
@@ -63,7 +66,7 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, `read_pick`, `diff-test`, and a
    - `pso_max_threads_per_tg`: `< 1024` (`384`, `448`, `512`, `640`) on `Apple7/8` signals register-spill occupancy capping. Kernels with unresolved `[[function_constant]]`s are tagged `UNSPECIALIZED_FC` (TG-cliff/spill alarms and unspecialized PSO reflection are suppressed) until specialized via Metal 4 `timeline.jsonl` (`fc_source="timeline_m4"`), `--fc`, per-kernel `--fc-json`, or `--capture-fc <capture.json>` (which ranks default `constants: []` pipelines alongside specialized ones and sets `ambiguous_tie = true` to withhold ranking on tied top dispatch counts until `--fc` / `--fc-json` covers all differing indices).
    - `pso_static_tg_bytes`: On `Apple7/8` (fixed 32 KiB TG SRAM), `<= 8,192 B` allows **4 TGs/core** (`<= 10,922 B` for 3, `<= 16,384 B` for 2, `> 16,384 B` serializes to **1 TG/core**). On `Apple9/10` (Dynamic Caching: `64 KiB` unified SRAM pool on M3/M4, `96 KiB` on M5), reports show `% of unified SRAM pool` instead of `Apple7/8` fixed-partition TG caps (while still flagging >32 KiB per-TG hardware limits). Check `disjoint_tg_reclaimable_bytes` / `disjoint_tg_peak_bytes` (`DISJOINT_BRANCH_TG_ALIASING`) for mutually exclusive branch allocations that Metal sums linearly unless aliased.
    - `bank_conflict_arrays` & `bank_conflict_details`: 32-lane simdgroup vector evaluation separates **stride-verified** `>= 4`-way bank collisions (`SMEM_POW2_BANK_CONFLICT`, `1.28×` modeled penalty) from advisory power-of-two shapes (`SMEM_POW2_LAYOUT_HINT`, `1.0×` penalty) and omits zero-conflict uniform/sub-simdgroup broadcasts (`sg * 128 + lane`, `rg * 8 + seg`) and XOR-swizzled vector rows. Also check `loop_strided_or_gather_loads`, `loop_scalar_coalesced_loads`, `loop_vec_coalesced_loads`, and `max_vec_load_bytes`.
-   - `barriers_total` (`barriers_in_loop`): redundant `threadgroup_barrier` inside K-loops or single-simdgroup reductions.
+   - `barriers_total` (`barriers_in_loop`): redundant `threadgroup_barrier` inside K-loops or single-simdgroup reductions. Also check `unaligned_vec_accesses` (`OVERALIGNED_SLICE_VEC_CAST`: `float4*`/`uint4*` casts on scalar buffers that fail on non-16B MLX slice offsets; prefer `packed_float4`/`packed_float2` or `uintptr_t` alignment guards) and `nan_swallow_ops` (`NAN_SWALLOW_INTRINSIC`: `metal::max`/`min`/`clamp` without a surviving `metal::isnan` guard; note `-ffast-math` deletes `v != v`).
 
 4. **Make one falsifiable change in a scratch file outside the user's project.**
    Put the original and candidate side by side as two kernel functions in one scratch `.metal` source (or one function specialized by `constants`) **outside the user's repository**. Edit the user's project sources only after a winner is proven or when the user asks for the patch. Pick one lever from [references/REGIME_PLAYBOOK.md](references/REGIME_PLAYBOOK.md) / [references/PLAYBOOK.md](references/PLAYBOOK.md) per candidate.
@@ -74,9 +77,10 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, `read_pick`, `diff-test`, and a
      ./scripts/metal-xray diff-test --baseline ref.metal --candidate cand.metal --function my_kernel \
        --base-dispatch '{"threads":[64,1,1],"grid":["ceil_div(M*N, 64)",1,1]}' \
        --workload '{"M":64,"N":128}' --cases '[{"M":64,"N":128},{"M":33,"N":65}]' \
-       --dims M,N --output-elements 'M*N' --buffer-elements '{"0":"M*N","1":"N"}' --atol 0 --rtol 0
+       --dims M,N --output-elements 'M*N' --buffer-elements '{"0":"M*N","1":"N"}' \
+       --check-nonfinite --check-unaligned --atol 0 --rtol 0
      ```
-     Checks poison guards, unwritten outputs, and read-only input mutation before timing (CLI defaults are `--atol 0.01 --rtol 0.01`; pass `--atol 0 --rtol 0` for exact parity, and `--params-abi` when the kernel takes a `constant Params&` struct; exits `2` on mismatch/refusal and `130` on `INTERRUPTED` worker probes).
+     Checks poison guards, unwritten outputs, read-only input mutation, and (with `--check-nonfinite --check-unaligned`) IEEE `NaN`/`±Inf`/all-`-Inf` propagation (`NONFINITE_PROPAGATION_BUG`) plus sub-16B slice-offset `MTLBuffer` bindings (`UNALIGNED_SLICE_OFFSET_BUG`) before timing (CLI defaults are `--atol 0.01 --rtol 0.01`; pass `--atol 0 --rtol 0` for exact parity, and `--params-abi` when the kernel takes a `constant Params&` struct; exits `2` on mismatch/refusal and `130` on `INTERRUPTED` worker probes).
    - **Isolated sub-millisecond kernels (`20–500 µs`) & cross-generation variant selection:** Run `./scripts/metal-xray pick spec.json [--hosts local,m4-mini.local]` (`repeats >= 20`, `rounds >= 5`). `pick` refuses any variant that is not bit-identical to the baseline, writes out of bounds, or mutates a read-only input (exit 2 = refused; do not loosen `atol`/`rtol` without user agreement), runs rotated palindromic ABBA (`2–4` variants) or alternating pass pairs (`5+` variants), verifies returned runner/device provenance, and writes a `flock`-safe device + toolchain + runner-contract (`runner_source_sha256`, `PICK_VERIFICATION_CONTRACT = "pick-verify-v2"`) scoped cache (`~/.metal-xray/pick.json`).
    - **Captured real engine dispatches:** Use `capture-prepare --backend sushi-cooler|mlx`, `capture-run` / `engine-capture`, `capture-validate`, and `capture-benchmark` (byte-for-byte GPU oracle on actual model weights and KV state).
 
@@ -114,7 +118,7 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, `read_pick`, `diff-test`, and a
 
 - `grid` counts **threadgroups**, not threads (unlike MLX `dispatchThreads`). Convert MLX thread grids before comparing.
 - All variants in `spec.json` compile from **one** top-level `source`/`source_file` under distinct `function_name`s or `constants` (per-variant `source_file` is rejected).
-- List every buffer binding the kernel reads. `init` accepts `zeros`, `f32_rand`, `f16_rand`, `bf16_rand`, `u8_quant`, `u32_array`, `f32_array`, `scalar_u32`, `scalar_f32`, or `hex_bytes`.
+- List every buffer binding the kernel reads. `init` accepts `zeros`, `f32_rand`, `f16_rand`, `bf16_rand`, `f32_nonfinite`, `f16_nonfinite`, `bf16_nonfinite`, `f32_neg_inf`, `f16_neg_inf`, `bf16_neg_inf`, `u8_quant`, `u32_array`, `f32_array`, `scalar_u32`, `scalar_f32`, or `hex_bytes` (plus optional `"byte_offset": 0..64` per buffer and top-level `"allow_nonfinite": true` for non-finite parity).
 - Check `dtype` accepts `f32`, `f16`, `bf16`, `u32`, `i32`, or `u8`. Multiple written outputs: replace `check_*` with `"checks": [{"buffer_index": 1, "elements": 2048, "dtype": "bf16"}, ...]`.
 
 ## Autonomous LLM-driven kernel optimization (140 MB Inkling Metal-Loop Adapter)

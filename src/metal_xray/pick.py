@@ -294,7 +294,16 @@ def cache_key(spec: dict, source: str, identity: dict, variants: list[dict]) -> 
     # Only an idempotence that differs from the reset policy's default changes the run.
     if "idempotent" in spec and spec.get("idempotent") != (reset != "before_dispatch"):
         document["idempotent"] = spec.get("idempotent")
+    if _allow_nonfinite(spec):
+        document["allow_nonfinite"] = True
     return _digest(document)
+
+
+def _allow_nonfinite(spec: dict) -> bool:
+    allow_nf = spec.get("allow_nonfinite", False)
+    if type(allow_nf) is not bool:
+        raise ValueError("spec `allow_nonfinite` must be a boolean")
+    return allow_nf
 
 
 def _metal_std(spec: dict) -> str:
@@ -404,6 +413,8 @@ def _payload(spec: dict, source: str, variants: list[dict], rounds: int, repeats
         "reset_between_repetitions": reset_between,
         "warmup": max(0, int(warmup)),
     }
+    if _allow_nonfinite(spec):
+        payload["allow_nonfinite"] = True
     if "checks" in spec:
         payload["checks"] = _check_contract(spec)
     else:

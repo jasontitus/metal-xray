@@ -7,12 +7,18 @@ import math
 import struct
 from typing import Any
 
+from .air_analyzer import _split_top_level_commas
 from .autotuner import _strict_dispatch, check_remote_worker_status, local_worker_hygiene, run_probe_local, run_probe_on_remote_mac
 from .cost_model import eval_grid_dim_strict
 from .hosts import worker_hosts
+from .msl_source import mask_noncode
 
-_BUFFER_PARAM_RE = re.compile(
-    r"(device|constant)\s+(?:const\s+)?([A-Za-z0-9_]+)\s*(\*|\&)\s*([A-Za-z_]\w*)\s*\[\[\s*buffer\s*\(\s*(\d+)\s*\)\s*\]\]"
+_BUFFER_PARAM_FULL_RE = re.compile(
+    r"^\s*(?P<pre>[^*&]+?)\s*(?P<kind>[*&])\s*"
+    r"(?P<post>(?:(?:const|restrict|__restrict|__restrict__|volatile)\s+)*)"
+    r"(?P<name>[A-Za-z_]\w*)\s*"
+    r"\[\[\s*buffer\s*\(\s*(?P<idx>\d+)\s*\)(?:[^\]]*)\]\]\s*$",
+    re.DOTALL,
 )
 
 _DTYPE_INFO: dict[str, tuple[int, str, str]] = {
@@ -20,20 +26,44 @@ _DTYPE_INFO: dict[str, tuple[int, str, str]] = {
     "float": (4, "f32_rand", "f32"),
     "float2": (8, "f32_rand", "f32"),
     "float4": (16, "f32_rand", "f32"),
+    "packed_float2": (8, "f32_rand", "f32"),
+    "packed_float4": (16, "f32_rand", "f32"),
     "half": (2, "f16_rand", "f16"),
+    "float16_t": (2, "f16_rand", "f16"),
     "half2": (4, "f16_rand", "f16"),
     "half4": (8, "f16_rand", "f16"),
+    "packed_half2": (4, "f16_rand", "f16"),
+    "packed_half4": (8, "f16_rand", "f16"),
     "bfloat": (2, "bf16_rand", "bf16"),
+    "bfloat16_t": (2, "bf16_rand", "bf16"),
     "bfloat2": (4, "bf16_rand", "bf16"),
     "bfloat4": (8, "bf16_rand", "bf16"),
+    "packed_bfloat2": (4, "bf16_rand", "bf16"),
+    "packed_bfloat4": (8, "bf16_rand", "bf16"),
     "uchar": (1, "u8_quant", "u8"),
+    "uchar2": (2, "u8_quant", "u8"),
+    "uchar4": (4, "u8_quant", "u8"),
     "char": (1, "u8_quant", "i8"),
+    "char2": (2, "u8_quant", "i8"),
+    "char4": (4, "u8_quant", "i8"),
     "uint8_t": (1, "u8_quant", "u8"),
     "int8_t": (1, "u8_quant", "i8"),
     "ushort": (2, "u8_quant", "u16"),
+    "ushort2": (4, "u8_quant", "u16"),
+    "ushort4": (8, "u8_quant", "u16"),
     "short": (2, "u8_quant", "i16"),
+    "short2": (4, "u8_quant", "i16"),
+    "short4": (8, "u8_quant", "i16"),
     "uint": (4, "u8_quant", "u32"),
+    "uint2": (8, "u8_quant", "u32"),
+    "uint4": (16, "u8_quant", "u32"),
+    "packed_uint2": (8, "u8_quant", "u32"),
+    "packed_uint4": (16, "u8_quant", "u32"),
     "int": (4, "u8_quant", "i32"),
+    "int2": (8, "u8_quant", "i32"),
+    "int4": (16, "u8_quant", "i32"),
+    "packed_int2": (8, "u8_quant", "i32"),
+    "packed_int4": (16, "u8_quant", "i32"),
     "ulong": (8, "u8_quant", "u64"),
     "long": (8, "u8_quant", "i64"),
     "uint16_t": (2, "u8_quant", "u16"),
@@ -42,6 +72,27 @@ _DTYPE_INFO: dict[str, tuple[int, str, str]] = {
     "int32_t": (4, "u8_quant", "i32"),
     "uint64_t": (8, "u8_quant", "u64"),
     "int64_t": (8, "u8_quant", "i64"),
+}
+
+# Slice byte-offset canary per Metal pointee type:
+# - `packed_*` vectors align to their scalar lane (`4` or `2`), so even `packed_float4*` (`16 B` width, `4 B` align) is tested at `+4 B`.
+# - `1`-byte types (`uchar`/`char`/`uint8_t`/`int8_t`) use `+4 B` so 2B/4B quantized block headers in baseline kernels stay aligned while
+#   unguarded `float4*`/`uint4*` (`16 B`) casts on byte buffers are caught.
+_DTYPE_SLICE_OFFSET_BYTES: dict[str, int] = {
+    "packed_float2": 4,
+    "packed_float4": 4,
+    "packed_uint2": 4,
+    "packed_uint4": 4,
+    "packed_int2": 4,
+    "packed_int4": 4,
+    "packed_half2": 2,
+    "packed_half4": 2,
+    "packed_bfloat2": 2,
+    "packed_bfloat4": 2,
+    "uchar": 4,
+    "char": 4,
+    "uint8_t": 4,
+    "int8_t": 4,
 }
 
 _STRUCT_FMT_MAP = {
@@ -81,28 +132,46 @@ class DiffTestVerdict:
 
 def parse_kernel_buffer_signature(msl_source: str, function_name: str | None = None) -> list[dict[str, Any]]:
     """Extract ordered `[[buffer(idx)]]` parameter descriptors from a `kernel void` signature."""
+    clean_source = mask_noncode(msl_source)
     fn_sub = re.escape(function_name) if function_name else r"[A-Za-z_]\w*"
-    fn_pat = rf"kernel\s+void\s+({fn_sub})\s*\((.*?)\)\s*(?:\[\[|\{{)"
-    m = re.search(fn_pat, msl_source, flags=re.DOTALL)
+    fn_pat = (
+        rf"(?:\b(?:kernel|__kernel)|\[\[\s*kernel\s*\]\])\s+"
+        rf"(?:\[\[[^\]]*\]\]\s*)*void\s+({fn_sub})\s*\((.*?)\)\s*(?:\[\[|\{{)"
+    )
+    m = re.search(fn_pat, clean_source, flags=re.DOTALL)
     if not m:
         return []
     sig_body = m.group(2)
-    # Identify whether `const` appears on each parameter segment
     out: list[dict[str, Any]] = []
-    for raw_param in sig_body.split(","):
-        pm = _BUFFER_PARAM_RE.search(raw_param)
-        if not pm:
+    for raw_param in _split_top_level_commas(sig_body):
+        if not re.search(r"\[\[\s*buffer\s*\(", raw_param):
             continue
-        addr_sp, base_ty, ptr_ref, pname, bidx_s = pm.groups()
-        is_const = ("const " in raw_param) or (addr_sp == "constant")
+        pm = _BUFFER_PARAM_FULL_RE.match(raw_param)
+        if not pm:
+            return []
+        pre_s = pm.group("pre").replace("metal::", "")
+        pre_words = pre_s.split()
+        addr_tokens = [w for w in pre_words if w in ("device", "constant")]
+        if len(addr_tokens) != 1:
+            return []
+        addr_sp = addr_tokens[0]
+        # Only `const` BEFORE `*`/`&` qualifies the pointee (`device T* const` is still a writable pointee).
+        pointee_const = ("const" in pre_words) or (addr_sp == "constant")
+        type_words = [
+            w for w in pre_words
+            if w not in ("device", "constant", "const", "volatile", "restrict", "__restrict", "__restrict__")
+        ]
+        if len(type_words) != 1:
+            return []
+        base_ty = type_words[0]
         out.append(
             {
-                "index": int(bidx_s),
+                "index": int(pm.group("idx")),
                 "addrspace": addr_sp,
                 "type": base_ty,
-                "kind": "ptr" if ptr_ref == "*" else "ref",
-                "name": pname,
-                "writable": not is_const,
+                "kind": "ptr" if pm.group("kind") == "*" else "ref",
+                "name": pm.group("name"),
+                "writable": not pointee_const,
             }
         )
     if len(out) != len(re.findall(r"\[\[\s*buffer\s*\(", sig_body)):
@@ -213,6 +282,8 @@ def classify_mismatch_forensics(
     odd_res: dict[str, Any] | None,
     aligned_shape: dict[str, Any],
     odd_shape: dict[str, Any],
+    *,
+    case_tag: str = "",
 ) -> tuple[str, str]:
     """Classify observed failure patterns; suggested causes remain hypotheses."""
     failing = odd_res if (aligned_res and aligned_res.get("parity_ok") and odd_res and not odd_res.get("parity_ok")) else (aligned_res or odd_res or {})
@@ -226,10 +297,47 @@ def classify_mismatch_forensics(
     sgl_mm = int(failing.get("sg_later_mismatches") or 0)
     tot = int(failing.get("total_checked_elems") or 0)
     mms = failing.get("first_mismatches") or []
+
+    def _fmt_val(m: dict[str, Any], val_key: str, nf_key: str) -> Any:
+        return m[nf_key] if m.get(nf_key) is not None else m.get(val_key)
+
     sample_str = ", ".join(
-        f"idx={m['flat_idx']} (got {m.get('cand_val')} vs ref {m.get('ref_val')}, {m.get('kind', 'mismatch')})"
+        f"idx={m['flat_idx']} (got {_fmt_val(m, 'cand_val', 'cand_nonfinite')} vs ref {_fmt_val(m, 'ref_val', 'ref_nonfinite')}, {m.get('kind', 'mismatch')})"
         for m in mms[:3]
     )
+
+    if case_tag.startswith(("canary_nonfinite", "canary_neg_inf")):
+        if oobs > 0:
+            return (
+                "OOB_WRITE_PAST_END",
+                f"Detected {oobs} corrupted guard bytes during {case_tag} ({sample_str}).",
+            )
+        if poisons > 0:
+            return (
+                "UNWRITTEN_OUTPUT_POISON",
+                f"Found {poisons}/{tot} initialization-sensitive output elements during {case_tag} ({sample_str}).",
+            )
+        return (
+            "NONFINITE_PROPAGATION_BUG",
+            f"Failed {case_tag} non-finite canary ({failing.get('mismatch_count')}/{tot} mismatches; {sample_str}). "
+            "Check IEEE NaN/±Inf propagation (`metal::max(NaN, 0.0f) == 0.0f`, `(NaN > 0.0f) == false`, "
+            "`-ffast-math` deleting `v != v`, or `exp(-inf - (-inf))` without an all-`-Inf` guard).",
+        )
+
+    if case_tag.startswith("canary_unaligned_slice"):
+        if oobs > 0:
+            return (
+                "UNALIGNED_SLICE_OFFSET_BUG",
+                f"Detected {oobs} corrupted guard bytes on sub-16B slice offset ({case_tag}; {sample_str}). "
+                "Inspect non-packed vector pointer casts (`float4*`/`uint4*` on sub-16B `MTLBuffer` offsets); "
+                "use `packed_float4`/`packed_float2` or a `uintptr_t` alignment guard.",
+            )
+        return (
+            "UNALIGNED_SLICE_OFFSET_BUG",
+            f"Failed {case_tag} sub-16B buffer slice-offset canary ({failing.get('mismatch_count')}/{tot} mismatches; {sample_str}). "
+            "Inspect non-packed vector pointer casts (`float4*`/`uint4*` on sub-16B `MTLBuffer` offsets); "
+            "use `packed_float4`/`packed_float2` or a `uintptr_t` alignment guard.",
+        )
 
     if nans > 0:
         return (
@@ -290,6 +398,8 @@ def run_differential_micro_fuzz(
     buffer_elements: dict[int, int | str] | None = None,
     representative_cases: list[dict[str, Any]] | None = None,
     work_contract: dict[str, Any] | None = None,
+    check_nonfinite: bool = False,
+    check_unaligned_slices: bool = False,
 ) -> DiffTestVerdict:
     """Check explicit extents; report winners only after a confirmed actual-case matrix.
 
@@ -357,11 +467,20 @@ def run_differential_micro_fuzz(
     if sum(p["kind"] == "ref" for p in signatures) > 1:
         return unavailable("Multiple reference parameter ABIs are unsupported.")
 
-    def payload_for(shape: dict[str, Any], indices: list[int]) -> dict[str, Any]:
+    def payload_for(
+        shape: dict[str, Any],
+        indices: list[int],
+        *,
+        init_overrides: dict[int, str] | None = None,
+        byte_offsets: dict[int, int] | None = None,
+        allow_nonfinite: bool = False,
+    ) -> dict[str, Any]:
         extent = eval_grid_dim_strict(output_elements, shape, allow_zero=True)
         buffers = []
         for param in signatures:
-            spec = {"binding_index": param["index"], "writable": param["writable"]}
+            spec: dict[str, Any] = {"binding_index": param["index"], "writable": param["writable"]}
+            if byte_offsets and param["index"] in byte_offsets:
+                spec["byte_offset"] = int(byte_offsets[param["index"]])
             if param["kind"] == "ref":
                 packed = pack_params_struct_hex(params_abi or [], shape)
                 spec.update(size_bytes=len(packed) // 2, init="hex_bytes", hex=packed)
@@ -371,6 +490,8 @@ def run_differential_micro_fuzz(
                 if param["type"] not in _DTYPE_INFO:
                     raise ValueError(f"Unsupported input dtype: {param['type']}")
                 width, initializer, _ = _DTYPE_INFO[param["type"]]
+                if init_overrides and param["index"] in init_overrides:
+                    initializer = init_overrides[param["index"]]
                 count = eval_grid_dim_strict(input_extents[param["index"]], shape, allow_zero=True)
                 spec.update(size_bytes=count * width, init=initializer)
             buffers.append(spec)
@@ -383,12 +504,82 @@ def run_differential_micro_fuzz(
             candidates.append({"label": labels[index], "source": variant["code"],
                                "function_name": variant.get("function_name") or function_name,
                                "constants": variant.get("constants", []), "threads": threads, "grid": grid})
-        return {"mode": "parity_only", "reference_index": 0, "check_buffer_index": output["index"],
-                "check_dtype": check_dtype, "check_elements": extent, "atol": atol, "rtol": rtol,
-                "buffers": buffers, "candidates": candidates}
+        out_payload: dict[str, Any] = {
+            "mode": "parity_only", "reference_index": 0, "check_buffer_index": output["index"],
+            "check_dtype": check_dtype, "check_elements": extent, "atol": atol, "rtol": rtol,
+            "buffers": buffers, "candidates": candidates,
+        }
+        if allow_nonfinite:
+            out_payload["allow_nonfinite"] = True
+        return out_payload
+
+    canary_specs: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
+        (tag, shape, {}) for tag, shape in cases
+    ]
+
+    def _nonempty_shapes(required_slot: int | None = None) -> list[dict[str, Any]]:
+        found_shapes: list[dict[str, Any]] = []
+        for _, cand_shape in cases:
+            try:
+                out_ext = eval_grid_dim_strict(output_elements, cand_shape, allow_zero=True)
+                if out_ext <= 0:
+                    continue
+                if required_slot is not None:
+                    in_ext = eval_grid_dim_strict(input_extents[required_slot], cand_shape, allow_zero=True)
+                    if in_ext <= 0:
+                        continue
+            except (ValueError, KeyError, TypeError, ZeroDivisionError):
+                continue
+            if cand_shape not in found_shapes:
+                found_shapes.append(cand_shape)
+        return found_shapes
+
+    if check_unaligned_slices:
+        slice_offsets: dict[int, int] = {}
+        for param in signatures:
+            if param["addrspace"] == "device" and param["kind"] == "ptr" and param["type"] in _DTYPE_INFO:
+                off_w = _DTYPE_SLICE_OFFSET_BYTES.get(param["type"], _DTYPE_INFO[param["type"]][0])
+                if 0 < off_w < 16:
+                    slice_offsets[param["index"]] = off_w
+        if slice_offsets:
+            unaligned_shapes = _nonempty_shapes()
+            primary_u_shape = unaligned_shapes[0] if unaligned_shapes else seed
+            canary_specs.append(("canary_unaligned_slice", primary_u_shape, {"byte_offsets": slice_offsets}))
+            if len(unaligned_shapes) >= 2:
+                tail_u_shape = next(
+                    (
+                        sh for sh in reversed(unaligned_shapes[1:])
+                        if any(isinstance(v, int) and (v % 4 != 0) for v in sh.values())
+                    ),
+                    unaligned_shapes[-1],
+                )
+                if tail_u_shape != primary_u_shape:
+                    canary_specs.append(("canary_unaligned_slice_tail", tail_u_shape, {"byte_offsets": slice_offsets}))
+    if check_nonfinite:
+        for param in signatures:
+            if not param["writable"] and param["kind"] == "ptr" and param["type"] in _DTYPE_INFO:
+                _, base_init, _ = _DTYPE_INFO[param["type"]]
+                if base_init in ("f32_rand", "f16_rand", "bf16_rand"):
+                    pfx = base_init.split("_", 1)[0]
+                    slot = param["index"]
+                    nf_shapes = _nonempty_shapes(required_slot=slot)
+                    nf_shape = nf_shapes[0] if nf_shapes else seed
+                    canary_specs.append((
+                        f"canary_nonfinite_buf{slot}",
+                        nf_shape,
+                        {"allow_nonfinite": True, "init_overrides": {slot: f"{pfx}_nonfinite"}},
+                    ))
+                    canary_specs.append((
+                        f"canary_neg_inf_buf{slot}",
+                        nf_shape,
+                        {"allow_nonfinite": True, "init_overrides": {slot: f"{pfx}_neg_inf"}},
+                    ))
 
     try:
-        payloads = [(tag, shape, payload_for(shape, list(range(len(candidate_variants))))) for tag, shape in cases]
+        payloads = [
+            (tag, shape, payload_for(shape, list(range(len(candidate_variants))), **extra_kw))
+            for tag, shape, extra_kw in canary_specs
+        ]
     except (ValueError, KeyError, TypeError) as exc:
         return unavailable(f"Invalid declared workload metadata: {exc}")
     records = []
@@ -435,7 +626,9 @@ def run_differential_micro_fuzz(
                         type(seed.get(key)) is int and seed[key] > 0 and seed[key] % 32 == 0 and
                         type(shape.get(key)) is int and shape[key] % 2 == 1 for key in changed)
                     previous = seed_rows[index] if aligned_to_odd and seed_rows[index].get("parity_ok") else row
-                    category, message = classify_mismatch_forensics(previous, row, seed if previous is not row else shape, shape)
+                    category, message = classify_mismatch_forensics(
+                        previous, row, seed if previous is not row else shape, shape, case_tag=tag
+                    )
                     first_failure = (category, message, shape)
     if not passing:
         category, message, failing_shape = first_failure or ("VALUE_OR_LAYOUT_MISMATCH", "No candidate passed all cases.", seed)
@@ -518,7 +711,7 @@ def run_differential_micro_fuzz(
                 winners[host] = {"best_variant": labels[index], "speedup": speedup,
                                  "measurement_kind": "gpu_timestamp", "cases": actual_cases}
     selected = next(iter(winners.values()), None)
-    summary = f"Passed {len(cases)} declared/diagnostic cases with independent native guards."
+    summary = f"Passed {len(payloads)} declared/diagnostic cases with independent native guards."
     summary += " Confirmed GPU-timestamp winner on supplied cases." if selected else " No confirmed performance winner; representative cases and eligible controlled comparisons are required."
     return DiffTestVerdict(True, True, "NONE", summary, aligned_shape=seed, odd_shape=cases[-1][1],
                            aligned_ok=True, odd_ok=True,

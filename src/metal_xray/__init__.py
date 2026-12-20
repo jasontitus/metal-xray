@@ -9,6 +9,7 @@ from .air_analyzer import (
     AIRBufferArg,
     AIRKernelProfile,
     analyze_msl_source_fallback,
+    audit_mlx_fast_kernel_seams,
     compile_msl_batch_to_air,
     compile_msl_to_air,
     extract_function_constants,
@@ -59,6 +60,7 @@ from .dispatch_profile import (
     render_dispatch_markdown,
     run_dispatch_profile,
 )
+from .experiments import run_experiment
 from .fusion_planner import (
     FusionGroup,
     FusionPlan,
@@ -69,7 +71,6 @@ from .fusion_planner import (
     render_fusion_blueprint,
     render_fusion_plan_dossier,
 )
-from .experiments import run_experiment
 from .measurement import controlled_compare
 from .search import evaluate_search, rank_hypotheses, run_probe
 from .workload import analyze_workload
@@ -90,6 +91,7 @@ __all__ = [
     "WorkloadCost",
     "analyze_msl_source_fallback",
     "analyze_workload",
+    "audit_mlx_fast_kernel_seams",
     "build_dispatch_profiler_dylib",
     "build_local_runner_binary",
     "check_remote_worker_status",
