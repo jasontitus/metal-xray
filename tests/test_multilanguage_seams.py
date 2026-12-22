@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import platform
@@ -313,7 +314,10 @@ constexpr const char* kParen(R"(kernel void kp(device float* a [[buffer(0)]]) {}
                     [sys.executable, "-m", "cpu_xray.cli", "analyze", str(sp), "--function", "guard_fn", "--cpu", "m4_pro"],
                     capture_output=True, text=True, env=cli_env, timeout=30,
                 )
-                self.assertEqual(cli_res.returncode, 0, cli_res.stderr + cli_res.stdout)
+                self.assertTrue(json.loads(cli_res.stdout)["static_profile"]["available"], cli_res.stderr)
+                # Exit 2 reports a missing cycle estimate, which needs llvm-mca (not part of Xcode).
+                expected_rc = 0 if ir_asm_analyzer._find_llvm_tool("llvm-mca") else 2
+                self.assertEqual(cli_res.returncode, expected_rc, cli_res.stderr + cli_res.stdout)
 
 
 if __name__ == "__main__":

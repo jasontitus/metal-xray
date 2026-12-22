@@ -27,6 +27,7 @@ from metal_xray import (
     run_differential_micro_fuzz,
     wrap_mlx_fast_kernel,
 )
+from metal_xray.chip_profiles import resolve_chip_profile
 from metal_xray.cli import main as metal_cli_main
 from metal_xray.diff_tester import parse_kernel_buffer_signature
 from metal_xray.pick import _payload as pick_payload, cache_key as pick_cache_key
@@ -556,6 +557,9 @@ class TestMLXSeamsAndCanaries(unittest.TestCase):
 
         # CLI `analyze --mlx-audit` exits 2 on fragile snippet (including `--format markdown`),
         # rejects standalone MSL with `--mlx-audit`, and exits 0 on hardened snippet with `-D SCALE_FACTOR=2`!
+        # The default chip needs `-std=metal4.0`, which Xcode 16 lacks; this one uses the version probed above.
+        chip = ["--chip", "m2_max_38c"]
+        self.assertEqual(resolve_chip_profile(chip[1]).metal_std, "metal3.1")
         with tempfile.TemporaryDirectory() as td:
             bad_p = Path(td) / "bad_mlx.metal"
             bad_p.write_text(fragile_body, encoding="utf-8")
@@ -569,17 +573,18 @@ class TestMLXSeamsAndCanaries(unittest.TestCase):
             out_b, err_b = StringIO(), StringIO()
             with redirect_stdout(out_b), redirect_stderr(err_b):
                 rc_bad = metal_cli_main([
-                    "analyze", str(bad_p), "--mlx-inputs", "u", "--mlx-outputs", "out",
+                    "analyze", *chip, str(bad_p), "--mlx-inputs", "u", "--mlx-outputs", "out",
                     "--mlx-template-args", '{"T":"bfloat16"}', "--mlx-audit", "--offline", "--summary",
                 ])
             self.assertEqual(rc_bad, 2)
             rep_bad = json.loads(out_b.getvalue())
+            self.assertTrue(rep_bad["mlx_seam_audit"]["baseline_ok"], rep_bad)  # unsafe, not merely uncompiled
             self.assertFalse(rep_bad["mlx_seam_audit"]["all_seams_safe"])
 
             out_md, err_md = StringIO(), StringIO()
             with redirect_stdout(out_md), redirect_stderr(err_md):
                 rc_md = metal_cli_main([
-                    "analyze", str(bad_p), "--mlx-inputs", "u", "--mlx-outputs", "out",
+                    "analyze", *chip, str(bad_p), "--mlx-inputs", "u", "--mlx-outputs", "out",
                     "--mlx-template-args", '{"T":"bfloat16"}', "--mlx-audit", "--offline", "--format", "markdown",
                 ])
             self.assertEqual(rc_md, 2)
@@ -589,7 +594,7 @@ class TestMLXSeamsAndCanaries(unittest.TestCase):
             out_st, err_st = StringIO(), StringIO()
             with redirect_stdout(out_st), redirect_stderr(err_st):
                 rc_st = metal_cli_main([
-                    "analyze", str(standalone_p), "--mlx-outputs", "o", "--mlx-audit", "--offline",
+                    "analyze", *chip, str(standalone_p), "--mlx-outputs", "o", "--mlx-audit", "--offline",
                 ])
             self.assertEqual(rc_st, 2)
             self.assertIn("headerless MLX body", err_st.getvalue())
@@ -597,7 +602,7 @@ class TestMLXSeamsAndCanaries(unittest.TestCase):
             out_g, err_g = StringIO(), StringIO()
             with redirect_stdout(out_g), redirect_stderr(err_g):
                 rc_good = metal_cli_main([
-                    "analyze", str(good_p), "--mlx-inputs", "u", "--mlx-outputs", "out",
+                    "analyze", *chip, str(good_p), "--mlx-inputs", "u", "--mlx-outputs", "out",
                     "--mlx-template-args", '{"T":"float32"}', "--mlx-header", str(hdr_p),
                     "-D", "SCALE_FACTOR=2", "--mlx-audit", "--offline", "--summary",
                 ])
