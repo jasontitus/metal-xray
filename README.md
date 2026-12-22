@@ -10,13 +10,36 @@ This repository ships two zero-dependency CLIs and two plug-and-play agent skill
 
 ---
 
-## One-Line Install (CLI + Coding-Agent Skills)
+## One-Line Install (CLI + Coding-Agent Skills + Optional Local Model Stacks)
+
+- **Metal GPU Blog Post (40-Shader Wall-Clock Benchmarks & Walkthrough):** <https://blog.tiltastech.com/projects/optimizing-metal-kernels-with-metal-xray/>
+- **CPU Code Blog Post (`C`, `Safe Rust`, `C++`, `Zig`, `Python`):** <https://blog.tiltastech.com/projects/optimizing-code-with-cpu-xray/>
 
 ```bash
+# Tools + coding-agent skills only (zero pip dependencies):
 curl -fsSL https://raw.githubusercontent.com/jasontitus/metal-xray/main/install.sh | bash
+
+# 32 GB+ Mac — Metal GPU shader specialist (metal-xray + Inkling-2-Mini 26.4B-A3.4B MoE, 18.6 GB checkpoint):
+# 80.0% (32/40) shaders faster & 6.4x 40-shader wall-clock geomean on 38-core M2 Max GPU (vs. 20.0% 1-try stock)
+curl -fsSL https://raw.githubusercontent.com/jasontitus/metal-xray/main/install.sh | bash -s -- --with-inkling
+
+# 64 GB+ Mac — Full-stack GPU + CPU agent (metal-xray + cpu-xray + Sushi + Mistral 5 Nano 95B-A7B + X-Ray adapter):
+# 47.5 GiB resident RAM, 41-55 tok/s on 64 GB M2 Max; 57.5% faster Metal shaders + 5.1x Safe Rust + 9.5x-10.0x C -O2
+curl -fsSL https://raw.githubusercontent.com/jasontitus/metal-xray/main/install.sh | bash -s -- --with-mistral
+
+# 128 GB+ Mac Studio — 5-language CPU + Metal (metal-xray + cpu-xray + Sushi + DeepSeek-V4.1-Flash-1214 + X-Ray T=1):
+# 72.5% (29/40, 9.8x median wall speedup) on kbench dev40 FP8 & 75.0% (9/12) across C11/Rust/C++20/Zig/Python
+curl -fsSL https://raw.githubusercontent.com/jasontitus/metal-xray/main/install.sh | bash -s -- --with-deepseek
+
 # Or CLI-only via uv / pip:
 uv tool install git+https://github.com/jasontitus/metal-xray.git
 ```
+
+### Direct Best-of-`k` Shader Optimizer & Metal 4 Readiness (`metal-xray optimize`)
+
+- **`metal-xray optimize <spec.json> --api-base http://127.0.0.1:11434/v1 --model <name> --k 12 --turns 2 --out-metal fast.metal`**: Two-stage lazy Best-of-`k` pipeline — compiles & canary-tests all `k` candidates (`0xA5` `1x1x1` poison-tail + odd prime dimensions) in milliseconds, runs locked `A-B-B-A` GPU wall-clock benchmarks only on passing shaders, and feeds exact `diff-test` counterexamples or live `MTLComputePipelineState` (`maxTotalThreadsPerThreadgroup` / `threadExecutionWidth`) occupancy deltas (`--llm-feedback`) into Turn-2 repair.
+- **`metal-xray analyze <kernel.metal> --metal4-audit`**: Flags `Apple9`/`Apple10` (`M3`/`M4`/`M5`) Metal 4 Cooperative Tensor (`MetalPerformancePrimitives` / `tensor_inline`) opportunities and routes remote scoring cleanly across `Apple9`/`Apple10` workers.
+- **`--emit-xray-trace <vault.jsonl>`**: Records verified winners directly as schema-validated `xray.ir.v1` execution traces.
 
 ## Quick Start
 
