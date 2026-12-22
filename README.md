@@ -10,6 +10,14 @@ This repository ships two zero-dependency CLIs and two plug-and-play agent skill
 
 ---
 
+## One-Line Install (CLI + Coding-Agent Skills)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jasontitus/metal-xray/main/install.sh | bash
+# Or CLI-only via uv / pip:
+uv tool install git+https://github.com/jasontitus/metal-xray.git
+```
+
 ## Quick Start
 
 ### 1. Clone and install (zero Python dependencies)

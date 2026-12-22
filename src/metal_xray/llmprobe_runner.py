@@ -32,7 +32,7 @@ from typing import Any
 import uuid
 
 from .autotuner import _resolve_default_lock_sh, local_worker_hygiene
-from .thermal_guard import ClockThermalRecorder, evaluate_clock_drift, wait_thermal_gate
+from .thermal_guard import ClockThermalRecorder, evaluate_clock_drift, read_vm_stat_snapshot, summarize_vm_paging_delta, wait_thermal_gate
 
 
 _SPEC_MODE_RE = re.compile(r"\[spec-stats\]\s+mode=(\w+)")
@@ -583,6 +583,8 @@ def probe_live_endpoint(
     save_path = out / "llmprobe.json"
     gate_info = wait_thermal_gate(thermal_gate_c) if thermal_gate_c is not None else None
     recorder = ClockThermalRecorder() if thermal_gate_c is not None else None
+    vm_t0 = time.monotonic()
+    vm_before = read_vm_stat_snapshot()
     try:
         if recorder is not None:
             recorder.start()
@@ -613,6 +615,10 @@ def probe_live_endpoint(
     }
     if gate_info is not None:
         summary["thermal_gate"] = gate_info
+    vm_paging = summarize_vm_paging_delta(vm_before, read_vm_stat_snapshot(), time.monotonic() - vm_t0)
+    if vm_paging.get("available"):
+        summary["vm_paging"] = vm_paging
+    summary["io_paging_clamped"] = bool((telemetry or {}).get("io_paging_clamped") or vm_paging.get("io_paging_clamped"))
     if telemetry is not None:
         summary["telemetry"] = telemetry
     (out / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
@@ -1050,6 +1056,8 @@ def run_llmprobe_abba(
                         pre_prompt_gate_info = wait_thermal_gate(thermal_gate_c)
                     if recorder is not None:
                         recorder.start()
+                    vm_t0 = time.monotonic()
+                    vm_before = read_vm_stat_snapshot()
                     probe_res = _run_llmprobe_cli(
                         f"{probe_host}:{port}",
                         report_json,
@@ -1065,6 +1073,9 @@ def run_llmprobe_abba(
                     primary_exc = exc
                     raise
                 finally:
+                    vm_after = read_vm_stat_snapshot()
+                    vm_elapsed = (time.monotonic() - vm_t0) if 'vm_t0' in locals() else 0.0
+                    vm_paging = summarize_vm_paging_delta(locals().get('vm_before'), vm_after, vm_elapsed)
                     if recorder is not None:
                         telemetry = recorder.stop()
                     _terminate_process_group(proc, grace_s=5.0)
@@ -1093,6 +1104,9 @@ def run_llmprobe_abba(
             pass_entry["thermal_gate"] = gate_info
         if pre_prompt_gate_info is not None:
             pass_entry["pre_prompt_thermal_gate"] = pre_prompt_gate_info
+        if vm_paging.get("available"):
+            pass_entry["vm_paging"] = vm_paging
+        pass_entry["io_paging_clamped"] = bool((telemetry or {}).get("io_paging_clamped") or vm_paging.get("io_paging_clamped"))
         if telemetry is not None:
             pass_entry["telemetry"] = telemetry
         recorded_passes.append(pass_entry)
@@ -1109,6 +1123,12 @@ def run_llmprobe_abba(
         "runs_per_scenario": runs,
         "baseline_cmd": baseline_cmd,
         "candidate_cmd": candidate_cmd,
+        "io_paging_clamped": any(bool(p.get("io_paging_clamped")) for p in recorded_passes),
+        "io_paging_warnings": [
+            f"{p['pass_id']}: {p['vm_paging']['warning']}"
+            for p in recorded_passes
+            if isinstance(p.get("vm_paging"), dict) and p["vm_paging"].get("warning")
+        ],
         "comparison": comparison,
         "passes": recorded_passes,
     }

@@ -1244,18 +1244,24 @@ class Review20261211Round2AndFeedbackTests(unittest.TestCase):
             subprocess.run(["git", "add", "bad.h"], cwd=repo, check=True)
             git_snap = _capture_git_tracked_state(repo)
 
+            from cpu_xray.autopilot import _git_diff_vs_head, _sha256
+            cand_patch = sess_dir / "cand1.patch"
+            cand_bytes, _, _ = _git_diff_vs_head(repo)
+            cand_patch.write_bytes(cand_bytes)
             sess_meta = {
                 "is_git_repo": True,
                 "git_clean_at_start": True,
                 "git_head_at_start": head,
                 "incumbent_changed_files": ["helper.h", "main.c"],
             }
+            sess_meta["incumbent_patch_sha256"] = _sha256(sess_dir / "best" / "promoted.patch")
             ok, msg = _safe_revert_repo(
                 repo,
                 sess_dir,
                 sess_meta,
                 expected_git_state=git_snap,
-                require_expected_state=True,
+                candidate_patch=cand_patch,
+                patch_sha=_sha256(cand_patch),
             )
             self.assertTrue(ok, msg)
             self.assertTrue((repo / "helper.h").is_file())
@@ -1630,7 +1636,17 @@ class Review20261211Round3AdversarialTests(unittest.TestCase):
                 "git_head_at_start": head,
                 "incumbent_changed_files": ["old.c", "new.c"],
             }
-            ok, msg = _safe_revert_repo(repo, sess_dir, sess_meta, expected_git_state=git_snap, require_expected_state=True)
+            from cpu_xray.autopilot import _git_diff_vs_head, _sha256
+            cand_patch = sess_dir / "cand2.patch"
+            cand_bytes, _, _ = _git_diff_vs_head(repo)
+            cand_patch.write_bytes(cand_bytes)
+            sess_meta["incumbent_patch_sha256"] = _sha256(sess_dir / "best" / "promoted.patch")
+            ok, msg = _safe_revert_repo(
+                repo, sess_dir, sess_meta,
+                expected_git_state=git_snap,
+                candidate_patch=cand_patch,
+                patch_sha=_sha256(cand_patch),
+            )
             self.assertTrue(ok, msg)
             self.assertTrue((repo / "new.c").is_file())
             self.assertFalse((repo / "old.c").exists())

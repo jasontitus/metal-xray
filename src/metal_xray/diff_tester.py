@@ -407,8 +407,17 @@ def run_differential_micro_fuzz(
     ``buffer_elements`` counts declared pointer elements at each input binding.
     Synthetic boundary cases are diagnostics, never representative timing inputs.
     """
+    explicit_hosts = preferred_hosts is not None
     if preferred_hosts is None:
         preferred_hosts = worker_hosts()
+    from .metal4_audit import filter_metal4_capable_hosts, requires_metal4_mpp
+    needs_m4 = requires_metal4_mpp(baseline_source) or any(requires_metal4_mpp(str(v.get('code', ''))) for v in (candidate_variants or []))
+    if needs_m4 and len(preferred_hosts) > 1:
+        routed_hosts, _ = filter_metal4_capable_hosts(preferred_hosts, requires_m4=True, explicit_single_host=False)
+        if routed_hosts:
+            preferred_hosts = routed_hosts
+    elif needs_m4 and explicit_hosts and len(preferred_hosts) == 1:
+        filter_metal4_capable_hosts(preferred_hosts, requires_m4=True, explicit_single_host=True)
 
     def unavailable(message: str) -> DiffTestVerdict:
         return DiffTestVerdict(False, False, "UNAVAILABLE", message)
@@ -796,3 +805,273 @@ def emit_multi_silicon_dispatch_table(
     zig_lines.extend(["    return null;", "}"])
     return {"zig": "\n".join(zig_lines),
             "python": f"DISPATCH_TABLE_{function_name.upper()} = " + pprint.pformat(table, sort_dicts=True)}
+
+
+_BUG_CATEGORY_FIX_PLAYBOOK: dict[str, list[str]] = {
+    "TAIL_BOUNDS_MASK_BUG": [
+        "Guard every global load and store against exact runtime extents (`if (row < M && col < N)`), especially around `float4`/`half4` vectorized tails.",
+        "Keep `threadgroup_barrier(...)` outside conditional early-returns so all threads in the threadgroup reach every barrier uniformly.",
+    ],
+    "CROSS_SIMD_REDUCTION_BUG": [
+        "Indices 0..31 (simdgroup 0) matched while simdgroup >= 1 diverged: check `simd_group_id` (`[[simdgroup_index_in_threadgroup]]`) staging into `threadgroup` scratch before the cross-simdgroup reduction.",
+        "Add `threadgroup_barrier(mem_flags::mem_threadgroup)` between per-simdgroup writes to shared scratch and simdgroup-0 final reduction, and zero-fill unused simdgroup slots.",
+    ],
+    "UNWRITTEN_OUTPUT_POISON": [
+        "Output elements retained pre-filled `0xA5`/`0x5A` poison bytes: verify dispatch grid covers `ceil_div(total_elems, tile_elems)` across all dimensions and every output lane writes unconditionally.",
+    ],
+    "OOB_WRITE_PAST_END": [
+        "Corrupted guard bytes past buffer end: clamp vectorized `float4*`/`uint4*` stores on ragged tails (`col + 4 <= N` fast path + scalar tail loop for remaining `N - col` lanes).",
+    ],
+    "NONFINITE_PROPAGATION_BUG": [
+        "Failed IEEE NaN / ±Inf / all-`-Inf` canary: remember `metal::max(NaN, x) == x` swallows NaNs and `-ffast-math` deletes `v != v`; propagate NaNs explicitly via `metal::isnan(v)` and guard softmax `max_val == -INFINITY` before `v - max_val`.",
+    ],
+    "UNALIGNED_SLICE_OFFSET_BUG": [
+        "Failed sub-16B `MTLBuffer` slice-offset canary: replace `reinterpret_cast<device const float4*>` / `(device uint4*)` on scalar buffers with `packed_float4` / `packed_float2` or guard the 16B fast path with `((uintptr_t(ptr) & 15u) == 0)`.",
+    ],
+    "NAN_OR_INF": [
+        "Candidate produced unexpected NaN/Inf on finite inputs: zero-initialize `threadgroup` reduction tiles on inactive threads, accumulate FP16/BF16 products in `float`, and guard denominators (`rsqrt(var + eps)`).",
+    ],
+    "VALUE_OR_LAYOUT_MISMATCH": [
+        "Verify stride arithmetic (`row * stride_row + col`), quantization block header unpacking (scale/zero-point bit offsets and signed vs unsigned nibble shifts), and accumulator rounding order.",
+    ],
+}
+
+
+def compare_kernel_forensics_delta(
+    baseline_source: str,
+    candidate_source: str,
+    *,
+    function_name: str,
+    candidate_function_name: str | None = None,
+    chip: str = "local",
+    reflect_pso: bool = True,
+) -> dict[str, Any]:
+    """Compare static AIR + local PSO reflection between baseline and candidate (0 GPU execution)."""
+    from .air_analyzer import analyze_msl_source_fallback, compile_msl_to_air, parse_air_llvm_ir
+    from .autotuner import apply_verified_pso_reflection, reflect_pso_local
+    from .chip_profiles import resolve_chip_profile
+
+    try:
+        chip_prof = resolve_chip_profile(chip)
+    except Exception:
+        chip_prof = resolve_chip_profile("m2_max_38c")
+
+    def _profile_one(src: str, fn: str):
+        ir_txt, backend, err = compile_msl_to_air(src, metal_std=chip_prof.metal_std, allow_remote=False)
+        prof = (
+            parse_air_llvm_ir(ir_txt, function_name=fn, backend_tag=backend, metal_std=chip_prof.metal_std, original_msl=src)
+            if ir_txt
+            else analyze_msl_source_fallback(src, fn, backend_tag="compile_failed", metal_std=chip_prof.metal_std, compile_error=err)
+        )
+        if reflect_pso and prof.available and not prof.unspecialized_fc:
+            try:
+                pso = reflect_pso_local(
+                    src,
+                    [{"label": "default", "threads": [1, 1, 1]}],
+                    function_name=prof.function_name,
+                    metal_std=prof.metal_std,
+                    fast_math=bool(prof.compile_provenance.get("fast_math", True)),
+                )
+                apply_verified_pso_reflection(
+                    prof,
+                    pso,
+                    expected_metal_std=prof.metal_std,
+                    expected_fast_math=bool(prof.compile_provenance.get("fast_math", True)),
+                    expected_defines={},
+                    target_chip_family=chip_prof.gpu_family,
+                )
+            except Exception:
+                pass
+        return prof, err
+
+    base_p, base_err = _profile_one(baseline_source, function_name)
+    cand_p, cand_err = _profile_one(candidate_source, candidate_function_name or function_name)
+
+    def _apple78_tgs_per_core(tg_bytes: int | None) -> int | None:
+        if tg_bytes is None:
+            return None
+        if tg_bytes <= 8192:
+            return 4
+        if tg_bytes <= 10922:
+            return 3
+        if tg_bytes <= 16384:
+            return 2
+        if tg_bytes <= 32768:
+            return 1
+        return 0
+
+    b_tg = base_p.pso_static_tg_bytes if base_p.pso_static_tg_bytes is not None else base_p.static_tg_bytes
+    c_tg = cand_p.pso_static_tg_bytes if cand_p.pso_static_tg_bytes is not None else cand_p.static_tg_bytes
+    regressions: list[str] = []
+    if base_p.pso_max_threads_per_tg and cand_p.pso_max_threads_per_tg and cand_p.pso_max_threads_per_tg < base_p.pso_max_threads_per_tg:
+        regressions.append(
+            f"PSO maxTotalThreadsPerThreadgroup dropped {base_p.pso_max_threads_per_tg} -> {cand_p.pso_max_threads_per_tg} "
+            "(register-spill occupancy cliff; trim live accumulators or control loop unrolling)."
+        )
+    b_slots = _apple78_tgs_per_core(b_tg)
+    c_slots = _apple78_tgs_per_core(c_tg)
+    if c_tg > b_tg and b_slots is not None and c_slots is not None and c_slots < b_slots:
+        regressions.append(
+            f"Threadgroup SRAM grew {b_tg:,} B -> {c_tg:,} B (drops Apple7/8 fixed 32 KiB residency from {b_slots} -> {c_slots} TGs/core "
+            "and consumes unified Dynamic Caching SRAM on Apple9/10; alias disjoint buffers or shrink tile staging)."
+        )
+    if cand_p.barriers_in_loop > base_p.barriers_in_loop:
+        regressions.append(
+            f"Inner-loop `threadgroup_barrier` count increased {base_p.barriers_in_loop} -> {cand_p.barriers_in_loop}."
+        )
+    new_bc = sorted(set(cand_p.bank_conflict_arrays) - set(base_p.bank_conflict_arrays))
+    if new_bc:
+        regressions.append(f"Introduced stride-64B threadgroup bank-conflict array(s): {', '.join(new_bc)} (use XOR lane swizzle or +pad).")
+    if cand_p.unaligned_vec_accesses:
+        bufs = sorted({u["buffer"] for u in cand_p.unaligned_vec_accesses})
+        regressions.append(f"Over-aligned vector pointer cast(s) on buffer(s): {', '.join(bufs)} (unsafe on sub-16B slice offsets).")
+    if cand_p.nan_swallow_ops and not base_p.nan_swallow_ops:
+        regressions.append(f"Unchecked NaN-swallowing intrinsic(s): {', '.join(cand_p.nan_swallow_ops)}.")
+    if cand_p.loop_vec_coalesced_loads == 0 and cand_p.loop_scalar_coalesced_loads > 0 and base_p.loop_vec_coalesced_loads > 0:
+        regressions.append("Lost vectorized loop loads (`loop_vec_coalesced_loads` dropped to 0; scalarized inner memory loop).")
+
+    return {
+        "chip": chip_prof.chip_id,
+        "gpu_family": chip_prof.gpu_family,
+        "candidate_compile_error": cand_err if not cand_p.available else None,
+        "baseline": {
+            "pso_max_threads_per_tg": base_p.pso_max_threads_per_tg,
+            "static_tg_bytes": b_tg,
+            "est_live_regs_32b": base_p.est_live_regs_32b,
+            "barriers_total": base_p.barriers_total,
+            "barriers_in_loop": base_p.barriers_in_loop,
+            "loop_vec_coalesced_loads": base_p.loop_vec_coalesced_loads,
+            "loop_strided_or_gather_loads": base_p.loop_strided_or_gather_loads,
+            "mma_ops": base_p.mma_ops,
+            "bank_conflict_arrays": base_p.bank_conflict_arrays,
+        },
+        "candidate": {
+            "pso_max_threads_per_tg": cand_p.pso_max_threads_per_tg,
+            "static_tg_bytes": c_tg,
+            "est_live_regs_32b": cand_p.est_live_regs_32b,
+            "barriers_total": cand_p.barriers_total,
+            "barriers_in_loop": cand_p.barriers_in_loop,
+            "loop_vec_coalesced_loads": cand_p.loop_vec_coalesced_loads,
+            "loop_strided_or_gather_loads": cand_p.loop_strided_or_gather_loads,
+            "mma_ops": cand_p.mma_ops,
+            "bank_conflict_arrays": cand_p.bank_conflict_arrays,
+        },
+        "mechanism_regressions": regressions,
+    }
+
+
+def _infer_exact_2d_coords(flat_idx: int, total_elems: int, shape: dict[str, Any]) -> str | None:
+    """Return `row_major_2d=(r, c)` ONLY when exactly two positive integer extents multiply to `total_elems`."""
+    if total_elems <= 0 or flat_idx < 0 or flat_idx >= total_elems:
+        return None
+    int_dims = [(k, v) for k, v in shape.items() if type(v) is int and v > 1 and not k.lower().startswith(("nb", "stride", "group", "blk"))]
+    if len(int_dims) == 2 and int_dims[0][1] * int_dims[1][1] == total_elems:
+        (k0, d0), (k1, d1) = int_dims
+        return f"row_major_2d({k0}={flat_idx // d1}, {k1}={flat_idx % d1})"
+    return None
+
+
+def format_diff_test_llm_feedback(
+    verdict: DiffTestVerdict,
+    *,
+    baseline_source: str | None = None,
+    candidate_source: str | None = None,
+    function_name: str | None = None,
+    candidate_function_name: str | None = None,
+    measured_speedup: float | None = None,
+    min_speedup: float = 1.15,
+    chip: str = "local",
+    reflect_pso: bool = True,
+) -> str:
+    """Render surgical Turn-2 LLM repair instructions for compile, numerical counterexample, or slow-PSO outcomes."""
+    lines: list[str] = ["### Metal-XRay Turn-2 Hardware Verification Feedback"]
+    spd = measured_speedup if measured_speedup is not None else verdict.measured_speedup_vs_baseline
+
+    if not verdict.parity_passed:
+        lines.append(f"- **Verdict**: `REJECTED ({verdict.bug_category})`")
+        lines.append(f"- **Summary**: {verdict.diagnostic_summary}")
+
+        passed_cases: list[str] = []
+        first_fail_rec: dict[str, Any] | None = None
+        first_fail_row: dict[str, Any] | None = None
+        for rec in verdict.case_results or []:
+            resp = rec.get("response") if isinstance(rec, dict) else None
+            rows = resp.get("results") if isinstance(resp, dict) else None
+            if isinstance(rows, list) and len(rows) >= 2 and isinstance(rows[1], dict):
+                cand_row = rows[1]
+                if cand_row.get("ok") and cand_row.get("parity_ok"):
+                    passed_cases.append(f"`{rec.get('case')}` {rec.get('shape')}")
+                elif first_fail_rec is None:
+                    first_fail_rec = rec
+                    first_fail_row = cand_row
+
+        if passed_cases:
+            lines.append(f"- **Cases Passed Before Failure ({len(passed_cases)})**: {', '.join(passed_cases[:4])}")
+        if first_fail_rec is not None and first_fail_row is not None:
+            f_shape = first_fail_rec.get("shape") or {}
+            tot = int(first_fail_row.get("total_checked_elems") or 0)
+            lines.append(f"- **First Failing Canary**: `{first_fail_rec.get('case')}` with shape `{f_shape}` (`checked_elements={tot}`)")
+            if not first_fail_row.get("ok"):
+                lines.append(f"- **Compiler / Runtime Diagnostic**:\n```\n{first_fail_row.get('error') or 'execution failed'}\n```")
+            else:
+                lines.append(
+                    f"  - `mismatch_count={first_fail_row.get('mismatch_count', 0)}/{tot}`, "
+                    f"`max_abs_diff={first_fail_row.get('max_abs_diff')}`, "
+                    f"`unwritten_poison={first_fail_row.get('unwritten_poison_count', 0)}`, "
+                    f"`oob_guard_corrupted={first_fail_row.get('oob_write_count', 0)}`, "
+                    f"`nan_count={first_fail_row.get('nan_count', 0)}`"
+                )
+                mms = first_fail_row.get("first_mismatches") or []
+                if mms:
+                    lines.append("- **First Divergence Counterexamples**:")
+                    for m in mms[:4]:
+                        fidx = int(m.get("flat_idx", 0))
+                        got_v = m.get("cand_nonfinite") if m.get("cand_nonfinite") is not None else m.get("cand_val")
+                        ref_v = m.get("ref_nonfinite") if m.get("ref_nonfinite") is not None else m.get("ref_val")
+                        coord_2d = _infer_exact_2d_coords(fidx, tot, f_shape) if isinstance(f_shape, dict) else None
+                        coord_part = f", {coord_2d}" if coord_2d else ""
+                        lines.append(
+                            f"  - `flat_idx={fidx}` (`linear_sg={fidx // 32}, lane={fidx % 32}`{coord_part}): "
+                            f"candidate produced `{got_v}` vs reference `{ref_v}` (`kind={m.get('kind', 'mismatch')}`)"
+                        )
+        fixes = _BUG_CATEGORY_FIX_PLAYBOOK.get(verdict.bug_category, _BUG_CATEGORY_FIX_PLAYBOOK["VALUE_OR_LAYOUT_MISMATCH"])
+        lines.append("- **Required Turn-2 Repair Actions**:")
+        for fx in fixes:
+            lines.append(f"  1. {fx}")
+    else:
+        spd_txt = f"{spd:.3f}x" if isinstance(spd, (int, float)) else "untimed"
+        if isinstance(spd, (int, float)) and spd >= min_speedup:
+            lines.append(f"- **Verdict**: `VERIFIED_FAST ({spd_txt} >= {min_speedup:.2f}x)` — bit-exact / canary-clean.")
+            return "\n".join(lines)
+        lines.append(
+            f"- **Verdict**: `CORRECT_BUT_SLOW ({spd_txt} vs baseline; target >= {min_speedup:.2f}x)` — "
+            "functional parity passed on all aligned, odd-tail, and guard canaries, but GPU throughput missed the target."
+        )
+
+    if baseline_source and candidate_source and function_name:
+        delta = compare_kernel_forensics_delta(
+            baseline_source,
+            candidate_source,
+            function_name=function_name,
+            candidate_function_name=candidate_function_name,
+            chip=chip,
+            reflect_pso=reflect_pso,
+        )
+        b_info, c_info = delta["baseline"], delta["candidate"]
+        lines.append(
+            f"- **Compiled PSO & AIR Mechanism Delta (`{delta['chip']}` / `{delta['gpu_family']}`)**:\n"
+            f"  - `pso_max_threads_per_tg`: `{b_info['pso_max_threads_per_tg']}` -> `{c_info['pso_max_threads_per_tg']}`\n"
+            f"  - `static_tg_bytes`: `{b_info['static_tg_bytes']}` B -> `{c_info['static_tg_bytes']}` B\n"
+            f"  - `barriers_in_loop` / `total`: `{b_info['barriers_in_loop']}/{b_info['barriers_total']}` -> `{c_info['barriers_in_loop']}/{c_info['barriers_total']}`\n"
+            f"  - `loop_vec_coalesced_loads`: `{b_info['loop_vec_coalesced_loads']}` -> `{c_info['loop_vec_coalesced_loads']}` | `mma_ops`: `{b_info['mma_ops']}` -> `{c_info['mma_ops']}`"
+        )
+        if delta["mechanism_regressions"]:
+            lines.append("- **Detected Performance / Safety Regressions to Fix**:")
+            for reg in delta["mechanism_regressions"]:
+                lines.append(f"  - {reg}")
+        elif verdict.parity_passed:
+            lines.append(
+                "- **Throughput Prescription**: Increase per-thread ILP / vectorized `float4`/`half4`/`packed_float4` coalesced loads, "
+                "use `simd_sum` / `simd_shuffle_xor` before touching `threadgroup` memory, or tile reusable weights into `simdgroup_matrix` / cooperative registers."
+            )
+    return "\n".join(lines)

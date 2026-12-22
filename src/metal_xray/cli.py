@@ -61,6 +61,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     mlx_in_raw = getattr(args, "mlx_inputs", None)
     mlx_out_raw = getattr(args, "mlx_outputs", None)
     mlx_audit_flag = bool(getattr(args, "mlx_audit", False))
+    metal4_audit_flag = bool(getattr(args, "metal4_audit", False))
+    metal4_seam_report: dict[str, Any] | None = None
     mlx_targs = _load_optional_json_arg(getattr(args, "mlx_template_args", None), "--mlx-template-args")
     if mlx_targs is not None and not isinstance(mlx_targs, dict):
         raise ValueError("--mlx-template-args must be a JSON object")
@@ -109,6 +111,9 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     else:
         code = raw_code
     dispatch = _load_json_arg(args.dispatch, {"threads": [128, 1, 1], "grid": [64, 1, 1]})
+    if metal4_audit_flag:
+        from .metal4_audit import audit_metal4_kernel_seams
+        metal4_seam_report = audit_metal4_kernel_seams(code, metal_std=chip.metal_std, dispatch=dispatch)
     workloads = _load_json_arg(args.workloads, [{"M": 64, "N": 1024, "K": 1024}])
     include_dirs = normalize_include_dirs(getattr(args, "include_dirs", None))
     defines = normalize_defines(getattr(args, "defines", None))
@@ -246,6 +251,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                     out_err["preprocessing"] = prep_info
                 if mlx_seam_report is not None:
                     out_err["mlx_seam_audit"] = mlx_seam_report
+                if metal4_seam_report is not None:
+                    out_err["metal4_seam_audit"] = metal4_seam_report
                 if out_fmt == "json":
                     print(json.dumps(out_err, indent=2))
                 else:
@@ -261,6 +268,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                 out["preprocessing"] = prep_info
             if mlx_seam_report is not None:
                 out["mlx_seam_audit"] = mlx_seam_report
+            if metal4_seam_report is not None:
+                out["metal4_seam_audit"] = metal4_seam_report
             print(json.dumps(out, indent=2))
             return 2
         effective_code = prepared
@@ -335,11 +344,13 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             out["pso_reflection_device"] = air.pso_reflection_device
         if mlx_seam_report is not None:
             out["mlx_seam_audit"] = mlx_seam_report
+        if metal4_seam_report is not None:
+            out["metal4_seam_audit"] = metal4_seam_report
         if out_fmt == "json":
             print(json.dumps(out, indent=2))
         else:
             print(format_analyze_report(out, fmt=out_fmt))
-        seam_ok = mlx_seam_report is None or bool(mlx_seam_report.get("ok") and mlx_seam_report.get("all_seams_safe"))
+        seam_ok = (mlx_seam_report is None or bool(mlx_seam_report.get("ok") and mlx_seam_report.get("all_seams_safe"))) and (metal4_seam_report is None or bool(metal4_seam_report.get("ok")))
         return 0 if (
             air.available
             and seam_ok
@@ -365,8 +376,10 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         out["pso_reflection_device"] = air.pso_reflection_device
     if mlx_seam_report is not None:
         out["mlx_seam_audit"] = mlx_seam_report
+    if metal4_seam_report is not None:
+        out["metal4_seam_audit"] = metal4_seam_report
     print(json.dumps(out, indent=2))
-    seam_ok = mlx_seam_report is None or bool(mlx_seam_report.get("ok") and mlx_seam_report.get("all_seams_safe"))
+    seam_ok = (mlx_seam_report is None or bool(mlx_seam_report.get("ok") and mlx_seam_report.get("all_seams_safe"))) and (metal4_seam_report is None or bool(metal4_seam_report.get("ok")))
     return 0 if air.available and est.eligible_for_ranking and seam_ok else 2
 
 
@@ -557,7 +570,17 @@ def cmd_diff_test(args: argparse.Namespace) -> int:
         check_nonfinite=bool(getattr(args, "check_nonfinite", False)),
         check_unaligned_slices=bool(getattr(args, "check_unaligned", False)),
     )
-    print(json.dumps(verdict.to_dict(), indent=2))
+    out_dict = verdict.to_dict()
+    if getattr(args, "llm_feedback", False):
+        from .diff_tester import format_diff_test_llm_feedback
+        out_dict["llm_feedback"] = format_diff_test_llm_feedback(
+            verdict,
+            baseline_source=base_code,
+            candidate_source=cand_code,
+            function_name=args.function,
+            min_speedup=float(getattr(args, "min_speedup", 1.15)),
+        )
+    print(json.dumps(out_dict, indent=2))
     if not verdict.ok:
         return 130 if verdict.bug_category == "INTERRUPTED" else 2
     return 0 if verdict.parity_passed else 2
@@ -718,10 +741,48 @@ def cmd_engine_workflow(args: argparse.Namespace) -> int:
                 require_free_lock=args.require_free_lock, allow_contended=args.allow_contended,
             )
         else:
-            report = pick(args.manifest, cache_path=args.cache, force=args.force, host=args.host,
-                          rounds=args.rounds, repeats=args.repeats, warmup=args.warmup,
-                          lock_max_min=args.lock_max_min, timeout_s=args.timeout,
-                          require_free_lock=args.require_free_lock, allow_contended=args.allow_contended)
+            try:
+                report = pick(args.manifest, cache_path=args.cache, force=args.force, host=args.host,
+                              rounds=args.rounds, repeats=args.repeats, warmup=args.warmup,
+                              lock_max_min=args.lock_max_min, timeout_s=args.timeout,
+                              require_free_lock=args.require_free_lock, allow_contended=args.allow_contended)
+            except ValueError as exc:
+                if not getattr(args, "llm_feedback", False):
+                    raise
+                from .pick import format_pick_llm_feedback
+                report = {"ok": False, "error": str(exc), "llm_feedback": format_pick_llm_feedback(None, error_message=str(exc))}
+                print(json.dumps(report, indent=2, allow_nan=False))
+                return 2
+        if getattr(args, "llm_feedback", False) and "llm_feedback" not in report:
+            from .pick import format_pick_llm_feedback
+            report["llm_feedback"] = format_pick_llm_feedback(report)
+        if getattr(args, "emit_xray_trace", None) and report.get("ok") and "winner" in report:
+            from .ir_vault import append_ir_vault_record
+            from .pick import _source as _pk_src, _variants as _pk_vars, load_spec as _pk_load
+            doc_p, base_p = _pk_load(args.manifest)
+            src_p = _pk_src(doc_p, base_p)
+            vars_p = _pk_vars(doc_p)
+            win_lbl = report.get("winner")
+            base_lbl = report.get("baseline_label")
+            win_var = next((v for v in vars_p if v.get("label") == win_lbl), None)
+            base_var = next((v for v in vars_p if v.get("label") == base_lbl), vars_p[0])
+            ident_p = report.get("identity") or {}
+            report["ir_vault"] = append_ir_vault_record(
+                args.emit_xray_trace,
+                domain="metal",
+                task_id=str(doc_p.get("id") or "pick_task"),
+                baseline_code=f"// variant={base_lbl} fn={base_var.get('function_name')} constants={base_var.get('constants')}\n" + src_p,
+                winner_code=f"// variant={win_lbl} fn={(win_var or {}).get('function_name')} constants={(win_var or {}).get('constants')}\n" + src_p if win_lbl != base_lbl else src_p,
+                speedup_x=float(report.get("speedup_vs_baseline") or 1.0),
+                parity_passed=True,
+                bit_exact=(float(doc_p.get("atol", 0.0)) == 0.0 and float(doc_p.get("rtol", 0.0)) == 0.0),
+                contended=bool(report.get("contended")),
+                split=getattr(args, "trace_split", "unspecified_quarantine"),
+                hardware_id=str(ident_p.get("name") or "apple_gpu"),
+                source_path=str(doc_p.get("source_file") or args.manifest),
+                function_name=str((win_var or base_var).get("function_name") or ""),
+                forensics={"variants": report.get("variants")},
+            )
         print(json.dumps(report, indent=2, allow_nan=False))
         return 0 if report.get("ok") else 2
     if args.cmd == "optimize-engine":
@@ -876,6 +937,60 @@ def cmd_optimize_report(args: argparse.Namespace) -> int:
             args.path, args.export_pr, target_relpath=args.target_relpath)
     print(json.dumps(summary, indent=2, allow_nan=False))
     return 2 if summary.get("ok") is False else 0
+
+
+def cmd_optimize(args: argparse.Namespace) -> int:
+    from .llm_optimizer import resolve_api_endpoint, run_lazy_best_of_k_metal_optimization
+    base_url, api_key = resolve_api_endpoint(args.api_base, args.api_key_env)
+    base_disp = _load_json_arg(args.base_dispatch, {"threads": [64, 1, 1], "grid": ["ceil_div(N, 64)", 1, 1]})
+    workload = _load_json_arg(args.workload, None)
+    if not isinstance(workload, dict) or not workload:
+        raise ValueError("--workload JSON object is required for `metal-xray optimize`")
+    buf_elems = {int(k): v for k, v in _load_json_arg(args.buffer_elements, {}).items()}
+    dims = [d.strip() for d in args.dims.split(",") if d.strip()] if args.dims else []
+    hosts = _host_list(args.hosts)
+    report = run_lazy_best_of_k_metal_optimization(
+        args.baseline,
+        function_name=args.function,
+        model=args.model,
+        api_base=base_url,
+        api_key=api_key,
+        output_elements=args.output_elements,
+        buffer_elements=buf_elems,
+        base_dispatch=base_disp,
+        workload=workload,
+        representative_cases=_load_json_arg(args.cases, None),
+        work_contract=_load_json_arg(args.work, None),
+        params_abi=_load_json_arg(args.params_abi, None),
+        dims=dims,
+        k=args.k,
+        turns=args.turns,
+        mode=args.mode,
+        max_finalists=args.max_finalists,
+        min_speedup=args.min_speedup,
+        atol=args.atol,
+        rtol=args.rtol,
+        check_nonfinite=not args.no_check_nonfinite,
+        check_unaligned=not args.no_check_unaligned,
+        chip=args.chip,
+        hosts=hosts,
+        concurrency=args.concurrency,
+        max_tokens=args.max_tokens,
+        reasoning_budget_tokens=args.reasoning_budget_tokens,
+        emit_xray_trace=args.emit_xray_trace,
+        trace_split=args.trace_split,
+    )
+    if args.out_metal and report.get("best_winner"):
+        out_m = Path(args.out_metal).expanduser()
+        out_m.parent.mkdir(parents=True, exist_ok=True)
+        out_m.write_text(report["best_winner"]["code"].rstrip() + "\n", encoding="utf-8")
+    if args.out_json:
+        out_j = Path(args.out_json).expanduser()
+        out_j.parent.mkdir(parents=True, exist_ok=True)
+        out_j.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0 if report.get("ok") else 2
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="metal-xray",
@@ -910,6 +1025,7 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--mlx-output-dtypes", default=None, help="JSON object mapping output names to MLX/MSL dtypes (e.g. '{\"out\":\"float32\"}')")
     pa.add_argument("--mlx-header", default=None, help="Header MSL text or file path for mx.fast.metal_kernel wrapping")
     pa.add_argument("--mlx-audit", action="store_true", help="Audit mx.fast.metal_kernel body across <8-element constant-ptr promotion, 0-D scalar-ref promotion, slice alignment, and NaN-swallow seams")
+    pa.add_argument("--metal4-audit", action="store_true", help="Audit Metal 4 / MPP (`cooperative_tensor`, `matmul2d`, `metal_tensor`) includes, language standard, storage classes, and simdgroup launch bounds")
     pa.add_argument("--summary", action="store_true", help="Emit compact high-signal AIR summary JSON and exit 0 on clean compile")
     pa.add_argument("--format", choices=["json", "table", "markdown"], default="json", dest="output_format", help="Output format (default: json)")
     pa.add_argument("--offline", action="store_true", help="Disable remote SSH `xcrun metal` compiler fallback")
@@ -1018,6 +1134,8 @@ def build_parser() -> argparse.ArgumentParser:
     pt.add_argument("--work", default=None, help="Equal-work and reset/idempotence contract JSON for timing")
     pt.add_argument("--check-nonfinite", action="store_true", help="Inject NaN/±Inf and all-(-Inf) canary cases per floating input buffer to verify IEEE non-finite propagation")
     pt.add_argument("--check-unaligned", action="store_true", help="Bind sub-16B scalar/short-vector device buffers at +elem_bytes offsets to catch unguarded float4*/uint4* slice-view UB")
+    pt.add_argument("--llm-feedback", action="store_true", help="Attach structured Turn-2 LLM counterexample or PSO/AIR mechanism-delta repair block (`llm_feedback`)")
+    pt.add_argument("--min-speedup", type=float, default=1.15, help="Target speedup threshold for `--llm-feedback` slow-kernel PSO diagnostics (default: 1.15)")
     pt.set_defaults(func=cmd_diff_test)
 
     pf = sub.add_parser("plan-fusion", help="Plan optimal S=1 decode vs S>>1 prefill subgraph fusion boundaries")
@@ -1156,7 +1274,45 @@ def build_parser() -> argparse.ArgumentParser:
     pk.add_argument("--timeout", type=int, default=900, help="Total queue + probe timeout in seconds")
     pk.add_argument("--require-free-lock", action="store_true", help="Fail immediately if gpu-lock.sh is held instead of queueing")
     pk.add_argument("--allow-contended", action="store_true", help="Allow probing even when QUIET or unlocked GPU workloads are active")
+    pk.add_argument("--llm-feedback", action="store_true", help="Attach structured Turn-2 LLM occupancy/SRAM/parity feedback (`llm_feedback`)")
+    pk.add_argument("--emit-xray-trace", default=None, help="Append verified bit-exact ABBA winner to split-quarantined IR vault JSONL")
+    pk.add_argument("--trace-split", choices=["train", "eval_quarantine", "unspecified_quarantine"], default="unspecified_quarantine", help="Dataset split tag for `--emit-xray-trace` (default: unspecified_quarantine)")
     pk.set_defaults(func=cmd_engine_workflow)
+
+
+    popt = sub.add_parser("optimize", help="Backend-agnostic Two-Stage Lazy Best-of-k + Counterexample/PSO-Delta Repair optimizer over any OpenAI-compatible endpoint")
+    popt.add_argument("baseline", help="Path to baseline .metal, .zig, or C++/MLX header source")
+    popt.add_argument("--function", required=True, help="Target Metal kernel function name")
+    popt.add_argument("--model", required=True, help="Served model ID on the OpenAI-compatible endpoint")
+    popt.add_argument("--api-base", default="", help="OpenAI-compatible base URL (e.g. http://127.0.0.1:11434/v1)")
+    popt.add_argument("--api-key-env", default="", help="Environment variable holding API key")
+    popt.add_argument("--k", type=int, default=4, help="Rollout budget per turn along temperature ladder 0 -> 0.35 -> 0.55 -> 0.80 (default: 4)")
+    popt.add_argument("--turns", type=int, default=2, help="Maximum optimization/repair turns (default: 2)")
+    popt.add_argument("--mode", choices=["best-of-k", "lazy-pass"], default="best-of-k", help="`best-of-k` pre-filters all k via AIR/canaries for peak speedup; `lazy-pass` stops on first >= --min-speedup")
+    popt.add_argument("--max-finalists", type=int, default=4, help="Max distinct AIR-deduplicated survivors timed per turn (default: 4)")
+    popt.add_argument("--min-speedup", type=float, default=1.15, help="Minimum verified GPU speedup threshold (default: 1.15)")
+    popt.add_argument("--output-elements", required=True, help="Exact output scalar element count or expression, e.g. M*N")
+    popt.add_argument("--buffer-elements", required=True, help="Input binding to element-count expression JSON, e.g. {\"0\":\"M*N\",\"1\":\"N\"}")
+    popt.add_argument("--workload", required=True, help="Concrete shape/parameter JSON, e.g. {\"M\":64,\"N\":128}")
+    popt.add_argument("--base-dispatch", default=None, help="Baseline dispatch JSON")
+    popt.add_argument("--cases", default=None, help="Representative timing workload cases JSON list")
+    popt.add_argument("--work", default=None, help="Equal-work timing contract JSON")
+    popt.add_argument("--params-abi", default=None, help="Params struct ABI JSON list")
+    popt.add_argument("--dims", default="M,N,K", help="Comma-separated dimension names")
+    popt.add_argument("--atol", type=float, default=0.0, help="Absolute parity tolerance (default: 0.0 bit-exact)")
+    popt.add_argument("--rtol", type=float, default=0.0, help="Relative parity tolerance (default: 0.0 bit-exact)")
+    popt.add_argument("--no-check-nonfinite", action="store_true", help="Disable automatic IEEE NaN/±Inf/-Inf input canaries")
+    popt.add_argument("--no-check-unaligned", action="store_true", help="Disable automatic sub-16B slice-offset canaries")
+    popt.add_argument("--chip", default="local", help="Target chip profile (default: local)")
+    popt.add_argument("--hosts", default=None, help="Ordered worker hosts (default: $METAL_XRAY_WORKER_HOSTS or local)")
+    popt.add_argument("--concurrency", type=int, default=4, help="Parallel LLM sampling concurrency in best-of-k mode (default: 4)")
+    popt.add_argument("--max-tokens", type=int, default=8192, help="Max completion tokens per rollout (default: 8192)")
+    popt.add_argument("--reasoning-budget-tokens", type=int, default=None, help="Optional soft `<think>` reasoning token budget (e.g. 2048 on Sushi)")
+    popt.add_argument("--emit-xray-trace", default=None, help="Append verified winner to split-quarantined IR vault JSONL")
+    popt.add_argument("--trace-split", choices=["train", "eval_quarantine", "unspecified_quarantine"], default="unspecified_quarantine", help="Dataset split tag for `--emit-xray-trace`")
+    popt.add_argument("--out-metal", default=None, help="Write winning `.metal` kernel source to this path")
+    popt.add_argument("--out-json", default=None, help="Write optimization receipt JSON to this path")
+    popt.set_defaults(func=cmd_optimize)
 
     report = sub.add_parser("optimize-report", help="Summarize retained optimization/campaign evidence")
     report.add_argument("path", help="Engine output directory or serial campaign directory")

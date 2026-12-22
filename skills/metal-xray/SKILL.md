@@ -11,6 +11,16 @@ description: >-
   the Inkling Metal-Loop adapter.
 ---
 
+## Gate 0: Mandatory Pre-Optimization Triage (Never Waste Rounds on Ineffective Optimizations)
+
+Before writing or benchmarking ANY Metal/CPU/streaming optimization, enforce all 5 checks up front and abort candidates that fail:
+1. **Live Call-Path Verification (Engine/Repo Tasks)**: When optimizing inside an engine/application repo, confirm via `shader-profile`, `stream-profile`, or live dispatch counters that the target kernel is *actually dispatched* by the active engine (never optimize a bypassed fallback). *(If given a standalone `.metal` kernel file with no host engine repo, skip straight to `analyze --reflect-pso` and `pick`.)*
+2. **Amdahl's Law Floor (`>= 2%` E2E Wall Share)**: Measure `t_kernel / t_e2e` first. Skip `< 1%` kernels (`46 us` out of `176 ms` = `0.025%`) and check whether sustained SSD/DRAM paging bandwidth will mask GPU compute gains.
+3. **Full Shape Matrix + Wire-Settled Multi-Pass ABBA**: Test small, medium, and large/long-context shapes (`nb=4096`) plus prime/odd tails and 2-pass working-set churn — never a single small shape or cold 1-pass run.
+4. **`0`-ULP Bit-Exactness Under Speculative Decoding**: Changing parallel reduction tree order (`~1 ULP`) shifts speculative drafter (`DSpark`/MTP) KLD acceptance and token trajectories. Require `0`-ULP bit-exactness or isolate fixed-token per-forward latency.
+5. **Upstream Open-PR Check**: Run `gh pr list --state open` on upstream before starting engine optimization rounds.
+
+
 # Metal X-Ray Optimization Runbook
 
 Use [`./scripts/metal-xray`](./scripts/metal-xray) as the shader profiler, `air64` compiler-forensics engine, bit-exactness oracle, and cross-generation GPU benchmark gate. Never guess hotspots from source reading, never claim GPU speedups on a contended Mac, and never ship an occupancy pragma across Apple Silicon generations without checking `Apple7/8` (fixed partitions) vs. `Apple9/10` (Dynamic Caching).
@@ -57,6 +67,8 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, `read_pick`, `diff-test`, and a
    # Audit headerless MLX mx.fast.metal_kernel bodies for <8-element constant-ptr / 0-D scalar promotion, slice alignment & NaN hazards (0 GPU usage):
    ./scripts/metal-xray analyze path/to/mlx_body.metal --mlx-inputs u --mlx-outputs out \
      --mlx-template-args '{"T":"bfloat16"}' --mlx-audit --offline --summary
+   # Audit Metal 4 / MPP (`cooperative_tensor`, `matmul2d`, `metal_tensor`) includes, storage & simdgroup bounds:
+   ./scripts/metal-xray analyze path/to/m4_gemm.metal --metal4-audit --offline --summary
    ./scripts/metal-xray analyze-trace runs/stream-m4/timeline.jsonl \
      --phase 2 --source-dir path/to/generated-metal --top 8 --format markdown
    ./scripts/metal-xray dossier --phase turn2 --kernel path/to/kernel.zig \
@@ -78,7 +90,7 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, `read_pick`, `diff-test`, and a
        --base-dispatch '{"threads":[64,1,1],"grid":["ceil_div(M*N, 64)",1,1]}' \
        --workload '{"M":64,"N":128}' --cases '[{"M":64,"N":128},{"M":33,"N":65}]' \
        --dims M,N --output-elements 'M*N' --buffer-elements '{"0":"M*N","1":"N"}' \
-       --check-nonfinite --check-unaligned --atol 0 --rtol 0
+       --check-nonfinite --check-unaligned --llm-feedback --atol 0 --rtol 0
      ```
      Checks poison guards, unwritten outputs, read-only input mutation, and (with `--check-nonfinite --check-unaligned`) IEEE `NaN`/`±Inf`/all-`-Inf` propagation (`NONFINITE_PROPAGATION_BUG`) plus sub-16B slice-offset `MTLBuffer` bindings (`UNALIGNED_SLICE_OFFSET_BUG`) before timing (CLI defaults are `--atol 0.01 --rtol 0.01`; pass `--atol 0 --rtol 0` for exact parity, and `--params-abi` when the kernel takes a `constant Params&` struct; exits `2` on mismatch/refusal and `130` on `INTERRUPTED` worker probes).
    - **Isolated sub-millisecond kernels (`20–500 µs`) & cross-generation variant selection:** Run `./scripts/metal-xray pick spec.json [--hosts local,m4-mini.local]` (`repeats >= 20`, `rounds >= 5`). `pick` refuses any variant that is not bit-identical to the baseline, writes out of bounds, or mutates a read-only input (exit 2 = refused; do not loosen `atol`/`rtol` without user agreement), runs rotated palindromic ABBA (`2–4` variants) or alternating pass pairs (`5+` variants), verifies returned runner/device provenance, and writes a `flock`-safe device + toolchain + runner-contract (`runner_source_sha256`, `PICK_VERIFICATION_CONTRACT = "pick-verify-v2"`) scoped cache (`~/.metal-xray/pick.json`).
@@ -131,6 +143,14 @@ To let the domain-tuned **Inkling-2-Mini Metal-Loop (`r6`, `t=3`)** adapter prop
      --adapter ./r6-adapter --out ./packs/inkling-r6-3p --passes 3
    ```
 2. Run `./scripts/metal-xray optimize-engine optimizer.json --output runs/opt-01` (supports `--resume` and `./scripts/metal-xray optimize-report runs/opt-01 --export-pr runs/pr-dossier`). Full manifest setup: [references/WORKFLOWS.md](references/WORKFLOWS.md).
+3. For standalone kernels against any OpenAI-compatible server (`Sushi`, `mlx-serve`, `vLLM`), run two-stage lazy best-of-`k` + counterexample/PSO-cliff repair (with optional split-quarantined IR vault logging via `--emit-xray-trace`):
+   ```bash
+   ./scripts/metal-xray optimize baseline.metal --function my_kernel \
+     --model my-local-model --api-base http://127.0.0.1:11434/v1 --k 8 --turns 2 \
+     --workload '{"M":64,"N":128}' --output-elements 'M*N' --buffer-elements '{"0":"M*N","1":"N"}' \
+     --emit-xray-trace ~/.xray/ir_vault.jsonl --trace-split train
+   ```
+   `llmprobe` and `stream-profile` also sample active-window `vm_stat` paging deltas and emit `io_paging_clamped: true` (`IO_PAGING_CLAMPED`) whenever SSD/swap demand-paging masks GPU compute gains, while `pick` and `diff-test` automatically route Metal 4 (`cooperative_tensor` / `matmul2d`) kernels to `Apple9/10` workers when multi-host pools are configured.
 
 ## Reporting rules
 

@@ -898,9 +898,23 @@ def analyze_stream_timeline(
                 ),
             })
 
+    io_clamped = bool(
+        critical_path["stalled_on_ssd_pct"] >= 15.0
+        or (critical_path["stalled_on_ssd_pct"] >= 8.0 and ssd_forensics["wall_read_gbs"] >= 0.50)
+        or (hit_rate is not None and hit_rate < 0.50 and total_lookups >= 10 and critical_path["stalled_on_ssd_pct"] >= 5.0)
+    )
+    io_clamp_diag = None
+    if io_clamped:
+        io_clamp_diag = (
+            f"IO_PAGING_CLAMPED: {critical_path['stalled_on_ssd_pct']:.1f}% of wall time stalled on SSD "
+            f"(wall_read_gbs={ssd_forensics['wall_read_gbs']:.2f} GB/s, cache_hit_pct={ssd_forensics['cache_hit_pct']}); "
+            "isolated GPU micro-kernel optimizations will wash out end-to-end until residency/prefetch is resolved."
+        )
     out_report: dict[str, Any] = {
         "ok": True,
         "kind": "stream_xray",
+        "io_paging_clamped": io_clamped,
+        "io_clamp_diagnosis": io_clamp_diag,
         "event_count": len(all_spans),
         "critical_path": critical_path,
         "ssd": ssd_forensics,

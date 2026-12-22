@@ -289,6 +289,107 @@ def summarize_telemetry_samples(
     }
 
 
+
+
+def parse_vm_stat_output(text: str) -> dict[str, int] | None:
+    """Parse macOS `vm_stat` output into exact integer byte/page counters."""
+    if not text or "Mach Virtual Memory Statistics" not in text:
+        return None
+    import re
+    m_ps = re.search(r"page size of\s+(\d+)\s+bytes", text)
+    page_bytes = int(m_ps.group(1)) if m_ps else 16384
+    out: dict[str, int] = {"page_size_bytes": page_bytes}
+    key_map = {
+        "pageins": "pageins",
+        "pageouts": "pageouts",
+        "swapins": "swapins",
+        "swapouts": "swapouts",
+        "pages wired down": "pages_wired",
+        "file-backed pages": "pages_file_backed",
+        "pages compressed": "pages_compressed",
+    }
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        k_raw, v_raw = line.split(":", 1)
+        k_norm = k_raw.strip().lower().strip('"')
+        if k_norm not in key_map:
+            continue
+        digits = v_raw.strip().rstrip(".")
+        try:
+            out[key_map[k_norm]] = int(digits)
+        except ValueError:
+            continue
+    return out if "pageins" in out else None
+
+
+def read_vm_stat_snapshot(timeout_s: float = 3.0) -> dict[str, int] | None:
+    """Capture an unprivileged macOS `vm_stat` snapshot (< 3 ms), or None off Darwin."""
+    vm_bin = shutil.which("vm_stat") or ("/usr/bin/vm_stat" if shutil.which("/usr/bin/vm_stat") else None)
+    if not vm_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [vm_bin],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout_s,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return parse_vm_stat_output(proc.stdout)
+
+
+def summarize_vm_paging_delta(
+    before: dict[str, int] | None,
+    after: dict[str, int] | None,
+    elapsed_s: float,
+    *,
+    clamp_mb_per_s: float = 128.0,
+    clamp_swapins_pages: int = 64,
+) -> dict[str, Any]:
+    """Compute active-window VM demand-paging / swap churn and flag `IO_PAGING_CLAMPED`."""
+    if not before or not after or elapsed_s <= 0.0:
+        return {"available": False, "io_paging_clamped": False}
+    page_bytes = int(after.get("page_size_bytes") or before.get("page_size_bytes") or 16384)
+    pageins_d = max(0, int(after.get("pageins", 0)) - int(before.get("pageins", 0)))
+    pageouts_d = max(0, int(after.get("pageouts", 0)) - int(before.get("pageouts", 0)))
+    swapins_d = max(0, int(after.get("swapins", 0)) - int(before.get("swapins", 0)))
+    swapouts_d = max(0, int(after.get("swapouts", 0)) - int(before.get("swapouts", 0)))
+    pagein_mb = (pageins_d * page_bytes) / (1024.0 * 1024.0)
+    swap_mb = ((swapins_d + swapouts_d) * page_bytes) / (1024.0 * 1024.0)
+    mb_per_s = pagein_mb / max(elapsed_s, 1e-3)
+    clamped = (swapins_d >= clamp_swapins_pages) or (mb_per_s >= clamp_mb_per_s and pagein_mb >= 64.0)
+    reasons: list[str] = []
+    if swapins_d >= clamp_swapins_pages:
+        reasons.append(f"swapins={swapins_d} pages ({swap_mb:.1f} MiB swap I/O)")
+    if mb_per_s >= clamp_mb_per_s and pagein_mb >= 64.0:
+        reasons.append(f"demand page-ins={mb_per_s:.1f} MiB/s ({pagein_mb:.1f} MiB total)")
+    out: dict[str, Any] = {
+        "available": True,
+        "elapsed_s": round(elapsed_s, 3),
+        "page_size_bytes": page_bytes,
+        "pageins_delta": pageins_d,
+        "pageouts_delta": pageouts_d,
+        "swapins_delta": swapins_d,
+        "swapouts_delta": swapouts_d,
+        "paging_in_mb": round(pagein_mb, 2),
+        "paging_in_mb_per_s": round(mb_per_s, 2),
+        "swap_io_mb": round(swap_mb, 2),
+        "io_paging_clamped": clamped,
+    }
+    if clamped:
+        out["warning"] = (
+            "IO_PAGING_CLAMPED: sustained VM demand-paging/swap churn during active measurement "
+            f"({'; '.join(reasons)}); end-to-end latency is clamped by SSD/DRAM paging rather than pure GPU compute."
+        )
+    return out
+
+
 class ClockThermalRecorder:
     """Background `macmon pipe` sampler capturing GPU clock and die temperatures during a run."""
 
@@ -299,12 +400,16 @@ class ClockThermalRecorder:
         self._stop = threading.Event()
         self._proc: subprocess.Popen[str] | None = None
         self._thread: threading.Thread | None = None
+        self._t0_mono: float | None = None
+        self._vm_before: dict[str, int] | None = None
 
     @property
     def available(self) -> bool:
         return self._exe is not None
 
     def start(self) -> bool:
+        self._t0_mono = time.monotonic()
+        self._vm_before = read_vm_stat_snapshot()
         if not self._exe:
             return False
         try:
@@ -359,7 +464,15 @@ class ClockThermalRecorder:
                 proc.stdout.close()
             except OSError:
                 pass
-        return summarize_telemetry_samples(self._samples)
+        summary = summarize_telemetry_samples(self._samples)
+        if self._t0_mono is not None:
+            vm_delta = summarize_vm_paging_delta(self._vm_before, read_vm_stat_snapshot(), time.monotonic() - self._t0_mono)
+            if vm_delta.get('available'):
+                summary['vm_paging'] = vm_delta
+                summary['io_paging_clamped'] = bool(vm_delta.get('io_paging_clamped'))
+                if vm_delta.get('warning'):
+                    summary['io_paging_warning'] = vm_delta['warning']
+        return summary
 
 
 def evaluate_clock_drift(

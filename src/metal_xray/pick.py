@@ -752,6 +752,7 @@ def pick_across_hosts(
     timeout_s: int = 900,
     require_free_lock: bool = False,
     allow_contended: bool = False,
+    auto_route_metal4: bool = True,
 ) -> dict:
     """Run `pick` concurrently across distinct hosts, serializing multiple specs per host."""
     if not hosts:
@@ -767,6 +768,27 @@ def pick_across_hosts(
         if norm not in seen_hosts:
             seen_hosts.add(norm)
             distinct_hosts.append(norm)
+
+    skipped_hosts: list[dict[str, str]] = []
+    if auto_route_metal4 and len(distinct_hosts) > 1:
+        from .metal4_audit import filter_metal4_capable_hosts, requires_metal4_mpp
+        all_need_m4 = True
+        for sp_chk in spec_list:
+            try:
+                doc_chk, base_chk = load_spec(sp_chk)
+                src_chk = _source(doc_chk, base_chk)
+                if not requires_metal4_mpp(src_chk, metal_std=doc_chk.get('metal_std')):
+                    all_need_m4 = False
+                    break
+            except Exception:
+                all_need_m4 = False
+                break
+        if all_need_m4:
+            routed, skipped_hosts = filter_metal4_capable_hosts(
+                [h or 'local' for h in distinct_hosts], requires_m4=True, explicit_single_host=False
+            )
+            if routed:
+                distinct_hosts = [_normalize_host(h) for h in routed]
 
     cancelled = threading.Event()
 
@@ -820,11 +842,14 @@ def pick_across_hosts(
         per_host = [_run_host(distinct_hosts[0])]
 
     flat_results = [item for group in per_host for item in group]
-    return {
+    out_multi: dict[str, Any] = {
         "ok": all(bool(item.get("ok")) for item in flat_results),
         "hosts": [h or "local" for h in distinct_hosts],
         "results": flat_results,
     }
+    if skipped_hosts:
+        out_multi["skipped_incapable_hosts"] = skipped_hosts
+    return out_multi
 
 
 def read_pick(spec: Any, *, cache_path: Any = None, host: str | None = None) -> dict | None:
@@ -847,3 +872,53 @@ def read_pick(spec: Any, *, cache_path: Any = None, host: str | None = None) -> 
     if not isinstance(entry, dict) or entry.get("contended"):
         return None
     return {**entry, "cached": True}
+
+
+def format_pick_llm_feedback(
+    report: dict[str, Any] | None,
+    *,
+    error_message: str | None = None,
+    spec: Any = None,
+    min_speedup: float = 1.15,
+) -> str:
+    """Format actionable Turn-2 LLM repair feedback from a `metal-xray pick` report or refusal error."""
+    lines = ["### Metal-XRay `pick` Verification & PSO Feedback"]
+    if error_message or not report or not report.get("ok"):
+        err = error_message or (report or {}).get("error") or "probe refused"
+        lines.append(f"- **Verdict**: `REFUSED` — {err}")
+        if "not bit-identical" in err:
+            lines.append("- **Cause**: `pick` enforces `0`-ULP bit-exact parity (`atol=0, rtol=0`) against variant 0 unless explicit tolerances are agreed.")
+            lines.append("- **Fix**: Preserve the exact FP reduction tree order and rounding casts of the baseline, or run `metal-xray diff-test --llm-feedback` to inspect the first diverging index and canary shape.")
+        elif "guard bytes overwritten" in err or "input bytes mutated" in err:
+            lines.append("- **Cause**: Out-of-bounds device write or mutation of a `const` read-only input buffer.")
+            lines.append("- **Fix**: Guard tail vector stores (`idx + 4 <= N`) and never cast away `const` on input bindings.")
+        return "\n".join(lines)
+
+    winner = report.get("winner")
+    base_lbl = report.get("baseline_label")
+    sp = float(report.get("speedup_vs_baseline") or 1.0)
+    variants = report.get("variants") or []
+    by_lbl = {v.get("label"): v for v in variants if isinstance(v, dict)}
+    b_row = by_lbl.get(base_lbl, {})
+    for v in variants:
+        if not isinstance(v, dict) or v.get("label") == base_lbl:
+            continue
+        lbl = v.get("label")
+        b_us = b_row.get("median_us")
+        v_us = v.get("median_us")
+        v_sp = (float(b_us) / float(v_us)) if (b_us and v_us and float(v_us) > 0) else 0.0
+        status = "VERIFIED_FAST" if (lbl == winner and v_sp >= min_speedup) else ("FASTER_BELOW_TARGET" if v_sp > 1.0 else "CORRECT_BUT_SLOW")
+        lines.append(
+            f"- Variant `{lbl}`: `{status}` (`{v_sp:.3f}x` vs `{base_lbl}`, `{v_us}` us vs `{b_us}` us | "
+            f"`max_threads_per_tg={v.get('max_threads_per_tg')}` vs `{b_row.get('max_threads_per_tg')}`, "
+            f"`static_tg_bytes={v.get('static_tg_bytes')}` vs `{b_row.get('static_tg_bytes')}`)"
+        )
+        b_thr, c_thr = b_row.get("max_threads_per_tg"), v.get("max_threads_per_tg")
+        b_tg, c_tg = b_row.get("static_tg_bytes"), v.get("static_tg_bytes")
+        if type(b_thr) is int and type(c_thr) is int and c_thr < b_thr:
+            lines.append(f"  - **Occupancy Cliff**: `maxTotalThreadsPerThreadgroup` fell `{b_thr} -> {c_thr}` (register spill; reduce live registers or unroll factor).")
+        if type(b_tg) is int and type(c_tg) is int and c_tg > b_tg and c_tg > 8192:
+            lines.append(f"  - **Threadgroup SRAM Growth**: `staticThreadgroupMemoryLength` rose `{b_tg} B -> {c_tg} B` (caps concurrent threadgroups/core on Apple7/8 and consumes Dynamic Caching SRAM on Apple9/10).")
+    if winner == base_lbl or sp < min_speedup:
+        lines.append(f"- **Next Action**: Re-tile to beat `{base_lbl}` by `>= {min_speedup:.2f}x` while preserving `0`-ULP bit-exactness.")
+    return "\n".join(lines)

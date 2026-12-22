@@ -135,3 +135,9 @@ __all__ = [
     "synthesize_two_tiny_shapes",
     "wrap_mlx_fast_kernel",
 ]
+
+from .ir_vault import IR_VAULT_SCHEMA, append_ir_vault_record, is_quarantined_identifier
+from .metal4_audit import audit_metal4_kernel_seams, filter_metal4_capable_hosts, requires_metal4_mpp
+from .diff_tester import compare_kernel_forensics_delta, format_diff_test_llm_feedback
+from .pick import format_pick_llm_feedback
+from .llm_optimizer import run_lazy_best_of_k_metal_optimization
