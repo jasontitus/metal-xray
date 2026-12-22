@@ -681,6 +681,21 @@ def resolve_chip_profile(name_or_host: str | None) -> ChipProfile:
     raise ValueError(f"Unknown chip or host {name_or_host!r}; choose one of {', '.join(CHIP_PROFILES)}")
 
 
+def pso_thread_cap_flag(cap: int | None, chip: ChipProfile) -> str | None:
+    """A pipeline limit is a reason to investigate, not proof of register spills."""
+    if (chip.gpu_family in ("apple7", "apple8") and type(cap) is int
+            and 0 < cap < chip.max_threads_per_tg):
+        return f"PSO_THREAD_CAP({cap}<{chip.max_threads_per_tg})"
+    return None
+
+
+PSO_THREAD_CAP_ADVICE = (
+    "Check explicit thread limits and register pressure. Compare a second PSO with "
+    "unroll(disable) or fewer live accumulators per shape. Sushi ROWS=7–8 gained "
+    "2.53–4.68x on Apple7/8 but regressed on Apple9/10 (adapter-workflow §6.5)."
+)
+
+
 def render_chip_idiom_sheet(chip: ChipProfile, family: str = "", *, decode_dominant: bool = False) -> str:
     """Return concise, verified hardware rules + MSL idioms for the target Apple Silicon generation."""
     lines: list[str] = [
@@ -693,10 +708,12 @@ def render_chip_idiom_sheet(chip: ChipProfile, family: str = "", *, decode_domin
         f"SIMD width is strictly 32 (`threads_per_tg` must be a multiple of 32, typically 64, 128, or 256)."
     )
 
+    if chip.gpu_family in ("apple7", "apple8"):
+        lines.append("- Target <= 8 KiB threadgroup SRAM for up to 4 TGs/core or <= 16 KiB for up to 2.")
     if chip.gpu_family == "apple7":
         lines.append(
             "- Apple7 Register & Precision Rules: Fixed static register file + dedicated 32 KiB `threadgroup` SRAM. "
-            "Keep `threadgroup` <= 16 KiB so >= 2 TGs co-reside per core. Native `bfloat` ALU is NOT available "
+            "Native `bfloat` ALU is NOT available "
             "(cast `bfloat` loads immediately to `float` or `half`; accumulate reductions in `float`)."
         )
     elif chip.gpu_family == "apple8":
@@ -723,12 +740,12 @@ def render_chip_idiom_sheet(chip: ChipProfile, family: str = "", *, decode_domin
             lines.append(
                 "- Matrix / Tensor Idiom (Apple10): Prefer `#include <metal_simdgroup_matrix>` (`simdgroup_float8x8` / "
                 "`simdgroup_bfloat8x8` / `simdgroup_half8x8`) or Metal-4 `mpp::tensor_ops::matmul2d` for `M >= 16` tiles; "
-                "pad `threadgroup` tile row stride by `+4` floats / `+8` halfs to avoid 32-bank conflicts."
+                "test XOR swizzling for verified bank conflicts before growing the tile."
             )
         else:
             lines.append(
                 "- Matrix Idiom: Use `#include <metal_simdgroup_matrix>` (`simdgroup_float8x8` accumulators over "
-                "`simdgroup_half8x8` / `simdgroup_bfloat8x8` inputs) for `M >= 8`; pad `threadgroup` row stride by `+8` halfs."
+                "`simdgroup_half8x8` / `simdgroup_bfloat8x8` inputs) for `M >= 8`; test XOR swizzling for verified bank conflicts before growing the tile."
             )
     else:
         lines.append(

@@ -226,7 +226,7 @@ def _fields(value, allowed, required, name):
 def _manifest(path):
     value = api._json(path)
     _finite(value)
-    _fields(value, ("version", "cases", "candidates", "screen_rounds", "confirm_rounds", "budgets", "math_mode", "tolerance"),
+    _fields(value, ("version", "cases", "candidates", "screen_rounds", "confirm_rounds", "screen_only", "budgets", "math_mode", "tolerance"),
             ("version", "cases", "candidates"), "search manifest")
     if type(value["version"]) is not int or value["version"] != 1:
         raise ValueError("unsupported search manifest version")
@@ -260,6 +260,8 @@ def _manifest(path):
                     if not isinstance(ref["sha256"], str) or not re.fullmatch("[0-9a-f]{64}", ref["sha256"]):
                         raise ValueError("invalid artifact SHA-256")
     value = dict(value)
+    if type(value.get("screen_only", False)) is not bool:
+        raise ValueError("screen_only must be a boolean")
     value["screen_rounds"] = api._integer(value.get("screen_rounds", 2), "screen_rounds", 1, 5)
     value["confirm_rounds"] = api._integer(value.get("confirm_rounds", 5), "confirm_rounds", 5, 100)
     budgets = _fields(value.get("budgets", {}), ("max_seconds", "max_bytes"), (), "budgets")
@@ -611,6 +613,7 @@ def run_capture_search(manifest_path, output, *, database=None):
     ]
     report = {"version": 1, "kind": "capture_candidate_search", "ok": False,
               "run_id": uuid.uuid4().hex, "database": str(database), "manifest_sha256": api._sha(manifest_path),
+              "screen_only": manifest.get("screen_only", False),
               "budgets": budgets, "screen_rounds": manifest["screen_rounds"], "confirm_rounds": manifest["confirm_rounds"],
               "correctness_mode": "typed_tolerance" if any_tolerant_manifest else "byte_exact",
               "tolerance": manifest["tolerance"], "math_mode": manifest["math_mode"],
@@ -815,7 +818,7 @@ def run_capture_search(manifest_path, output, *, database=None):
         if not all(row["ok"] for row in report["cases"]):
             raise ValueError("required case screening failed")
         retention.unchanged()
-        if report["ranking"] and report["ranking"][0]["screening_speedup"] > 1:
+        if not report["screen_only"] and report["ranking"] and report["ranking"][0]["screening_speedup"] > 1:
             finalist = report["ranking"][0]["id"]
             report["selected_finalist"] = finalist
             candidate = candidates[finalist]

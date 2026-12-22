@@ -133,6 +133,8 @@ PYTHONPATH=src /usr/bin/python3 -m unittest discover -s tests -p "test_*.py" -v
 
 The [December 2026 correctness review](docs/reviews/2026-12-11/README.md) documents 16 resolved verification findings, standalone regression probes (`docs/reviews/2026-12-11/review_probes.py`), and permanent CI regression tests (`tests/test_review_2026_12_11.py`).
 
+The [optimization review follow-up](docs/reviews/2026-12-18-optimization-fixes.md) explains how to interpret dispatch timing, which training failures a search can recover from, and how macOS attributes library samples.
+
 ### Worker and compiler hosts
 
 Host names are machine-specific, so they come from the environment rather than the source. Host names
@@ -409,6 +411,7 @@ metal-xray shader-profile production-engine.json --prompt "Explain Metal barrier
 metal-xray dispatch-profile --per-op --chip m1_mini_8c \
   --json-out results/dispatch.json --md-out results/dispatch.md -- \
   python3 bench.py
+metal-xray analyze-trace results/dispatch.json --source-dir path/to/shaders --format markdown
 
 # Exact frozen allocation state; reset before every timed sample.
 metal-xray capture-benchmark results/owned-capture/capture --rounds 5
@@ -597,10 +600,12 @@ publication can leave a provisional row or stale receipt hash, never a successfu
 history-row verdict. Existing SQLite database and journal files are secured before
 private evidence is appended.
 
-Screening rankings are exploratory, not statistically verified speedups. Only one
-top-ranked candidate is selected for fresh A/A-controlled confirmation across all
-required cases. Failed confirmation does not trigger trying the next ranked
-candidate. A confirmed kernel candidate still has `accepted_optimization: false`:
+Screening rankings are exploratory. By default, a top-ranked candidate with a
+screening speedup above 1× gets fresh A/A-controlled confirmation across all
+required cases. Set `"screen_only": true` in the search manifest to stop after
+ranking. In that mode, `selected_finalist` and `confirmed_kernel_candidate` stay
+null even when the search succeeds. If confirmation fails, the search stops
+without trying the next candidate. A confirmed kernel candidate still has `accepted_optimization: false`:
 build and test it with `engine-benchmark` before claiming an inference improvement.
 Repeated identical recordings do not establish broader correctness. These bundles
 contain private input/weight bytes and require their recorded toolchain for
@@ -719,9 +724,11 @@ heartbeats bound uncharged work across interruptions, and resume never resets th
 total active-time budget: input verification and evidence publication count too.
 Interrupted GPU search/finalization phases, incomplete time accounting, or any
 identity/content drift abort cleanly rather than silently repeating measurements.
-Training feedback never contains held-out results. One final candidate is selected
-for fresh held-out confirmation; exploratory rankings and repeated round
-confirmations do not prove an engine improvement.
+Training rounds screen candidates and share bounded speedup summaries with the
+proposer. Standalone capture searches still confirm by default. Failed proposal
+batches and unsuccessful training searches stay in the receipts and cannot supply
+a finalist. The best eligible candidate from successful rounds gets fresh held-out
+confirmation. Held-out results never enter the next prompt.
 
 Optional trusted `finalization` inputs bind an isolated engine build recipe,
 the candidate's source-overlay target/preimage, a candidate launch manifest and

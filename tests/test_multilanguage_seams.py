@@ -314,10 +314,24 @@ constexpr const char* kParen(R"(kernel void kp(device float* a [[buffer(0)]]) {}
                     [sys.executable, "-m", "cpu_xray.cli", "analyze", str(sp), "--function", "guard_fn", "--cpu", "m4_pro"],
                     capture_output=True, text=True, env=cli_env, timeout=30,
                 )
-                self.assertTrue(json.loads(cli_res.stdout)["static_profile"]["available"], cli_res.stderr)
-                # Exit 2 reports a missing cycle estimate, which needs llvm-mca (not part of Xcode).
-                expected_rc = 0 if ir_asm_analyzer._find_llvm_tool("llvm-mca") else 2
-                self.assertEqual(cli_res.returncode, expected_rc, cli_res.stderr + cli_res.stdout)
+                # Assembly analysis works without llvm-mca, but ranking requires it.
+                has_mca = ir_asm_analyzer._find_llvm_tool("llvm-mca") is not None
+                self.assertEqual(cli_res.returncode, 0 if has_mca else 2, cli_res.stderr + cli_res.stdout)
+                result = json.loads(cli_res.stdout)
+                profile = result["static_profile"]
+                self.assertTrue(result["evidence_available"])
+                self.assertTrue(profile["available"])
+                self.assertEqual(profile["compile_backend"], "clang_asm_aarch64")
+                self.assertEqual(profile["matched_symbol"], sym)
+                self.assertEqual(profile["asm_total_insns"], 2)
+                self.assertEqual(profile["mca"]["available"], has_mca)
+                self.assertEqual(result["ranking_eligible"], has_mca)
+                if has_mca:
+                    self.assertGreater(result["est_cycles_per_iter"], 0)
+                else:
+                    self.assertIsNone(result["est_cycles_per_iter"])
+                    self.assertIn("STATIC_CYCLE_ESTIMATE_UNAVAILABLE", result["bottleneck_flags"])
+                    self.assertEqual(result["unavailable_reason"], "llvm-mca or assembly region unavailable")
 
 
 if __name__ == "__main__":

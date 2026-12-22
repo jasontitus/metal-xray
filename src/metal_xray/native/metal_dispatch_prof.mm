@@ -45,12 +45,15 @@ struct PsoInfo {
 struct DispatchStat {
     uint64_t calls = 0;
     uint64_t total_tgs = 0;
+    bool has_indirect = false;
     uint64_t exact_cb_calls = 0;
     NSUInteger max_threads = 0;
     NSUInteger static_tg = 0;
     NSUInteger simd_width = 0;
     NSUInteger sample_grid[3] = {0, 0, 0};
     NSUInteger sample_tg[3] = {0, 0, 0};
+    bool mixed_pso = false;
+    bool mixed_geometry = false;
     double gpu_ms = 0.0;
 };
 
@@ -237,7 +240,7 @@ static void hook_set_pso(id self, SEL _cmd, id<MTLComputePipelineState> pso) {
     }
 }
 
-static void record_dispatch(id enc, MTLSize grid, MTLSize tg, bool is_threads) {
+static void record_dispatch(id enc, MTLSize grid, MTLSize tg, bool is_threads, bool indirect = false) {
     ProfState *st = get_state();
     if (!st->active.load(std::memory_order_relaxed)) return;
     st->dispatch_count.fetch_add(1, std::memory_order_relaxed);
@@ -249,6 +252,7 @@ static void record_dispatch(id enc, MTLSize grid, MTLSize tg, bool is_threads) {
     eit->second.kernels.push_back(kname);
     auto &ds = st->stats[kname];
     ds.calls += 1;
+    ds.has_indirect |= indirect;
     uint64_t gx = is_threads ? (tg.width ? (grid.width + tg.width - 1) / tg.width : 1) : grid.width;
     uint64_t gy = is_threads ? (tg.height ? (grid.height + tg.height - 1) / tg.height : 1) : grid.height;
     uint64_t gz = is_threads ? (tg.depth ? (grid.depth + tg.depth - 1) / tg.depth : 1) : grid.depth;
@@ -263,6 +267,14 @@ static void record_dispatch(id enc, MTLSize grid, MTLSize tg, bool is_threads) {
         ds.sample_tg[0] = tg.width;
         ds.sample_tg[1] = tg.height;
         ds.sample_tg[2] = tg.depth;
+    } else {
+        // Different specializations can share a function name. Retain the
+        // first sample, but do not present its limits as common to them all.
+        const auto &pso = eit->second.cur_pso;
+        ds.mixed_pso |= ds.max_threads != pso.max_threads || ds.static_tg != pso.static_tg ||
+                        ds.simd_width != pso.simd_width;
+        ds.mixed_geometry |= ds.sample_grid[0] != gx || ds.sample_grid[1] != gy || ds.sample_grid[2] != gz ||
+                             ds.sample_tg[0] != tg.width || ds.sample_tg[1] != tg.height || ds.sample_tg[2] != tg.depth;
     }
 }
 
@@ -280,7 +292,8 @@ static void hook_disp_thr(id self, SEL _cmd, MTLSize thr, MTLSize tg) {
 
 static void hook_disp_ind(id self, SEL _cmd, id<MTLBuffer> buf, NSUInteger off, MTLSize tg) {
     auto orig = (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize))g_orig_disp_ind;
-    record_dispatch(self, MTLSizeMake(1, 1, 1), tg, false);
+    // The GPU can populate the indirect buffer after encoding. Its grid is unknown here.
+    record_dispatch(self, MTLSizeMake(0, 0, 0), tg, false, true);
     orig(self, _cmd, buf, off, tg);
 }
 
@@ -414,8 +427,9 @@ static bool write_json_report_locked(ProfState *st, const char *path) {
         std::fprintf(
             f,
             "    {\"name\": \"%s\", \"gpu_ms\": %.6f, \"share_pct\": %.3f, \"avg_us\": %.3f, "
-            "\"calls\": %llu, \"exact_cb_calls\": %llu, \"total_tgs\": %llu, "
+            "\"calls\": %llu, \"exact_cb_calls\": %llu, \"total_tgs\": %s, "
             "\"static_tg_bytes\": %lu, \"max_threads_per_tg\": %lu, \"simd_width\": %lu, "
+            "\"mixed_pso\": %s, \"mixed_geometry\": %s, "
             "\"sample_grid\": [%lu, %lu, %lu], \"sample_tg\": [%lu, %lu, %lu]}%s\n",
             json_escape(name).c_str(),
             s.gpu_ms,
@@ -423,10 +437,12 @@ static bool write_json_report_locked(ProfState *st, const char *path) {
             avg_us,
             (unsigned long long)s.calls,
             (unsigned long long)s.exact_cb_calls,
-            (unsigned long long)s.total_tgs,
+            s.has_indirect ? "null" : std::to_string(s.total_tgs).c_str(),
             (unsigned long)s.static_tg,
             (unsigned long)s.max_threads,
             (unsigned long)s.simd_width,
+            s.mixed_pso ? "true" : "false",
+            s.mixed_geometry ? "true" : "false",
             (unsigned long)s.sample_grid[0],
             (unsigned long)s.sample_grid[1],
             (unsigned long)s.sample_grid[2],
