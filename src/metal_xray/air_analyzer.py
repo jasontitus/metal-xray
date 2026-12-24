@@ -63,10 +63,12 @@ class AIRKernelProfile:
     buffers: list[AIRBufferArg] = field(default_factory=list)
     thread_attrs: dict[str, str] = field(default_factory=dict)
 
-    # Static threadgroup memory globals (post-constexpr!)
+    # Static threadgroup memory globals (post-constexpr!) and static constant-space LUT tables
     static_tg_bytes: int = 0
+    static_const_lut_bytes: int = 0
     private_alloca_bytes: int = 0
     tg_arrays: list[dict[str, Any]] = field(default_factory=list)
+    const_lut_arrays: list[dict[str, Any]] = field(default_factory=list)
     bank_conflict_arrays: list[str] = field(default_factory=list)
     bank_conflict_details: list[dict[str, Any]] = field(default_factory=list)
     disjoint_tg_peak_bytes: int = 0
@@ -546,7 +548,10 @@ def audit_mlx_fast_kernel_seams(
 def _detect_metal_std(code: str, requested_std: str | None = None) -> str:
     if requested_std:
         return requested_std
-    if any(tok in code for tok in ("cooperative_tensor", "mpp::", "metal4", "tensor_ops")):
+    from .metal4_audit import requires_metal41_nax, requires_metal4_mpp
+    if requires_metal41_nax(code):
+        return "metal4.1"
+    if requires_metal4_mpp(code):
         return "metal4.0"
     return "metal3.1"
 
@@ -1809,6 +1814,26 @@ _TYPE_BYTE_MAP = {
 }
 
 _TG_GLOBAL_RE = re.compile(r"^@(\S+)\s*=.*?addrspace\(3\)\s+global\s+(.+?)(?:,\s*align\s+(\d+))?\s*$")
+_CONST_GLOBAL_RE = re.compile(r'^@("[^"]+"|\S+)\s*=.*?addrspace\(2\)\s+constant\s+(.+?)(?:,\s*align\s+(\d+))?\s*$')
+
+
+def _extract_leading_ir_array_type(ty_and_init: str) -> str | None:
+    """Extract leading `[N x ...]` LLVM array type (including `metal::array` struct wrappers) before a constant initializer."""
+    s = ty_and_init.lstrip()
+    if not s.startswith("["):
+        br = s.find("[")
+        if br < 0 or br > 80:
+            return None
+        s = s[br:]
+    depth = 0
+    for idx, ch in enumerate(s):
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return s[: idx + 1]
+    return None
 _DEFINE_RE = re.compile(r'^define\s+[^@]+@("[^"]+"|[A-Za-z0-9_$.]+)\s*\(')
 _CALL_RE = re.compile(r'^(?:(?:tail|musttail|notail)\s+)?call\s+[^@]+@("[^"]+"|[A-Za-z0-9_$.]+)\s*\(')
 _LOAD_ADDRSPACE_RE = re.compile(
@@ -4163,6 +4188,26 @@ def parse_air_llvm_ir(
                 "nbytes": nbytes,
                 "inner": inner,
             }
+            continue
+        cm_const = _CONST_GLOBAL_RE.match(line.strip())
+        if cm_const:
+            csym, cty_part = _unquote_ir_sym(cm_const.group(1)), cm_const.group(2)
+            if chosen_fn:
+                c_belongs = (
+                    csym in chosen_reachable_globals
+                    or (csym.startswith("_ZZ") and _tg_global_belongs_to(csym, chosen_fn))
+                )
+                if not c_belongs:
+                    continue
+            arr_ty = _extract_leading_ir_array_type(cty_part)
+            if arr_ty:
+                cdims, celem_ty, cnbytes = _parse_tg_array_shape(arr_ty)
+                if cdims and cnbytes > 0:
+                    cclean = csym.split("E")[-1] if "E" in csym else csym
+                    prof.static_const_lut_bytes += cnbytes
+                    prof.const_lut_arrays.append(
+                        {"name": _demangle_tg_display_name(csym, cclean), "dims": cdims, "elem_type": celem_ty, "bytes": cnbytes}
+                    )
 
     sig_str, body_lines = func_blocks[chosen_fn]
     type_names = frozenset(tm.group(1) for tm in map(_TYPE_DEF_RE.match, lines) if tm)
@@ -5097,4 +5142,21 @@ def analyze_msl_source_fallback(
                 "bank_stride_bytes": dims[-1] * eb,
                 "suggestion": f"pad inner dim {dims[-1]} -> {dims[-1] + max(1, 4 // max(1, eb))} or apply XOR lane swizzle",
             })
+    for mc in re.finditer(
+        r"\bconstant\s+(?:alignas\s*\([^)]*\)\s*)?(?:constexpr\s+)?(?:const\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)((?:\s*\[\s*(?:0x[0-9A-Fa-f]+|\d+)[uUlL]*\s*\])+)",
+        clean,
+    ):
+        cname = mc.group(2)
+        if len(re.findall(rf"\b{re.escape(cname)}\b", clean)) < 2:
+            continue
+        ceb = _msl_type_bytes_fallback(mc.group(1))
+        cdims = [int(d, 0) for d in re.findall(r"\[\s*(0x[0-9A-Fa-f]+|\d+)[uUlL]*\s*\]", mc.group(3))]
+        ctotal = 1
+        for d in cdims:
+            ctotal *= d
+        cbytes = ctotal * ceb
+        prof.static_const_lut_bytes += cbytes
+        prof.const_lut_arrays.append({"name": cname, "dims": cdims, "elem_type": mc.group(1), "bytes": cbytes})
+    prof.field_evidence["static_const_lut_bytes"] = "source_heuristic"
+    prof.field_evidence["const_lut_arrays"] = "source_heuristic"
     return prof

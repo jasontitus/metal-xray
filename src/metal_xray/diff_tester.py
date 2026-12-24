@@ -410,14 +410,30 @@ def run_differential_micro_fuzz(
     explicit_hosts = preferred_hosts is not None
     if preferred_hosts is None:
         preferred_hosts = worker_hosts()
-    from .metal4_audit import filter_metal4_capable_hosts, requires_metal4_mpp
-    needs_m4 = requires_metal4_mpp(baseline_source) or any(requires_metal4_mpp(str(v.get('code', ''))) for v in (candidate_variants or []))
-    if needs_m4 and len(preferred_hosts) > 1:
-        routed_hosts, _ = filter_metal4_capable_hosts(preferred_hosts, requires_m4=True, explicit_single_host=False)
-        if routed_hosts:
-            preferred_hosts = routed_hosts
-    elif needs_m4 and explicit_hosts and len(preferred_hosts) == 1:
-        filter_metal4_capable_hosts(preferred_hosts, requires_m4=True, explicit_single_host=True)
+    from .metal4_audit import filter_metal4_capable_hosts, requires_metal41_nax, requires_metal4_mpp
+    needs_m41 = requires_metal41_nax(baseline_source) or any(
+        requires_metal41_nax(str(v.get("code", ""))) for v in (candidate_variants or [])
+    )
+    needs_m4 = needs_m41 or requires_metal4_mpp(baseline_source) or any(
+        requires_metal4_mpp(str(v.get("code", ""))) for v in (candidate_variants or [])
+    )
+    if needs_m4 and explicit_hosts and len(preferred_hosts) == 1:
+        filter_metal4_capable_hosts(
+            preferred_hosts, requires_m4=True, requires_m41_nax=needs_m41, explicit_single_host=True
+        )
+    elif needs_m4 and len(preferred_hosts) >= 1:
+        routed_hosts, skipped_m4 = filter_metal4_capable_hosts(
+            preferred_hosts, requires_m4=True, requires_m41_nax=needs_m41, explicit_single_host=False
+        )
+        if not routed_hosts:
+            req_lbl = "Metal 4.1 NAX (Apple10)" if needs_m41 else "Metal 4.0 MPP (Apple9/10)"
+            return DiffTestVerdict(
+                False,
+                False,
+                "UNAVAILABLE",
+                f"No configured worker host supports {req_lbl}: skipped={skipped_m4}",
+            )
+        preferred_hosts = routed_hosts
 
     def unavailable(message: str) -> DiffTestVerdict:
         return DiffTestVerdict(False, False, "UNAVAILABLE", message)
@@ -518,6 +534,10 @@ def run_differential_micro_fuzz(
             "check_dtype": check_dtype, "check_elements": extent, "atol": atol, "rtol": rtol,
             "buffers": buffers, "candidates": candidates,
         }
+        if needs_m41:
+            out_payload["metal_std"] = "metal4.1"
+        elif needs_m4:
+            out_payload["metal_std"] = "metal4.0"
         if allow_nonfinite:
             out_payload["allow_nonfinite"] = True
         return out_payload

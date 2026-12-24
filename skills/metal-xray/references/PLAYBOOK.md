@@ -44,3 +44,10 @@ it as a variant and let `pick` decide on every GPU family you care about.
 - A production `.metallib` built with function constants cannot be reflected as is. Analyze the source with
   the concrete constants instead.
 - Screen candidates in the standalone runner; rebuild the engine only for the finalist.
+
+## 4. Metal 4 NAX `INT8` Dual-Tile Prefill & `Apple7` Dequant Idioms
+
+- **Dual-tile `INT8 × INT8 → INT32` `matmul2d` (`i8_step2`):** Issue two back-to-back `op.run(...)` calls over an `8 KiB` `threadgroup int4[512]` 16B-aligned `threadgroup int8_t*` weight tile into `int32_t` cooperative tensors before folding per-128-group scales (`+15–21%` prefill on M5 Max).
+- **Magic-bias nibble unpack & hardware FP16 sign flip:** `as_type<half2>(ushort2(q) | 0x6400u) - 1024.0h` unpacks 4/5/6-bit codes without int-to-float ALU, and `select(h, -h, bool4(...))` hits the native AGX sign modifier (`1.7x` vs XOR LUT).
+- **`Apple7` (`M1`) `<= 4 KiB` constant LUT rule:** Keep `constant` tables `<= 4,096 B` so divergent gathers never thrash M1's `8 KiB` constant cache (`--reflect-pso` / `analyze` flags `APPLE7_CONSTANT_CACHE_CLIFF`).
+- **Scheduler & App Nap hygiene:** `metal_runner` promotes worker threads to `QOS_CLASS_USER_INTERACTIVE` and holds `NSActivityLatencyCritical` (`llmprobe` holds `caffeinate -i` + `NSAppSleepDisabled=1`) so XNU CLPC never demotes sustained `waitUntilCompleted` loops to E-cores after ~30s.

@@ -69,3 +69,57 @@ AIR symptoms: `loop_strided_or_gather_loads > 0`, `loop_scalar_coalesced_loads >
 
 - **Trap:** Hard-coding launch-width thresholds like `if (tgs <= 32) nsgt = 16; else if (tgs <= 96) nsgt = 4;` assumes a ~32-core Max GPU. On a **64-core Ultra GPU** (`M1/M2/M3 Ultra`), `tgs = 64` is still only **1 TG/core** (`tgs = 128` is 2 TGs/core), so stepping down `nsgt` early under-subscribes every shader core!
 - **Fix:** Scale wave-fill thresholds by detected `gpu_core_count` (e.g., `tgs <= cores`, `tgs <= 3 * cores`, `tgs <= 6 * cores`) rather than fixed constants.
+
+---
+
+## 5. Metal 4.0 / 4.1 NAX `INT8 × INT8 → INT32` Dual-Tile Prefill (`i8_step2`) & Wide-NAX Crossovers
+
+On `Apple9` (`M3`/`M4`, macOS 26.2+) and `Apple10` (`M5` NAX), `MetalPerformancePrimitives` exposes `mpp::tensor_ops::matmul2d` over `int8_t` tiles accumulating into `int32_t` cooperative tensors:
+
+1. **Dual-Accumulator `i8_step2` Overlap (`+15–21%` prefill on 40c M5 Max):**
+   - **Trap:** Running one `op.run(tX, tW, c)` and immediately folding `int32` elements into `float4` serializes matrix execution behind ALU scale conversion.
+   - **Fix:** Stage a `64 × 128` (`8,192 B` = `8 KiB`, `threadgroup int4[512]` 16B-aligned) `threadgroup int8_t*` weight tile once, issue **two** `matmul2d` `.run(...)` calls back-to-back into separate `int32_t` cooperative destinations (`ca`, `cb`), and only then fold valid elements (`c.is_valid_element(i)` over `0..c.get_capacity()`) into `float` accumulators via `fma(float(c[i]), sx * sw, acc)`. Never accumulate `int8_t × int8_t` directly into `half` (`65504` overflows on `K >= 16`).
+2. **Wide-NAX Crossover Cliffs (`40c` M5 Max / `80c` M5 Ultra):**
+   - **Scalar Row vs. MMA (`T <= 2`):** Exact-row scalar dot-product kernels beat MMA only at `M <= 2` on 40c–80c NAX GPUs; at `M >= 3` switch to `simdgroup_matrix` / `matmul2d` (`+0.42–0.62 ms/cycle` saved).
+   - **SLC Prefill Chunking:** On 40-core `M5 Max` (`64 MB` SLC), chunking prefill around `~4,224` tokens outperforms `8,192`-token chunks (`+2.6–4.7%`, `-1 GB` peak wired RAM); reserve `8,192` chunks for `>= 64c` Ultra GPUs with `>= 64 GiB` RAM.
+   - **Persistent `MTLResidencySet` Guard (`>= 36 GiB`):** Wiring multi-GiB persistent residency sets on `24 GB` Macs (`M4 Pro`) hits the macOS wired-memory ceiling and collapses decode throughput (`95 -> 20 tok/s`); gate persistent residency sets on `physicalMemory >= 36 GiB`.
+
+---
+
+## 6. Sub-Byte Quantized Dequant, Hardware FP16 Sign Bit, & `Apple7` (`M1`) Traps
+
+1. **IEEE-754 FP16 Magic-Bias Nibble Unpack (`mma_1024_plus`):**
+   - Convert 4-bit/5-bit/6-bit unsigned integer codes `q` directly into `half2` without slow integer-to-float conversion:
+     ```metal
+     // 0x6400 is IEEE-754 FP16 1024.0h (exponent=25, ulp=1.0h); subtracting 1024.0h yields exact half(q).
+     half2 v = as_type<half2>(ushort2(q) | ushort2(0x6400u)) - half2(1024.0h);
+     ```
+2. **Native Apple GPU FP16 Sign-Modifier Bit (`select(h, -h, bool4(...))`):**
+   - Applying packed sign masks via `select(h, -h, bool4(s & 1u, s & 2u, s & 4u, s & 8u))` compiles to the native Apple AGX FP16 sign-flip modifier (**`1.7×` faster** than manual `as_type<ushort4>(h) ^ xor_lut[s]` across `Apple7`–`Apple10`).
+3. **`Apple7` (`M1`) `8 KiB` Constant-Cache Cliff (`APPLE7_CONSTANT_CACHE_CLIFF`):**
+   - `Apple7` has an `8 KiB` constant cache per shader core. `constant` (`addrspace(2)`) codebook/lookup tables `> 4,096 B` (`4 KiB`) thrash under divergent lane gather and regress Q-GEMV throughput; keep `constant` LUTs `<= 4 KiB` (or synthesize values bitwise in registers).
+4. **`Apple7` `MPSMatrixMultiplication` `2 GiB` GPU VA Boundary Bug:**
+   - On `Apple7`, `MPSMatrixMultiplication` silently corrupts `128–192` output rows with `NaN` if a source matrix buffer straddles or sits within `12 MiB` of a `2 GiB` GPU virtual-address boundary. Prefer custom `simdgroup_matrix` kernels or pad/align slab allocations away from `2 GiB` boundaries.
+
+---
+
+## 7. Fused Register Recurrence, `1`-Bit `FWHT` `popcount` Shortlist, Deterministic Top-K, & GPU Chaining
+
+1. **Fused Register Causal `Conv1D + SiLU + Recurrence`:**
+   - Evaluate short (`3–4` tap) causal depthwise `conv1d + SiLU` directly in registers from read-only input/state inside the linear-attention / GDN recurrence kernel rather than writing an intermediate `conv_out` buffer + full-GPU `MTLBarrierScopeBuffers` barrier.
+2. **Two-Stage `1`-Bit `FWHT` `popcount` Shortlist (`HEAD1B`):**
+   - For large-vocabulary (`73K–256K`) draft/router heads, quantize Hadamard-rotated activations into `4` bit-planes and score `1`-bit packed weights via `popcount(w_bits & x_plane[b]) << b` (`uint4` loads + uniform `simd_shuffle_xor` / `simd_sum` with zero intra-simdgroup early-return divergence) to shortlist top candidates (`6.6×` faster head wall time).
+3. **Deterministic Post-Sorted Top-K Sparse Block Indices (`GLOBAL_ATOMIC_INDEX_NONDETERMINISM_RISK`):**
+   - Emitting sparse attention block indices in `atomic_fetch_add` completion order causes non-deterministic FP summation order (`KL ~ 0.001–0.006` run-to-run drift, breaking `0`-ULP speculative verification). Always post-sort selected block indices ascending before attention accumulation.
+4. **Single-CB Indirect Dispatch Gate & GPU-Chained Speculative Verify:**
+   - Zero `MTLDispatchThreadgroupsIndirectArguments` (`uint3(0, 0, 0)`) on GPU when `top1 - top2` confidence margin fails, and chain `verify -> accept/reject -> rollback || KV catch-up -> draft step 0` across GPU command buffers to eliminate ~`300 µs` CPU-GPU handoff bubbles.
+
+---
+
+## 8. Apple Neural Engine (ANE) vs. GPU NAX Placement & Mandatory ANE FP16 Numerics
+
+- **Placement Crossover:** ANE wins on `8–16c` base Macs/iPhones (`M1`, `A17–A20`), vision encoder `Mode-0` prefill, and `< 1 µs` runtime Shared-Expert (`ShExp`) offload under sustained thermal `PL2` power throttling. On wide `40c–80c` `M5 Max`/`Ultra` GPUs, Metal 4 NAX beats ANE by **`1.4×–6.0×`**, so trunk layers should stay 100% on Metal 4 NAX.
+- **Three Mandatory ANE FP16 Numerical Rewrites (preventing `NaN` / precision collapse):**
+  1. **Near-zero `SiLU`:** `x * sigmoid(x)` flushes/rounds poorly near zero on ANE FP16 LUTs (`~0.125` error); rewrite as **`0.5 * x * (1.0 + tanh(0.5 * x))`** (`< 5e-4` error).
+  2. **Overflow-safe `softplus` (`x >= 11`):** `log(1 + exp(x))` overflows IEEE FP16 (`65504`) at `x >= 11.09`; rewrite as **`relu(x) + log(1.0 + exp(-abs(x)))`**.
+  3. **Subnormal-safe `RMSNorm`:** ANE flushes FP16 subnormals (`< 6.1e-5`) to zero (`x * x -> 0 -> NaN` in `rsqrt`); pre-scale by **`m = max_i |x_i|`** (`u = x / max(m, eps)`) before squaring, and pack `IOSurface` planes as `[1, C, 1, T]` with **64-byte-aligned** row strides via `4×4` ARM64 NEON transpose.

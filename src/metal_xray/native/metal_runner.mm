@@ -2,6 +2,12 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#if !__has_feature(objc_arc)
+#error "metal_runner.mm must be compiled with -fobjc-arc"
+#endif
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -129,7 +135,13 @@ static double median_of(std::vector<double> v) {
     return (n % 2 == 1) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
 }
 
+static id<NSObject> g_bench_activity = nil;
+
 static void emit_json_and_exit(NSDictionary* dict, int code) {
+    if (g_bench_activity != nil) {
+        [NSProcessInfo.processInfo endActivity:g_bench_activity];
+        g_bench_activity = nil;
+    }
     NSData* out_d = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
     if (out_d) {
         fwrite(out_d.bytes, 1, out_d.length, stdout);
@@ -233,6 +245,10 @@ struct CandidatePlan {
 
 int main(int argc, const char* argv[]) {
     @autoreleasepool {
+#if defined(__APPLE__)
+        // Prevent XNU CLPC from demoting sustained waitUntilCompleted threads to E-cores.
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
         std::ostringstream ss;
         ss << std::cin.rdbuf();
         std::string input_str = ss.str();
@@ -291,6 +307,11 @@ int main(int argc, const char* argv[]) {
         if ([mode isEqualToString:@"device_info"]) {
             emit_json_and_exit(@{@"ok": @YES, @"device": dev_info}, 0);
         }
+        if (![mode isEqualToString:@"reflect"]) {
+            g_bench_activity = [NSProcessInfo.processInfo beginActivityWithOptions:
+                (NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                reason:@"metal-xray GPU benchmark"];
+        }
 
         MTLCompileOptions* comp_opts = [[MTLCompileOptions alloc] init];
         bool fast_math_val = true;
@@ -306,12 +327,23 @@ int main(int argc, const char* argv[]) {
                 fail(@"metal_std must be a string");
             NSString* std_name = [(NSString*)nonnull_json(req[@"metal_std"]) lowercaseString];
             requested_std_name = std_name;
-            if ([std_name isEqual:@"metal2.4"]) comp_opts.languageVersion = (MTLLanguageVersion)((2 << 16) + 4);
-            else if ([std_name isEqual:@"metal3.0"]) comp_opts.languageVersion = (MTLLanguageVersion)((3 << 16) + 0);
-            else if ([std_name isEqual:@"metal3.1"]) comp_opts.languageVersion = (MTLLanguageVersion)((3 << 16) + 1);
-            else if ([std_name isEqual:@"metal3.2"]) comp_opts.languageVersion = (MTLLanguageVersion)((3 << 16) + 2);
-            else if ([std_name isEqual:@"metal4.0"]) comp_opts.languageVersion = (MTLLanguageVersion)((4 << 16) + 0);
+            MTLLanguageVersion lang_ver;
+            if ([std_name isEqual:@"metal2.4"]) lang_ver = (MTLLanguageVersion)((2 << 16) + 4);
+            else if ([std_name isEqual:@"metal3.0"]) lang_ver = (MTLLanguageVersion)((3 << 16) + 0);
+            else if ([std_name isEqual:@"metal3.1"]) lang_ver = (MTLLanguageVersion)((3 << 16) + 1);
+            else if ([std_name isEqual:@"metal3.2"]) lang_ver = (MTLLanguageVersion)((3 << 16) + 2);
+            else if ([std_name isEqual:@"metal4.0"]) lang_ver = (MTLLanguageVersion)((4 << 16) + 0);
+            else if ([std_name isEqual:@"metal4.1"]) lang_ver = (MTLLanguageVersion)((4 << 16) + 1);
             else fail(@"unsupported metal_std");
+            @try {
+                comp_opts.languageVersion = lang_ver;
+            } @catch (NSException* ex) {
+                emit_json_and_exit(@{
+                    @"ok": @NO,
+                    @"device": dev_info,
+                    @"compile_error": ex.reason ?: @"unsupported MTLLanguageVersion on this macOS runtime"
+                }, 0);
+            }
         }
         NSMutableArray<NSString*>* applied_defines = [NSMutableArray array];
         if (nonnull_json(req[@"defines"])) {
@@ -346,12 +378,18 @@ int main(int argc, const char* argv[]) {
         id<MTLLibrary> default_lib = nil;
         if (src.length > 0) {
             NSError* lib_err = nil;
-            default_lib = [device newLibraryWithSource:src options:comp_opts error:&lib_err];
+            NSString* exc_err = nil;
+            @try {
+                default_lib = [device newLibraryWithSource:src options:comp_opts error:&lib_err];
+            } @catch (NSException* ex) {
+                default_lib = nil;
+                exc_err = ex.reason ?: @"Metal compiler NSException";
+            }
             if (!default_lib) {
                 emit_json_and_exit(@{
                     @"ok": @NO,
                     @"device": dev_info,
-                    @"compile_error": lib_err ? lib_err.localizedDescription : @"unknown Metal compile error"
+                    @"compile_error": exc_err ?: (lib_err ? lib_err.localizedDescription : @"unknown Metal compile error")
                 }, 0);
             }
         }
@@ -930,9 +968,33 @@ int main(int argc, const char* argv[]) {
                 std::memcpy(ptr + idx * sizeof(uint32_t), &val, sizeof(uint32_t));
             };
 
+            bool has_custom_seed = nonnull_json(bs[@"seed"]) != nil;
+            uint32_t custom_seed = 0;
+            if (bs[@"seed"] != nil && (!has_custom_seed || !u32_number(bs[@"seed"], custom_seed)))
+                fail(@"buffer seed must be an unsigned 32-bit integer");
+            if (has_custom_seed && custom_seed == 0) custom_seed = 1u;
+            uint32_t local_rng = custom_seed;
+            uint32_t& active_rng = has_custom_seed ? local_rng : rng_state;
+            auto next_buf_u32 = [&]() -> uint32_t {
+                active_rng = active_rng * 1664525u + 1013904223u;
+                return active_rng;
+            };
+            auto next_buf_rand = [&]() -> float {
+                return ((float)((next_buf_u32() >> 8) & 0xFFFF) / 32768.0f) - 1.0f;
+            };
+            double rand_scale_d = 0.25;
+            if (bs[@"scale"] != nil) {
+                if (!json_strict_double(bs[@"scale"], 0.25, rand_scale_d) ||
+                    !std::isfinite(rand_scale_d) || rand_scale_d < 0.0)
+                    fail(@"buffer scale must be a finite nonnegative number");
+                if (![@[@"f32_rand", @"f16_rand", @"bf16_rand"] containsObject:init_kind])
+                    fail(@"buffer scale is only supported on f32_rand, f16_rand, and bf16_rand");
+            }
+            float rand_scale = (float)rand_scale_d;
+
             if ([init_kind isEqualToString:@"f32_rand"]) {
                 size_t n = (size_t)sz / sizeof(float);
-                for (size_t i = 0; i < n; i++) store_f32_unaligned(i, 0.25f * next_rand());
+                for (size_t i = 0; i < n; i++) store_f32_unaligned(i, rand_scale * next_buf_rand());
             } else if ([init_kind isEqualToString:@"f32_nonfinite"]) {
                 size_t n = (size_t)sz / sizeof(float);
                 for (size_t i = 0; i < n; i++) store_f32_unaligned(i, canary_nonfinite_val(i));
@@ -942,7 +1004,7 @@ int main(int argc, const char* argv[]) {
                 for (size_t i = 0; i < n; i++) store_f32_unaligned(i, neg_inf_f);
             } else if ([init_kind isEqualToString:@"f16_rand"]) {
                 size_t n = (size_t)sz / sizeof(uint16_t);
-                for (size_t i = 0; i < n; i++) store_u16_unaligned(i, f32_to_f16(0.25f * next_rand()));
+                for (size_t i = 0; i < n; i++) store_u16_unaligned(i, f32_to_f16(rand_scale * next_buf_rand()));
             } else if ([init_kind isEqualToString:@"f16_nonfinite"]) {
                 size_t n = (size_t)sz / sizeof(uint16_t);
                 for (size_t i = 0; i < n; i++) store_u16_unaligned(i, f32_to_f16(canary_nonfinite_val(i)));
@@ -952,7 +1014,7 @@ int main(int argc, const char* argv[]) {
                 for (size_t i = 0; i < n; i++) store_u16_unaligned(i, neg_inf_h);
             } else if ([init_kind isEqualToString:@"bf16_rand"]) {
                 size_t n = (size_t)sz / sizeof(uint16_t);
-                for (size_t i = 0; i < n; i++) store_u16_unaligned(i, f32_to_bf16(0.25f * next_rand()));
+                for (size_t i = 0; i < n; i++) store_u16_unaligned(i, f32_to_bf16(rand_scale * next_buf_rand()));
             } else if ([init_kind isEqualToString:@"bf16_nonfinite"]) {
                 size_t n = (size_t)sz / sizeof(uint16_t);
                 for (size_t i = 0; i < n; i++) store_u16_unaligned(i, f32_to_bf16(canary_nonfinite_val(i)));
@@ -962,8 +1024,27 @@ int main(int argc, const char* argv[]) {
                 for (size_t i = 0; i < n; i++) store_u16_unaligned(i, neg_inf_b);
             } else if ([init_kind isEqualToString:@"u8_quant"]) {
                 for (size_t i = 0; i < (size_t)sz; i++) {
-                    rng_state = rng_state * 1664525u + 1013904223u;
-                    ptr[i] = (uint8_t)((rng_state >> 16) & 0xFF);
+                    ptr[i] = (uint8_t)((next_buf_u32() >> 16) & 0xFF);
+                }
+            } else if ([init_kind isEqualToString:@"i8_rand"] || [init_kind isEqualToString:@"i8_quant"]) {
+                for (size_t i = 0; i < (size_t)sz; i++) {
+                    int8_t sv = (int8_t)(((int)((next_buf_u32() >> 16) & 0x7Fu)) - 64);
+                    std::memcpy(ptr + i, &sv, 1);
+                }
+            } else if ([init_kind isEqualToString:@"i8_array"]) {
+                id raw_vals = nonnull_json(bs[@"values"]);
+                if (![raw_vals isKindOfClass:[NSArray class]]) fail(@"i8_array requires values array");
+                NSArray* vals = (NSArray*)raw_vals;
+                size_t lim = std::min((size_t)vals.count, (size_t)sz);
+                for (size_t i = 0; i < (size_t)vals.count; i++) {
+                    double dv = 0.0;
+                    if (!nonnull_json(vals[i]) || !json_double(vals[i], 0.0, dv) ||
+                        std::floor(dv) != dv || dv < -128.0 || dv > 127.0)
+                        fail(@"i8_array values must be integers in [-128, 127]");
+                    if (i < lim) {
+                        int8_t sv = (int8_t)dv;
+                        std::memcpy(ptr + i, &sv, 1);
+                    }
                 }
             } else if ([init_kind isEqualToString:@"hex_bytes"]) {
                 id raw_hex = nonnull_json(bs[@"hex"]) ?: @"";

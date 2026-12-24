@@ -32,7 +32,14 @@ from typing import Any
 import uuid
 
 from .autotuner import _resolve_default_lock_sh, local_worker_hygiene
-from .thermal_guard import ClockThermalRecorder, evaluate_clock_drift, read_vm_stat_snapshot, summarize_vm_paging_delta, wait_thermal_gate
+from .thermal_guard import (
+    ClockThermalRecorder,
+    evaluate_clock_drift,
+    read_vm_stat_snapshot,
+    summarize_vm_paging_delta,
+    suppress_macos_app_nap,
+    wait_thermal_gate,
+)
 
 
 _SPEC_MODE_RE = re.compile(r"\[spec-stats\]\s+mode=(\w+)")
@@ -1019,6 +1026,7 @@ def run_llmprobe_abba(
 
         argv = _expand_server_cmd(arm_cmds[arm], probe_host, port, real_home=real_home)
         srv_env = _default_npx_env()
+        srv_env.setdefault("NSAppSleepDisabled", "1")
         srv_env.setdefault("METAL_XRAY_PICK_CACHE", str(Path(real_home) / ".metal-xray" / "pick.json"))
         srv_env.setdefault("HF_HOME", str(Path(real_home) / ".cache" / "huggingface"))
         if isolate_home:
@@ -1027,7 +1035,7 @@ def run_llmprobe_abba(
         gate_info = wait_thermal_gate(thermal_gate_c) if thermal_gate_c is not None else None
         pre_prompt_gate_info: dict[str, Any] | None = None
         telemetry: dict[str, Any] | None = None
-        with _gpu_lock_context(
+        with suppress_macos_app_nap(), _gpu_lock_context(
             f"metal-xray-llmprobe-{arm}-p{arm_pass}",
             lock_max_min=lock_max_min,
             min_hold_seconds=min_hold,

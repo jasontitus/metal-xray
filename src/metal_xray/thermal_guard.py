@@ -6,14 +6,53 @@ gated below a target die temperature and checked for median MHz drift.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import math
+import os
 import shutil
 import statistics
 import subprocess
+import sys
 import threading
 import time
 from typing import IO, Any
+
+
+@contextmanager
+def suppress_macos_app_nap():
+    """Hold a lightweight `caffeinate -i -w <pid>` assertion on macOS to prevent App Nap / E-core timer coalescing."""
+    if sys.platform != "darwin" or os.environ.get("XRAY_DISABLE_CAFFEINATE") == "1":
+        yield
+        return
+    caff = shutil.which("caffeinate") or ("/usr/bin/caffeinate" if os.path.isfile("/usr/bin/caffeinate") else None)
+    if not caff:
+        yield
+        return
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(
+            [caff, "-i", "-w", str(os.getpid())],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        proc = None
+    try:
+        yield
+    finally:
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except BaseException:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1)
+                except BaseException:
+                    pass
+                raise
 
 
 def validate_thermal_gate_c(max_temp_c: float) -> float:

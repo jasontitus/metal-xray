@@ -144,8 +144,8 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, `read_pick`, `diff-test`, and a
 
 - `grid` counts **threadgroups**, not threads (unlike MLX `dispatchThreads`). Convert MLX thread grids before comparing.
 - All variants in `spec.json` compile from **one** top-level `source`/`source_file` under distinct `function_name`s or `constants` (per-variant `source_file` is rejected).
-- List every buffer binding the kernel reads. `init` accepts `zeros`, `f32_rand`, `f16_rand`, `bf16_rand`, `f32_nonfinite`, `f16_nonfinite`, `bf16_nonfinite`, `f32_neg_inf`, `f16_neg_inf`, `bf16_neg_inf`, `u8_quant`, `u32_array`, `f32_array`, `scalar_u32`, `scalar_f32`, or `hex_bytes` (plus optional `"byte_offset": 0..64` per buffer and top-level `"allow_nonfinite": true` for non-finite parity).
-- Check `dtype` accepts `f32`, `f16`, `bf16`, `u32`, `i32`, or `u8`. Multiple written outputs: replace `check_*` with `"checks": [{"buffer_index": 1, "elements": 2048, "dtype": "bf16"}, ...]`.
+- List every buffer binding the kernel reads. `init` accepts `zeros`, `f32_rand`, `f16_rand`, `bf16_rand`, `i8_rand`, `i8_quant`, `i8_array`, `f32_nonfinite`, `f16_nonfinite`, `bf16_nonfinite`, `f32_neg_inf`, `f16_neg_inf`, `bf16_neg_inf`, `u8_quant`, `u32_array`, `f32_array`, `scalar_u32`, `scalar_f32`, or `hex_bytes` (plus optional per-buffer `"seed"`, `"scale"` on `*_rand`, `"byte_offset": 0..64`, and top-level `"allow_nonfinite": true`).
+- Check `dtype` accepts `f32`, `f16`, `bf16`, `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, or `u64`. Multiple written outputs: replace `check_*` with `"checks": [{"buffer_index": 1, "elements": 2048, "dtype": "bf16"}, ...]`.
 
 ## Autonomous LLM-driven kernel optimization (140 MB Inkling Metal-Loop Adapter)
 

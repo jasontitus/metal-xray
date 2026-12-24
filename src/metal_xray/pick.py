@@ -771,24 +771,34 @@ def pick_across_hosts(
 
     skipped_hosts: list[dict[str, str]] = []
     if auto_route_metal4 and len(distinct_hosts) > 1:
-        from .metal4_audit import filter_metal4_capable_hosts, requires_metal4_mpp
+        from .metal4_audit import filter_metal4_capable_hosts, requires_metal41_nax, requires_metal4_mpp
         all_need_m4 = True
+        all_need_m41 = True
         for sp_chk in spec_list:
             try:
                 doc_chk, base_chk = load_spec(sp_chk)
                 src_chk = _source(doc_chk, base_chk)
                 if not requires_metal4_mpp(src_chk, metal_std=doc_chk.get('metal_std')):
                     all_need_m4 = False
+                    all_need_m41 = False
                     break
+                if not requires_metal41_nax(src_chk, metal_std=doc_chk.get('metal_std')):
+                    all_need_m41 = False
             except Exception:
                 all_need_m4 = False
+                all_need_m41 = False
                 break
         if all_need_m4:
             routed, skipped_hosts = filter_metal4_capable_hosts(
-                [h or 'local' for h in distinct_hosts], requires_m4=True, explicit_single_host=False
+                [h or 'local' for h in distinct_hosts],
+                requires_m4=True,
+                requires_m41_nax=all_need_m41,
+                explicit_single_host=False,
             )
-            if routed:
-                distinct_hosts = [_normalize_host(h) for h in routed]
+            if not routed:
+                req_lbl = "Metal 4.1 NAX (Apple10)" if all_need_m41 else "Metal 4.0 MPP (Apple9/10)"
+                raise ValueError(f"No configured worker host supports {req_lbl}: skipped={skipped_hosts}")
+            distinct_hosts = [_normalize_host(h) for h in routed]
 
     cancelled = threading.Event()
 

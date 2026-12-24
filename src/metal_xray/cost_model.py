@@ -895,6 +895,8 @@ def evaluate_kernel_cost(
         coalescing_eff = 0.72
 
     coalescing_eff = max(0.12, min(0.97, coalescing_eff))
+    if chip_prof.gpu_family == "apple7" and getattr(air, "static_const_lut_bytes", 0) > 4096:
+        coalescing_eff = max(0.12, coalescing_eff * 0.78)
     verified_smem_conflict = any(
         isinstance(d, dict) and d.get("stride_verified")
         for d in getattr(air, "bank_conflict_details", ())
@@ -949,8 +951,16 @@ def evaluate_kernel_cost(
             flags.add(f"SMEM_POW2_LAYOUT_HINT({(hint_names or air.bank_conflict_arrays)[0]})")
     if air.uses_bf16 and not chip_prof.native_bf16:
         flags.add("EMULATED_BF16_ON_APPLE7")
+    if chip_prof.gpu_family == "apple7" and getattr(air, "static_const_lut_bytes", 0) > 4096:
+        flags.add(
+            f"APPLE7_CONSTANT_CACHE_CLIFF(const_lut={air.static_const_lut_bytes}B>4096B_thrashes_8KB_cache)"
+        )
     if air.global_atomics > 0:
         flags.add("GLOBAL_ATOMIC_CONTENTION")
+        fn_low = (air.function_name or "").lower()
+        fam_chk = family.lower()
+        if any(k in fam_chk or k in fn_low for k in ("topk", "sparse", "select", "route", "shortlist", "index")):
+            flags.add("GLOBAL_ATOMIC_INDEX_NONDETERMINISM_RISK(post_sort_indices_for_0_ulp)")
     if air.barriers_in_loop > 0:
         flags.add(f"INNER_LOOP_BARRIERS({air.barriers_in_loop})")
     if air.unaligned_vec_accesses:

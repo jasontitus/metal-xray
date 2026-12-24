@@ -416,5 +416,136 @@ Swapouts:                                    10.
             self.assertFalse(out["metal4_seam_audit"]["ok"])
 
 
+    def test_metal41_nax_vs_metal40_seams_int8_hints_and_apple7_const_cliff(self) -> None:
+        import os
+        from metal_xray import (
+            analyze_msl_source_fallback,
+            audit_metal4_kernel_seams,
+            evaluate_kernel_cost,
+            filter_metal4_capable_hosts,
+            requires_metal41_nax,
+            requires_metal4_mpp,
+        )
+        from metal_xray.air_analyzer import _detect_metal_std
+        from metal_xray.autotuner import local_worker_hygiene, run_probe_local
+
+        # 0. Plain Metal 3.1 kernel mentioning `layout::linear` in comments or user `reduce_rows(` helper stays metal3.1!
+        m31_plain = (
+            "#include <metal_stdlib>\nusing namespace metal;\n"
+            "// Note: avoid layout::linear on Apple7\n"
+            "inline float reduce_rows(float x) { return simd_sum(x); }\n"
+            "kernel void k31(device float* y [[buffer(0)]]) { y[0] = reduce_rows(1.0f); }\n"
+        )
+        self.assertFalse(requires_metal41_nax(m31_plain))
+        self.assertFalse(requires_metal4_mpp(m31_plain))
+        self.assertEqual(_detect_metal_std(m31_plain), "metal3.1")
+
+        # 1. Metal 4.1 NAX linear cooperative tensor requires metal4.1 and Apple10 (fails on m4_pro_14c)
+        m41_src = (
+            "#include <metal_stdlib>\n#include <metal_tensor>\n"
+            "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+            "using namespace metal;\nusing namespace mpp::tensor_ops;\n"
+            "kernel void m41_lin(device half* out [[buffer(0)]]) {\n"
+            "    using layout = matmul2d_cooperative_tensor_layout;\n"
+            "    matmul2d_descriptor desc(32, 32, 32);\n"
+            "    matmul2d<desc, execution_simdgroups<4>> op;\n"
+            "    auto c = op.get_destination_cooperative_tensor<half, half, float, int, layout::linear>();\n"
+            "}\n"
+        )
+        self.assertTrue(requires_metal41_nax(m41_src))
+        self.assertEqual(_detect_metal_std(m41_src), "metal4.1")
+        rep_40 = audit_metal4_kernel_seams(m41_src, metal_std="metal4.0", chip="m4_pro_14c")
+        self.assertFalse(rep_40["ok"])
+        codes_40 = {i["code"] for i in rep_40["issues"]}
+        self.assertIn("METAL41_STD_TOO_LOW", codes_40)
+        self.assertIn("METAL41_NAX_REQUIRES_APPLE10", codes_40)
+
+        rep_41_m5 = audit_metal4_kernel_seams(
+            m41_src, metal_std="metal4.1", chip="m5_max_40c", dispatch={"threads": [128, 1, 1], "grid": [1, 1, 1]}
+        )
+        self.assertTrue(rep_41_m5["ok"])
+        self.assertTrue(rep_41_m5["requires_apple10_nax"])
+
+        cmap = {"m1-box": "m1_mini_8c", "m4-box": "m4_pro_14c", "m5-box": "m5_max_40c"}
+        routed_41, skipped_41 = filter_metal4_capable_hosts(
+            ("m1-box", "m4-box", "m5-box"), requires_m4=True, requires_m41_nax=True, chip_map=cmap
+        )
+        self.assertEqual(routed_41, ("m5-box",))
+        self.assertEqual(len(skipped_41), 2)
+
+        # 2. INT8 matmul2d FP16 overflow warning (including nested tensor<device const int8_t, ..., tensor_inline> & 5-arg M4.1!)
+        i8_fp16_bad = (
+            "#include <metal_stdlib>\n#include <metal_tensor>\n"
+            "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+            "using namespace metal;\nusing namespace mpp::tensor_ops;\n"
+            "kernel void i8_bad(device const int8_t* x [[buffer(0)]], device const int8_t* w [[buffer(1)]]) {\n"
+            "    using TX = tensor<device const int8_t, dextents<int32_t, 2>, tensor_inline>;\n"
+            "    matmul2d<matmul2d_descriptor(32, 64, 64), execution_simdgroups<4>> op;\n"
+            "    auto c = op.get_destination_cooperative_tensor<tensor<device const int8_t, dextents<int32_t, 2>, tensor_inline>, TX, half>();\n"
+            "}\n"
+        )
+        rep_i8_bad = audit_metal4_kernel_seams(i8_fp16_bad, metal_std="metal4.0")
+        self.assertIn("INT8_MATMUL2D_FP16_ACCUMULATOR_OVERFLOW", {i["code"] for i in rep_i8_bad["issues"]})
+
+        i8_single = i8_fp16_bad.replace(", half>()", ", int32_t>()").replace(
+            "}\n", "    TX tX(x, dextents<int32_t, 2>(64, 32)); TX tW(w, dextents<int32_t, 2>(64, 64)); op.run(tX, tW, c);\n}\n"
+        )
+        rep_i8_single = audit_metal4_kernel_seams(i8_single, metal_std="metal4.0")
+        self.assertTrue(rep_i8_single["ok"])
+        self.assertTrue(rep_i8_single["all_seams_safe"])
+        self.assertIn("INT8_MATMUL2D_DUAL_TILE_HINT", {h["code"] for h in rep_i8_single["optimization_hints"]})
+
+        # 3. Apple7 8 KiB constant-cache cliff (> 4096 B referenced constant LUT flagged on m1_mini_8c; unreferenced LUT ignored!)
+        big_lut_msl = (
+            "#include <metal_stdlib>\nusing namespace metal;\n"
+            "constant half UNUSED_HEADER_LUT[4096] = {0};\n"
+            "constant half BIG_CODEBOOK[3072u] = {0};\n"
+            "kernel void lut_qgemv(device const uchar* q [[buffer(0)]], device float* y [[buffer(1)]], uint tid [[thread_position_in_grid]]) {\n"
+            "    float acc = 0.0f;\n"
+            "    for (uint i = 0; i < 64; ++i) { acc += float(BIG_CODEBOOK[(q[tid * 64 + i] * 13u) & 2047u]); }\n"
+            "    y[tid] = acc;\n"
+            "}\n"
+        )
+        fb_prof = analyze_msl_source_fallback(big_lut_msl, "lut_qgemv")
+        self.assertEqual(fb_prof.static_const_lut_bytes, 6144)
+        fb_prof.global_atomics = 1
+        est_m1 = evaluate_kernel_cost(
+            fb_prof, {"threads": [64, 1, 1], "grid": [16, 1, 1]}, [{"M": 1, "N": 1024, "K": 64}], "m1_mini_8c", family="topk_shortlist"
+        )
+        self.assertTrue(any(f.startswith("APPLE7_CONSTANT_CACHE_CLIFF(") for f in est_m1.bottleneck_flags))
+        self.assertTrue(any(f.startswith("GLOBAL_ATOMIC_INDEX_NONDETERMINISM_RISK(") for f in est_m1.bottleneck_flags))
+        est_m4 = evaluate_kernel_cost(
+            fb_prof, {"threads": [64, 1, 1], "grid": [16, 1, 1]}, [{"M": 1, "N": 1024, "K": 64}], "m4_pro_14c", family="topk_shortlist"
+        )
+        self.assertFalse(any(f.startswith("APPLE7_CONSTANT_CACHE_CLIFF(") for f in est_m4.bottleneck_flags))
+
+        # 4. Native runner i8_rand + scale/seed + check_dtype="i8" parity check (skipped when XRAY_SKIP_LOCAL_GPU_TESTS=1)
+        hyg = local_worker_hygiene()
+        if os.environ.get("XRAY_SKIP_LOCAL_GPU_TESTS") != "1" and hyg.get("lock_free") and not hyg.get("contended"):
+            i8_kern = (
+                "#include <metal_stdlib>\nusing namespace metal;\n"
+                "kernel void neg_i8(device const char* x [[buffer(0)]], device char* y [[buffer(1)]], uint tid [[thread_position_in_grid]]) {\n"
+                "    if (tid < 16) y[tid] = char(-int(x[tid]));\n"
+                "}\n"
+            )
+            pr = run_probe_local({
+                "mode": "parity_only",
+                "source": i8_kern,
+                "buffers": [
+                    {"binding_index": 0, "size_bytes": 16, "init": "i8_rand", "seed": 42, "writable": False},
+                    {"binding_index": 1, "size_bytes": 16, "init": "zeros", "writable": True},
+                ],
+                "candidates": [
+                    {"label": "ref", "function_name": "neg_i8", "grid": [1, 1, 1], "threads": [32, 1, 1]},
+                    {"label": "cand", "function_name": "neg_i8", "grid": [1, 1, 1], "threads": [32, 1, 1]},
+                ],
+                "check_buffer_index": 1,
+                "check_elements": 16,
+                "check_dtype": "i8",
+            }, require_free_lock=True)
+            self.assertTrue(pr["ok"])
+            self.assertTrue(pr["correctness_eligible"])
+
+
 if __name__ == "__main__":
     unittest.main()

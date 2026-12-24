@@ -765,6 +765,9 @@ def _local_lock_supports_run(lock_sh: Path = DEFAULT_LOCK_SH) -> bool:
 _DEFAULT_LOCAL_GPU_LOCK_IS_FREE = local_gpu_lock_is_free
 
 
+_LAST_OWNED_GPU_PROBE_END_MONO: float = 0.0
+
+
 def run_probe_local(
     payload: dict[str, Any],
     *,
@@ -774,6 +777,7 @@ def run_probe_local(
     lock_sh: Path | None = None,
 ) -> dict[str, Any]:
     """Execute a probe with structured failures, FIFO lock `run`, and owned-process cancellation."""
+    global _LAST_OWNED_GPU_PROBE_END_MONO
     eff_lock_sh = _resolve_default_lock_sh() if lock_sh is None else lock_sh
     try:
         runner = build_local_runner_binary()
@@ -785,6 +789,19 @@ def run_probe_local(
                 and _run_owned is _DEFAULT_RUN_OWNED
             ):
                 hyg = local_worker_hygiene(eff_lock_sh)
+                if (
+                    hyg["lock_free"]
+                    and not hyg["quiet_marker"]
+                    and not hyg["active_workloads"]
+                    and hyg["gpu_busy"]
+                    and _LAST_OWNED_GPU_PROBE_END_MONO > 0.0
+                    and (time.monotonic() - _LAST_OWNED_GPU_PROBE_END_MONO) < 3.0
+                ):
+                    for _ in range(8):
+                        time.sleep(0.35)
+                        hyg = local_worker_hygiene(eff_lock_sh)
+                        if not hyg["gpu_busy"] or not hyg["lock_free"] or hyg["quiet_marker"] or hyg["active_workloads"]:
+                            break
                 if not hyg["lock_free"] or hyg["quiet_marker"] or hyg["active_workloads"] or hyg["gpu_busy"]:
                     return {
                         "ok": False,
@@ -804,7 +821,10 @@ def run_probe_local(
             owner = f"metal-xray-probe-{uuid.uuid4().hex}"
             prefix = ["/bin/bash", str(eff_lock_sh), "run", owner, "--max-min", str(int(max_lock_min)), "--"]
             lock_env = _gpu_lock_env() if _run_owned is _DEFAULT_RUN_OWNED else None
-            result = _local_result(runner, payload, eff_timeout, command_prefix=prefix, env=lock_env)
+            try:
+                result = _local_result(runner, payload, eff_timeout, command_prefix=prefix, env=lock_env)
+            finally:
+                _LAST_OWNED_GPU_PROBE_END_MONO = time.monotonic()
             if not result.get("ok"):
                 failure = _ProbeFailure(result.get("error_kind", "runner"), str(result.get("error", "Runner failed")))
                 failure.result = result
@@ -812,7 +832,10 @@ def run_probe_local(
             return result
         acq_timeout = 30.0 if require_free_lock else max(30.0, eff_timeout)
         with acquire_local_gpu_lock_if_needed("probe", max_min=max_lock_min, lock_sh=eff_lock_sh, acquire_timeout_s=acq_timeout):
-            result = _local_result(runner, payload, eff_timeout)
+            try:
+                result = _local_result(runner, payload, eff_timeout)
+            finally:
+                _LAST_OWNED_GPU_PROBE_END_MONO = time.monotonic()
             if not result.get("ok"):
                 failure = _ProbeFailure(result.get("error_kind", "runner"), str(result.get("error", "Runner failed")))
                 failure.result = result

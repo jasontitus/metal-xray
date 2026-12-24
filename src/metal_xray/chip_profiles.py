@@ -712,26 +712,31 @@ def render_chip_idiom_sheet(chip: ChipProfile, family: str = "", *, decode_domin
         lines.append("- Target <= 8 KiB threadgroup SRAM for up to 4 TGs/core or <= 16 KiB for up to 2.")
     if chip.gpu_family == "apple7":
         lines.append(
-            "- Apple7 Register & Precision Rules: Fixed static register file + dedicated 32 KiB `threadgroup` SRAM. "
-            "Native `bfloat` ALU is NOT available "
-            "(cast `bfloat` loads immediately to `float` or `half`; accumulate reductions in `float`)."
+            "- Apple7 Register, Constant-Cache & Precision Rules: Fixed static register file + dedicated 32 KiB `threadgroup` SRAM "
+            "+ 8 KiB constant cache (keep `constant` LUT tables <= 4 KiB to avoid thrashing!). Native `bfloat` ALU is NOT available "
+            "(cast `bfloat` loads immediately to `float` or `half`; accumulate reductions in `float`). "
+            "For fast sub-byte nibble unpack use `as_type<half2>(ushort2(q) | 0x6400u) - 1024.0h` (`mma_1024_plus`) "
+            "and `select(h, -h, bool4(...))` for native 1.7x FP16 sign flip."
         )
     elif chip.gpu_family == "apple8":
         lines.append(
             "- Apple8 Register & Precision Rules: Fixed static register file + 32 KiB `threadgroup` SRAM; native `bfloat` "
-            "supported (`Metal 3.1`). Keep inner-loop live registers compact (< 64 float regs/lane) to avoid occupancy cliffs."
+            "supported (`Metal 3.1`). Keep inner-loop live registers compact (< 64 float regs/lane) to avoid occupancy cliffs; "
+            "prefer `as_type<half2>(ushort2(q) | 0x6400u) - 1024.0h` and `select(h, -h, bool4(...))` for quantized unpack."
         )
     elif chip.gpu_family == "apple9":
         lines.append(
-            "- Apple9 Dynamic Caching Rules: Registers, L1 cache, and `threadgroup` memory share ONE dynamic hardware SRAM pool. "
+            "- Apple9 Dynamic Caching & Metal 4.0 Rules: Registers, L1 cache, and `threadgroup` memory share ONE 64 KiB dynamic SRAM pool. "
             "Do NOT allocate large `threadgroup` staging arrays when `simd_shuffle` / `simd_sum` or register tiling suffices—"
-            "excess `threadgroup` bytes directly shrink L1/register occupancy! Native `bfloat4` + `simdgroup_matrix` fast."
+            "excess `threadgroup` bytes directly shrink L1/register occupancy! Native `bfloat4`, `simdgroup_matrix`, and "
+            "Metal 4.0 `mpp::tensor_ops::matmul2d` (including `int8_t x int8_t -> int32_t` dual-tile `i8_step2`) supported on macOS 26.2+."
         )
     elif chip.gpu_family == "apple10":
         lines.append(
-            "- Apple10 / Metal-4 (G16S) Rules: Dynamic Caching active + Metal 4 neural/tensor hardware. "
-            "Use low-latency 1-row-per-SG `simd_sum` + `uint4`/`bfloat4` vectorized QMV for `M <= 4` decode, "
-            "and switch to `simdgroup_matrix` / Metal-4 `mpp::tensor_ops` cooperative tiles for `M >= 16` prefill."
+            "- Apple10 / Metal-4 NAX (G16S) Rules: 96 KiB Dynamic Caching + wide NAX matrix hardware. "
+            "Scalar-row dot products lose to MMA at `M >= 3` (`M <= 2` decode only); switch to `mpp::tensor_ops::matmul2d` "
+            "(including `INT8 x INT8 -> INT32` dual-tile `i8_step2` overlap before `float4` `fma` scale fold) for `M >= 16` prefill, "
+            "and chunk large 40c prefill batches near `4,224` tokens to stay SLC-resident."
         )
 
     fam = family.lower()
