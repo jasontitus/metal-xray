@@ -20,6 +20,11 @@ from unittest.mock import patch
 from metal_xray import optimization_coordinator as coordinator
 
 
+def alarm_is_set():
+    """The byte watchdog is a one-shot alarm that its handler sets again; read in between, it is 0."""
+    return any(signal.getitimer(signal.ITIMER_REAL)[0] > 0 for _ in range(1000))
+
+
 class OptimizationCoordinatorTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -245,7 +250,7 @@ class OptimizationCoordinatorTests(unittest.TestCase):
                 phase = name
                 try:
                     time.sleep(0.3)
-                    self.assertGreater(signal.getitimer(signal.ITIMER_REAL)[0], 0)
+                    self.assertTrue(alarm_is_set())
                     return work(path, output)
                 finally:
                     phase = None
@@ -1666,7 +1671,7 @@ sys.exit(cli.main(["optimize-engine", "manifest.json", "--output", sys.argv[1]])
                     self.assertTrue(comparisons, "the real finalization path must complete served comparison")
                     served_receipt = json.loads((path / "engine" / "served" / "result.json").read_text())
                     self.assertTrue(coordinator._served_gate(served_receipt))
-                    self.assertGreater(signal.getitimer(signal.ITIMER_REAL)[0], 0)
+                    self.assertTrue(alarm_is_set())
                     if interrupted:
                         now[0] += 61
                         signal.raise_signal(signal.SIGALRM)
