@@ -12,6 +12,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -519,7 +521,16 @@ Swapouts:                                    10.
         )
         self.assertFalse(any(f.startswith("APPLE7_CONSTANT_CACHE_CLIFF(") for f in est_m4.bottleneck_flags))
 
-        # 4. Native runner i8_rand + scale/seed + check_dtype="i8" parity check (skipped when XRAY_SKIP_LOCAL_GPU_TESTS=1)
+        # 4. Native runner i8_rand + scale/seed + check_dtype="i8" parity check. An idle lock does not mean that there
+        # is a GPU: without Apple's toolchain the probe has to fail closed instead of reporting parity.
+        if sys.platform != "darwin" or shutil.which("xcrun") is None:
+            pr = run_probe_local({"mode": "parity_only", "source": "", "buffers": [], "candidates": []})
+            self.assertIs(pr["ok"], False)
+            self.assertTrue(pr["error"])
+            self.assertNotIn("results", pr)
+            self.assertNotIn("correctness_eligible", pr)
+            return
+        # Skipped when XRAY_SKIP_LOCAL_GPU_TESTS=1 or when the GPU is in use.
         hyg = local_worker_hygiene()
         if os.environ.get("XRAY_SKIP_LOCAL_GPU_TESTS") != "1" and hyg.get("lock_free") and not hyg.get("contended"):
             i8_kern = (
