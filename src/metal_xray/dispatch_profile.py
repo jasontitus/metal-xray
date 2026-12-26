@@ -212,7 +212,7 @@ def _infer_chip_from_device_name(device_name: str) -> ChipProfile | None:
         ("m5 pro", "m5_pro_20c"),
         ("m5", "m5_10c"),
         ("m4 max", "m4_max_40c"),
-        ("m4 pro", "m4_pro_14c"),
+        ("m4 pro", "m4_pro_16c"),
         ("m4", "m4_10c"),
         ("m3 max", "m3_max_40c"),
         ("m3 pro", "m3_pro_18c"),

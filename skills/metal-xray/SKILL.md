@@ -37,7 +37,7 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, `read_pick`, `diff-test`, and a
    ```bash
    ./scripts/metal-xray worker-status --deep-device-info
    ```
-   - Configure remote Macs via `METAL_XRAY_WORKER_HOSTS="m1-mini.local,m4-mini.local,local"` and `METAL_XRAY_HOST_CHIPS="m4-mini.local=m4_pro_14c"` (never hardcode personal hostnames or LAN IPs in committed code).
+   - Configure remote Macs via `METAL_XRAY_WORKER_HOSTS="m1-mini.local,m4-mini.local,local"` and `METAL_XRAY_HOST_CHIPS="m4-mini.local=m4_pro_16c"` (never hardcode personal hostnames or LAN IPs in committed code).
    - **Contention rule:** `lock_free` alone does not prove an idle GPU — check `gpu_busy == false`, `active_workloads == []`, and `quiet_marker == null` (`~/.sushi/runs/QUIET`). On a busy machine, **compile-only PSO reflection (`analyze --reflect-pso`) is still 100% exact**, while GPU timings must wait or queue cleanly via `gpu-lock.sh run`.
 
 2. **Rank real GPU hotspots before touching code.**
@@ -75,7 +75,7 @@ Full CLI recipes for Sushi/Zig, MLX/`mlx-serve`, `read_pick`, `diff-test`, and a
    ./scripts/metal-xray analyze-trace runs/stream-m4/timeline.jsonl \
      --phase 2 --source-dir path/to/generated-metal --top 8 --format markdown
    ./scripts/metal-xray dossier --phase turn2 --kernel path/to/kernel.zig \
-     --zig-symbol MY_SOURCE --function my_kernel --chips m2_max_38c,m4_pro_14c --offline
+     --zig-symbol MY_SOURCE --function my_kernel --chips m2_max_38c,m4_pro_16c --offline
    ```
    Check four mechanism numbers in `air_profile` / `cost_estimate.bottleneck_flags` before writing any candidate (note: symbolic dispatch/extent arithmetic uses exact C99/MSL precedence, casts, and truncated-toward-zero `/` and `%`):
    - `pso_max_threads_per_tg`: `< 1024` (`384`, `448`, `512`, `640`) on `Apple7/8` can indicate register pressure. Check explicit pipeline limits before attributing the cap to spills. Kernels with unresolved `[[function_constant]]`s are tagged `UNSPECIALIZED_FC` (TG-cliff/spill alarms and unspecialized PSO reflection are suppressed) until specialized via Metal 4 `timeline.jsonl` (`fc_source="timeline_m4"`), `--fc`, per-kernel `--fc-json`, or `--capture-fc <capture.json>` (which ranks default `constants: []` pipelines alongside specialized ones and sets `ambiguous_tie = true` to withhold ranking on tied top dispatch counts until `--fc` / `--fc-json` covers all differing indices).

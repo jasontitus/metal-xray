@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from metal_xray.chip_profiles import resolve_chip_profile
+from metal_xray.chip_profiles import resolve_chip_profile, scale_chip_profile_cores
 from metal_xray.cli import build_parser, main
 from metal_xray.dispatch_profile import (
     DISPATCH_PROF_SRC,
@@ -133,8 +133,22 @@ class TestDispatchProfileParsing(unittest.TestCase):
         raw = _sample_raw_report()
         raw["device_name"] = "Apple M4 Pro"
         report = parse_dispatch_report(raw)
-        self.assertEqual(report["chip"]["chip_id"], "m4_pro_14c")
+        self.assertEqual(report["chip"]["chip_id"], "m4_pro_16c")
         self.assertTrue(report["chip"]["has_dynamic_caching"])
+
+    def test_m4_pro_defaults_name_a_gpu_that_exists(self) -> None:
+        parser = build_parser()
+        chips = [resolve_chip_profile("m4_pro"), resolve_chip_profile("apple9"),
+                 *map(resolve_chip_profile, parser.parse_args(["dossier"]).chips.split(",")),
+                 *map(resolve_chip_profile, parser.parse_args(["plan-fusion", "graph.json"]).chip.split(","))]
+        for chip in chips:
+            if "M4 Pro" in chip.display_name:
+                self.assertIn(chip.gpu_cores, (16, 20))
+        # The catalog entry matches what a 16-core M4 Pro detects for itself.
+        scaled = scale_chip_profile_cores(resolve_chip_profile("m4_pro_20c"), 16)
+        catalog = resolve_chip_profile("m4_pro_16c")
+        for field in ("chip_id", "gpu_cores", "dram_bw_gbs", "slc_bw_gbs", "fp32_tflops", "fp16_tflops", "mma_tflops"):
+            self.assertEqual(getattr(catalog, field), getattr(scaled, field), field)
 
 
 class TestChipAwareSramNotes(unittest.TestCase):

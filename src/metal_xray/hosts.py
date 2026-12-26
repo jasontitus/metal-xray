@@ -6,7 +6,7 @@
   ``xcrun metal`` when it is unavailable locally. Default: none (local only).
   ``METAL_XRAY_COMPILER_HOST`` still pins a single compiler host.
 - ``METAL_XRAY_HOST_CHIPS``: ``host=chip_profile`` pairs, comma-separated, so a
-  host name resolves to a chip profile (e.g. ``worker-a=m4_pro_14c``).
+  host name resolves to a chip profile (e.g. ``worker-a=m4_pro_16c``).
 """
 from __future__ import annotations
 

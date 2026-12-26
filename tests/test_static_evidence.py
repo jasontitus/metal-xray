@@ -82,7 +82,7 @@ class StaticEvidenceTests(unittest.TestCase):
         for name in ("m5_typo", "unknown-studio", "m3", "", "   "):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 resolve_chip_profile(name)
-        self.assertEqual(resolve_chip_profile("apple9").chip_id, "m4_pro_14c")
+        self.assertEqual(resolve_chip_profile("apple9").chip_id, "m4_pro_16c")
 
     def test_requested_standard_is_never_downgraded(self) -> None:
         def compiler(command, **kwargs):

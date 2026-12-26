@@ -33,7 +33,7 @@ class HostConfigurationTests(unittest.TestCase):
         with patch.dict(os.environ, {hosts.HOST_CHIPS_ENV: ""}):
             with self.assertRaises(ValueError):
                 resolve_chip_profile("box.local")
-            self.assertIs(resolve_chip_profile("apple9"), CHIP_PROFILES["m4_pro_14c"])
+            self.assertIs(resolve_chip_profile("apple9"), CHIP_PROFILES["m4_pro_16c"])
 
     def test_source_has_no_private_network_addresses_or_personal_hosts(self) -> None:
         self.assertTrue(all(".local" not in k for k in (*HOST_TO_CHIP, *HOST_ALIASES)))

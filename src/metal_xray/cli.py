@@ -1117,7 +1117,7 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--zig-symbol", default=None, help="Unique Zig const containing MSL")
     pd.add_argument("--cpp-symbol", default=None, help="Unique C++ const/constexpr containing MSL")
     pd.add_argument("--phase", choices=["turn1", "turn2", "full"], default="full", help="Prompt phase (`turn1` lean guardrails, `turn2` forensics, or `full`)")
-    pd.add_argument("--chips", default="m4_pro_14c,m5_max_40c", help="Comma-separated chip IDs (supports `local` and `<chip>:<N>c`)")
+    pd.add_argument("--chips", default="m4_pro_16c,m5_max_40c", help="Comma-separated chip IDs (supports `local` and `<chip>:<N>c`)")
     pd.add_argument("--function", default=None, help="Entry kernel function name")
     pd.add_argument("--family", default="", help="Kernel family hint")
     pd.add_argument("--dispatch", default=None, help="Dispatch JSON string or file (`{\"threads\":[128,1,1],\"grid\":[64,1,1]}`)")
@@ -1156,7 +1156,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pf = sub.add_parser("plan-fusion", help="Plan optimal S=1 decode vs S>>1 prefill subgraph fusion boundaries")
     pf.add_argument("dag_json", help="Path to subgraph DAG JSON file or inline JSON")
-    pf.add_argument("--chip", default="m4_pro_14c,m5_max_40c", help="Chip ID(s)")
+    pf.add_argument("--chip", default="m4_pro_16c,m5_max_40c", help="Chip ID(s)")
     pf.add_argument("--json", action="store_true", help="Emit machine-readable JSON instead of markdown dossier")
     pf.set_defaults(func=cmd_plan_fusion)
 
@@ -1372,7 +1372,7 @@ def build_parser() -> argparse.ArgumentParser:
     dp.add_argument(
         "--chip",
         default=None,
-        help="Target chip profile for SRAM occupancy notes (e.g. m1_mini_8c, m4_pro_14c, local; default: infer from Metal device)",
+        help="Target chip profile for SRAM occupancy notes (e.g. m1_mini_8c, m4_pro_16c, local; default: infer from Metal device)",
     )
     dp.add_argument("--json-out", default=None, help="Write enriched JSON dispatch profile to this path")
     dp.add_argument("--md-out", default=None, help="Write Markdown dispatch profile report to this path")

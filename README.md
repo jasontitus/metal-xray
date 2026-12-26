@@ -86,7 +86,7 @@ The skill walks the agent through profiling on an idle GPU, inspecting bottlenec
 metal-xray dispatch-profile --per-op -- python3 train.py
 
 # Check a Metal shader for M1–M5 SRAM cliffs, register spills, and memory bottlenecks
-metal-xray analyze path/to/kernel.metal --chip m4_pro_14c
+metal-xray analyze path/to/kernel.metal --chip m4_pro_16c
 
 # Prove bit-exactness and pick the fastest kernel variant for this Mac
 metal-xray pick spec.json
@@ -146,13 +146,13 @@ in this README and in `docs/` and `benchmarks/` (`m1-mini.local`, `m4-mini.local
 | `METAL_XRAY_WORKER_HOSTS` | Ordered, comma-separated GPU workers for `diff-test` and `worker-status` (`local` = this Mac) | `local` |
 | `METAL_XRAY_REMOTE_COMPILER_HOSTS` | SSH hosts that may run `xcrun metal` when it is unavailable locally | none (local only) |
 | `METAL_XRAY_COMPILER_HOST` | Pin a single remote compiler host | unset |
-| `METAL_XRAY_HOST_CHIPS` | `host=chip_profile` pairs so a host name resolves to a GPU chip profile, e.g. `m4-mini.local=m4_pro_14c` | unset |
+| `METAL_XRAY_HOST_CHIPS` | `host=chip_profile` pairs so a host name resolves to a GPU chip profile, e.g. `m4-mini.local=m4_pro_16c` | unset |
 | `CPU_XRAY_HOST_CPUS` | `host=cpu_profile` pairs so a host name resolves to a CPU profile in `cpu-xray`, e.g. `mac-studio.local=m1_ultra` | unset |
 | `CPU_XRAY_CPU_PROFILE` | Explicit local CPU profile override for virtualized/shared CI runners (e.g. `amd_zen4`, `m4_pro`) | unset |
 
 ```bash
 export METAL_XRAY_WORKER_HOSTS="m1-mini.local,m4-mini.local,local"
-export METAL_XRAY_HOST_CHIPS="m1-mini.local=m1_mini_8c,m4-mini.local=m4_pro_14c"
+export METAL_XRAY_HOST_CHIPS="m1-mini.local=m1_mini_8c,m4-mini.local=m4_pro_16c"
 ```
 
 ---
@@ -185,8 +185,8 @@ metal-xray stream-profile sushi.json --dispatch precise --seconds 35 --max-token
 metal-xray analyze-trace runs/m4-stream/timeline.jsonl --source-dir path/to/shaders --phase 2 --format markdown
 
 # 3. Render Two-Phase LLM prompts (lean Turn-1 guardrails vs. rich Turn-2 forensics)
-metal-xray dossier --phase turn1 --chips m4_pro_14c --family quant
-metal-xray dossier --phase turn2 --kernel path/to/kernel.metal --chips m4_pro_14c
+metal-xray dossier --phase turn1 --chips m4_pro_16c --family quant
+metal-xray dossier --phase turn2 --kernel path/to/kernel.metal --chips m4_pro_16c
 
 # 4. Run differential aligned + odd-tail poison-canary bug localization (exits 2 on mismatch/refusal, 130 on INTERRUPTED)
 metal-xray diff-test \
@@ -203,7 +203,7 @@ metal-xray diff-test \
   --atol 0 --rtol 0
 
 # 5. Plan optimal S=1 decode vs S=512 prefill fusion boundaries for an operator DAG
-metal-xray plan-fusion subgraph.json --chip m4_pro_14c,m5_max_40c
+metal-xray plan-fusion subgraph.json --chip m4_pro_16c,m5_max_40c
 
 # 6. Bit-exact palindromic ABBA probe-and-pick (2-4 variants; alternating pass pairs for 5+)
 metal-xray pick spec.json [--hosts local,m1-mini.local] [--cache ~/.metal-xray/pick.json] [--force]
@@ -237,7 +237,7 @@ pub const shader =
 ```
 
 ```bash
-metal-xray analyze app.zig --zig-symbol shader --function copy_u32 --chip m4_pro_14c
+metal-xray analyze app.zig --zig-symbol shader --function copy_u32 --chip m4_pro_16c
 metal-xray dossier --phase turn2 --kernel app.zig --zig-symbol shader --function copy_u32
 ```
 
