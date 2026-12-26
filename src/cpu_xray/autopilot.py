@@ -48,6 +48,7 @@ from .cost_model import (
 )
 from .hotspot import (
     HotspotEntry,
+    _source_function_path,
     discover_hotspots_live,
     extract_optimization_chunk,
     short_symbol_leaf,
@@ -1516,9 +1517,18 @@ def _source_lang(path: Path) -> str:
     return "c"
 
 
+def _requested_hotspots(hotspots: list[HotspotEntry], target_function: str) -> list[HotspotEntry]:
+    """The rows of exactly this function, else those with the text in the name; hottest first."""
+    def named(h: HotspotEntry) -> bool:
+        return target_function in (_hotspot_name(h), h.bare_name, h.symbol) or (
+            "::" + _source_function_path(_hotspot_name(h))).endswith("::" + target_function)
+
+    return [h for h in hotspots if named(h)] or [h for h in hotspots if any(
+        target_function in name for name in (_hotspot_name(h), h.bare_name, h.symbol) if name)]
+
+
 def _requested_hotspot(hotspots: list[HotspotEntry], target_function: str) -> HotspotEntry | None:
-    return next((h for h in hotspots if any(
-        target_function in name for name in (_hotspot_name(h), h.bare_name, h.symbol) if name)), None)
+    return next(iter(_requested_hotspots(hotspots, target_function)), None)
 
 
 def _extract_target_brief(
@@ -1588,6 +1598,13 @@ def _extract_target_brief(
         "snippet": "",
         "notes": [],
     }
+    if target_function:
+        others = dict.fromkeys(name for h in _requested_hotspots(hotspots, target_function)
+                               if (name := _hotspot_name(h)) != fn_name)
+        if others:
+            target["notes"].append(
+                f"`{target_function}` matches several sampled functions; this is the hottest. Others: "
+                + ", ".join(f"`{name}`" for name in list(others)[:5]) + (", ..." if len(others) > 5 else "") + ".")
 
     # If DWARF didn't supply a file path but we have a local repo, try repo-wide chunk lookup!
     chunk = None

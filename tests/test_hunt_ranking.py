@@ -67,6 +67,34 @@ class InstructionCaptureRankingTests(unittest.TestCase):
                 shutil.rmtree(self.root / "session")
 
 
+class RequestedFunctionTests(unittest.TestCase):
+    """`--target-function parse` means parse, not a hotter function whose name contains it."""
+
+    def target(self, names, wanted):
+        rows = [row(rank, name, 100.0 - rank) for rank, name in enumerate(names, 1)]
+        return autopilot._extract_target_brief(rows, None, Path("prog"), wanted, 1)
+
+    def test_exact_name_wins_over_a_hotter_partial_match(self):
+        for names, wanted, expected in (
+                (["parse_header", "sparse_mul", "parse"], "parse", "parse"),
+                (["app::parse_header(int)", "app::parse(char const*)"], "parse", "app::parse(char const*)"),
+                (["lib::io::parse_header", "lib::io::parse::<u32>"], "io::parse", "lib::io::parse::<u32>"),
+                (["parse_header", "main"], "parse", "parse_header")):
+            with self.subTest(names=names):
+                target = self.target(names, wanted)
+                self.assertEqual(target["function"], expected)
+                self.assertFalse([n for n in target["notes"] if "matches several" in n])
+
+    def test_ambiguous_name_is_said_to_be_ambiguous(self):
+        for names, wanted in ((["parse_header", "parse_body"], "parse"), (["a::parse", "b::parse", "c::parsed"], "parse")):
+            with self.subTest(names=names):
+                target = self.target(names, wanted)
+                self.assertEqual(target["function"], names[0])
+                note, = [n for n in target["notes"] if "matches several" in n]
+                self.assertIn(names[1], note)
+                self.assertNotIn("c::parsed", note)
+
+
 class HotSourceFileTests(unittest.TestCase):
     """The brief shows the file debug info names, not one that shares its basename."""
 
