@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
 
 from . import __version__
@@ -1403,6 +1404,9 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+_CLEANUP_GRACE_S = 10.0  # owned processes get at most 5 s to end before they are killed
+
+
 @contextmanager
 def _termination_as_interrupt():
     """Handle SIGTERM and a closed terminal like Ctrl-C.
@@ -1410,10 +1414,20 @@ def _termination_as_interrupt():
     Servers and native tools run in their own sessions, so the default action
     would leave them running. Yields the list of signals that arrived. A handler
     or an ignore (nohup) that someone else installed stays.
+
+    A closed terminal can send SIGHUP twice, from the kernel and from the shell. A
+    second interrupt would break off the clean-up that the first one started, so
+    repeats are ignored for a while; Ctrl-C still works.
     """
     received: list[int] = []
+    cleanup_until = 0.0
 
     def interrupt(signum, frame):
+        nonlocal cleanup_until
+        now = time.monotonic()
+        if now < cleanup_until:
+            return
+        cleanup_until = now + _CLEANUP_GRACE_S
         received.append(signum)
         raise KeyboardInterrupt
 
@@ -1445,7 +1459,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(eff_argv)
     with _termination_as_interrupt() as received:
         try:
-            return int(args.func(args))
+            status = int(args.func(args))
+            # Some commands turn the interrupt into a failed report and return a status of their own.
+            return 128 + received[-1] if received and status else status
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
             return 2

@@ -1128,6 +1128,61 @@ sys.exit(cli.main(["optimize-engine", "manifest.json", "--output", sys.argv[1]])
                         except ProcessLookupError:
                             pass
 
+    def test_a_repeated_hangup_does_not_break_off_the_cleanup(self):
+        # A closed terminal: the kernel and the shell both send SIGHUP.
+        script = """
+import os, sys, time
+from pathlib import Path
+from metal_xray import cli, optimization_coordinator as coordinator
+from metal_xray.engine_adapter import owned_process
+child = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)"
+def run(manifest, output, resume=False):
+    log = Path(output) / "stdout.log"
+    with owned_process([sys.executable, "-c", child], output, dict(os.environ), output) as process:
+        while not log.read_text():
+            time.sleep(0.01)
+        print(process.pid, flush=True)
+        time.sleep(60)
+coordinator.run_optimization = run
+sys.exit(cli.main(["optimize-engine", "manifest.json", "--output", sys.argv[1]]))
+"""
+        command = subprocess.Popen([sys.executable, "-c", script, str(self.root)], stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True,
+                                   env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+        child = None
+        try:
+            child = int(command.stdout.readline())
+            command.send_signal(signal.SIGHUP)
+            time.sleep(0.5)
+            command.send_signal(signal.SIGHUP)
+            _, errors = command.communicate(timeout=30)
+            self.assertEqual(command.returncode, 128 + signal.SIGHUP, errors)
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(child, 0)
+        finally:
+            if command.poll() is None:
+                command.kill()
+                command.communicate()
+            if child is not None:
+                try:
+                    os.killpg(child, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def test_termination_status_replaces_that_of_a_failed_report(self):
+        from metal_xray import cli
+        for reported, expected in ((130, 143), (2, 143), (0, 0)):
+            def command(args):
+                try:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    time.sleep(5)
+                except KeyboardInterrupt:
+                    return reported
+            with self.subTest(reported), patch.object(cli, "cmd_optimize", command):
+                self.assertEqual(cli.main(["optimize", "k.metal", "--function", "k", "--model", "m", "--workload", "{}",
+                                           "--output-elements", "1", "--buffer-elements", "{}"]), expected)
+                self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
     def test_termination_waits_for_the_owned_process_to_be_registered(self):
         def interrupt(signum, frame):
             raise KeyboardInterrupt
