@@ -13,7 +13,7 @@ Supports:
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 import base64
 import hashlib
@@ -782,7 +782,21 @@ def _local_lock_supports_run(lock_sh: Path = DEFAULT_LOCK_SH) -> bool:
 _DEFAULT_LOCAL_GPU_LOCK_IS_FREE = local_gpu_lock_is_free
 
 
-_LAST_OWNED_GPU_PROBE_END_MONO: float = 0.0
+_LAST_OWNED_GPU_PROBE_END: dict[str | None, float] = {}  # By host; None is this Mac.
+
+
+def settled_worker_status(inspect: Callable[[], dict[str, Any]], host: str | None = None) -> dict[str, Any]:
+    """Inspect a worker, and wait up to 3 s for the GPU load that our own last probe left in the reading."""
+    status = inspect()
+    if time.monotonic() - _LAST_OWNED_GPU_PROBE_END.get(host, -math.inf) >= 3.0:
+        return status
+    for _ in range(8):
+        if (not status.get("gpu_busy") or not status.get("lock_free")
+                or status.get("quiet_marker") or status.get("active_workloads")):
+            break
+        time.sleep(0.35)
+        status = inspect()
+    return status
 
 
 def run_probe_local(
@@ -794,7 +808,6 @@ def run_probe_local(
     lock_sh: Path | None = None,
 ) -> dict[str, Any]:
     """Execute a probe with structured failures, FIFO lock `run`, and owned-process cancellation."""
-    global _LAST_OWNED_GPU_PROBE_END_MONO
     eff_lock_sh = _resolve_default_lock_sh() if lock_sh is None else lock_sh
     try:
         try:
@@ -809,20 +822,7 @@ def run_probe_local(
                 local_gpu_lock_is_free is _DEFAULT_LOCAL_GPU_LOCK_IS_FREE
                 and _run_owned is _DEFAULT_RUN_OWNED
             ):
-                hyg = local_worker_hygiene(eff_lock_sh)
-                if (
-                    hyg["lock_free"]
-                    and not hyg["quiet_marker"]
-                    and not hyg["active_workloads"]
-                    and hyg["gpu_busy"]
-                    and _LAST_OWNED_GPU_PROBE_END_MONO > 0.0
-                    and (time.monotonic() - _LAST_OWNED_GPU_PROBE_END_MONO) < 3.0
-                ):
-                    for _ in range(8):
-                        time.sleep(0.35)
-                        hyg = local_worker_hygiene(eff_lock_sh)
-                        if not hyg["gpu_busy"] or not hyg["lock_free"] or hyg["quiet_marker"] or hyg["active_workloads"]:
-                            break
+                hyg = settled_worker_status(lambda: local_worker_hygiene(eff_lock_sh))
                 if not hyg["lock_free"] or hyg["quiet_marker"] or hyg["active_workloads"] or hyg["gpu_busy"]:
                     return {
                         "ok": False,
@@ -845,7 +845,7 @@ def run_probe_local(
             try:
                 result = _local_result(runner, payload, eff_timeout, command_prefix=prefix, env=lock_env)
             finally:
-                _LAST_OWNED_GPU_PROBE_END_MONO = time.monotonic()
+                _LAST_OWNED_GPU_PROBE_END[None] = time.monotonic()
             if not result.get("ok"):
                 failure = _ProbeFailure(result.get("error_kind", "runner"), str(result.get("error", "Runner failed")))
                 failure.result = result
@@ -856,7 +856,7 @@ def run_probe_local(
             try:
                 result = _local_result(runner, payload, eff_timeout)
             finally:
-                _LAST_OWNED_GPU_PROBE_END_MONO = time.monotonic()
+                _LAST_OWNED_GPU_PROBE_END[None] = time.monotonic()
             if not result.get("ok"):
                 failure = _ProbeFailure(result.get("error_kind", "runner"), str(result.get("error", "Runner failed")))
                 failure.result = result
@@ -1004,7 +1004,7 @@ def run_probe_on_remote_mac(
         return exc.result
     gpu = payload.get("mode", "sweep") not in ("reflect", "device_info")
     if gpu and require_free_lock:
-        status = check_remote_worker_status(ssh_target)
+        status = settled_worker_status(lambda: check_remote_worker_status(ssh_target), ssh_target)
         if not status.get("reachable"):
             return {"ok": False, **status}
         if not status.get("lock_free") or status.get("contended"):
@@ -1127,7 +1127,11 @@ fi
 """
         command = ["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
                    ssh_target, "/bin/bash -c " + shlex.quote(script)]
-        proc = _run_owned(command, input=json.dumps(payload), timeout=timeout_s)
+        try:
+            proc = _run_owned(command, input=json.dumps(payload), timeout=timeout_s)
+        finally:
+            if gpu:
+                _LAST_OWNED_GPU_PROBE_END[ssh_target] = time.monotonic()
         result = _decode_probe(proc)
         fields = {}
         for line in proc.stderr.splitlines():

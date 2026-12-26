@@ -8,7 +8,8 @@ import struct
 from typing import Any
 
 from .air_analyzer import _split_top_level_commas
-from .autotuner import _strict_dispatch, check_remote_worker_status, local_worker_hygiene, run_probe_local, run_probe_on_remote_mac
+from .autotuner import (_strict_dispatch, check_remote_worker_status, local_worker_hygiene, run_probe_local,
+                        run_probe_on_remote_mac, settled_worker_status)
 from .cost_model import eval_grid_dim_strict
 from .hosts import worker_hosts
 from .msl_source import mask_noncode
@@ -258,14 +259,14 @@ def _execute_probe_any_worker(payload: dict[str, Any], preferred_hosts: tuple[st
         if host == "local":
             # Same contention rule as a remote worker: a free lock alone is not an idle GPU.
             try:
-                hygiene = local_worker_hygiene()
+                hygiene = settled_worker_status(local_worker_hygiene)
             except KeyboardInterrupt:
                 return {"ok": False, "error_kind": "interrupt", "error": "Worker selection interrupted"}, host
             if not hygiene.get("lock_free") or hygiene.get("contended"):
                 unavailable.append({"host": host, **hygiene})
                 continue
             return run_probe_local(payload, require_free_lock=True), host
-        status = check_remote_worker_status(host)
+        status = settled_worker_status(lambda: check_remote_worker_status(host), host)
         if status.get("error_kind") == "interrupt":
             return {"ok": False, **status}, host
         if not status.get("reachable") or not status.get("lock_free") or status.get("contended"):

@@ -129,6 +129,59 @@ class DifferentialSafetyTests(unittest.TestCase):
         self.assertEqual(response["error_kind"], "unavailable")
         self.assertEqual(response["workers"][0]["gpu_utilization_pct"], 95)
 
+    def test_load_left_by_our_own_probe_is_waited_out(self):
+        """Readings are scripted; what a real reading shows after a probe can only be seen on a Mac."""
+        from metal_xray import pick
+
+        idle = {"reachable": True, "lock_free": True, "lock_status": "free", "quiet_marker": None,
+                "active_workloads": [], "gpu_busy": False, "gpu_utilization_pct": 0, "contended": False}
+        busy = {**idle, "gpu_busy": True, "gpu_utilization_pct": 60, "contended": True}
+        spec = {"id": "s", "source": SOURCE, "function": "copy_values"}
+        done = subprocess.CompletedProcess([], 0, json.dumps({"ok": True, "results": []}), "")
+        probe = {"ok": True, "results": []}
+
+        def fuzz(host):
+            return diff_tester._execute_probe_any_worker({}, (host or "local",))[0]
+
+        def remote(host):
+            return autotuner.run_probe_on_remote_mac(host, {})
+
+        def hygiene_of_pick(host):
+            with patch.object(pick, "_variants"), patch.object(pick, "_source"), patch.object(pick, "_metal_std"), \
+                 patch.object(pick, "_payload", return_value={}), patch.object(pick, "device_identity"), \
+                 patch.object(pick, "cache_key", return_value="k"), \
+                 patch.object(pick, "_load_cache", return_value={"picks": {}}):
+                try:
+                    pick.pick(spec)
+                except ValueError as exc:
+                    return {"ok": "busy with unlocked workload" not in str(exc)}
+
+        def local_probe(*args, **kwargs):
+            return probe
+
+        for run, host in ((fuzz, None), (hygiene_of_pick, None), (remote, "worker")):
+            for age, readings, ok, sleeps in ((1.0, [busy, busy, idle, idle], True, 2),
+                                              (1.0, [busy] * 20, False, 8),
+                                              (5.0, [busy, idle], False, 0),
+                                              (None, [busy, idle], False, 0),
+                                              (1.0, [{**busy, "active_workloads": ["train.py"]}, idle], False, 0)):
+                ends = {} if age is None else {host: time.monotonic() - age, "another": time.monotonic()}
+                with self.subTest(run=run.__name__, age=age, readings=len(readings)), \
+                        patch.dict(autotuner._LAST_OWNED_GPU_PROBE_END, ends, clear=True), \
+                        patch.object(autotuner.time, "sleep") as sleep, \
+                        patch.object(autotuner, "check_remote_worker_status", side_effect=list(readings)), \
+                        patch.object(diff_tester, "local_worker_hygiene", side_effect=list(readings)), \
+                        patch.object(pick, "local_worker_hygiene", side_effect=list(readings)), \
+                        patch.object(diff_tester, "run_probe_local", side_effect=local_probe), \
+                        patch.object(pick, "run_probe_local", autotuner.run_probe_local), \
+                        patch.object(autotuner, "build_local_runner_binary",
+                                     side_effect=autotuner._ProbeFailure("setup", "no runner here")), \
+                        patch.object(autotuner, "_run_owned", return_value=done):
+                    self.assertEqual(run(host)["ok"], ok)
+                    self.assertEqual(sleep.call_count, sleeps)
+                    if run is remote and ok:
+                        self.assertLess(time.monotonic() - autotuner._LAST_OWNED_GPU_PROBE_END[host], 1)
+
     def test_candidate_execution_error_cannot_pass(self):
         response = {"ok": True, "results": [{"ok": True, "parity_ok": True},
                     {"ok": False, "error": "command buffer failed", "parity_ok": True}]}

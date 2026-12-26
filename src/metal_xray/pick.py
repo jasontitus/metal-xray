@@ -40,7 +40,8 @@ from pathlib import Path
 from typing import Any
 
 from . import autotuner as _autotuner
-from .autotuner import check_remote_worker_status, local_worker_hygiene, run_probe_local, run_probe_on_remote_mac
+from .autotuner import (check_remote_worker_status, local_worker_hygiene, run_probe_local, run_probe_on_remote_mac,
+                        settled_worker_status)
 
 _ORIG_AUTOTUNER_PROBE_LOCAL = _autotuner.run_probe_local
 _ORIG_AUTOTUNER_PROBE_REMOTE = _autotuner.run_probe_on_remote_mac
@@ -506,9 +507,9 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
 
     hygiene: dict[str, Any] | None = None
     if host is None and (probe is run_probe_local or probe is _DEFAULT_RUN_PROBE_LOCAL):
-        hygiene = local_worker_hygiene()
+        hygiene = settled_worker_status(local_worker_hygiene)
     elif host is not None and (remote_probe is run_probe_on_remote_mac or remote_probe is _DEFAULT_RUN_PROBE_REMOTE):
-        st = check_remote_worker_status(host)
+        st = settled_worker_status(lambda: check_remote_worker_status(host), host)
         _raise_if_interrupted(st)
         if not st.get("reachable"):
             if not allow_contended:
