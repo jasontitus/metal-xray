@@ -737,10 +737,12 @@ a served benchmark. Only the served benchmark can establish an accepted engine
 improvement. When held-out replay is completed but every confirmation fails only
 on GPU timestamp variability, that finalist is escalated to the served gate with
 `held_out.noise_limited` set and replay confirmation left null; correctness or
-publication failures are never escalated. A served run whose A/A control interval
-or sample variability cannot resolve an effect is reported as
+publication failures are never escalated. A served run whose A/A control interval,
+control drift or sample variability cannot resolve an effect is reported as
 `SERVED_INCONCLUSIVE` with the measured error, not as an operational campaign
 failure, so remaining engines still run; only the served gate can accept a win.
+A candidate over `max_memory_ratio` ends as `NO_VERIFIED_GAIN`, with the reason in
+the served receipt.
 Without a confirmed candidate, a completed ten-round search can correctly report
 no verified gain. Recorded windows still cover only their captured kernels, not
 arbitrary full-model execution.

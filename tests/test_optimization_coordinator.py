@@ -874,6 +874,8 @@ class OptimizationCoordinatorTests(unittest.TestCase):
             "served benchmark failed: served A/A interval is outside [0.98,1.02]")))
         self.assertTrue(coordinator._inconclusive_served(ValueError(
             "served benchmark failed: served thermal or power state is unavailable or unsuitable")))
+        self.assertTrue(coordinator._inconclusive_served(ValueError(
+            "served benchmark failed: served temporal drift exceeds five percent")))
         self.assertFalse(coordinator._inconclusive_served(ValueError(
             "served benchmark failed: build log /tmp/served variability exceeds noise gate/x")))
 

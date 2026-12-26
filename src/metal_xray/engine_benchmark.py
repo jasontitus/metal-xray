@@ -715,12 +715,17 @@ def run_served_experiment(manifest_path, output):
                 rows = case_report["phases"]["comparison"]
                 memory = [max(row["sample"]["rss_after_bytes"] for row in rows if row["arm"] == arm) for arm in (0, 1)]
                 if memory[1] / memory[0] > manifest.get("max_memory_ratio", 1.05):
-                    raise ValueError("served resident memory regression")
+                    # A completed measurement that speaks against the candidate, not a failed one.
+                    case_report.update(memory_ratio=memory[1] / memory[0])
+                    report.update(ok=True, verdict="NO_VERIFIED_GAIN", reason="served resident memory regression")
+                    break
                 interval = infos["comparison"]["uncertainty"]
                 floor = max(1.0, *(infos[p]["uncertainty"]["upper"] for p in ("before", "after")),
                             *(1 / infos[p]["uncertainty"]["lower"] for p in ("before", "after")))
                 case_report.update(eligible=True, summaries=infos, uncertainty=interval,
                                    memory_ratio=memory[1] / memory[0], verified_gain=interval["lower"] > floor)
+            if "reason" in report:
+                break
             aggregate = _aggregate_uncertainty(cases)
             report.setdefault("aggregate_uncertainty", {})[stage] = aggregate
             eligible = (not control_only and all(c["uncertainty"]["lower"] >= 0.98 for c in cases)

@@ -514,6 +514,42 @@ class ServedAcceptanceTests(unittest.TestCase):
             self.assertEqual(execute.call_count, 60)
             self.assertNotIn("confirm", report["stages"])
 
+    def test_memory_regression_is_a_completed_negative_result(self):
+        """The gates run on real phase data; the coordinator must accept both outcomes and go on."""
+        from metal_xray import optimization_coordinator as coordinator
+
+        def experiment(rss, after_scale):
+            sample = self.rows()[0]["sample"]
+            calls = []
+
+            def run_sample(item, case, location):
+                calls.append(location)
+                value = copy.deepcopy(sample)
+                value["rss_after_bytes"] = rss if item == "candidate" else 100
+                if "after" in Path(location).parts:
+                    value["tokens_per_second"] *= after_scale
+                return value
+
+            with tempfile.TemporaryDirectory() as raw, \
+                    patch.object(bench, "_load", return_value=(
+                        {"cases": [{"id": "case"}, {"id": "next"}], "metric": "tokens_per_second"},
+                        ["baseline", "candidate"], [], [], 5)), \
+                    patch.object(bench, "_wait_nominal", lambda *a, **k: None), \
+                    patch.object(bench, "_run_sample", side_effect=run_sample):
+                report = bench.run_served_experiment("unused", Path(raw) / "run")
+                self.assertEqual(json.loads((Path(raw) / "run" / "result.json").read_text()), report)
+            return report, len(calls)
+
+        report, calls = experiment(110, 1)
+        self.assertEqual((report["ok"], report["verdict"], report.get("reason")),
+                         (True, "NO_VERIFIED_GAIN", "served resident memory regression"))
+        self.assertFalse(report["accepted_optimization"])
+        self.assertEqual(calls, 60)  # The second case and the confirmation are not measured.
+        self.assertIn("NO_VERIFIED_GAIN", bench.render_markdown_table(report))
+        report, _ = experiment(100, 1.1)
+        self.assertFalse(report["ok"])
+        self.assertTrue(coordinator._inconclusive_served(ValueError("served benchmark failed: " + report["error"])))
+
     def test_cleanup_closes_remaining_servers_after_one_failure(self):
         with tempfile.TemporaryDirectory() as raw:
             output = Path(raw) / "run"

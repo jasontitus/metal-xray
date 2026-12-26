@@ -1628,6 +1628,7 @@ def _inconclusive_served(exc):
         return False
     return text[len(prefix):] in ("served A/A interval is outside [0.98,1.02]",
                                   "served variability exceeds noise gate",
+                                  "served temporal drift exceeds five percent",
                                   "served thermal or power state is unavailable or unsuitable")
 
 
