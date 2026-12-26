@@ -703,7 +703,7 @@ replaced by reduction restructuring; without diagnostics the trained directions
 are unchanged. Compilation failure is reported honestly in the prompt and never
 invents facts.
 
-`candidates_per_iteration` sets the evaluation batch size (1–64); `iterations`
+`candidates_per_iteration` sets the evaluation batch size (1–32); `iterations`
 sets the number of batches. `proposer.concurrency` separately limits active model
 requests (1–16). For a quick first run use two iterations of five candidates;
 larger searches can use batches of 10 or 20 without restarting replay for each

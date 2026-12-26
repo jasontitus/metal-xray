@@ -19,7 +19,7 @@ def _prepare(path):
         raise ValueError("unsupported campaign version")
     overrides = {}
     for key, target, maximum in (("iterations", "iterations", 100),
-                                 ("batch_size", "candidates_per_iteration", 64)):
+                                 ("batch_size", "candidates_per_iteration", 32)):
         if key in spec:
             overrides[target] = coordinator._integer(spec[key], key, maximum=maximum)
     if not isinstance(spec["engines"], list) or not 1 <= len(spec["engines"]) <= 16:

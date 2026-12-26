@@ -275,12 +275,13 @@ class CampaignTests(unittest.TestCase):
 
     def test_invalid_batch_limits_rejected_before_launch(self):
         for key, value in (("iterations", 0), ("iterations", 101),
-                           ("batch_size", 0), ("batch_size", 65), ("batch_size", True)):
+                           ("batch_size", 0), ("batch_size", 33), ("batch_size", True)):
             with self.subTest(key=key, value=value):
                 spec = dict(self.spec, **{key: value})
                 self.path.write_text(json.dumps(spec))
                 with self.assertRaisesRegex(ValueError, "invalid"):
                     campaign.run_campaign(self.path, self.output)
+                self.assertFalse(self.output.exists())
         self.assertFalse(self.fixture.requests)
 
     def test_cancellation_does_not_start_next_engine(self):
