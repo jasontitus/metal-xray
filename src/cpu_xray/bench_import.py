@@ -83,6 +83,8 @@ def _criterion_file(path: Path, root: Path) -> tuple[str, dict[str, Any]]:
     bench_dir = path.resolve().parent.parent
     root = root.resolve()
     name = str(bench_dir.relative_to(root)) if bench_dir != root and bench_dir.is_relative_to(root) else bench_dir.name
+    if path.name != "estimates.json":
+        name = "."  # A renamed copy (`before.json`): the folder it is in says nothing about the benchmark.
     samples: list[float] = []
     sample_file = path.parent / "sample.json"
     if sample_file.is_file():

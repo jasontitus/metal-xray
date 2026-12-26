@@ -74,6 +74,9 @@ class ImportBenchTests(unittest.TestCase):
         for path in (bench, bench / "new" / "estimates.json", bench / "main" / "estimates.json"):
             with self.subTest(path=path):
                 self.assertEqual(list(load_results(path)), ["my_bench"])
+        estimates = {"mean": {"point_estimate": 10.0}, "median": {"point_estimate": 9.5}}
+        before, after = (load_results(self.write(name, estimates)) for name in ("a/x/before.json", "b/x/after.json"))
+        self.assertEqual(len(compare_results(before, after)["rows"]), 1)  # renamed copies stay comparable
 
     def test_go_bench_text(self):
         text = ("goos: linux\nBenchmarkParse-8   \t 1000\t 1200 ns/op\t 64 B/op\t 2 allocs/op\n"
