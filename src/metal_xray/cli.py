@@ -1355,7 +1355,7 @@ def build_parser() -> argparse.ArgumentParser:
     lp.add_argument("--lock-max-min", type=int, default=15, help="GPU lock reservation minutes per pass")
     lp.add_argument("--no-isolate-home", action="store_true", help="Keep caller HOME instead of isolating per-pass HOME")
     lp.add_argument("--allow-contended", action="store_true", help="Allow running even when QUIET or competing GPU processes exist")
-    lp.add_argument("--thermal-gate", type=float, default=None, help="Wait for GPU & CPU < TEMP_C via macmon before each pass and record clock/thermal telemetry")
+    lp.add_argument("--thermal-gate", type=float, default=None, help="Wait for GPU & CPU < TEMP_C via macmon before each pass, stop if that fails, and record clock/thermal telemetry")
     lp.add_argument("--max-clock-drift-mhz", type=float, default=25.0, help="Flag ABBA clock_valid=false if baseline vs candidate median GPU MHz differs by more than this (default: 25)")
     lp.add_argument("--output", required=True, help="New output directory for saved llmprobe JSONs, server logs, and summary.json")
     lp.set_defaults(func=cmd_llmprobe)

@@ -566,6 +566,17 @@ def _has_any_decode_measurement(metrics: dict[str, Any]) -> bool:
     )
 
 
+def _require_thermal_gate(max_temp_c: float) -> dict[str, Any]:
+    """Wait for the requested temperature; never time prompts on a machine that did not reach it."""
+    gate = wait_thermal_gate(max_temp_c)
+    if gate.get("passed") is not True:
+        reason = gate.get("reason") or (f"GPU {gate.get('gpu_temp_c')} C, CPU {gate.get('cpu_temp_c')} C "
+                                        f"after {gate.get('waited_s')} s")
+        raise ValueError(f"Thermal gate of {max_temp_c:g} C not reached: {reason}. "
+                         "Stopped before the timed prompts; let the machine cool, raise --thermal-gate or omit it.")
+    return gate
+
+
 def probe_live_endpoint(
     url: str,
     output_dir: str | Path,
@@ -588,7 +599,7 @@ def probe_live_endpoint(
         validate_thermal_gate_c(thermal_gate_c)
     out.mkdir(parents=True, exist_ok=False)
     save_path = out / "llmprobe.json"
-    gate_info = wait_thermal_gate(thermal_gate_c) if thermal_gate_c is not None else None
+    gate_info = _require_thermal_gate(thermal_gate_c) if thermal_gate_c is not None else None
     recorder = ClockThermalRecorder() if thermal_gate_c is not None else None
     vm_t0 = time.monotonic()
     vm_before = read_vm_stat_snapshot()
@@ -1032,7 +1043,7 @@ def run_llmprobe_abba(
         if isolate_home:
             srv_env["HOME"] = str(scratch_home)
 
-        gate_info = wait_thermal_gate(thermal_gate_c) if thermal_gate_c is not None else None
+        gate_info = _require_thermal_gate(thermal_gate_c) if thermal_gate_c is not None else None
         pre_prompt_gate_info: dict[str, Any] | None = None
         telemetry: dict[str, Any] | None = None
         with suppress_macos_app_nap(), _gpu_lock_context(
@@ -1061,7 +1072,7 @@ def run_llmprobe_abba(
                     # Re-gate die temperature AFTER weight load / warmup right before timed prompts begin,
                     # and start macmon recording only for the active benchmark phase (excluding boot/load idle).
                     if thermal_gate_c is not None:
-                        pre_prompt_gate_info = wait_thermal_gate(thermal_gate_c)
+                        pre_prompt_gate_info = _require_thermal_gate(thermal_gate_c)
                     if recorder is not None:
                         recorder.start()
                     vm_t0 = time.monotonic()

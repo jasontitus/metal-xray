@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import socket
 import subprocess
+import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from metal_xray import chip_profiles, cli
+from metal_xray import chip_profiles, cli, llmprobe_runner
 from metal_xray.llmprobe_runner import (
     _assert_port_free,
     build_abba_schedule,
@@ -142,6 +145,31 @@ class LlmprobeRunnerTests(unittest.TestCase):
             self.assertEqual(rc, 2)
             rc_missing = cli.main(["llmprobe", "--baseline-cmd", "a", "--output", "/tmp/x"])
             self.assertEqual(rc_missing, 2)
+
+    def test_failed_thermal_gate_stops_before_the_timed_prompts(self) -> None:
+        passed = {"available": True, "passed": True}
+        hot = {"available": True, "passed": False, "gpu_temp_c": 71.0, "cpu_temp_c": 64.0, "waited_s": 180.0}
+        missing = {"available": False, "passed": False, "reason": "macmon unavailable"}
+        command = f'{sys.executable} -c "import time; time.sleep(60)" {{port}}'
+        endpoint = ["--url", "127.0.0.1:8080"]
+        abba = ["--baseline-cmd", command, "--candidate-cmd", command, "--port", "18251"]
+        for arguments, gates, reason in ((endpoint, [missing], "macmon unavailable"), (endpoint, [hot], "71.0 C"),
+                                         (abba, [missing], "macmon unavailable"), (abba, [passed, hot], "71.0 C")):
+            with self.subTest(arguments=arguments[0], gates=gates), tempfile.TemporaryDirectory() as directory, \
+                 patch.object(llmprobe_runner, "wait_thermal_gate", side_effect=gates), \
+                 patch.object(llmprobe_runner, "_run_llmprobe_cli") as timed, \
+                 patch.object(llmprobe_runner, "local_worker_hygiene", return_value={}), \
+                 patch.object(llmprobe_runner, "_gpu_lock_context", return_value=contextlib.nullcontext()), \
+                 patch.object(llmprobe_runner, "suppress_macos_app_nap", return_value=contextlib.nullcontext()), \
+                 patch.object(llmprobe_runner, "_check_uncontended_local_gpu"), \
+                 patch.object(llmprobe_runner, "_wait_http_ready", return_value="model"), \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors:
+                code = cli.main(["llmprobe", *arguments, "--thermal-gate", "50", "--output", f"{directory}/out"])
+                self.assertEqual(code, 2)
+                self.assertIn("Thermal gate of 50 C not reached", errors.getvalue())
+                self.assertIn(reason, errors.getvalue())
+                timed.assert_not_called()
+                self.assertFalse(os.path.exists(f"{directory}/out/summary.json"))
 
     def test_assert_port_free_rejects_dual_stack_loopback_and_wildcard_listeners(self) -> None:
         for fam, addr in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET, "0.0.0.0")):
