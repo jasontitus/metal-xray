@@ -2833,6 +2833,12 @@ def hunt_command(
             existed_before = pre_snap[p][0]
             exists_after, size_after, _, _, is_lnk1 = post_snap[p]
             if not exists_after or is_lnk1:
+                if p in explicit_outs:
+                    # Not an error: a recorded case, a held-out input or a candidate can still write it.
+                    warnings.append(
+                        f"OUTPUT_FILE_NOT_CHECKED: the command {'left a symlink at' if is_lnk1 else 'did not write'} "
+                        f"`{p}` (--output-file), so its content is not compared for this command. "
+                        "A relative path belongs to the working directory of the workload.")
                 continue
             created = not existed_before
             if created or p in explicit_outs:

@@ -57,6 +57,7 @@ class ExplicitOutputTests(unittest.TestCase):
     def test_recorded_case(self):
         session = self.hunt(cases=["case.txt"])
         self.assertEqual([Path(r["path"]).name for r in session["cases"][0]["output_files"]], ["result.bin"])
+        self.assertFalse([w for w in session["warnings"] if w.startswith("OUTPUT_FILE")])
         self.assertFalse(self.result.exists())
         for instead in ("echo wrong > result.bin", ":"):
             with self.subTest(candidate=instead):
@@ -87,6 +88,18 @@ class ExplicitOutputTests(unittest.TestCase):
         self.assertFalse(held["parity_ok"])
         self.assertIn("output differs", held["error"])
         self.assertFalse(self.result.exists())
+
+    def test_file_the_command_does_not_write_is_reported(self):
+        for write, expected in ((":", "did not write"), ("ln -sf primary.txt result.bin", "left a symlink at")):
+            with self.subTest(write=write):
+                self.result.write_text("old\n")
+                session = self.hunt(write)
+                warning, = [w for w in session["warnings"] if w.startswith("OUTPUT_FILE_NOT_CHECKED")]
+                self.assertIn(f"{expected} `{self.result}`", warning)
+                self.assertIn(warning, (self.root / "session" / "turn1_brief.md").read_text())
+                self.assertEqual(session["output_files"], [])
+                self.result.unlink(missing_ok=True)
+                shutil.rmtree(self.root / "session")
 
     def test_verify_command_is_told_about_the_file(self):
         verify = f'printf "%s %s\\n" "$CPU_XRAY_CASE_KIND" "$CPU_XRAY_OUTPUT_FILES_JSON" >> {self.seen}; test -f result.bin'
