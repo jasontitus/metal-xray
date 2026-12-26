@@ -40,6 +40,17 @@ class ImportBenchTests(unittest.TestCase):
         self.assertEqual(entry["samples_ns"], [2000.0, 4000.0])
         self.assertEqual(entry["point_ns"], 3000.0)
 
+    def test_google_benchmark_uses_the_time_the_benchmark_asked_for(self):
+        path = self.write("g.json", {"context": {}, "benchmarks": [
+            {"name": name, "run_name": name, "run_type": "iteration", "cpu_time": 1.0, "real_time": 50.0}
+            for name in ("BM_x", "BM_x/8/real_time", "BM_x/manual_time/threads:4", "BM_real_time_clock")]})
+        results = load_results(path)
+        self.assertEqual({name: entry["point_ns"] for name, entry in results.items()},
+                         {"BM_x": 1.0, "BM_x/8/real_time": 50.0, "BM_x/manual_time/threads:4": 50.0,
+                          "BM_real_time_clock": 1.0})
+        self.assertIn("real_time", results["BM_x/8/real_time"]["statistic"])
+        self.assertIn("cpu_time", results["BM_x"]["statistic"])
+
     def test_pytest_benchmark(self):
         path = self.write("p.json", {"machine_info": {}, "benchmarks": [
             {"name": "test_a", "fullname": "t.py::test_a", "stats": {"median": 1e-6, "data": [1e-6, 2e-6]}}]})

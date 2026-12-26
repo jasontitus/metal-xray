@@ -50,13 +50,19 @@ def _hyperfine(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 def _google_benchmark(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
     grouped: dict[str, list[float]] = {}
+    metrics: dict[str, str] = {}
     for bench in data.get("benchmarks") or []:
         if bench.get("run_type", "iteration") != "iteration" or bench.get("error_occurred"):
             continue
         scale = _UNIT_NS.get(bench.get("time_unit", "ns"), 1.0)
-        name = bench.get("run_name") or bench.get("name")
-        grouped.setdefault(str(name), []).append(float(bench.get("cpu_time", bench.get("real_time", 0))) * scale)
-    return {name: _entry("google-benchmark", values, statistic="cpu_time per iteration; median of repetitions")
+        name = str(bench.get("run_name") or bench.get("name"))
+        # UseRealTime() and UseManualTime() add these to the name; manual time is reported as real_time.
+        wanted = "real_time" if {"real_time", "manual_time"} & set(name.split("/")) else "cpu_time"
+        metric = next((key for key in (wanted, "cpu_time", "real_time") if key in bench), wanted)
+        metrics[name] = metric
+        grouped.setdefault(name, []).append(float(bench.get(metric, 0)) * scale)
+    return {name: _entry("google-benchmark", values,
+                         statistic=f"{metrics[name]} per iteration; median of repetitions")
             for name, values in grouped.items()}
 
 
