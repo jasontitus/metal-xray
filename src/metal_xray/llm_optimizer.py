@@ -47,7 +47,7 @@ from .diff_tester import (
     run_differential_micro_fuzz,
 )
 from .ir_vault import append_ir_vault_record
-from .metal4_audit import audit_metal4_kernel_seams, requires_metal4_mpp
+from .metal4_audit import audit_metal4_kernel_seams, requires_metal41_nax, requires_metal4_mpp
 from .source_loader import load_metal_source
 
 MAX_HTTP_BYTES = 8 * 1024 * 1024
@@ -323,11 +323,11 @@ def _not_tested_reason(verdict: DiffTestVerdict) -> str | None:
 
 
 def _estimated_gpu_us(
-    ir_txt: str, code: str, *, function_name: str, backend: Any, chip_prof: Any,
+    ir_txt: str, code: str, *, function_name: str, backend: Any, metal_std: str, chip_prof: Any,
     dispatch: dict[str, Any], workload: dict[str, Any],
 ) -> float:
     air_prof = parse_air_llvm_ir(
-        ir_txt, function_name=function_name, backend_tag=backend, metal_std=chip_prof.metal_std, original_msl=code
+        ir_txt, function_name=function_name, backend_tag=backend, metal_std=metal_std, original_msl=code
     )
     estimate = evaluate_kernel_cost(air_prof, dispatch, [workload], chip_prof)
     return estimate.geomean_est_us if estimate.eligible_for_ranking else float("inf")
@@ -570,9 +570,13 @@ def run_lazy_best_of_k_metal_optimization(
                 continue
             seen_src_hashes.add(src_fp)
 
+            # The harness sends metal4.1 for such kernels too; profiles only name the default standard.
+            metal_std = ("metal4.1" if chip_prof.has_metal4_tensor and requires_metal41_nax(code)
+                         else chip_prof.metal_std)
+
             # Metal 4 static seam check (0 GPU cost)
             if requires_metal4_mpp(code):
-                m4_audit = audit_metal4_kernel_seams(code, metal_std=chip_prof.metal_std, dispatch=base_dispatch)
+                m4_audit = audit_metal4_kernel_seams(code, metal_std=metal_std, dispatch=base_dispatch)
                 rec["metal4_audit"] = m4_audit
                 if not m4_audit["ok"]:
                     rec["status"] = "metal4_seam_error"
@@ -584,7 +588,7 @@ def run_lazy_best_of_k_metal_optimization(
                     continue
 
             # Offline AIR compile + AIR deduplication (0 GPU lock cost!)
-            ir_txt, backend, comp_err = compile_msl_to_air(code, metal_std=chip_prof.metal_std, allow_remote=False)
+            ir_txt, backend, comp_err = compile_msl_to_air(code, metal_std=metal_std, allow_remote=False)
             if ir_txt is None and comp_err and "xcrun" not in str(comp_err).lower():
                 rec["status"] = "compile_error"
                 rec["compile_error"] = comp_err
@@ -621,7 +625,8 @@ def run_lazy_best_of_k_metal_optimization(
                 seen_air_hashes.add(air_hash)
                 try:
                     est_cost_us = _estimated_gpu_us(
-                        ir_txt, code, function_name=function_name, backend=backend, chip_prof=chip_prof,
+                        ir_txt, code, function_name=function_name, backend=backend, metal_std=metal_std,
+                        chip_prof=chip_prof,
                         dispatch=base_dispatch, workload=workload,
                     )
                 except Exception as exc:

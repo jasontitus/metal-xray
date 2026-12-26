@@ -243,6 +243,25 @@ class OptimizeRequestTests(unittest.TestCase):
         self.assertEqual([row["status"] for row in report["turns"][0]["rollouts"]],
                          ["compiled_unique", "duplicate_compiled_air_skipped", "compiled_unique"])
 
+    def test_metal41_candidate_uses_metal41_on_a_chip_that_has_it(self):
+        fast = FASTER.replace("using namespace", "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+                              "using namespace").replace("float scale", "auto l = mpp::layout::linear; float scale")
+        self.replies = [f"```metal\n{fast}\n```"]
+        standards = []
+
+        def compiler(code, *, metal_std, **options):
+            standards.append(metal_std)
+            return self.compile_with_provenance(code)
+
+        self.compile = compiler
+        for chip, statuses, expected in (("m5_max_40c", ["compiled_unique"], ["metal4.1"]),
+                                         ("m2_max_38c", ["metal4_seam_error"], [])):
+            with self.subTest(chip=chip):
+                standards.clear()
+                _, report, _ = self.optimize("--chip", chip, "--turns", "1")
+                self.assertEqual([row["status"] for row in report["turns"][0]["rollouts"]], statuses)
+                self.assertEqual(standards, expected)
+
     def test_renamed_kernel_is_repaired_in_the_next_turn(self):
         self.compile = compile_to_air
         self.replies = [f"```metal\n{kernel('out[tid] = s[0] * a[tid];', name='other')}\n```", f"```metal\n{FASTER}\n```"]
