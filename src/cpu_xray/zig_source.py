@@ -92,7 +92,9 @@ def _definitions(source: str) -> list[tuple[str, int, int, str | None]]:
             reason = None
             if header & {"comptime", "anytype", "type", "struct", "union", "enum", "opaque", "error"}:
                 reason = "Generic or aggregate-return Zig signatures require compiler-backed extraction"
-            if any(t.text == "fn" for t in tokens[body + 1:end]):
+            # `fn (` is a function type, which has no name and declares nothing.
+            if any(t.text == "fn" and tokens[k + 1].text != "("
+                   for k, t in enumerate(tokens[body + 1:end], body + 1)):
                 reason = "Nested Zig function declarations require compiler-backed extraction"
             definitions.append((name, start, tokens[end].end, reason))
             i = boundary = end + 1
@@ -104,7 +106,7 @@ def _definitions(source: str) -> list[tuple[str, int, int, str | None]]:
                 # declaration starts here, not at that block's opening keyword.
                 boundary = i
             continue
-        if token.text == ";":
+        if token.text in (";", ","):  # A comma here ends a field of a file used as a struct.
             boundary = i + 1
         i += 1
     return definitions
@@ -176,13 +178,13 @@ def extract_zig_chunk(source_root: str | Path, target: str):
             last = bisect_right(newlines, end - 1) + 1
             selected = first <= location_line <= last if location else target in (name, f"{path.stem}.{name}")
             if selected:
-                matches.append((path, source[start:end], first, last, reason))
+                matches.append((name, path, source[start:end], first, last, reason))
     if len(matches) != 1:
         raise ValueError(
             f"{'Ambiguous' if matches else 'Missing or unsupported nested'} Zig function `{target}`; "
             "use an explicit .zig file and exact top-level name or file:line"
         )
-    path, excerpt, first, last, reason = matches[0]
+    name, path, excerpt, first, last, reason = matches[0]
     if reason:
         raise ValueError(reason)
     limitations = [
@@ -191,7 +193,7 @@ def extract_zig_chunk(source_root: str | Path, target: str):
         "Synthetic Zig compilation is unavailable; use a verified sampled profile for codegen evidence.",
     ]
     return ExtractedChunk(
-        target_function=target,
+        target_function=name if location else target,
         file_path=str(path),
         start_line=first,
         end_line=last,

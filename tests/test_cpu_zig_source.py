@@ -108,6 +108,29 @@ fn hash() u64 { return 7; }
             with self.subTest(target=target), self.assertRaises(ValueError):
                 extract_zig_chunk(path, target)
 
+    def test_function_pointer_type_is_not_a_nested_declaration(self):
+        path = self.source("""fn work(x: u8) void {
+    const cb: *const fn (u8) void = handler;
+    cb(x);
+}
+fn handler(_: u8) void {}
+""")
+        self.assertEqual([item.name for item in index_zig_source(path)], ["work", "handler"])
+        self.assertIn("cb(x);", extract_zig_chunk(path, "work").function_source)
+
+    def test_first_function_after_top_level_fields_is_found(self):
+        path = self.source("""buf: [2]u8 = .{ 1, 2 },
+len: usize,
+pub fn init() void {}
+fn next() void {}
+""")
+        self.assertEqual([(i.name, i.start_line) for i in index_zig_source(path)], [("init", 3), ("next", 4)])
+        self.assertEqual(extract_zig_chunk(path, "init").function_source, "pub fn init() void {}")
+
+    def test_line_selector_reports_the_name_of_the_function(self):
+        path = self.source("const x = 1;\nfn work() void {\n    _ = x;\n}\n")
+        self.assertEqual(extract_zig_chunk(path, f"{path}:3").target_function, "work")
+
     def test_unsupported_generic_nested_and_aggregate_signatures_fail_closed(self):
         for source in (
             "fn work(comptime T: type, a: T) T { return a; }",
