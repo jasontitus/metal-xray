@@ -382,6 +382,12 @@ def classify_mismatch_forensics(
     )
 
 
+def _changed_extents(seed: dict[str, Any], shape: dict[str, Any], names: set[str]) -> list[int]:
+    """Values of the named integer dimensions in which `shape` differs from the sample."""
+    return [shape[name] for name in sorted(names)
+            if type(shape.get(name)) is int and shape[name] != seed.get(name)]
+
+
 def run_differential_micro_fuzz(
     baseline_source: str,
     baseline_dispatch: dict[str, Any],
@@ -479,6 +485,12 @@ def run_differential_micro_fuzz(
     for index, case in enumerate(actual_cases):
         if case not in [item[1] for item in cases]:
             cases.append((f"representative_{index}", case))
+    # Only dimensions that size a buffer or the dispatch can produce a tail; a changed flag cannot.
+    extent_names = {"M", "N", "K", *(dims or [])}
+    for expression in (output_elements, buffer_elements, baseline_dispatch):
+        extent_names.update(re.findall(r"[A-Za-z_]\w*", str(expression)))
+    tail_shapes = [shape for _, shape in cases[1:]
+                   if any(value % 32 for value in _changed_extents(seed, shape, extent_names))]
     _, _, check_dtype = _DTYPE_INFO[output["type"]]
     scalar_width = {"f32": 4, "f16": 2, "bf16": 2}.get(check_dtype)
     if scalar_width is None:
@@ -742,8 +754,14 @@ def run_differential_micro_fuzz(
     selected = next(iter(winners.values()), None)
     summary = f"Passed {len(payloads)} declared/diagnostic cases with independent native guards."
     summary += " Confirmed GPU-timestamp winner on supplied cases." if selected else " No confirmed performance winner; representative cases and eligible controlled comparisons are required."
-    return DiffTestVerdict(True, True, "NONE", summary, aligned_shape=seed, odd_shape=cases[-1][1],
-                           aligned_ok=True, odd_ok=True,
+    if not tail_shapes:
+        summary += (" Ragged tails were NOT tested: " + (
+            "the workload has stride, group or block metadata, so no boundary shapes are generated from the dimensions"
+            if coupled else "no dimension was varied")
+            + ". Supply a case with an odd extent in representative_cases (--cases).")
+    return DiffTestVerdict(True, True, "NONE", summary, aligned_shape=seed,
+                           odd_shape=tail_shapes[-1] if tail_shapes else {},
+                           aligned_ok=True, odd_ok=bool(tail_shapes),
                            winning_variant_label=selected["best_variant"] if selected else None,
                            measured_speedup_vs_baseline=selected["speedup"] if selected else None,
                            per_host_winners=winners, case_results=records, comparisons=comparisons)
@@ -1059,13 +1077,17 @@ def format_diff_test_llm_feedback(
         for fx in fixes:
             lines.append(f"  1. {fx}")
     else:
+        checked = (
+            "all aligned, odd-tail, and guard canaries" if verdict.odd_ok
+            else "the supplied shapes only (no ragged-tail shape ran, so tail handling is untested)"
+        )
         spd_txt = f"{spd:.3f}x" if isinstance(spd, (int, float)) else "untimed"
         if isinstance(spd, (int, float)) and spd >= min_speedup:
-            lines.append(f"- **Verdict**: `VERIFIED_FAST ({spd_txt} >= {min_speedup:.2f}x)` — bit-exact / canary-clean.")
+            lines.append(f"- **Verdict**: `VERIFIED_FAST ({spd_txt} >= {min_speedup:.2f}x)` — parity passed on {checked}.")
             return "\n".join(lines)
         lines.append(
             f"- **Verdict**: `CORRECT_BUT_SLOW ({spd_txt} vs baseline; target >= {min_speedup:.2f}x)` — "
-            "functional parity passed on all aligned, odd-tail, and guard canaries, but GPU throughput missed the target."
+            f"functional parity passed on {checked}, but GPU throughput missed the target."
         )
 
     if baseline_source and candidate_source and function_name:
