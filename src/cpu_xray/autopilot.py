@@ -31,10 +31,12 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, NamedTuple
 
@@ -589,6 +591,10 @@ def _copy_over(src: Path, dst: Path) -> None:
         target.truncate()
 
 
+def _exit_on_signal(signum: int, _frame: Any) -> None:
+    raise SystemExit(128 + signum)
+
+
 class _InputBackup(NamedTuple):
     backup: Path | None  # None: too large to copy and no hard link was possible
     size: int
@@ -618,6 +624,7 @@ class _ProtectedInputs:
         self._failed: dict[Path, str] = {}
         self._replaced: dict[Path, Path] = {}
         self._keep: set[Path] = set()
+        self._signals: list[int] = []
 
     def __enter__(self) -> _ProtectedInputs:
         to_protect: list[tuple[Path, os.stat_result]] = []
@@ -652,6 +659,12 @@ class _ProtectedInputs:
         except BaseException:
             self._discard_backups()
             raise
+        # By default these end Python at once, with the inputs still changed. A handler someone set stays.
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGTERM, signal.SIGHUP):
+                if signal.getsignal(signum) == signal.SIG_DFL:
+                    signal.signal(signum, _exit_on_signal)
+                    self._signals.append(signum)
         return self
 
     def _hard_link_backup(self, path: Path, staged: Path) -> Path | None:
@@ -830,6 +843,8 @@ class _ProtectedInputs:
                 self._discard_backups()
                 for p in [*self._failed, *(p for p in self._replaced if p not in self._failed)]:
                     print(f"cpu-xray: input file {p}: {self.outcome(p)}", file=sys.stderr)
+            for signum in self._signals:
+                signal.signal(signum, signal.SIG_DFL)
 
 
 def _check_local_dynamic_deps(exe_path: Path, repo: Path | None) -> list[str]:

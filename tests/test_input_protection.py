@@ -8,7 +8,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -154,6 +158,40 @@ class RestoreTests(InputProtectionCase):
         (guard,) = self.guards()
         self.assertEqual((guard / "in_0.bak").read_bytes(), ORIGINAL)
         self.assertIn(str(guard), self.stderr.getvalue())
+
+    def test_terminated_run_restores_the_input(self):
+        # What `timeout` and coding agents send when a command takes too long.
+        self.tool('printf corrupted > "$1"; : > started; sleep 60')
+        for name in ("SIGTERM", "SIGHUP"):
+            with self.subTest(signal=name):
+                started = self.work / "started"
+                started.unlink(missing_ok=True)
+                proc = subprocess.Popen(
+                    [sys.executable, "-m", "cpu_xray.cli", "hunt", "--output", str(self.root / "session"),
+                     "--", "./tool", "data.bin"],
+                    cwd=self.work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    env={**os.environ, "TMPDIR": str(self.stage),
+                         "PYTHONPATH": str(Path(autopilot.__file__).parents[1])})
+                try:
+                    deadline = time.monotonic() + 30
+                    while not started.exists() and proc.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(started.exists())
+                    proc.send_signal(getattr(signal, name))
+                    self.assertEqual(proc.wait(20), 128 + getattr(signal, name))
+                finally:
+                    proc.kill()
+                    proc.wait()
+                self.assertEqual(self.input.read_bytes(), ORIGINAL)
+                self.assertFalse((self.root / "session").exists())
+
+    def test_signal_handlers_are_put_back(self):
+        ours = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGTERM, ours)
+        before = signal.getsignal(signal.SIGHUP)
+        with _ProtectedInputs([self.input], set()):
+            self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)  # someone else's choice stays
+        self.assertIs(signal.getsignal(signal.SIGHUP), before)
 
     def test_failed_backup_leaves_nothing_behind(self):
         with mock.patch.object(autopilot, "_sha256", side_effect=OSError(28, "No space left on device")):
