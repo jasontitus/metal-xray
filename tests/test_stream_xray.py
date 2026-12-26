@@ -201,6 +201,18 @@ class StreamXrayTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "command failed .rc=54"):
                     self._xctrace_stream_profile(directory, status=54, **options)
 
+    def test_cpu_stall_names_cpu_work_not_gpu_wait_or_idle(self):
+        def event(start, duration, lane, name):
+            return {"v": 1, "ts_ns": start * 10**6, "dur_ns": duration * 10**6, "lane": lane, "event": name,
+                    "tid": "t", "layer": -1, "bytes": 0, "meta": {}}
+
+        report = stream_xray.analyze_stream_timeline([
+            event(0, 80, "gpu", "gpu.pass"), event(0, 80, "cpu", "cpu.gpu_wait_pass"),
+            event(80, 20, "cpu", "cpu.draft"), event(100, 40, "cpu", "cpu.idle")])
+        message = next(row["message"] for row in report["findings"] if row["category"] == "cpu_stall")
+        self.assertIn("(top: cpu.draft 20.0 ms", message)
+        self.assertEqual(next(iter(report["cpu"])), "cpu.gpu_wait_pass")  # The table still lists every event.
+
     def test_leading_trailing_stalls_strict_pid_and_validation_guards(self):
         # 1) Leading SSD stall [0, 8ms] -> GPU pass [8ms, 10ms] -> trailing CPU verify_build [10ms, 15ms]
         #    Plus ssd.wait_slab on ssd lane must NOT be counted as active SSD I/O or workers_observed!

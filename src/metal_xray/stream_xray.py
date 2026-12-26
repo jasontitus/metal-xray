@@ -888,7 +888,9 @@ def analyze_stream_timeline(
             ),
         })
     if critical_path["stalled_on_cpu_pct"] >= 8.0:
-        top_cpu = next(iter(cpu_forensics.items()), None)
+        # Only what the stall was counted from: waiting for the GPU and idle time are not CPU work.
+        top_cpu = next(((name, row) for name, row in cpu_forensics.items()
+                        if not name.startswith("cpu.gpu_wait") and name != "cpu.idle"), None)
         detail = f" (top: {top_cpu[0]} {top_cpu[1]['total_ms']:.1f} ms, p95 {top_cpu[1]['p95_us']:.0f} µs)" if top_cpu else ""
         findings.append({
             "severity": "high" if critical_path["stalled_on_cpu_pct"] >= 15.0 else "medium",
