@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 import os
@@ -36,9 +37,12 @@ from metal_xray import (  # noqa: E402
     resolve_chip_profile,
     run_probe_on_remote_mac,
 )
+from metal_xray.autotuner import host_failure  # noqa: E402
 
 # Placeholder; point it at your own scoring Mac.
 MINI_HOST = os.environ.get("METAL_XRAY_SCORING_HOST", "m4-mini.local")
+SCORING_ATTEMPTS = 10
+SCORING_RETRY_WAIT_S = 30.0
 
 
 def build_fusion_tasks() -> list[dict[str, Any]]:
@@ -405,6 +409,38 @@ def build_fusion_prompt(ftask: dict[str, Any], arm: str) -> list[dict[str, str]]
     return [{"role": "user", "content": base_user}]
 
 
+def _reference_failed(reference: dict[str, Any], candidate: dict[str, Any]) -> bool:
+    """Whether only the reference went wrong; the runner then gives the candidate a "reference ..." error."""
+    if reference.get("ok") and reference.get("parity_ok"):
+        return False
+    return bool(candidate.get("ok")) or str(candidate.get("error") or "").startswith("reference ")
+
+
+def probe_scoring_host(payload: dict[str, Any]) -> dict[str, Any]:
+    """Probe the scoring Mac; a busy or broken host is waited for and never becomes a candidate's result."""
+    problem = ""
+    timed_out = False
+    for attempt in range(SCORING_ATTEMPTS):
+        if attempt:
+            print(f"  [scoring host] {problem}; retrying in {SCORING_RETRY_WAIT_S:.0f}s", flush=True)
+            time.sleep(SCORING_RETRY_WAIT_S)
+        res = run_probe_on_remote_mac(MINI_HOST, payload, require_free_lock=True)
+        rows = res.get("results") or []
+        if failure := host_failure(res):
+            problem = failure
+        elif res.get("error_kind") == "timeout" and not timed_out:
+            # The kernel may hang, or the lock queue was long: only a repeated timeout counts.
+            timed_out = True
+            problem = f"timeout: {res.get('error')}"
+        elif res.get("ok") and len(rows) < 2:
+            problem = "the probe returned no result for the candidate"
+        elif len(rows) >= 2 and _reference_failed(rows[0], rows[1]):
+            problem = f"the unfused reference kernels failed: {rows[0].get('error') or rows[1].get('error')}"
+        else:
+            return res
+    raise RuntimeError(f"scoring host {MINI_HOST} gave no usable result, so nothing was scored: {problem}")
+
+
 def score_fused_candidate_m4(ftask: dict[str, Any], raw_visible: str, allow_sweep: bool) -> dict[str, Any]:
     clean_vis, t_specs = strip_tuning_block(raw_visible)
     try:
@@ -439,7 +475,7 @@ def score_fused_candidate_m4(ftask: dict[str, Any], raw_visible: str, allow_swee
     # Evaluate each specialization in its own isolated MTLLibrary alongside `reference_msl`
     # so top-level `constant constexpr` declarations, structs, and macros NEVER collide!
     valid_par: list[dict[str, Any]] = []
-    first_err: str | None = None
+    first_failure: tuple[str, str] | None = None  # (status, error)
     ref_us_list: list[float] = []
 
     for lbl, vcode, vt, vg in cand_variants:
@@ -477,18 +513,13 @@ def score_fused_candidate_m4(ftask: dict[str, Any], raw_visible: str, allow_swee
                 },
             ],
         }
-        try:
-            res = run_probe_on_remote_mac(MINI_HOST, payload, require_free_lock=True)
-        except Exception as exc:
-            if first_err is None:
-                first_err = f"runner_rejection:{exc}"
-            continue
-        if not res.get("ok"):
-            if first_err is None:
-                first_err = res.get("compile_error") or str(res.get("error"))
-            continue
+        res = probe_scoring_host(payload)
         rows = res.get("results") or []
+        if res.get("compile_error"):
+            first_failure = first_failure or ("compile_error", str(res["compile_error"]))
+            continue
         if len(rows) < 2:
+            first_failure = first_failure or ("runtime_error", str(res.get("error") or "the probe gave no reason"))
             continue
         r_ref, r_cand = rows[0], rows[1]
         ref_u = float(r_ref.get("median_gpu_us") or 0.0)
@@ -510,16 +541,16 @@ def score_fused_candidate_m4(ftask: dict[str, Any], raw_visible: str, allow_swee
                     "grid": vg,
                 }
             )
-        elif first_err is None:
+        elif first_failure is None:
             if r_cand.get("ok"):
-                first_err = f"incorrect:max_abs_diff={r_cand.get('max_abs_diff')}"
+                first_failure = ("incorrect", f"incorrect:max_abs_diff={r_cand.get('max_abs_diff')}")
             else:
-                first_err = str(r_cand.get("error"))
+                first_failure = ("runtime_error", str(r_cand.get("error") or r_cand.get("timing_error")
+                                                      or "the probe gave no reason"))
 
     if not valid_par:
-        if first_err and first_err.startswith("incorrect:"):
-            return {"status": "incorrect", "error": first_err, "speedup": 0.0}
-        return {"status": "compile_error", "error": first_err or "compile failed", "speedup": 0.0}
+        status, error = first_failure
+        return {"status": status, "error": error, "speedup": 0.0}
 
     best = max(valid_par, key=lambda r: r["speedup"])
     # Also cross-verify the winning fused kernel on the contention-free 8 GB M1 Mac mini (`m1-mini.local`)!
@@ -590,6 +621,12 @@ def build_fusion_turn2_messages(
         err = clean_compiler_err(str(sc.get("error") or ""))
         extra = f"\n{build_msl_hints(err)}\n{MSL_CHECKLIST_FOOTER}" if arm == "arm2_xray_fusion" else ""
         fb = f"Your `fused_main` kernel failed to compile:\n```\n{err}\n```{extra}\nFix and output complete ```metal``` and ```json``` blocks."
+    elif st == "runtime_error":
+        fb = (
+            f"There was no compiler error, but your `fused_main` kernel could not be run on the GPU:\n```\n{sc.get('error')}\n```\n"
+            "Check threads per threadgroup against the pipeline limit, threadgroup memory, exact buffer indices, and that every loop ends. "
+            "Fix and output complete ```metal``` and ```json``` blocks."
+        )
     elif st == "incorrect":
         fb = (
             f"Your `fused_main` kernel compiled, but failed numerical parity (`{sc.get('error')}`). "
