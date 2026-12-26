@@ -32,7 +32,7 @@ from .cost_model import (
     render_synthesis_dossier,
     render_turn1_guardrails,
 )
-from .cpu_profiles import CPU_PROFILES, resolve_cpu_profile
+from .cpu_profiles import CPU_PROFILES, measured_cpu_id, resolve_cpu_profile
 from .diff_tester import run_differential_micro_fuzz
 from .hotspot import (
     discover_hotspots_live,
@@ -787,9 +787,10 @@ def cmd_autotune(args: argparse.Namespace) -> int:
             parity_passed=True,
             bit_exact=True,
             split=getattr(args, "trace_split", "unspecified_quarantine"),
-            hardware_id=resolve_cpu_profile(cpus[0]).cpu_id,
+            hardware_id=measured_cpu_id(),
             source_path=str(trace_chunk.file_path),
             function_name=trace_chunk.target_function,
+            metadata={"target_cpus": [resolve_cpu_profile(c).cpu_id for c in cpus]},
         )
     print(json.dumps(out, indent=2))
     return 0 if (accepted if args.apply_winner else report.parity_passed) else 2
@@ -1002,7 +1003,7 @@ def cmd_confirm(args: argparse.Namespace) -> int:
                 parity_passed=True,
                 bit_exact=True,
                 split=getattr(args, "trace_split", "unspecified_quarantine"),
-                hardware_id=resolve_cpu_profile("local").cpu_id,
+                hardware_id=measured_cpu_id(),
                 source_path=str((sess_c.get("target") or {}).get("source_file") or sess_c.get("repo") or ""),
                 function_name=str((sess_c.get("target") or {}).get("function") or ""),
             )

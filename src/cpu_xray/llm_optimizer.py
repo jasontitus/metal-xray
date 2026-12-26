@@ -41,7 +41,7 @@ from .autotuner import (
     require_spliceable_chunk,
     splice_candidate_into_file_text,
 )
-from .cpu_profiles import resolve_cpu_profile
+from .cpu_profiles import measured_cpu_id, resolve_cpu_profile
 from .hotspot import extract_optimization_chunk
 from .ir_vault import append_ir_vault_record
 from .profiler import accepts_autotune_winner
@@ -463,7 +463,7 @@ def run_lazy_best_of_k_cpu_optimization(
             bit_exact=True,
             contended=False,
             split=trace_split,
-            hardware_id=cpu_ids[0],
+            hardware_id=measured_cpu_id(),
             source_path=str(chunk.file_path),
             function_name=chunk.target_function,
             forensics={"winning_label": best_report.winning_label, "cpus": cpu_ids},

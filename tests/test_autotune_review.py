@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from cpu_xray import autotuner, cli, diff_tester, profiler, source_edit
+from cpu_xray import autotuner, cli, cpu_profiles, diff_tester, profiler, source_edit
 from cpu_xray.project_copy import ProjectCopy
 
 
@@ -459,6 +459,29 @@ class TestGuardedApplication(unittest.TestCase):
                     self.assertIn("s += *x", record["baseline_code"])
                     self.assertNotIn("v.iter().sum()", record["baseline_code"])
                     self.assertEqual(record["function_name"], "sum_all")
+                    self.assertEqual(record["metadata"]["target_cpus"], ["m2_max"])
+
+    def test_vault_trace_names_the_cpu_that_measured(self):
+        with tempfile.TemporaryDirectory() as td:
+            source, response = Path(td) / "lib.rs", Path(td) / "response.txt"
+            source.write_text("pub fn f() -> u64 { 1 + 1 }\n")
+            response.write_text("reply")
+            report = autotuner.AutotuneSweepReport(
+                ok=True, function_name="f", parsed_variants_count=1, compiling_variants_count=1,
+                winning_label="default", winning_code="pub fn f() -> u64 { 2 }\n", parity_passed=True,
+                abba_result=accepted_evidence())
+            # An unknown host stays unknown. The default --cpus begins with m2_max.
+            for host, expected in ((cpu_profiles.CPU_PROFILES["m1"], "m1"), (ValueError("unknown CPU"), "unknown")):
+                with self.subTest(expected=expected):
+                    vault = Path(td) / f"{expected}.jsonl"
+                    with patch.object(cli, "evaluate_and_sweep_llm_response", return_value=report), \
+                            patch.dict(os.environ, {"CPU_XRAY_CPU_PROFILE": ""}), \
+                            patch.object(cpu_profiles, "_local_profile", side_effect=[host]), \
+                            redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+                        rc = cli.main(["autotune", str(source), "--function", "f", "--response", str(response),
+                                       "--emit-xray-trace", str(vault)])
+                    self.assertEqual(rc, 0, errors.getvalue())
+                    self.assertEqual(json.loads(vault.read_text())["hardware_id"], expected)
 
 
 if __name__ == "__main__":

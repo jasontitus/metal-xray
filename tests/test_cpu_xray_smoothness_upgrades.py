@@ -123,7 +123,13 @@ class TestCPUXRaySmoothnessUpgrades(unittest.TestCase):
                 self.assertTrue(res["ok"])
                 self.assertIn(name, prompts[0])
                 self.assertNotIn("M2 Max", prompts[0])
-                self.assertEqual(evaluated, [[host]])
+                # Another target changes the advice, not the machine that measured.
+                run_lazy_best_of_k_cpu_optimization(
+                    src_f, function_name="sum", model="mock", api_base="http://127.0.0.1:1/v1", target_cpus=["m1"],
+                    baseline_standalone_file=src_f, k=1, turns=1, concurrency=1,
+                    emit_xray_trace=Path(tmp) / "other.jsonl", chat_fn=fake_chat, eval_fn=fake_eval)
+                self.assertEqual(json.loads((Path(tmp) / "other.jsonl").read_text())["hardware_id"], cpu_id)
+                self.assertEqual(evaluated[0], [host])
                 self.assertEqual(json.loads(vault.read_text())["hardware_id"], cpu_id)
 
     def test_rollout_that_raises_does_not_lose_the_winner_before_it(self) -> None:

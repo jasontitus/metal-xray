@@ -1060,6 +1060,14 @@ def resolve_cpu_profile(name_or_host: str | None = None) -> CPUProfile:
     raise ValueError(f"Unknown CPU profile or alias {name_or_host!r}; choose from {', '.join(CPU_PROFILES)}")
 
 
+def measured_cpu_id() -> str:
+    """The CPU a measurement on this host belongs to, or "unknown"; never a requested target."""
+    try:
+        return resolve_cpu_profile("local").cpu_id
+    except ValueError:
+        return "unknown"
+
+
 def render_cpu_idiom_sheet(
     cpu: CPUProfile,
     *,
