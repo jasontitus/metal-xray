@@ -460,7 +460,7 @@ def run_lazy_best_of_k_cpu_optimization(
             winner_code=best_report.winning_code,
             speedup_x=best_speedup,
             parity_passed=True,
-            bit_exact=True,
+            bit_exact=bool(baseline_standalone_file),  # Project tests alone do not compare outputs.
             contended=False,
             split=trace_split,
             hardware_id=measured_cpu_id(),

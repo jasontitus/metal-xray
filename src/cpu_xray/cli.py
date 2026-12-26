@@ -785,7 +785,7 @@ def cmd_autotune(args: argparse.Namespace) -> int:
             winner_code=report.winning_code,
             speedup_x=sp_v,
             parity_passed=True,
-            bit_exact=True,
+            bit_exact=bool(args.baseline_file),  # Project tests alone do not compare outputs.
             split=getattr(args, "trace_split", "unspecified_quarantine"),
             hardware_id=measured_cpu_id(),
             source_path=str(trace_chunk.file_path),
@@ -1001,7 +1001,7 @@ def cmd_confirm(args: argparse.Namespace) -> int:
                 winner_code=patch_txt,
                 speedup_x=sp_c,
                 parity_passed=True,
-                bit_exact=True,
+                bit_exact=res.get("correctness_mode") == "byte_exact",
                 split=getattr(args, "trace_split", "unspecified_quarantine"),
                 hardware_id=measured_cpu_id(),
                 source_path=str((sess_c.get("target") or {}).get("source_file") or sess_c.get("repo") or ""),

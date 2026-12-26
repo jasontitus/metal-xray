@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from cpu_xray import autotuner, cli, cpu_profiles, diff_tester, profiler, source_edit
+from cpu_xray import autotuner, cli, cpu_profiles, diff_tester, llm_optimizer, profiler, source_edit
 from cpu_xray.project_copy import ProjectCopy
 
 
@@ -482,6 +482,52 @@ class TestGuardedApplication(unittest.TestCase):
                                        "--emit-xray-trace", str(vault)])
                     self.assertEqual(rc, 0, errors.getvalue())
                     self.assertEqual(json.loads(vault.read_text())["hardware_id"], expected)
+
+    def test_vault_trace_is_bit_exact_only_when_outputs_were_compared(self):
+        winner = "pub fn f() -> u64 { 2 }\n"
+        report = autotuner.AutotuneSweepReport(
+            ok=True, function_name="f", parsed_variants_count=1, compiling_variants_count=1,
+            winning_label="default", winning_code=winner, parity_passed=True, abba_result=accepted_evidence())
+        with tempfile.TemporaryDirectory() as td, patch.object(
+                cli, "evaluate_and_sweep_llm_response", return_value=report):
+            root = Path(td)
+            source, response = root / "lib.rs", root / "response.txt"
+            source.write_text("pub fn f() -> u64 { 1 + 1 }\n")
+            response.write_text("reply")
+            project = {"project_root": td, "test_cmd": "true", "build_cmd": "true", "baseline_bench_cmd": "a",
+                       "candidate_bench_cmd": "b", "fixed_work": True}
+
+            def run(argv):
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(cli.main([*argv, "--emit-xray-trace", str(root / "vault.jsonl")]), 0,
+                                     errors.getvalue())
+
+            def recorded():
+                record = json.loads((root / "vault.jsonl").read_text())
+                (root / "vault.jsonl").unlink()
+                return record["bit_exact"]
+
+            for baseline, exact in ((["--baseline-file", str(source)], True), (["--test-cmd", "true"], False)):
+                with self.subTest(command="autotune", exact=exact):
+                    run(["autotune", str(source), "--function", "f", "--response", str(response), *baseline])
+                    self.assertIs(recorded(), exact)
+            for options, exact in (({"baseline_standalone_file": source}, True), (project, False)):
+                with self.subTest(command="optimize", exact=exact):
+                    llm_optimizer.run_lazy_best_of_k_cpu_optimization(
+                        source, function_name="f", model="m", api_base="http://127.0.0.1:1/v1", target_cpus=["m1"],
+                        k=1, turns=1, chat_fn=lambda *a, **k: f"```rust\n{winner}```",
+                        eval_fn=lambda *a, **k: report, emit_xray_trace=root / "vault.jsonl", **options)
+                    self.assertIs(recorded(), exact)
+            (root / "session" / "confirm").mkdir(parents=True)
+            (root / "session" / "confirm" / "confirmed.patch").write_text("+ faster\n")
+            (root / "session" / "session.json").write_text(json.dumps({"target": {"snippet": "slower"}}))
+            (root / "brief.md").write_text("brief")
+            for mode in ("byte_exact", "typed_tolerance", "semantic_verify"):
+                with self.subTest(command="confirm", mode=mode), patch.object(cli, "confirm_session", return_value={
+                        "ship_ready": True, "correctness_mode": mode, "brief_path": str(root / "brief.md"),
+                        "primary": {"abba": {"cycle_reduction_ratio": 1.5}}}):
+                    run(["confirm", str(root / "session")])
+                    self.assertIs(recorded(), mode == "byte_exact")
 
 
 if __name__ == "__main__":
