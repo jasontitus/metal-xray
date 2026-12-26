@@ -594,6 +594,13 @@ _MODEL_TO_BASE_PROFILE: dict[str, str] = {
 }
 
 
+# Max chips with fewer GPU cores also have a narrower memory bus; other binned chips keep the full one.
+_DRAM_BW_BY_CORES: dict[str, dict[int, float]] = {
+    "m3_max": {30: 300.0, 40: 400.0},
+    "m4_max": {32: 410.0, 40: 546.0},
+}
+
+
 def scale_chip_profile_cores(base: ChipProfile, gpu_cores: int, *, display_model: str | None = None) -> ChipProfile:
     """Scale a tier-matched ChipProfile cleanly to a binned or detected GPU core count."""
     if isinstance(gpu_cores, bool) or not isinstance(gpu_cores, int) or not (1 <= gpu_cores <= 512):
@@ -613,6 +620,7 @@ def scale_chip_profile_cores(base: ChipProfile, gpu_cores: int, *, display_model
         chip_id=new_id,
         display_name=f"{title} ({gpu_cores}-core GPU)",
         gpu_cores=gpu_cores,
+        dram_bw_gbs=_DRAM_BW_BY_CORES.get(stem, {}).get(gpu_cores, base.dram_bw_gbs),
         fp32_tflops=round(base.fp32_tflops * ratio, 2),
         fp16_tflops=round(base.fp16_tflops * ratio, 2),
         mma_tflops=round(base.mma_tflops * ratio, 2),
