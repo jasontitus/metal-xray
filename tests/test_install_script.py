@@ -266,5 +266,40 @@ class InstallDirectoryTests(InstallCase):
         self.assertEqual((real / "VERSION").read_text().strip(), "new")
 
 
+class DryRunTests(InstallCase):
+    def assert_nothing_happened(self, before: list[str]) -> None:
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(self.log.read_text(), "")  # no git, curl, download or installed CLI ran
+
+    def test_dry_run_only_prints(self):
+        for args in ((), ("--with-mistral",), ("--with-deepseek",), ("--with-inkling",)):
+            with self.subTest(args=args):
+                run = self.install("--dry-run", *args)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("[dry-run] git clone --depth 1 --quiet https://github.com/", run.stdout)
+                self.assertIn(str(self.dir), run.stdout)
+                self.assertEqual("hf download" in run.stdout, bool(args))
+                self.assert_nothing_happened([])
+
+    def test_dry_run_over_each_kind_of_target(self):
+        self.old_install()
+        before = self.tree()
+        self.assertIn("moved aside", self.install("--dry-run").stdout)
+        self.assert_nothing_happened(before)
+        (self.dir / ".git").mkdir()
+        before = self.tree()
+        self.assertIn("pull --ff-only", self.install("--dry-run").stdout)
+        self.assert_nothing_happened(before)
+        run = self.install("--dry-run", METAL_XRAY_HOME=str(self.home))
+        self.assertNotEqual(run.returncode, 0)  # what the real run would say
+        self.assertIn("does not hold metal-xray", run.stderr)
+        self.assert_nothing_happened(before)
+
+    def test_dry_run_without_git(self):
+        self.no_git()
+        self.assertIn("[dry-run] curl -fsSL https://codeload.github.com/", self.install("--dry-run").stdout)
+        self.assert_nothing_happened([])
+
+
 if __name__ == "__main__":
     unittest.main()

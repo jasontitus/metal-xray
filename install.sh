@@ -17,6 +17,7 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help)
       echo "Usage: install.sh [--with-mistral | --with-deepseek | --with-inkling] [--dry-run]"
+      echo "  --dry-run        Print what would be done and change nothing"
       echo "  (no flags)       Install CLI + Claude/Antigravity/Codex agent skills"
       echo "  --with-mistral   Also install Sushi + Mistral 5 Nano (64 GB+ Mac) + X-Ray Step-210 adapter"
       echo "  --with-deepseek  Also install Sushi + DeepSeek-V4.1-Flash-1214 (128 GB+ Mac) + X-Ray-T1 adapter"
@@ -276,6 +277,22 @@ fetch_install() {
     echo "Kept the previous install, with any changes made there, in $PREVIOUS (delete it when no longer needed)"
   fi
 }
+
+if [ "$DRY_RUN" = "1" ]; then
+  if [ "$ACTION" = "update" ]; then
+    echo "[dry-run] git -C $INSTALL_DIR pull --ff-only --quiet"
+  elif command -v git >/dev/null 2>&1; then
+    echo "[dry-run] git clone --depth 1 --quiet $REPO_URL $INSTALL_DIR"
+  else
+    echo "[dry-run] curl -fsSL $TARBALL_URL | tar -xz -C $INSTALL_DIR --strip-components=1"
+  fi
+  if [ "$ACTION" = "replace" ]; then
+    echo "[dry-run] the present contents of $INSTALL_DIR would be moved aside, not deleted"
+  fi
+  echo "[dry-run] link metal-xray and cpu-xray into $BIN_DIR and into ~/.agents/skills, ~/.claude/skills, ~/.codex/skills"
+  setup_stack
+  exit 0
+fi
 
 mkdir -p "$(dirname "$INSTALL_DIR")" "$BIN_DIR"
 
