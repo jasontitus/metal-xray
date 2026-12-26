@@ -1311,17 +1311,18 @@ def _await_nominal(directory, budget, deadline):
 
 
 def _thermal_retryable(result, *, last=False):
-    """Whether a thermally invalid row calls for another attempt; other failures beside it do not matter.
+    """Whether heat alone kept some candidate from a result, so that another attempt can help it.
 
-    The last attempt is kept if anything else failed too, because its remaining rows are valid.
+    A candidate that also failed for another reason stays failed: heat must not buy it a second
+    chance. The last attempt is kept if anything else failed too; its remaining rows are valid.
     """
     if not _authoritative(result) or result.get("errors"):
         return False
-    failures = [row for candidate in result.get("candidates", [])
-                for row in candidate.get("cases", []) if row.get("ok") is not True]
-    failures.extend(row for row in result.get("confirmation", []) if row.get("ok") is not True)
-    thermal = [row.get("retryable_thermal") is True for row in failures]
-    return bool(thermal) and (all(thermal) if last else any(thermal))
+    groups = [candidate.get("cases", []) for candidate in result.get("candidates", [])]
+    groups.append(result.get("confirmation", []))  # All rows of the one finalist.
+    thermal = [[row.get("retryable_thermal") is True for row in rows if row.get("ok") is not True] for rows in groups]
+    hot = [all(failures) for failures in thermal if failures]
+    return bool(hot) and (all(hot) if last else any(hot))
 
 
 def _search_result(directory):
@@ -1356,6 +1357,7 @@ def _run_search(manifest, candidates, cases, directory, budget, deadline, maximu
     search.mkdir(mode=0o700)
     for index in range(3):
         budget.check()
+        started = time.monotonic()
         attempt = search / f"attempt-{index:03d}"
         attempt.mkdir(mode=0o700)
         _await_nominal(attempt, budget, deadline)
@@ -1382,7 +1384,10 @@ def _run_search(manifest, candidates, cases, directory, budget, deadline, maximu
             raise ValueError("capture search mode mismatch")
         # Discard the entire thermal-invalid attempt, never cherry-pick its
         # favorable samples or retry a valid-but-slow measurement.
-        if _thermal_retryable(result, last=index == 2):
+        # Without time for another attempt, keep a batch that has valid rows.
+        now = time.monotonic()
+        last = index == 2 or min(deadline, budget.deadline) - now < now - started
+        if _thermal_retryable(result, last=last):
             continue
         budget.save(directory / "search-manifest.json", request)
         budget.save(search / "search.json", result)

@@ -2075,6 +2075,46 @@ sys.exit(cli.main(["optimize-engine", "manifest.json", "--output", sys.argv[1]])
                 self.assertEqual(self.run_coordinator(resume=True), report)
                 self.assertEqual(len(self.searches), searches)
 
+    def test_heat_does_not_buy_a_failed_finalist_another_held_out_run(self):
+        """The finalist is wrong in one held-out case; the hot second case cannot change that."""
+        self.manifest["iterations"] = 1
+
+        def result_override(request, result):
+            if len(request["candidates"]) == 1 and len(self.searches) == 2:
+                result["confirmed_kernel_candidate"] = None
+                result["confirmation"] = [
+                    {"case_id": "wrong", "ok": False, "error": "correctness failed"},
+                    {"case_id": "hot", "ok": False, "error": "non-nominal GPU thermal state", "retryable_thermal": True}]
+            return result
+
+        self.result_override = result_override
+        report = self.run_coordinator()
+        self.assertEqual(len(self.searches), 2)
+        self.assertEqual((report["ok"], report["verdict"]), (True, "NO_VERIFIED_GAIN"), report["errors"])
+        self.assertEqual(self.run_coordinator(resume=True), report)
+
+    def test_mixed_batch_is_kept_when_there_is_no_time_for_another_attempt(self):
+        self.manifest.update(iterations=1, candidates_per_iteration=3)
+        self.manifest["budgets"].update(generation_seconds=1, iteration_seconds=5)
+
+        def result_override(request, result):
+            if len(request["candidates"]) > 1:
+                time.sleep(3)
+                for index, failure in enumerate(({"errors": ["correctness failed"]},
+                                                 {"errors": ["non-nominal GPU thermal state"], "retryable_thermal": True})):
+                    result["candidates"][index]["ok"] = False
+                    result["candidates"][index]["cases"][0].update(ok=False, **failure)
+                result["ranking"] = [row for row in result["ranking"] if row["id"].endswith("c02")]
+            return result
+
+        self.result_override = result_override
+        report = self.run_coordinator()
+        self.assertEqual(report["rounds"][0]["errors"], [])
+        ranked = [row["id"] for row in report["rounds"][0]["attempts"] if "screening_speedup" in row]
+        self.assertEqual(ranked, ["r000-c02"])
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertEqual(self.run_coordinator(resume=True), report)
+
     def test_valid_slow_and_incorrect_measurements_are_not_retried(self):
         self.manifest["iterations"] = 1
         for incorrect in (False, True):

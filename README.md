@@ -638,7 +638,9 @@ retained, and an exhausted deadline fails rather than admitting warm timings.
 If a measurement becomes thermally invalid, the entire batch is retried after
 cooldown (at most three attempts, sharing the original time/storage budgets).
 Every attempt is retained. Valid-but-slow results and correctness failures do not
-trigger retries.
+trigger retries, also not for a candidate that was hot in another case. A batch
+with ordinary failures beside the hot ones is kept as it is when the time left is
+shorter than its last attempt.
 An occupied endpoint is an error, not permission to stop another process. The run
 then stops without a receipt for that round: free the port and use `--resume`. Model
 responses cannot supply shell commands, build recipes, output paths, or acceptance
