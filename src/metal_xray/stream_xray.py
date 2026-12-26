@@ -325,17 +325,27 @@ def parse_timeline_jsonl(
 
 # read, pread, readv, pread_nocancel, BSC_write, guarded_pwrite_np, "File Read"; the table has every
 # call of the process, so not `bsdthread_create`, `readlink` or `mach_vm_read_overwrite`.
-_FILE_IO_CALL_RE = re.compile(r"(?<![a-z])(?<!vm_)p?(read|write)v?(?![a-z])")
+_FILE_IO_CALL_RE = re.compile(r"(?<![a-z])(?<!vm_)(p|file )?(read|write)v?(?![a-z])")
 
 
 def parse_xctrace_file_activity(xml_text: str, *, pid: int | None = None) -> list[dict[str, Any]]:
-    """Parse the `syscall` table of an `xctrace` System Call Trace into `sushi.timeline.v1` SSD events."""
+    """Parse the `syscall` table of an `xctrace` System Call Trace into `sushi.timeline.v1` SSD events.
+
+    Only calls that must be on a file: with a path, or with an offset (`pread`),
+    which a pipe or a socket refuses.
+    """
+    return _parse_transfer_calls(xml_text, pid)[0]
+
+
+def _parse_transfer_calls(xml_text: str, pid: int | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The reads and writes that are on a file, and those that can be on a pipe, a socket or a terminal as well."""
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError as exc:
         raise ValueError("invalid xctrace file-activity XML") from exc
     resolve = _xml_reference_resolver(root)
     events: list[dict[str, Any]] = []
+    unproven: list[dict[str, Any]] = []
     for node in root.findall(".//node"):
         schema = node.find("schema")
         if schema is None:
@@ -387,11 +397,11 @@ def parse_xctrace_file_activity(xml_text: str, *, pid: int | None = None) -> lis
             call = _FILE_IO_CALL_RE.search(op)
             if call is None:
                 continue
-            if call.group(1) == "write":
+            if call.group(2) == "write":
                 ev_name = "ssd.kvp_write" if fpath.endswith(".kvp") else "ssd.pwrite"
             else:
                 ev_name = "ssd.kvp_read" if fpath.endswith(".kvp") else "ssd.pread"
-            events.append({
+            (events if call.group(1) or fpath else unproven).append({
                 "v": 1,
                 "ts_ns": ts_ns,
                 "dur_ns": dur_ns,
@@ -402,7 +412,17 @@ def parse_xctrace_file_activity(xml_text: str, *, pid: int | None = None) -> lis
                 "bytes": nbytes,
                 "meta": {"path": fpath, "op": op} if fpath else {"op": op},
             })
-    return events
+    return events, unproven
+
+
+def _withhold_ssd_figures(report: dict[str, Any]) -> None:
+    """Nothing was measured, so no figure may read as zero."""
+    if "ssd" not in report:  # a report without events
+        return
+    report["ssd"] = {key: value if key == "nvme_ceiling_gbs" else None for key, value in report["ssd"].items()}
+    for key in ("stalled_on_ssd_ms", "stalled_on_ssd_pct", "ssd_overlapped_ms", "ssd_overlap_pct"):
+        report["critical_path"][key] = None
+    report["io_paging_clamped"] = None
 
 
 def _validate_window_bounds_ns(
@@ -1136,6 +1156,7 @@ def stream_profile(
 
     events: list[dict[str, Any]] = []
     ssd_unavailable = False
+    left_out: list[dict[str, Any]] = []
     xctrace_duration_ms: float | None = None
     if timeline_file.is_file() and timeline_file.stat().st_size > 0:
         events = parse_timeline_jsonl(timeline_file, start_after=start_after, end_before=end_before)
@@ -1179,18 +1200,38 @@ def stream_profile(
                                 "lane": "gpu", "event": "gpu.pass", "tid": "gpu0", "layer": -1, "bytes": 0, "meta": {},
                             })
                 else:
-                    file_evs = parse_xctrace_file_activity(exp.stdout, pid=target["pid"])
-                    for fe in file_evs:
+                    file_evs, left_out = _parse_transfer_calls(exp.stdout, target["pid"])
+                    for fe in file_evs + left_out:
                         max_xc_end_ns = max(max_xc_end_ns, int(fe["ts_ns"]) + int(fe["dur_ns"]))
                     raw_xc_events.extend(file_evs)
-        events = _window_normalize_events(
-            raw_xc_events, start_s=start_s, end_s=end_s,
+        events, left_out = (_window_normalize_events(
+            rows, start_s=start_s, end_s=end_s,
             origin_ns=0, trace_end_ns=max_xc_end_ns if max_xc_end_ns > 0 else None,
-        )
+        ) for rows in (raw_xc_events, left_out))
 
     report = analyze_stream_timeline(events, nvme_ceiling_gbs=ceiling_gbs)
     report["output_dir"] = str(out)
+    if left_out or ssd_unavailable:
+        for finding in report.get("findings", []):
+            finding["message"] = finding["message"].replace("CPU/SSD overlap is healthy — ", "")
+    if left_out:
+        proven = any(ev["lane"] == "ssd" for ev in events)
+        if not proven:
+            _withhold_ssd_figures(report)
+        elif "ssd" in report:
+            report["ssd"]["lower_bound"] = True
+        report.setdefault("findings", []).append({
+            "severity": "medium",
+            "category": "ssd_calls_left_out",
+            "message": (
+                f"{len(left_out)} read or write calls ({sum(ev['dur_ns'] for ev in left_out) / 1e6:.1f} ms in total, "
+                f"{sum(ev['bytes'] for ev in left_out) / (1024 * 1024):.2f} MiB) are not in the SSD figures: the trace "
+                "does not say whether they were on a file, a pipe, a socket or a terminal. "
+                + ("The SSD figures come from calls with an offset, such as pread, and are a lower bound."
+                   if proven else "So SSD activity was not measured, which is not the same as none.")),
+        })
     if ssd_unavailable:
+        _withhold_ssd_figures(report)
         report.setdefault("findings", []).insert(0, {  # a report without events has none
             "severity": "medium",
             "category": "ssd_unavailable",

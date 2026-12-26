@@ -163,10 +163,57 @@ class StreamXrayTests(unittest.TestCase):
                      "psynch_rw_rdlock", "open"):
             with self.subTest(call):
                 self.assertEqual(events(call), [])
-        for call, name in (("read", "ssd.pread"), ("BSC_pread_nocancel", "ssd.pread"), ("preadv", "ssd.pread"),
-                           ("File Read", "ssd.pread"), ("write", "ssd.pwrite"), ("guarded_pwrite_np", "ssd.pwrite")):
+        for call, name in (("pread", "ssd.pread"), ("BSC_pread_nocancel", "ssd.pread"), ("preadv", "ssd.pread"),
+                           ("File Read", "ssd.pread"), ("pwrite", "ssd.pwrite"), ("guarded_pwrite_np", "ssd.pwrite")):
             with self.subTest(call):
                 self.assertEqual([event["event"] for event in events(call)], [name])
+
+    def test_calls_that_can_be_on_a_pipe_are_left_out_and_said_to_be(self):
+        # Made up: the engine waits 3 s for a pipe in a trace of 10 s, with and without a pread beside it.
+        def table(*calls):
+            row = """<row><start>{0}</start><duration>{1}</duration><syscall fmt="{2}"/>
+<process fmt="engine (42)"><pid>42</pid></process></row>"""
+            head, rest = self.SYSCALL_XML.split("<row>")
+            return head + "".join(row.format(*call) for call in calls) + rest[rest.index("</node>"):]
+
+        target = {"pid": 42, "exit_status": "0", "termination_reason": "exit(0)", "name": "engine",
+                  "end_reason": None, "duration_ns": 10_000_000_000}
+        for call in ("read", "read_nocancel", "BSC_readv", "write", "writev"):
+            for others in ((), ((6_000_000_000, 5_000_000, "pread"),)):
+                with self.subTest(call=call, others=others), tempfile.TemporaryDirectory() as directory:
+                    xml = table((2_000_000_000, 3_000_000_000, call), *others)
+                    self.assertEqual(len(stream_xray.parse_xctrace_file_activity(xml, pid=42)), len(others))
+                    report = self._xctrace_stream_profile(directory, target=target, exports={"syscall": (0, xml)})
+                    path, ssd = report["critical_path"], report["ssd"]
+                    self.assertFalse(report["io_paging_clamped"])
+                    self.assertNotIn("SSD-bound", json.dumps(report))
+                    finding, = [row for row in report["findings"] if row["category"] == "ssd_calls_left_out"]
+                    self.assertIn("1 read or write calls (3000.0 ms", finding["message"])
+                    self.assertIn("a pipe", finding["message"])
+                    text = reporting.format_stream_report(report, fmt="markdown")
+                    self.assertIn(finding["message"], text)
+                    stalled = next(line for line in text.splitlines() if "GPU Stalled on SSD" in line)
+                    if others:
+                        self.assertEqual((ssd["reads"], path["stalled_on_ssd_ms"]), (1, 5.0))
+                        self.assertIn("at least 5.00 ms", stalled)
+                    else:
+                        self.assertEqual((ssd["reads"], ssd["read_mb"], path["stalled_on_ssd_ms"]), (None, None, None))
+                        self.assertIn("not measured", stalled)
+                        self.assertNotIn("0.0", stalled)
+        # A busy GPU says nothing about calls that were left out.
+        busy = native_xml(self.GPU_ROW.replace("8000000<", "9500000000<"))
+        for xml, healthy in ((table((2_000_000_000, 3_000_000_000, "read")), False), (table(), True)):
+            with self.subTest(healthy=healthy), tempfile.TemporaryDirectory() as directory:
+                report = self._xctrace_stream_profile(
+                    directory, target=target, exports={"syscall": (0, xml), "metal-gpu-intervals": (0, busy)})
+                self.assertIn("GPU-bound (95.0% busy", report["findings"][0]["message"])
+                self.assertEqual("CPU/SSD overlap is healthy" in report["findings"][0]["message"], healthy)
+        # A window that ends before the call has nothing left out.
+        with tempfile.TemporaryDirectory() as directory:
+            report = self._xctrace_stream_profile(directory, target=target, end_before=1.0, exports={
+                "syscall": (0, table((2_000_000_000, 3_000_000_000, "read")))})
+        self.assertNotIn("ssd_calls_left_out", json.dumps(report))
+        self.assertEqual(report["ssd"]["reads"], 0)
 
     SYSCALL_XML = """<trace-query-result><node><schema name="syscall">
 <col><mnemonic>start</mnemonic></col><col><mnemonic>duration</mnemonic></col>
@@ -177,7 +224,7 @@ class StreamXrayTests(unittest.TestCase):
     GPU_ROW = """<row><start-time>1000000</start-time><duration>8000000</duration>
 <process fmt="engine (42)"><pid>42</pid></process><gpu-state>Active</gpu-state></row>"""
 
-    def _xctrace_stream_profile(self, directory, *, target=None, status=0, saved=True, exports=None):
+    def _xctrace_stream_profile(self, directory, *, target=None, status=0, saved=True, exports=None, timeline=None, **options):
         """stream-profile --xctrace with stand-ins for Xcode, the engine and its manifest."""
         output = Path(directory) / "out"
         target = target or {"pid": 42, "exit_status": "0", "termination_reason": "exit(0)", "name": "engine",
@@ -188,6 +235,8 @@ class StreamXrayTests(unittest.TestCase):
             self.xctrace_calls.append(command)
             if saved:
                 Path(command[command.index("--output") + 1]).mkdir()
+            if timeline is not None:
+                (output / "timeline.jsonl").write_text(timeline, encoding="utf-8")
             return SimpleNamespace(wait=lambda timeout=None: status, returncode=status, pid=123)
 
         def run(command, **kwargs):
@@ -207,7 +256,7 @@ class StreamXrayTests(unittest.TestCase):
                 patch.object(stream_xray, "_launched_process", return_value=target), \
                 patch.object(stream_xray.subprocess, "Popen", side_effect=popen), \
                 patch.object(stream_xray.subprocess, "run", side_effect=run):
-            return stream_xray.stream_profile("m", output, prompt="p", use_xctrace=True)
+            return stream_xray.stream_profile("m", output, prompt="p", use_xctrace=True, **options)
 
     def test_xctrace_records_the_instrument_whose_table_is_read(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -274,7 +323,10 @@ class StreamXrayTests(unittest.TestCase):
             with self.subTest(export=export), tempfile.TemporaryDirectory() as directory:
                 report = self._xctrace_stream_profile(directory, exports={"syscall": export})
                 self.assertAlmostEqual(report["critical_path"]["gpu_busy_ms"], 8.0)
-                self.assertIn("SSD activity was not measured", reporting.format_stream_report(report, fmt="markdown"))
+                self.assertEqual((report["ssd"]["reads"], report["critical_path"]["stalled_on_ssd_ms"]), (None, None))
+                text = reporting.format_stream_report(report, fmt="markdown")
+                self.assertIn("SSD activity was not measured", text)
+                self.assertRegex(text, r"GPU Stalled on SSD\W+not measured")
                 self.assertTrue((Path(directory) / "out" / "file-activity-export.log").is_file())
         with tempfile.TemporaryDirectory() as directory:
             report = self._xctrace_stream_profile(directory, exports={"metal-gpu-intervals": (0, native_xml(""))})

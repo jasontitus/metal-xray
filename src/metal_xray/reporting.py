@@ -506,6 +506,13 @@ def format_stream_report(report: dict[str, Any], fmt: str = "markdown") -> str:
     cpu = report.get("cpu") or {}
     lines: list[str] = []
 
+    def ssd_cells(ms_key: str, pct_key: str, of: str = "") -> list[str]:
+        ms, pct = cp.get(ms_key, 0), cp.get(pct_key, 0)
+        if ms is None:
+            return ["not measured", "n/a"]
+        least = "at least " if ssd.get("lower_bound") else ""
+        return [f"{least}{ms:.2f} ms", f"{'' if of else least}{pct:.1f}%{of}"]
+
     scope_s = cp.get("window_scope", "observed_event_span")
     hdr = (
         f"CPU / GPU / SSD Stream X-Ray ({cp.get('window_ms', 0):.1f} ms window [{scope_s}], "
@@ -517,10 +524,10 @@ def format_stream_report(report: dict[str, Any], fmt: str = "markdown") -> str:
     cp_rows = [
         ["Window Denominator Scope", f"{cp.get('window_ms', 0):.2f} ms", f"{scope_s} (occupied span {cp.get('observed_event_span_ms', cp.get('window_ms', 0)):.2f} ms)"],
         ["GPU Busy (Compute)", f"{cp.get('gpu_busy_ms', 0):.2f} ms", f"{cp.get('gpu_busy_pct', 0):.1f}%"],
-        ["GPU Stalled on SSD", f"{cp.get('stalled_on_ssd_ms', 0):.2f} ms", f"{cp.get('stalled_on_ssd_pct', 0):.1f}%"],
+        ["GPU Stalled on SSD", *ssd_cells("stalled_on_ssd_ms", "stalled_on_ssd_pct")],
         ["GPU Stalled on CPU", f"{cp.get('stalled_on_cpu_ms', 0):.2f} ms", f"{cp.get('stalled_on_cpu_pct', 0):.1f}%"],
         ["Unattributed GPU Idle", f"{cp.get('unattributed_idle_ms', 0):.2f} ms", f"{cp.get('unattributed_idle_pct', 0):.1f}%"],
-        ["Hidden / Overlapped SSD", f"{cp.get('ssd_overlapped_ms', 0):.2f} ms", f"{cp.get('ssd_overlap_pct', 0):.1f}% of SSD time"],
+        ["Hidden / Overlapped SSD", *ssd_cells("ssd_overlapped_ms", "ssd_overlap_pct", " of SSD time")],
     ]
     edge_ms = float(cp.get("unobserved_edge_ms") or 0.0)
     win_ms = max(float(cp.get("window_ms") or 0.0), 1e-6)
