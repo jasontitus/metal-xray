@@ -615,6 +615,7 @@ class _InputBackup(NamedTuple):
     mode: int
     sha256: str | None  # None: the backup, if any, is a hard link to the original inode
     inode: tuple[int, int]
+    owner: tuple[int, int]
 
 
 class _ProtectedInputs:
@@ -665,7 +666,7 @@ class _ProtectedInputs:
                 else:
                     bpath = self._hard_link_backup(p, bpath)
                 self._backups[p] = _InputBackup(bpath, st.st_size, st.st_mtime_ns, st.st_atime_ns, st.st_mode,
-                                                digest, (st.st_dev, st.st_ino))
+                                                digest, (st.st_dev, st.st_ino), (st.st_uid, st.st_gid))
             # Whoever finds this directory after a crash can tell which file each backup belongs to.
             _write_json_atomic(self._stage / "manifest.json", {"files": [
                 {"original": str(p), "backup": str(rec.backup)}
@@ -802,6 +803,20 @@ class _ProtectedInputs:
         if same_inode:
             with contextlib.suppress(OSError):  # not ours, but perhaps writable
                 os.chmod(p, stat.S_IMODE(rec.mode) | 0o600)
+        try:
+            self._restore_content(p, rec, st, same_inode)
+        except BaseException:
+            if same_inode and st is not None:
+                with contextlib.suppress(OSError):
+                    os.chmod(p, stat.S_IMODE(st.st_mode))
+            raise
+        with contextlib.suppress(OSError):
+            self._restore_owner(p, rec)
+        with contextlib.suppress(OSError):
+            os.chmod(p, stat.S_IMODE(rec.mode))
+            os.utime(p, ns=(rec.atime_ns, rec.mtime_ns))
+
+    def _restore_content(self, p: Path, rec: _InputBackup, st: os.stat_result | None, same_inode: bool) -> None:
         if rec.sha256 is None:
             if same_inode:
                 # The hard-link backup is this same file: copying it back would restore nothing.
@@ -834,9 +849,24 @@ class _ProtectedInputs:
                 _copy_file_atomic(rec.backup, p)
             if _sha256(p) != rec.sha256:
                 raise OSError("the restored copy does not match the original")
-        with contextlib.suppress(OSError):
-            os.chmod(p, stat.S_IMODE(rec.mode))
-            os.utime(p, ns=(rec.atime_ns, rec.mtime_ns))
+
+    @staticmethod
+    def _restore_owner(p: Path, rec: _InputBackup) -> None:
+        """Under sudo a recreated file is root's. Give away only the restored file itself, not a link to another."""
+        now = os.lstat(p)
+        if (now.st_uid, now.st_gid) == rec.owner:
+            return
+        with open(os.open(p, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
+            st = os.fstat(handle.fileno())
+            if rec.sha256 is None:
+                ours = (st.st_dev, st.st_ino) == rec.inode
+            else:
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                ours = digest.hexdigest() == rec.sha256
+            if ours:
+                os.fchown(handle.fileno(), *rec.owner)
 
     def _restore_link(self, p: Path, target: str) -> None:
         try:

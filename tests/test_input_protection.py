@@ -147,6 +147,29 @@ class RestoreTests(InputProtectionCase):
         self.assertEqual(self.guards(), [])
         self.assertEqual(self.stderr.getvalue(), "")
 
+    @unittest.skipUnless(os.getuid() == 0, "only root can give files away")
+    def test_input_restored_by_root_still_belongs_to_the_user(self):
+        # `sudo cpu-xray hunt`: a recreated file must not become root's.
+        os.chown(self.input, 1234, 2345)
+        self.input.chmod(0o4750)
+        for body in ('rm "$1"', 'cp "$1" t; printf x >> t; mv t "$1"', 'chown 0:0 "$1"; printf x >> "$1"'):
+            with self.subTest(body=body):
+                self.assertIn("was restored", self.hunt_error(body))
+                st = self.input.stat()
+                self.assertEqual((st.st_uid, st.st_gid, st.st_mode & 0o7777), (1234, 2345, 0o4750))
+
+    def test_read_only_input_stays_read_only_when_its_restore_fails(self):
+        self.input.chmod(0o444)
+        with mock.patch.object(autopilot.shutil, "copy2", side_effect=shutil.copy2) as copy2:
+            with _ProtectedInputs([self.input], set()) as guard:
+                self.input.chmod(0o644)
+                self.input.write_bytes(b"x")
+                self.input.chmod(0o444)
+                copy2.side_effect = OSError(28, "No space left on device")
+                guard.restore_all()
+        self.assertIn("could NOT be restored", guard.outcome(self.input))
+        self.assertEqual(self.input.stat().st_mode & 0o777, 0o444)
+
     def test_contents_replaced_by_a_restore_are_kept(self):
         # An edit the user saves while the workload runs looks exactly like a change by the workload.
         message = self.hunt_error('printf "edited meanwhile" > "$1"')
