@@ -86,7 +86,7 @@ def host_failure(response: Any) -> str | None:
         return "no probe response"
     kind = response.get("error_kind")
     if kind in _HOST_ERROR_KINDS or response.get("skipped_busy_lock") or response.get("reachable") is False \
-            or response.get("returncode") == 255:  # 255: ssh itself failed
+            or response.get("runner_started") is False or response.get("returncode") == 255:  # 255: ssh itself failed
         detail = response.get("error") or response.get("lock_status") or response.get("quiet_marker")
         return f"{kind or 'unreachable'}: {detail or 'worker busy'}"
     return None
@@ -797,7 +797,11 @@ def run_probe_local(
     global _LAST_OWNED_GPU_PROBE_END_MONO
     eff_lock_sh = _resolve_default_lock_sh() if lock_sh is None else lock_sh
     try:
-        runner = build_local_runner_binary()
+        try:
+            runner = build_local_runner_binary()
+        except _ProbeFailure as exc:
+            exc.result["runner_started"] = False
+            raise
         if payload.get("mode") in ("reflect", "device_info"):
             return _local_result(runner, payload, 20)
         if require_free_lock and not os.environ.get("INKLING_GPU_LOCK_HELD"):
@@ -1149,6 +1153,8 @@ fi
             exc.result["error_kind"] = "cache_integrity"
         elif exc.result.get("returncode") == 123:
             exc.result["error_kind"] = "cleanup"
+        if exc.result["error_kind"] == "exit" and "XRAY_RUNNER=" not in exc.result["error"]:
+            exc.result["runner_started"] = False  # the script ended before that line
         return exc.result
     except KeyboardInterrupt:
         return {"ok": False, "error_kind": "interrupt", "error": "Probe interrupted"}

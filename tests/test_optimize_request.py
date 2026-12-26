@@ -241,6 +241,8 @@ class OptimizeRequestTests(unittest.TestCase):
             ({"ok": False, "error_kind": "unavailable", "error": "no unlocked Metal worker reachable"}, "no unlocked"),
             ({"ok": False, "error_kind": "lock", "skipped_busy_lock": True, "lock_status": "held by eval"}, "held by eval"),
             ({"ok": False, "error_kind": "exit", "returncode": 255, "error": "connection closed"}, "connection closed"),
+            ({"ok": False, "error_kind": "exit", "returncode": 1, "error": "xcrun: error: invalid active developer path",
+              "runner_started": False}, "developer path"),
             (broken_baseline, "GPU lost"),
         ):
             with self.subTest(response=response):
