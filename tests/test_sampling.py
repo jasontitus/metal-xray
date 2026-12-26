@@ -103,6 +103,14 @@ Total number in stack:
         self.assertEqual((rows["helper"].exclusive_pct, rows["helper"].probable_pct), (80, 0))
         self.assertEqual((rows["helper"].top_caller, rows["helper"].source_location), ("outer", "bench.c:7"))
 
+    def test_helper_inlined_in_several_places_keeps_its_name(self):
+        via_step = [self.helper[0], "step (in bench) (bench.c:20)", self.helper[1]]
+        for chains in ((self.helper, via_step), (via_step, self.helper)):
+            with self.subTest(chains=chains):
+                rows = self.merged_leaf("0x100000008,0x10000000c", dict(zip(("0x100000008", "0x10000000c"), chains)))
+                self.assertEqual((rows["helper"].exclusive_pct, rows["helper"].probable_pct), (80, 0))
+                self.assertEqual(rows["helper"].top_caller, "outer")
+
     def test_leaf_inside_one_inlined_helper_is_still_named_after_it(self):
         same = ["helper (in bench) (bench.c:8)", "outer (in bench) (bench.c:32)"]
         chains = {"0x100000008": self.helper, "0x10000000c": same}

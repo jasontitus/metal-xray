@@ -1767,7 +1767,8 @@ def _render_turn1_brief(session: dict[str, Any]) -> str:
         lines.append("|---:|---|---|---:|---:|---|---|")
         for idx, h in enumerate(session["hotspots"][:8], start=1):
             loc = h.get("source_location") or "?"
-            note = f" (probable: {h['probable_pct']:.1f}%)" if h.get("probable_pct") else ""
+            note = (f" (probable: up to {h['probable_pct']:.1f}% may belong to the function around it)"
+                    if h.get("probable_pct") else "")
             lines.append(
                 f"| {idx} | `{h['function']}`{note} | `{h.get('binary') or '?'}` | {h['exclusive_pct']:.1f}% | "
                 f"{_fmt_factor(h.get('amdahl_speedup_if_2_0x'))} | `{loc}` | `{h.get('top_caller') or '?'}` |"
