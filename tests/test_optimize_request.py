@@ -233,6 +233,16 @@ class OptimizeRequestTests(unittest.TestCase):
         self.assertEqual((code, errors), (0, ""))
         self.assertEqual(report["best_winner"]["label"], "t1_r2")
 
+    def test_same_compiled_kernel_takes_only_one_finalist_slot(self):
+        self.compile = self.compile_with_provenance
+        slow = [kernel(f"threadgroup_barrier(mem_flags::mem_device); float {name} = s[0]; out[tid] = {name} * a[tid];")
+                for name in ("x", "y")]
+        self.replies = [f"```metal\n{code}\n```" for code in (*slow, FASTER)]
+        code, report, errors = self.optimize("--k", "3", "--concurrency", "1", "--max-finalists", "2")
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual([row["status"] for row in report["turns"][0]["rollouts"]],
+                         ["compiled_unique", "duplicate_compiled_air_skipped", "compiled_unique"])
+
     def test_renamed_kernel_is_repaired_in_the_next_turn(self):
         self.compile = compile_to_air
         self.replies = [f"```metal\n{kernel('out[tid] = s[0] * a[tid];', name='other')}\n```", f"```metal\n{FASTER}\n```"]

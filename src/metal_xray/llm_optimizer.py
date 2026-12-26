@@ -35,7 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .air_analyzer import compile_msl_to_air, parse_air_llvm_ir
+from .air_analyzer import _PROVENANCE_PREFIX, compile_msl_to_air, parse_air_llvm_ir
 from .autotuner import host_failure
 from .chip_profiles import resolve_chip_profile
 from .cost_model import evaluate_kernel_cost, render_turn1_guardrails
@@ -611,7 +611,9 @@ def run_lazy_best_of_k_metal_optimization(
 
             est_cost_us = float("inf")
             if ir_txt:
-                air_hash = hashlib.sha256(ir_txt.encode("utf-8")).hexdigest()
+                # The first line of compiled AIR names the source, which is different for every candidate.
+                air_text = ir_txt.split("\n", 1)[1] if ir_txt.startswith(_PROVENANCE_PREFIX) else ir_txt
+                air_hash = hashlib.sha256(air_text.encode("utf-8")).hexdigest()
                 if air_hash in seen_air_hashes:
                     rec["status"] = "duplicate_compiled_air_skipped"
                     rollout_records.append(rec)
