@@ -179,6 +179,16 @@ pub fn kernel(inp: &[u8], out: &mut [u8]) -> usize {
         self.assertTrue(result.parity_passed, result.diagnostic_summary)
         self.assertEqual(result.cases_passed, [name for name, _ in REGIMES])
 
+    @unittest.skipUnless(shutil.which("rustc"), "rustc required")
+    def test_rust_file_with_inner_docs_and_attributes_compiles(self):
+        head = "//! Copies bytes.\n#![no_std]\n#![forbid(unsafe_code)]\n#![allow(dead_code)]\n"
+        result = self.diff(head + RUST_COPY, head + RUST_COPY, "rs")
+        self.assertTrue(result.parity_passed, result.diagnostic_summary)
+        self.assertEqual(result.cases_passed, [name for name, _ in REGIMES])
+        # The attributes still apply to the file.
+        unsafe = head + RUST_COPY.replace("inp.len()\n", "unsafe { inp.len() }\n")
+        self.assertEqual(self.diff(RUST_COPY, unsafe, "rs").bug_category, "CANDIDATE_COMPILE_ERROR")
+
     @unittest.skipUnless(shutil.which("clang"), "clang required")
     def test_candidate_timeout_does_not_prevent_next_candidate(self):
         hang = C_COPY.replace("for (size_t i = 0; i < n; i++) out[i] = inp[i];", "for (;;) { __asm__ __volatile__(\"\" ::: \"memory\"); }")

@@ -292,7 +292,7 @@ def _synthesize_rust_diff_driver(function_name: str, abi: str, output_capacity: 
         bench = f"sink = sink.wrapping_add(implementation::{function_name}(std::hint::black_box(&inp), std::hint::black_box(&mut out)) as u64);"
     benchmark_cases = 4 if abi == "byte_reduce" else 1
     return f"""
-mod implementation {{ include!("implementation.rs"); }}
+mod implementation;
 static CASES: &[(&str, &[u8])] = &[{cases}];
 fn probe_ex(name: &str, raw_inp: &[u8], cap: usize, fill: u8, in_off: usize, out_off: usize, emit: bool) -> Result<(usize, u64, Vec<u8>), String> {{
     let mut in_buf = vec![0xDEu8; raw_inp.len().checked_add(96).ok_or("CAPACITY_OVERFLOW")?];
