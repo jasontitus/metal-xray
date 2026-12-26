@@ -2253,7 +2253,8 @@ def _run_case(argv: list[str], *, cwd: Path, stdin_path: str | None, timeout_s: 
 
 def _record_cases(raw_cases: list[str], *, primary_args: list[str], frozen_exe: Path, work_cwd: Path,
                   stdin_path: str | None, timeout_s: float, primary_outputs: list[Path],
-                  scratch: Path, verify_cmd: str | None = None) -> list[dict[str, Any]]:
+                  explicit_outputs: list[Path], scratch: Path,
+                  verify_cmd: str | None = None) -> list[dict[str, Any]]:
     """Run each `--case` twice on the frozen baseline and record what parity checks need."""
     records: list[dict[str, Any]] = []
     seen = {tuple(primary_args)}
@@ -2270,7 +2271,9 @@ def _record_cases(raw_cases: list[str], *, primary_args: list[str], frozen_exe: 
         if collisions:
             raise ValueError(f"--case #{index} ({raw}) writes the primary command's output {collisions[0]}; "
                              "give it a different output path")
-        _clean_files(primary_outputs)
+        _clean_files([*primary_outputs, *explicit_outputs])
+        # `--output-file` paths are written whether or not a case names them.
+        candidates += [p for p in explicit_outputs if p not in candidates]
         before = _snapshot_paths(candidates)
         for path in flagged:
             if before[path][0]:
@@ -2282,7 +2285,7 @@ def _record_cases(raw_cases: list[str], *, primary_args: list[str], frozen_exe: 
                 for attempt in range(2):
                     if attempt == 1:
                         # Record only paths the baseline really created (not inputs a failing case named).
-                        created = [p for p in created if os.path.lexists(p)]
+                        created = [p for p in created if p in explicit_outputs or os.path.lexists(p)]
                     run = _run_case(argv, cwd=work_cwd, stdin_path=stdin_path, timeout_s=timeout_s, outputs=created,
                                     stdout_path=scratch / f"case_{index}_{attempt}.out", exe_paths=(str(frozen_exe),))
                     if "error" in run:
@@ -2307,12 +2310,13 @@ def _record_cases(raw_cases: list[str], *, primary_args: list[str], frozen_exe: 
             if first["stdout_sha256"] != second["stdout_sha256"] or first["output_files"] != second["output_files"]:
                 raise ValueError(f"--case #{index} ({raw}) produces different output on two baseline runs "
                                  "(times, PIDs, addresses?): make it deterministic or drop it")
+            written = [p for p in created if os.path.lexists(p)]
             if verify_cmd and first["exit_code"] == 0:
                 v_ok, v_err, _ = _run_verify_oracle(
                     verify_cmd, timeout_s=timeout_s, cwd=work_cwd,
                     cand_stdout=scratch / f"case_{index}_1.out",
                     case_kind="recorded", case_index=index, case_args=raw,
-                    output_files=created,
+                    output_files=written,
                 )
                 if not v_ok:
                     raise ValueError(f"--case #{index} ({raw}) baseline {v_err}")
@@ -2327,9 +2331,14 @@ def _record_cases(raw_cases: list[str], *, primary_args: list[str], frozen_exe: 
             "stderr_sha256": first["stderr_sha256"] if first["exit_code"] != 0 else None,
             "stderr_stable": first["stderr_sha256"] == second["stderr_sha256"],
             "output_files": [{"path": p, "sha256": h} for p, h in sorted(first["output_files"].items())],
-            "created_outputs": [str(p) for p in created],
+            "created_outputs": [str(p) for p in written],
         })
     return records
+
+
+def _explicit_outputs(session: dict[str, Any]) -> list[Path]:
+    """`hunt --output-file` paths; sessions recorded before they were stored have none."""
+    return [Path(p) for p in session.get("explicit_outputs") or []]
 
 
 def _check_cases(session: dict[str, Any], *, cand_exe: str, work_cwd: Path, stdin_path: str | None,
@@ -2348,17 +2357,19 @@ def _check_cases(session: dict[str, Any], *, cand_exe: str, work_cwd: Path, stdi
     for index, case in enumerate(cases, start=1):
         label = f"case #{index} ({case['raw']})"
         outputs = [Path(p) for p in case.get("created_outputs") or []]
+        # Includes `--output-file` paths this case's baseline did not write: the candidate must not either.
+        tracked = [*outputs, *(p for p in _explicit_outputs(session) if p not in outputs)]
         _clean_files(primary_outputs)
         out = scratch / f"case_{index}_cand.out"
         base_out = scratch / f"case_{index}_base.out"
         cand_argv = [cand_exe, *case["args"]]
         case_cands, _, _ = _candidate_output_paths(cand_argv, work_cwd, None)
-        case_explicit = set(outputs) | set(primary_outputs)
+        case_explicit = set(tracked) | set(primary_outputs)
         case_pre = _snapshot_paths(case_cands)
         try:
             with _ProtectedInputs(case_cands, case_explicit) as case_guard:
                 run = _run_case(cand_argv, cwd=work_cwd, stdin_path=stdin_path, timeout_s=timeout_s,
-                                outputs=outputs, stdout_path=out, exe_paths=(cand_exe, frozen))
+                                outputs=tracked, stdout_path=out, exe_paths=(cand_exe, frozen))
                 case_post = _snapshot_paths(case_cands)
                 for p_in in case_cands:
                     if case_pre[p_in][0] and p_in not in case_explicit:
@@ -2388,7 +2399,7 @@ def _check_cases(session: dict[str, Any], *, cand_exe: str, work_cwd: Path, stdi
                         return f"{label}: candidate stdout differs from the frozen baseline", summary
                 else:
                     base = _run_case([frozen, *case["args"]], cwd=work_cwd, stdin_path=stdin_path,
-                                     timeout_s=timeout_s, outputs=outputs, stdout_path=base_out,
+                                     timeout_s=timeout_s, outputs=tracked, stdout_path=base_out,
                                      exe_paths=(frozen,))
                     if "error" in base:
                         return f"{label}: frozen baseline {base['error']}", summary
@@ -2436,7 +2447,7 @@ def _check_cases(session: dict[str, Any], *, cand_exe: str, work_cwd: Path, stdi
         finally:
             base_out.unlink(missing_ok=True)
             out.unlink(missing_ok=True)
-            _clean_files(outputs)
+            _clean_files(tracked)
         summary["checked"] += 1
     return None, summary
 
@@ -2647,7 +2658,7 @@ def hunt_command(
         case_records = _record_cases(
             list(cases or []), primary_args=list(argv[1:]), frozen_exe=frozen_exe, work_cwd=work_cwd,
             stdin_path=frozen_stdin, timeout_s=timeout_seconds, primary_outputs=clean_outputs,
-            scratch=base_dir, verify_cmd=verify_cmd)
+            explicit_outputs=sorted(explicit_outs), scratch=base_dir, verify_cmd=verify_cmd)
 
         # 3. Profile live hotspots on the frozen baseline.
         hotspot_report = discover_hotspots_live(
@@ -2817,6 +2828,7 @@ def hunt_command(
             "git_head_at_start": git_head,
             "initial_untracked": init_untracked,
             "clean_outputs": [str(p) for p in clean_outputs],
+            "explicit_outputs": [str(p) for p in sorted(explicit_outs)],
             "output_files": recorded_outputs,
             "profile_mode": profile_mode,
             "saved_profile": saved_profile,
@@ -4476,7 +4488,9 @@ def _confirm_session_locked(
         _reject_known_destructive_argv(
             [str(session["original_argv"][0]), *extra_args], context=f"held-out #{idx}", cwd=work_cwd
         )
-        ho_cands, _, ho_flagged = _candidate_output_paths(ho_base_argv, work_cwd, None)
+        ho_explicit = _explicit_outputs(session)
+        ho_cands, _, ho_flagged = _candidate_output_paths(ho_base_argv, work_cwd, [str(p) for p in ho_explicit])
+        _clean_files(ho_explicit)
         ho_pre = _snapshot_paths(ho_cands)
         for fp in ho_flagged:
             if ho_pre[fp][0]:
@@ -4484,7 +4498,7 @@ def _confirm_session_locked(
 
         b_out_f = confirm_dir / f"ho_{idx}_base_stdout.bin"
         c_out_f = confirm_dir / f"ho_{idx}_cand_stdout.bin"
-        ho_clean: list[Path] = []
+        ho_clean: list[Path] = list(ho_explicit)
         ho_out_hashes: dict[Path, str] = {}
         ho_parity = False
         ho_parity_err: str | None = None
@@ -4518,7 +4532,8 @@ def _confirm_session_locked(
                 for p in ho_cands:
                     if not ho_pre[p][0] and ho_post[p][0] and not ho_post[p][4]:
                         ho_out_hashes[p] = _sha256(p)
-                        ho_clean.append(p)
+                        if p not in ho_clean:
+                            ho_clean.append(p)
 
                 if bs.timed_out or bs.exit_code != 0:
                     ho_err = f"held-out baseline failed (exit={bs.exit_code}, timed_out={bs.timed_out})"
@@ -4579,6 +4594,10 @@ def _confirm_session_locked(
                                     ho_err = f"held-out candidate output differs: {p}"
                                     files_ok = False
                                     break
+                            for p in ho_explicit:
+                                if files_ok and p not in ho_out_hashes and os.path.lexists(p):
+                                    ho_err = f"held-out candidate output differs: {p} (the baseline does not write it)"
+                                    files_ok = False
                         verify_ok = True
                         existing_rec = (
                             next(
@@ -4603,7 +4622,7 @@ def _confirm_session_locked(
                             v_ok, v_err, ho_verify_rec = _run_verify_oracle(
                                 effective_verify, timeout_s=timeout_seconds, cwd=work_cwd, cand_stdout=c_out_f,
                                 case_kind=item_kind, case_index=case_ord, case_args=raw_args,
-                                output_files=ho_clean, base_stdout=b_out_f,
+                                output_files=list(ho_out_hashes), base_stdout=b_out_f,
                             )
                             confirm_verify_records.append(ho_verify_rec)
                             if not v_ok:
@@ -4613,7 +4632,7 @@ def _confirm_session_locked(
                         elif stdout_ok and files_ok and (allow_different_output or effective_verify):
                             ho_verify_rec = {
                                 "kind": item_kind, "index": case_ord, "args": raw_args,
-                                "output_files": [str(p) for p in ho_clean],
+                                "output_files": [str(p) for p in ho_out_hashes],
                                 "verified": False, "passed": None, "reason": "oracle_disabled_for_cases",
                             }
                             confirm_verify_records.append(ho_verify_rec)
