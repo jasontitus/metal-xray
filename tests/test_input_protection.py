@@ -17,7 +17,13 @@ import unittest
 from unittest import mock
 
 from cpu_xray import autopilot
-from cpu_xray.autopilot import _ProtectedInputs, confirm_session, hunt_command, iterate_session
+from cpu_xray.autopilot import (
+    _candidate_output_paths,
+    _ProtectedInputs,
+    confirm_session,
+    hunt_command,
+    iterate_session,
+)
 
 ORIGINAL = b"the user's only copy\n"
 
@@ -80,6 +86,7 @@ class RestoreTests(InputProtectionCase):
         # The directory names each original, for whoever finds it later.
         manifest = json.loads((backup.parent / "manifest.json").read_text(encoding="utf-8"))
         self.assertIn({"original": str(self.input), "backup": str(backup)}, manifest["files"])
+        self.assertEqual(manifest["symlinks"], [])
         self.assertIn(str(backup), self.stderr.getvalue())
 
     def test_restore_all_returns_only_what_it_restored(self):
@@ -245,6 +252,59 @@ class LargeInputTests(InputProtectionCase):
             self.input.chmod(0o600)
             self.assertEqual(guard.restore_all(), [self.input])
         self.assertEqual(self.input.stat().st_mode & 0o777, 0o644)
+
+
+class SymlinkedInputTests(InputProtectionCase):
+    def setUp(self):
+        super().setUp()
+        self.link = self.work / "link.bin"
+        self.link.symlink_to("data.bin")
+
+    def test_write_through_a_symlink_is_caught_and_undone(self):
+        message = self.hunt_error('printf corrupted > "$1"', "link.bin")
+        self.assertIn(f"modified pre-existing file `{self.input}`", message)
+        self.assertIn("was restored", message)
+        self.assertEqual(self.input.read_bytes(), ORIGINAL)
+        self.assertEqual(os.readlink(self.link), "data.bin")
+
+    def test_replaced_or_deleted_symlink_is_put_back(self):
+        for body in ('rm "$1"', 'cp "$1" t; mv t "$1"', 'rm "$1"; mkdir "$1"', 'ln -sfn tool "$1"'):
+            with self.subTest(body=body):
+                message = self.hunt_error(body, "link.bin")
+                self.assertIn("was restored", message)
+                self.assertEqual(os.readlink(self.link), "data.bin")
+                self.assertEqual(self.input.read_bytes(), ORIGINAL)
+
+    def test_chain_of_symlinks_in_another_directory(self):
+        far = self.root / "far"
+        far.mkdir()
+        real = far / "real.bin"
+        real.write_bytes(ORIGINAL)
+        (far / "hop").symlink_to("real.bin")
+        (self.work / "chain").symlink_to(far / "hop")
+        message = self.hunt_error('printf corrupted > "$1"', "chain")
+        self.assertIn(str(real), message)
+        self.assertEqual(real.read_bytes(), ORIGINAL)
+
+    def test_target_is_never_listed_as_an_output(self):
+        candidates, explicit, flagged = _candidate_output_paths(["./tool", "link.bin"], self.work, None)
+        self.assertIn(self.input, candidates)
+        self.assertEqual((explicit, flagged), (set(), set()))
+        session = hunt_command([self.tool('cat "$1"'), "link.bin"], output=self.root / "session", cwd=self.work,
+                               sample_seconds=1)["session"]
+        self.assertEqual(session["clean_outputs"], [])
+        self.assertEqual(self.input.read_bytes(), ORIGINAL)
+
+    def test_output_through_a_dangling_symlink_is_tracked(self):
+        (self.work / "out").symlink_to("made.bin")
+        session = hunt_command([self.tool('cat "$1" > "$2"'), "data.bin", "out"], output=self.root / "session",
+                               cwd=self.work, sample_seconds=1)["session"]
+        self.assertEqual(session["clean_outputs"], [str(self.work / "made.bin")])
+        self.assertEqual([p.name for p in sorted(self.work.iterdir())], ["data.bin", "link.bin", "out", "tool"])
+
+    def test_devices_and_descriptors_are_not_followed(self):
+        candidates, _, _ = _candidate_output_paths(["./tool", "/dev/stdin", "/dev/fd/0"], self.work, None)
+        self.assertFalse([p for p in candidates if p.parts[1] != "dev"])
 
 
 @unittest.skipUnless(shutil.which("git"), "needs git")

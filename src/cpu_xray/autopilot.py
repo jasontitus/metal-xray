@@ -254,10 +254,24 @@ def _assert_not_symlink_path(path: Path, *, label: str) -> None:
         raise ValueError(f"{label} must not be a symlink: {path}")
 
 
+def _symlink_target(path: Path) -> Path | None:
+    """The file a workload really reads or writes through a symlink, whether or not it exists yet."""
+    if path.parts[1:2] in (("dev",), ("proc",)) or not path.is_symlink():
+        return None
+    try:
+        target = Path(os.path.realpath(path))
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return target
+    except OSError:
+        return None
+    return target if stat.S_ISREG(st.st_mode) else None
+
+
 def _candidate_output_paths(
     argv: list[str], cwd: Path, explicit: list[str] | None,
 ) -> tuple[list[Path], set[Path], set[Path]]:
-    """Collect candidate output paths without following symlinks.
+    """Collect candidate output paths. A symlink stays itself; the file it points to is listed after it.
 
     Returns ``(all_candidates, explicit_user_outputs, flag_designated_outputs)``.
     """
@@ -277,9 +291,10 @@ def _candidate_output_paths(
             explicit_set.add(full)
         if is_flagged:
             flagged_set.add(full)
-        if full not in seen:
-            seen.add(full)
-            candidates.append(full)
+        for path in (full, _symlink_target(full)):
+            if path is not None and path not in seen:
+                seen.add(path)
+                candidates.append(path)
 
     for item in explicit or []:
         add(item, is_explicit=True)
@@ -348,7 +363,7 @@ def _clean_files(paths: list[Path]) -> None:
 _MAX_PROTECTED_INPUT_COPY_BYTES = 256 * 1024 * 1024
 _INPUT_PROTECTION_LIMITATION = (
     "Static argv path inspection only covers positional file arguments and standard -o/--output flags; "
-    "pre-existing regular inputs up to 256 MiB are copied in full (larger inputs use a same-directory hardlink "
+    "pre-existing regular inputs, and the files symlinked inputs point to, up to 256 MiB are copied in full (larger inputs use a same-directory hardlink "
     "backup that recovers unlinks/renames, not in-place byte overwrites, which are reported as not restored), and "
     "files discovered indirectly via config files, environment variables, directory traversal, or hardcoded paths are not backed up. "
     "Use disposable copies and keep-original flags (-k / -o) for arbitrary commands."
@@ -618,6 +633,7 @@ class _ProtectedInputs:
         self._stage: Path | None = None
         self._sibling_links: list[Path] = []
         self._backups: dict[Path, _InputBackup] = {}
+        self._links: dict[Path, str] = {}
         self._restoring = False
         self._restore_done = False
         self._restored: set[Path] = set()
@@ -635,9 +651,11 @@ class _ProtectedInputs:
                 st = os.lstat(p)
             except FileNotFoundError:
                 continue
-            if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode):
+            if stat.S_ISLNK(st.st_mode):
+                self._links[p] = os.readlink(p)
+            elif stat.S_ISREG(st.st_mode):
                 to_protect.append((p, st))
-        if not to_protect:
+        if not to_protect and not self._links:
             return self
         self._stage = Path(tempfile.mkdtemp(prefix="cpu-xray-input-guard-"))
         try:
@@ -655,7 +673,7 @@ class _ProtectedInputs:
             _write_json_atomic(self._stage / "manifest.json", {"files": [
                 {"original": str(p), "backup": str(rec.backup)}
                 for p, rec in self._backups.items() if rec.backup is not None
-            ]})
+            ], "symlinks": [{"original": str(p), "target": target} for p, target in self._links.items()]})
         except BaseException:
             self._discard_backups()
             raise
@@ -681,6 +699,8 @@ class _ProtectedInputs:
         return None
 
     def changed_content(self, path: Path) -> bool:
+        if path in self._links:
+            return not path.is_symlink() or os.readlink(path) != self._links[path]
         rec = self._backups.get(path)
         if rec is None:
             return False
@@ -716,6 +736,16 @@ class _ProtectedInputs:
                 self._failed[p] = reason
             else:
                 self._failed.pop(p, None)
+                self._restored.add(p)
+                restored.append(p)
+        for p, target in self._links.items():
+            if not self.changed_content(p):
+                continue
+            try:
+                self._restore_link(p, target)
+            except OSError as exc:
+                self._failed[p] = f"{exc.strerror or exc}; it was a symbolic link to {target}"
+            else:
                 self._restored.add(p)
                 restored.append(p)
         self._restoring = False
@@ -790,6 +820,21 @@ class _ProtectedInputs:
             os.chmod(p, stat.S_IMODE(rec.mode))
             os.utime(p, ns=(rec.atime_ns, rec.mtime_ns))
 
+    def _restore_link(self, p: Path, target: str) -> None:
+        try:
+            st: os.stat_result | None = os.lstat(p)
+        except (FileNotFoundError, NotADirectoryError):
+            st = None
+        self._make_way(p, st)
+        assert self._stage is not None
+        link = p.parent / f".{self._stage.name}-{p.name}.restore"
+        os.symlink(target, link)
+        try:
+            os.replace(link, p)
+        except BaseException:
+            link.unlink(missing_ok=True)
+            raise
+
     def _make_way(self, p: Path, st: os.stat_result | None) -> None:
         """Keep a copy of changed contents, and remove whatever a file cannot simply replace."""
         if st is None:
@@ -797,7 +842,7 @@ class _ProtectedInputs:
         elif stat.S_ISREG(st.st_mode):
             # The change may be an edit the user saved during the run: never throw it away unseen.
             assert self._stage is not None
-            kept = self._stage / f"in_{list(self._backups).index(p)}.after"
+            kept = self._stage / f"in_{[*self._backups, *self._links].index(p)}.after"
             if 0 < st.st_size <= _MAX_PROTECTED_INPUT_COPY_BYTES:
                 try:
                     shutil.copy2(p, kept)
