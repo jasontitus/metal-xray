@@ -146,7 +146,7 @@ class StreamXrayTests(unittest.TestCase):
 <row><start>2000000</start><duration>3000000</duration><syscall fmt="pread"/>
 <process fmt="engine (42)"><pid id="p42">42</pid></process></row></node></trace-query-result>"""
 
-    def _xctrace_stream_profile(self, directory, *, target=None, status=0, saved=True):
+    def _xctrace_stream_profile(self, directory, *, target=None, status=0, saved=True, timeline=None):
         """stream-profile --xctrace with stand-ins for Xcode, the engine and its manifest."""
         output = Path(directory) / "out"
         target = target or {"pid": 42, "exit_status": "0", "termination_reason": "exit(0)", "name": "engine",
@@ -157,6 +157,8 @@ class StreamXrayTests(unittest.TestCase):
             self.xctrace_calls.append(command)
             if saved:
                 Path(command[command.index("--output") + 1]).mkdir()
+            if timeline is not None:
+                (output / "timeline.jsonl").write_text(timeline, encoding="utf-8")
             return SimpleNamespace(wait=lambda timeout=None: status, returncode=status, pid=123)
 
         def run(command, **kwargs):
@@ -164,12 +166,12 @@ class StreamXrayTests(unittest.TestCase):
             return SimpleNamespace(returncode=0, stderr="",
                                    stdout=self.SYSCALL_XML if '"syscall"' in command[-1] else "")
 
-        manifest = {"launch": {"env": {}}, "engine": "mlx-serve", "backend": "metal"}
+        manifest = {"launch": {"env": {}}, "engine": "sushi" if timeline else "mlx-serve", "backend": "metal"}
         with patch.dict(stream_xray.os.environ, {}, clear=True), \
                 patch.object(stream_xray.sys, "platform", "darwin"), \
                 patch.object(stream_xray.shutil, "which", return_value="/usr/bin/xcrun"), \
                 patch.object(stream_xray.engine, "_manifest",
-                             return_value=(manifest, ["/bin/engine"], Path("/tmp"), "sha", None, [])), \
+                             return_value=(manifest, ["/bin/engine", "--model", "pack"], Path("/tmp"), "sha", None, [])), \
                 patch.object(stream_xray, "_sha", return_value="sha"), \
                 patch.object(stream_xray, "_launched_process", return_value=target), \
                 patch.object(stream_xray.subprocess, "Popen", side_effect=popen), \
@@ -212,6 +214,22 @@ class StreamXrayTests(unittest.TestCase):
         message = next(row["message"] for row in report["findings"] if row["category"] == "cpu_stall")
         self.assertIn("(top: cpu.draft 20.0 ms", message)
         self.assertEqual(next(iter(report["cpu"])), "cpu.gpu_wait_pass")  # The table still lists every event.
+
+    def test_crashed_target_is_a_failure_although_xctrace_succeeded(self):
+        target = {"pid": 42, "exit_status": "0", "termination_reason": "exit(0)", "name": "engine",
+                  "end_reason": None, "duration_ns": 10_000_000}
+        crashed = {**target, "exit_status": "139", "termination_reason": "signal(SIGSEGV)"}
+        limited = {**target, "exit_status": None, "termination_reason": None, "end_reason": "Time limit reached"}
+        for timeline in (None, self._sample_events_jsonl()):
+            with self.subTest(timeline=timeline is not None):
+                with tempfile.TemporaryDirectory() as directory:
+                    with self.assertRaisesRegex(ValueError, r"did not exit cleanly \(signal\(SIGSEGV\)\); see run.log"):
+                        self._xctrace_stream_profile(directory, target=crashed, timeline=timeline)
+                for usable in (target, limited):
+                    with tempfile.TemporaryDirectory() as directory:
+                        report = self._xctrace_stream_profile(directory, target=usable, timeline=timeline)
+                        self.assertTrue(report["ok"])
+                        self.assertEqual(report.get("xctrace_duration_ms"), 10.0 if timeline else None)
 
     def test_leading_trailing_stalls_strict_pid_and_validation_guards(self):
         # 1) Leading SSD stall [0, 8ms] -> GPU pass [8ms, 10ms] -> trailing CPU verify_build [10ms, 15ms]

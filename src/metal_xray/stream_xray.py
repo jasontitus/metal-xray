@@ -1118,30 +1118,32 @@ def stream_profile(
         if original.resolve(strict=True) != resolved or _sha(resolved) != digest:
             raise ValueError("declared artifact changed during stream profile")
 
-    if proc.returncode:
-        # xctrace can save a usable trace and still exit non-zero when it stops
-        # the target at --time-limit; any other failure stays one.
+    target: dict[str, Any] = {}
+    if use_xctrace and trace_path.exists():
+        # The exit status is xctrace's own. It can save a usable trace and still exit non-zero when
+        # it stops the target at --time-limit, and it can exit with 0 after the target crashed.
         try:
-            stopped = _stopped_at_time_limit(_launched_process(trace_path, out))
+            target = _launched_process(trace_path, out)
         except ValueError as exc:
-            raise ValueError(f"{failed} ({exc})") from exc
-        if not stopped:
-            raise ValueError(failed)
+            if proc.returncode:
+                raise ValueError(f"{failed} ({exc})") from exc
+            raise
+        clean_exit = (target["exit_status"] == "0"
+                      and (target["termination_reason"] or "").strip() == "exit(0)")
+        if not _stopped_at_time_limit(target):
+            if proc.returncode:
+                raise ValueError(failed)
+            if not clean_exit:
+                raise ValueError("stream profile target did not exit cleanly "
+                                 f"({target['termination_reason'] or target['exit_status']}); see run.log")
 
     events: list[dict[str, Any]] = []
     xctrace_duration_ms: float | None = None
     if timeline_file.is_file() and timeline_file.stat().st_size > 0:
         events = parse_timeline_jsonl(timeline_file, start_after=start_after, end_before=end_before)
-        if use_xctrace and trace_path.exists():
-            try:
-                target_meta = _launched_process(trace_path, out)
-                dur_ns_meta = int(target_meta.get("duration_ns") or 0)
-                if dur_ns_meta > 0:
-                    xctrace_duration_ms = round(dur_ns_meta / 1e6, 3)
-            except Exception:
-                pass
-    elif use_xctrace and trace_path.exists():
-        target = _launched_process(trace_path, out)
+        if target.get("duration_ns"):
+            xctrace_duration_ms = round(int(target["duration_ns"]) / 1e6, 3)
+    elif target:
         raw_xc_events: list[dict[str, Any]] = []
         max_xc_end_ns = int(target.get("duration_ns") or 0)
         for schema, fname, kind in (
