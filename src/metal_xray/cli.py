@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import threading
 from typing import Any
 
 from . import __version__
@@ -1400,6 +1403,33 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+@contextmanager
+def _termination_as_interrupt():
+    """Handle SIGTERM and a closed terminal like Ctrl-C.
+
+    Servers and native tools run in their own sessions, so the default action
+    would leave them running. Yields the list of signals that arrived. A handler
+    or an ignore (nohup) that someone else installed stays.
+    """
+    received: list[int] = []
+
+    def interrupt(signum, frame):
+        received.append(signum)
+        raise KeyboardInterrupt
+
+    replaced = []
+    if threading.current_thread() is threading.main_thread():
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(signum) == signal.SIG_DFL:
+                signal.signal(signum, interrupt)
+                replaced.append(signum)
+    try:
+        yield received
+    finally:
+        for signum in replaced:
+            signal.signal(signum, signal.SIG_DFL)
+
+
 def main(argv: list[str] | None = None) -> int:
     eff_argv = list(sys.argv[1:] if argv is None else argv)
     if eff_argv and eff_argv[0] == "stream-profile":
@@ -1413,14 +1443,15 @@ def main(argv: list[str] | None = None) -> int:
                 eff_argv[idx_a] = "--dispatch=precise"
     parser = build_parser()
     args = parser.parse_args(eff_argv)
-    try:
-        return int(args.func(args))
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
-        return 2
-    except KeyboardInterrupt:
-        print(json.dumps({"ok": False, "error": "interrupted"}), file=sys.stderr)
-        return 130
+    with _termination_as_interrupt() as received:
+        try:
+            return int(args.func(args))
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+            return 2
+        except KeyboardInterrupt:
+            print(json.dumps({"ok": False, "error": "interrupted"}), file=sys.stderr)
+            return 128 + (received[-1] if received else signal.SIGINT)
 
 
 if __name__ == "__main__":

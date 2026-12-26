@@ -639,7 +639,8 @@ If a measurement becomes thermally invalid, the entire batch is retried after
 cooldown (at most three attempts, sharing the original time/storage budgets).
 Every attempt is retained. Valid-but-slow results and correctness failures do not
 trigger retries.
-An occupied endpoint is an error, not permission to stop another process. Model
+An occupied endpoint is an error, not permission to stop another process. The run
+then stops without a receipt for that round: free the port and use `--resume`. Model
 responses cannot supply shell commands, build recipes, output paths, or acceptance
 decisions.
 

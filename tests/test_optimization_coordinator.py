@@ -1006,6 +1006,97 @@ class OptimizationCoordinatorTests(unittest.TestCase):
                 connection, _ = listener.accept()
                 connection.close()
 
+    def test_occupied_endpoint_leaves_the_round_resumable(self):
+        self.manifest.update(iterations=2, candidates_per_iteration=2)
+        self.manifest["proposer"]["concurrency"] = 1
+
+        def interrupt_on_second(prompt, result):
+            if prompt["proposal"] >= 1:
+                raise KeyboardInterrupt()
+            return result
+
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            self.manifest["proposer"]["base_url"] = "http://127.0.0.1:%d/v1" % listener.getsockname()[1]
+            self.response_override = interrupt_on_second
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_coordinator()
+            self.response_override = None
+            self.requests.clear()
+            stand_in, self.server = self.server, coordinator._OwnedServer
+            with self.assertRaisesRegex(ValueError, "already occupied.*--resume"):
+                self.run_coordinator(resume=True)
+            self.assertFalse((self.output / "round-000.json").exists())
+            self.assertFalse((self.output / "optimization.json").exists())
+            self.assertFalse(self.requests)
+            self.assertFalse(self.searches)
+        self.server = stand_in
+        report = self.run_coordinator(resume=True)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual([receipt["counts"]["ranked"] for receipt in report["rounds"]], [2, 2])
+        self.assertEqual([(r["iteration"], r["proposal"]) for r in self.requests], [(0, 1), (1, 0), (1, 1)])
+
+    def test_terminated_command_stops_the_owned_server(self):
+        script = """
+import sys, time, types
+from pathlib import Path
+from metal_xray import cli, optimization_coordinator as coordinator
+def run(manifest, output, resume=False):
+    proposer = {"base_url": "http://127.0.0.1:18080/v1", "launch": {"cwd": output, "environment": {},
+                "argv": [sys.executable, "-c", "import time; time.sleep(60)"]}}
+    coordinator.adapter._port_free = lambda endpoint: None
+    with coordinator._OwnedServer(proposer, Path(output)) as server:
+        print(server.process.pid, flush=True)
+        time.sleep(60)
+coordinator.run_optimization = run
+sys.exit(cli.main(["optimize-engine", "manifest.json", "--output", sys.argv[1]]))
+"""
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=signum):
+                directory = self.root / signum.name
+                directory.mkdir()
+                command = subprocess.Popen([sys.executable, "-c", script, str(directory)], stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, text=True,
+                                           env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+                server = None
+                try:
+                    server = int(command.stdout.readline())
+                    command.send_signal(signum)
+                    _, errors = command.communicate(timeout=20)
+                    self.assertEqual(command.returncode, 128 + signum, errors)
+                    self.assertIn("interrupted", errors)
+                    with self.assertRaises(ProcessLookupError):
+                        os.killpg(server, 0)
+                finally:
+                    if command.poll() is None:
+                        command.kill()
+                        command.communicate()
+                    if server is not None:
+                        try:
+                            os.killpg(server, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+
+    def test_termination_waits_for_the_owned_process_to_be_registered(self):
+        def interrupt(signum, frame):
+            raise KeyboardInterrupt
+
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=signum):
+                previous = signal.signal(signum, interrupt)
+                finished = False
+                try:
+                    with self.assertRaises(KeyboardInterrupt):
+                        with coordinator._defer_cancellation():
+                            os.kill(os.getpid(), signum)
+                            time.sleep(0.01)
+                            finished = True
+                    self.assertTrue(finished)
+                    self.assertIs(signal.getsignal(signum), interrupt)
+                finally:
+                    signal.signal(signum, previous)
+
     def test_real_owned_process_group_is_reaped_before_context_returns(self):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))

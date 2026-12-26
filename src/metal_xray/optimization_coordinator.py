@@ -44,8 +44,17 @@ _RESERVE = 1024 * 1024
 _MAX_EXTERNAL_ARTIFACT_BYTES = 128 * 1024**3
 
 
-class _ResumeIntegrityError(ValueError):
+class _RoundAborted(ValueError):
+    """Stop the run without a receipt, so the round can still be resumed."""
+
+
+class _ResumeIntegrityError(_RoundAborted):
     """Tampered or incompatible mid-round resume state; must abort cleanly."""
+
+
+class _EndpointOccupied(_RoundAborted):
+    """Another process holds the proposer port; no proposal was attempted."""
+
 
 class _InputIdentities:
     """Run-private digests pinned to open files and their original path bindings."""
@@ -730,7 +739,7 @@ def _http(endpoint, method, suffix, body, deadline, maximum, destination=None):
 @contextmanager
 def _defer_cancellation():
     # Python handlers only: blocked signal masks would be inherited by children.
-    signals = (signal.SIGINT, signal.SIGALRM)
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGALRM)
     previous = {signum: signal.getsignal(signum) for signum in signals}
     pending = set()
 
@@ -778,7 +787,12 @@ class _OwnedServer:
             index += 1
 
     def __enter__(self):
-        adapter._port_free(self.endpoint)
+        try:
+            adapter._port_free(self.endpoint)
+        except ValueError as exc:
+            raise _EndpointOccupied(
+                str(exc) + ". If an earlier run was killed, its proposer may still be running: stop the process on port "
+                + str(self.endpoint.port) + ", then run the same command with --resume") from exc
         launch = self.proposer["launch"]
         log_path = self._next_log_path()
         try:
@@ -1153,7 +1167,7 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline,
             digest_source = replay_candidate if replay_candidate is not None else candidate
             attempt.update(status="proposed", source_sha256=_sha(digest_source.encode()))
             return (candidate, replay_candidate)
-        except _ResumeIntegrityError:
+        except _RoundAborted:
             raise
         except _ERRORS as exc:
             attempt["errors"].append(str(exc)[:4096])
@@ -1186,7 +1200,7 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline,
                     else:
                         budget.save(req_path, request)
                     requests.append(request)
-                except _ResumeIntegrityError:
+                except _RoundAborted:
                     raise
                 except ValueError as exc:
                     attempt["errors"].append(str(exc)[:4096])
@@ -1234,7 +1248,7 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline,
                     futures = [pool.submit(generate, index) for index in range(count)]
                     candidates = [future.result() for future in futures]
                     server.timings["requests_seconds"] = time.monotonic() - requests_started
-    except _ResumeIntegrityError:
+    except _RoundAborted:
         raise
     except _ERRORS as exc:
         failure = str(exc)[:4096]
@@ -2035,7 +2049,7 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                         if not _authoritative(result):
                             receipt["search"]["published_failure"] = _published_search_failure(result)
                             receipt["errors"].append("training capture search failed: " + str(result.get("errors", []))[:4096])
-                except _ResumeIntegrityError:
+                except _RoundAborted:
                     raise
                 except _ERRORS as exc:
                     receipt["errors"].append(str(exc)[:4096])
@@ -2123,7 +2137,7 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
             if _inputs(manifest, identity_cache) != inputs:
                 raise ValueError("input identity drift before publication")
             report["ok"] = True
-        except _ResumeIntegrityError:
+        except _RoundAborted:
             raise
         except (*_ERRORS, RuntimeError) as exc:
             report.update(ok=False, confirmed_kernel_candidate=None, accepted_engine_improvement=False,
