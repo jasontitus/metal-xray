@@ -141,6 +141,25 @@ class PerfReviewRegressionTests(unittest.TestCase):
         self.assertEqual(total, 1000.0)
         self.assertEqual({e.symbol: e.exclusive_pct for e in entries}, {"heavy": 90.0, "light": 10.0})
 
+    def test_same_name_in_two_binaries_gives_two_rows(self):
+        def sample(number, *stack):
+            return f"   1/1      {number}.000000:     100 cpu-clock: \n" + "".join(
+                f"\t    {ip:x} {name} ({dso})\n" for ip, name, dso in stack) + "\n"
+        samples, mappings = linux_perf.parse_perf_script(
+            sample(1, (0x9000, "hash", "/lib/libc.so.6"), (0x1000, "main", "/w/prog"))
+            + sample(2, (0x9000, "hash", "/lib/libc.so.6"), (0x1000, "main", "/w/prog"))
+            + sample(3, (0x2000, "hash", "/w/prog"), (0x3000, "parse", "/w/prog"))
+            + sample(4, (0x5000, "py::run:/w/app.py", "/tmp/perf-1.map"))
+            + sample(5, (0x5000, "py::run:/w/app.py", "/tmp/perf-2.map")))
+        with patch.object(linux_perf, "demangle_symbols", side_effect=lambda names: {n: n for n in names}):
+            shown, _, _ = linux_perf.hotspots_from_samples(samples, mappings, include_system=True)
+            project, _, _ = linux_perf.hotspots_from_samples(samples, mappings)
+        rows = {(e.bare_name, e.binary): (e.exclusive_pct, e.inclusive_pct, e.top_caller) for e in shown}
+        self.assertEqual(rows.pop(("hash", "libc.so.6")), (40.0, 40.0, "main"))
+        self.assertEqual(rows.pop(("hash", "prog")), (20.0, 20.0, "parse"))
+        self.assertEqual([share for share, _, _ in rows.values()], [40.0])  # run() of both processes
+        self.assertIn(("hash", "prog", 20.0), [(e.bare_name, e.binary, e.exclusive_pct) for e in project])
+
     @unittest.skipUnless(shutil.which("cc") and platform.machine() in ("x86_64", "AMD64"), "x86-64 C compiler required")
     def test_rebuilt_artifact_fails_recorded_build_id_check(self):
         with tempfile.TemporaryDirectory() as d:

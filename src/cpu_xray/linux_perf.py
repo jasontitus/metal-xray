@@ -691,13 +691,18 @@ def hotspots_from_samples(
         warnings.append("DWARF_UNAVAILABLE: llvm-symbolizer returned no inline chains; build with -g for "
                         "inline-function attribution (falling back to perf symbols).")
 
+    def row_key(item: _Frame) -> tuple[str, str]:
+        # A library can define a function of the same name as the executable. One Python function in several
+        # processes has several perf maps, but its name holds the path of its file.
+        return item[0], "" if item[0].startswith("py::") else item[1]
+
     exclusive: collections.Counter = collections.Counter()
     inclusive: collections.Counter = collections.Counter()
-    callers: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
-    locations: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
-    offsets: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
-    helpers: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
-    binaries: dict[str, str] = {}
+    callers: dict[tuple, collections.Counter] = collections.defaultdict(collections.Counter)
+    locations: dict[tuple, collections.Counter] = collections.defaultdict(collections.Counter)
+    offsets: dict[tuple, collections.Counter] = collections.defaultdict(collections.Counter)
+    helpers: dict[tuple, collections.Counter] = collections.defaultdict(collections.Counter)
+    binaries: dict[tuple, str] = {}
     threads = set()
     python_weight = 0.0
     attributed_weight = 0.0
@@ -741,7 +746,7 @@ def hotspots_from_samples(
             # Native extension code (a C/Rust/Cython module) called from
             # Python: it is the hot code, so it keeps its own row; the caller
             # is the next extension frame, else the calling Python function.
-            leaf, leaf_bin, leaf_loc, _ = stack[extension]
+            leaf, leaf_bin, leaf_loc, _ = leaf_item = stack[extension]
             if extension > 0 and library_leaf is None:
                 library_leaf = stack[0][0]
             following = extension + 1
@@ -753,7 +758,7 @@ def hotspots_from_samples(
             # caller is the next Python frame, not the interpreter loop.
             python_weight += weight
             first = python_frames[0]
-            leaf, leaf_bin, _, _ = stack[first]
+            leaf, leaf_bin, _, _ = leaf_item = stack[first]
             python_path = _python_path(leaf)
             leaf_loc = (python_path, 0) if python_path else None
             library_leaf = (_INTERPRETER_LOOP.get(stack[0][0], stack[0][0]) if first > 0 else None)
@@ -767,32 +772,34 @@ def hotspots_from_samples(
                     called = stack[project - 1][0]
                     library_leaf = "(PLT call stub)" if called == "_init" else called
                     attributed_weight += weight
-            leaf, leaf_bin, leaf_loc, _ = stack[first]
+            _, leaf_bin, leaf_loc, _ = leaf_item = stack[first]
             caller = stack[first + 1][0] if len(stack) > first + 1 else "(root)"
+        leaf = row_key(leaf_item)
         exclusive[leaf] += weight
         binaries.setdefault(leaf, leaf_bin)
         if leaf_loc:
             locations[leaf][leaf_loc] += weight
         if library_leaf:
             helpers[leaf][library_leaf] += weight
-        for function, _, _, offset in stack:
-            if offset:
-                offsets[function][offset] += weight
+        for item in stack:
+            if item[3]:
+                offsets[row_key(item)][item[3]] += weight
                 break
         callers[leaf][caller] += weight
-        for function in {item[0] for item in stack}:
+        for function, binary in {row_key(item): item[1] for item in reversed(stack)}.items():
             inclusive[function] += weight
-            binaries.setdefault(function, next(item[1] for item in stack if item[0] == function))
+            binaries.setdefault(function, binary)
     ambiguous = len(threads) > 1
     if ambiguous:
         warnings.append("AMDAHL_UNAVAILABLE: samples span multiple threads/processes; CPU-sample shares are "
                         "not wall-clock leverage.")
 
-    def is_system(function: str) -> bool:
+    def is_system(function: tuple) -> bool:
         return bool(_SYSTEM_DSO_RE.match(binaries.get(function, ""))) or binaries.get(function, "").startswith("[")
 
-    demangled = demangle_symbols([name for name in set(exclusive) | set(inclusive) if not name.startswith("py::")])
-    demangled.update({name: _python_function(name) for name in set(exclusive) | set(inclusive) | set(
+    names = {key[0] for key in (*exclusive, *inclusive)}
+    demangled = demangle_symbols([name for name in names if not name.startswith("py::")])
+    demangled.update({name: _python_function(name) for name in names | set(
         caller for counter in callers.values() for caller in counter) if name.startswith("py::")})
     if attributed_weight and total:
         warnings.append(f"LIBRARY_TIME_ATTRIBUTED: {100 * attributed_weight / total:.1f}% of samples were in "
@@ -803,26 +810,27 @@ def hotspots_from_samples(
                         "functions; their exclusive share includes the native code they called (listed per row).")
     ranked = [name for name, _ in exclusive.most_common() if include_system or not is_system(name)][:top_k]
     entries = []
-    for rank, name in enumerate(ranked, 1):
-        weight = exclusive[name]
+    for rank, key in enumerate(ranked, 1):
+        name = key[0]
+        weight = exclusive[key]
         share = weight / total if total else 0.0
         s15, s20, smax = (None, None, None) if ambiguous else _compute_amdahl(share)
-        caller = callers[name].most_common(1)[0][0] if callers[name] else "(root)"
+        caller = callers[key].most_common(1)[0][0] if callers[key] else "(root)"
         nice = demangled.get(name, name)
-        source, line = locations[name].most_common(1)[0][0] if locations[name] else (None, 0)
+        source, line = locations[key].most_common(1)[0][0] if locations[key] else (None, 0)
         entries.append(HotspotEntry(
             rank=rank, symbol=name, demangled=nice, bare_name=short_symbol_leaf(nice),
-            binary=binaries.get(name, "?"),
+            binary=binaries.get(key, "?"),
             exclusive_pct=round(100 * share, 2),
-            inclusive_pct=round(min(100.0, 100 * inclusive[name] / total), 2) if total else 0.0,
-            exclusive_weight=float(weight), inclusive_weight=float(max(weight, inclusive[name])),
+            inclusive_pct=round(min(100.0, 100 * inclusive[key] / total), 2) if total else 0.0,
+            exclusive_weight=float(weight), inclusive_weight=float(max(weight, inclusive[key])),
             top_caller=demangled.get(caller, caller),
             source_location=Path(source).name + (f":{line}" if line else "") if source else None,
             source_path=source,
-            hot_offsets=[offset for offset, _ in offsets[name].most_common(4)],
+            hot_offsets=[offset for offset, _ in offsets[key].most_common(4)],
             inlined_library_helpers=[
                 {"function": demangled.get(helper, helper), "exclusive_pct": round(100 * value / total, 2)}
-                for helper, value in helpers[name].most_common(3)
+                for helper, value in helpers[key].most_common(3)
             ] if total else [],
             amdahl_speedup_if_1_5x=s15, amdahl_speedup_if_2_0x=s20, amdahl_max_ceiling=smax,
         ))
