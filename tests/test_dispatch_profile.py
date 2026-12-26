@@ -5,12 +5,13 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
-from metal_xray.chip_profiles import resolve_chip_profile, scale_chip_profile_cores
+from metal_xray.chip_profiles import _MODEL_TO_BASE_PROFILE, resolve_chip_profile, scale_chip_profile_cores
 from metal_xray.cli import build_parser, main
 from metal_xray.dispatch_profile import (
     DISPATCH_PROF_SRC,
@@ -135,6 +136,14 @@ class TestDispatchProfileParsing(unittest.TestCase):
         report = parse_dispatch_report(raw)
         self.assertEqual(report["chip"]["chip_id"], "m4_pro_16c")
         self.assertTrue(report["chip"]["has_dynamic_caching"])
+
+    def test_every_chip_name_is_inferred_as_its_own_tier(self) -> None:
+        for name, profile_id in _MODEL_TO_BASE_PROFILE.items():
+            with self.subTest(name=name):
+                raw = _sample_raw_report()
+                raw["device_name"] = name.title()
+                chip = parse_dispatch_report(raw)["chip"]
+                self.assertEqual(re.sub(r"_\d+c$", "", chip["chip_id"]), re.sub(r"_\d+c$", "", profile_id))
 
     def test_m4_pro_defaults_name_a_gpu_that_exists(self) -> None:
         parser = build_parser()
