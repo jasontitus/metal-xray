@@ -197,6 +197,24 @@ class PickTests(unittest.TestCase):
             pick_mod.pick(spec(source=None, source_file="missing.metal"), cache_path=self.cache,
                           probe=lambda payload: rows())
 
+    def test_the_reason_of_a_failed_real_probe_is_reported(self):
+        """A stand-in counts as the real runner, whose provenance and device are checked."""
+        idle = {"lock_free": True, "gpu_busy": False, "cpu_busy": False, "active_workloads": []}
+        for result, reason in (
+                ({"error_kind": "timeout", "error": "probe timed out after 60s"}, "probe timed out after 60s"),
+                ({"error_kind": "lock", "lock_status": "held by sushi"}, r"lock \(held by sushi\)"),
+                ({"device": {"registry_id": "1"}, "compile_error": "program_source:3: error: unknown type 'foo'"},
+                 "unknown type 'foo'"),
+                ({}, "no results")):
+            with self.subTest(reason=reason):
+                fake = lambda payload, **kwargs: {"ok": False, **result}
+                with patch.object(pick_mod, "run_probe_local", fake), \
+                        patch.object(pick_mod, "_ORIG_AUTOTUNER_PROBE_LOCAL", fake), \
+                        patch.object(pick_mod, "local_worker_hygiene", return_value=idle):
+                    with self.assertRaisesRegex(ValueError, "probe failed: .*" + reason):
+                        pick_mod.pick(spec(), cache_path=self.cache)
+        self.assertFalse(self.cache.exists())
+
     def test_probe_failure_is_reported_without_caching(self):
         with self.assertRaises(ValueError) as caught:
             pick_mod.pick(spec(), cache_path=self.cache,

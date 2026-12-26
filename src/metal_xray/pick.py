@@ -133,6 +133,11 @@ def _variants(spec: dict) -> list[dict]:
     return variants
 
 
+def _probe_error(result: dict[str, Any]) -> str:
+    reason = str(result.get("error") or result.get("compile_error") or result.get("error_kind") or "no results")
+    return reason + (f" ({result['lock_status']})" if result.get("lock_status") else "")
+
+
 def _raise_if_interrupted(result: Any) -> None:
     # The probe helpers turn Ctrl-C into a structured result; it must stay an interrupt,
     # not become an ordinary failure the caller moves past.
@@ -591,6 +596,9 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
             host, payload, require_free_lock=require_free_lock, lock_max_min=lock_max_min, timeout_s=timeout_s
         )
     _raise_if_interrupted(result)
+    if result.get("ok") is not True and not result.get("results"):
+        # Before the identity checks: a probe that failed early reports no provenance or device either.
+        raise ValueError("probe failed: " + _probe_error(result))
     returned_prov = result.get("provenance")
     if used_real_runner:
         if not isinstance(returned_prov, dict):
@@ -622,7 +630,7 @@ def pick(spec: Any, *, cache_path: Any = None, force: bool = False, host: str | 
             )
     rows = result.get("results") or []
     if len(rows) != len(variants):
-        raise ValueError("probe failed: " + str(result.get("error") or result.get("error_kind") or "no results"))
+        raise ValueError("probe failed: " + _probe_error(result))
     if [row.get("label") for row in rows] != [variant["label"] for variant in variants]:
         raise ValueError("probe results do not match the requested variants")
 
