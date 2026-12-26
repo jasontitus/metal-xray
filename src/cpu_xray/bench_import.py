@@ -101,9 +101,13 @@ def _go_bench(text: str) -> dict[str, dict[str, Any]]:
     # `-cpu 1,2,4` gives different ones, and a sub-benchmark name can end in a number itself.
     suffixes = {re.search(r"(?:-\d+)?$", row[0]).group() for row in rows}
     suffix = suffixes.pop() if len(suffixes) == 1 else ""
+    # The line without a suffix beside `-cpu` ones is GOMAXPROCS=1: say so, because the plain name would be
+    # compared with a capture whose suffix was dropped.
+    several = {row[0].rpartition("-")[0] for row in rows if not suffix and re.search(r"-\d+$", row[0])}
     grouped: dict[str, list[float]] = {}
     for row in rows:
-        grouped.setdefault(row[0].removesuffix(suffix), []).append(float(row[2]))
+        name = row[0] + "-1" if row[0] in several else row[0].removesuffix(suffix)
+        grouped.setdefault(name, []).append(float(row[2]))
     return {name: _entry("go-test", values, statistic="ns/op; median of -count runs")
             for name, values in grouped.items()}
 
