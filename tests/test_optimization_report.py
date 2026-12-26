@@ -359,6 +359,32 @@ class PRDossierExportTests(unittest.TestCase):
             self.assertTrue(dossier2["has_patch"])
             self.assertIsNone(dossier2["air"]["after"])
 
+    def test_exported_errors_and_hypothesis_are_redacted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            eng = base / "failed"
+            _make_engine_dir(eng, with_served=False)
+            leak = "engine recipe step failed (1): /Users/alice/run/step.log api_key=mysecret123"
+            terminal = json.loads((eng / "optimization.json").read_text())
+            terminal.update(ok=False, verdict="EVIDENCE_FAILED", errors=[leak])
+            (eng / "optimization.json").write_text(json.dumps(terminal))
+            receipt = json.loads((eng / "round-000.json").read_text())
+            receipt["errors"] = ["reference identity drift: /home/alice/kernel.metal"]
+            for attempt in receipt["attempts"]:
+                attempt.update(screening_speedup=1.1, hypothesis="see /Users/alice/notes")
+            (eng / "round-000.json").write_text(json.dumps(receipt))
+            export_pr_dossier(eng, base / "out")
+            written = "".join(path.read_text() for path in (base / "out").iterdir())
+            summary = json.loads((base / "out" / "dossier.json").read_text())["summary"]
+            self.assertEqual(summary["errors"],
+                             ["engine recipe step failed (1): /Users/[REDACTED]/run/step.log api_key=[REDACTED]"])
+            self.assertEqual(summary["rounds"][0]["errors"],
+                             ["reference identity drift: /home/[REDACTED]/kernel.metal"])
+            self.assertEqual(summary["rounds"][0]["best_hypothesis"], "see /Users/[REDACTED]/notes")
+            self.assertNotIn("alice", written)
+            self.assertNotIn("mysecret123", written)
+            self.assertEqual(summarize(eng)["engines"][0]["errors"], [leak])  # The local summary keeps the path.
+
     def test_campaign_export_writes_per_engine_subdirs_and_top_dossier(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

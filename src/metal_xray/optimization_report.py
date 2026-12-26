@@ -669,6 +669,11 @@ def _export_engine_dossier(
     air = _extract_air_comparison(engine_root, orig_root, baseline_shas, finalist_shas)
     served_logs = _collect_served_logs(engine_root, orig_root)
     summary = _engine(engine_root)
+    for part in (summary, *summary["rounds"]):
+        part["errors"] = [_sanitize_log_line(str(error)) for error in part["errors"]]
+    for part in summary["rounds"]:
+        if part["best_hypothesis"] is not None:
+            part["best_hypothesis"] = _sanitize_log_line(str(part["best_hypothesis"]))
 
     dossier = {
         "version": 1,
