@@ -87,6 +87,7 @@ struct ProfState {
 };
 
 static ProfState *g_state = nullptr;
+static pid_t g_owner_pid = 0;  // The process that loaded this library; differs in a fork without exec.
 
 static IMP g_orig_new_pso_fn = nullptr;
 static IMP g_orig_new_pso_fn_opts = nullptr;
@@ -502,6 +503,7 @@ __attribute__((constructor))
 static void metal_xray_dispatch_init(void) {
     @autoreleasepool {
         ProfState *st = get_state();
+        g_owner_pid = getpid();
         const char *out_env = std::getenv("METAL_XRAY_DISPATCH_OUT");
         if (out_env && out_env[0] != '\0') {
             st->out_path = out_env;
@@ -561,7 +563,8 @@ static void metal_xray_dispatch_init(void) {
 
 __attribute__((destructor))
 static void metal_xray_dispatch_fini(void) {
-    if (!g_state) return;
+    // A forked copy holds the counts of its parent, which reports them itself.
+    if (!g_state || getpid() != g_owner_pid) return;
     std::lock_guard<std::mutex> lk(g_state->mu);
     if (!g_state->out_path.empty()) {
         // The environment, and with it this path, is inherited by child processes: one file for each.
