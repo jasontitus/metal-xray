@@ -1036,6 +1036,12 @@ def _launched_process(trace, output=None):
             "end_reason": end_reason, "duration_ns": duration_ns}
 
 
+def _stopped_at_time_limit(target):
+    """The recorder ended the run at --time-limit; a target that failed by itself does not count."""
+    return (target["exit_status"] in (None, "0")
+            and bool(target.get("end_reason") and "time limit" in target["end_reason"].lower()))
+
+
 def shader_profile(
     manifest_path,
     output,
@@ -1136,8 +1142,7 @@ def shader_profile(
         raise
     clean_exit = (target["exit_status"] == "0"
                   and (target["termination_reason"] or "").strip() == "exit(0)")
-    time_limited = (target["exit_status"] in (None, "0")
-                    and bool(target.get("end_reason") and "time limit" in target["end_reason"].lower()))
+    time_limited = _stopped_at_time_limit(target)
     if process.returncode and clean_exit and not time_limited:
         raise ValueError(record_failed)
     scope = "sampled Metal shader profiler intervals from one offline run; not an acceptance benchmark"

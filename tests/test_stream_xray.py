@@ -172,6 +172,21 @@ class StreamXrayTests(unittest.TestCase):
         self.assertTrue(any('@schema="syscall"' in part for call in self.xctrace_calls[1:] for part in call))
         self.assertIn("ssd", json.dumps(report))
 
+    def test_trace_saved_at_the_time_limit_is_read_despite_the_exit_status(self):
+        timed = {"pid": 42, "exit_status": None, "termination_reason": None, "name": "engine",
+                 "end_reason": "Time limit reached", "duration_ns": 10_000_000}
+        with tempfile.TemporaryDirectory() as directory:
+            report = self._xctrace_stream_profile(directory, target=timed, status=54)
+            self.assertIn("exited with status 54", report["recording_note"])
+            self.assertTrue((Path(directory) / "out" / "stream-report.json").is_file())
+        crashed = {**timed, "exit_status": "1", "termination_reason": "exit(1)"}
+        clean = {**timed, "exit_status": "0", "termination_reason": "exit(0)", "end_reason": None}
+        for name, options in (("target failed", {"target": crashed}), ("target exited cleanly", {"target": clean}),
+                              ("no trace", {"target": timed, "saved": False})):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                with self.assertRaisesRegex(ValueError, "command failed .rc=54"):
+                    self._xctrace_stream_profile(directory, status=54, **options)
+
     def test_leading_trailing_stalls_strict_pid_and_validation_guards(self):
         # 1) Leading SSD stall [0, 8ms] -> GPU pass [8ms, 10ms] -> trailing CPU verify_build [10ms, 15ms]
         #    Plus ssd.wait_slab on ssd lane must NOT be counted as active SSD I/O or workers_observed!

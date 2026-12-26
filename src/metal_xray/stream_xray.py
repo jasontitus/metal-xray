@@ -32,6 +32,7 @@ from .engine_profile import (
     _launched_process,
     _parse_nonneg_seconds,
     _process_pid,
+    _stopped_at_time_limit,
     _prompt_argv,
     _save,
     _sha,
@@ -1099,13 +1100,24 @@ def stream_profile(
         if recorder is not None:
             telemetry = recorder.stop()
 
-    if proc.returncode:
-        raise ValueError(f"stream profile command failed (rc={proc.returncode}); see run.log")
+    failed = f"stream profile command failed (rc={proc.returncode}); see run.log"
+    if proc.returncode and not (use_xctrace and trace_path.exists()):
+        raise ValueError(failed)
     if _sha(command[0]) != executable_hash:
         raise ValueError("launch executable changed during stream profile")
     for original, resolved, digest in frozen:
         if original.resolve(strict=True) != resolved or _sha(resolved) != digest:
             raise ValueError("declared artifact changed during stream profile")
+
+    if proc.returncode:
+        # xctrace can save a usable trace and still exit non-zero when it stops
+        # the target at --time-limit; any other failure stays one.
+        try:
+            stopped = _stopped_at_time_limit(_launched_process(trace_path, out))
+        except ValueError as exc:
+            raise ValueError(f"{failed} ({exc})") from exc
+        if not stopped:
+            raise ValueError(failed)
 
     events: list[dict[str, Any]] = []
     xctrace_duration_ms: float | None = None
@@ -1155,6 +1167,9 @@ def stream_profile(
 
     report = analyze_stream_timeline(events, nvme_ceiling_gbs=ceiling_gbs)
     report["output_dir"] = str(out)
+    if proc.returncode:
+        report["recording_note"] = (f"xctrace stopped the target at --time-limit and exited with status "
+                                    f"{proc.returncode}; the timeline covers only the recorded part.")
     if xctrace_duration_ms is not None:
         report["xctrace_duration_ms"] = xctrace_duration_ms
     if timeline_file.is_file():
