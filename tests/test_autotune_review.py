@@ -1,6 +1,7 @@
 """Consumer regressions for isolated evaluation and guarded winner application."""
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import io
+import json
 import os
 from pathlib import Path
 import stat
@@ -394,6 +395,32 @@ class TestGuardedApplication(unittest.TestCase):
                 rc = cli.main(["autotune", str(source), "--function", "f", "--response", str(response), "--apply-winner"])
             self.assertEqual(rc, 2)
             self.assertEqual(source.read_text(), "user edit\n")
+
+    def test_vault_trace_pairs_the_winner_with_the_source_before_it_was_applied(self):
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td) / "lib.rs"
+            original = "pub fn sum_all(v: &[u64]) -> u64 {\n    let mut s = 0;\n    for x in v { s += *x; }\n    s\n}\n"
+            winner = "pub fn sum_all(v: &[u64]) -> u64 {\n    v.iter().sum()\n}\n"
+            response = Path(td) / "response.txt"
+            response.write_text("reply")
+            report = autotuner.AutotuneSweepReport(
+                ok=True, function_name="sum_all", parsed_variants_count=1, compiling_variants_count=1,
+                winning_label="default", winning_code=winner, parity_passed=True, abba_result=accepted_evidence())
+            # By line: after the edit, line 5 is no longer inside the function.
+            for target in ("sum_all", f"{source}:5"):
+                with self.subTest(target=target):
+                    source.write_text(original)
+                    vault = Path(td) / f"{len(target)}.jsonl"
+                    with patch.object(cli, "evaluate_and_sweep_llm_response", return_value=report), \
+                            redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+                        rc = cli.main(["autotune", str(source), "--function", target, "--response", str(response),
+                                       "--cpus", "m2_max", "--apply-winner", "--emit-xray-trace", str(vault)])
+                    self.assertEqual(rc, 0, errors.getvalue())
+                    self.assertIn("v.iter().sum()", source.read_text())
+                    record = json.loads(vault.read_text())
+                    self.assertIn("s += *x", record["baseline_code"])
+                    self.assertNotIn("v.iter().sum()", record["baseline_code"])
+                    self.assertEqual(record["function_name"], "sum_all")
 
 
 if __name__ == "__main__":

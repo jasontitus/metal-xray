@@ -727,11 +727,15 @@ def cmd_autotune(args: argparse.Namespace) -> int:
     raw_resp = sys.stdin.read() if args.response == "-" else Path(args.response).read_text(encoding="utf-8")
     cpus = [c.strip() for c in args.cpus.split(",") if c.strip()]
     apply_chunk = None
+    trace_chunk = None
     original = None
-    if args.apply_winner:
+    if args.apply_winner or args.emit_xray_trace:
         src = Path(args.source).resolve()
         chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
-        apply_chunk = extract_optimization_chunk(chunk_root, args.function, cpu=cpus[0])
+        # Before the evaluation: --apply-winner rewrites the source the trace needs as its baseline.
+        trace_chunk = extract_optimization_chunk(chunk_root, args.function, cpu=cpus[0])
+    if args.apply_winner:
+        apply_chunk = trace_chunk
         require_spliceable_chunk(apply_chunk)
         original = Path(apply_chunk.file_path).read_bytes()
     report = evaluate_and_sweep_llm_response(
@@ -770,25 +774,22 @@ def cmd_autotune(args: argparse.Namespace) -> int:
 
     out = report.to_dict()
     out["applied_to_file"] = applied_to
-    if getattr(args, "emit_xray_trace", None) and accepted and report.winning_code:
+    if args.emit_xray_trace and accepted and report.winning_code:
         from .ir_vault import append_ir_vault_record
-        src_r = Path(args.source).resolve()
-        c_root = src_r.parent if src_r.is_file() and src_r.suffix == ".rs" else src_r
-        ch_v = extract_optimization_chunk(c_root, args.function, cpu=cpus[0])
         sp_v = float(report.abba_result.cycle_reduction_ratio or report.abba_result.wall_speedup) if report.abba_result else 1.0
         out["ir_vault"] = append_ir_vault_record(
             args.emit_xray_trace,
             domain="cpu",
-            task_id=f"{Path(ch_v.file_path).stem}::{ch_v.target_function}",
-            baseline_code=ch_v.assembled_prompt_chunk,
+            task_id=f"{Path(trace_chunk.file_path).stem}::{trace_chunk.target_function}",
+            baseline_code=trace_chunk.assembled_prompt_chunk,
             winner_code=report.winning_code,
             speedup_x=sp_v,
             parity_passed=True,
             bit_exact=True,
             split=getattr(args, "trace_split", "unspecified_quarantine"),
             hardware_id=resolve_cpu_profile(cpus[0]).cpu_id,
-            source_path=str(ch_v.file_path),
-            function_name=ch_v.target_function,
+            source_path=str(trace_chunk.file_path),
+            function_name=trace_chunk.target_function,
         )
     print(json.dumps(out, indent=2))
     return 0 if (accepted if args.apply_winner else report.parity_passed) else 2
