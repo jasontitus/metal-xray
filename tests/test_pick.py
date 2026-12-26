@@ -215,6 +215,17 @@ class PickTests(unittest.TestCase):
                         pick_mod.pick(spec(), cache_path=self.cache)
         self.assertFalse(self.cache.exists())
 
+    def test_read_pick_without_a_device_identity_is_none(self):
+        pick_mod.pick(spec(), cache_path=self.cache, probe=lambda payload: rows())
+        self.assertIsNotNone(pick_mod.read_pick(spec(), cache_path=self.cache))
+        self.identity.side_effect = ValueError("device identity unavailable: xcrun not found")
+        self.assertIsNone(pick_mod.read_pick(spec(), cache_path=self.cache))
+        with self.assertRaisesRegex(ValueError, "identity unavailable"):
+            pick_mod.pick(spec(), cache_path=self.cache, probe=lambda payload: rows())
+        self.identity.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            pick_mod.read_pick(spec(), cache_path=self.cache)
+
     def test_probe_failure_is_reported_without_caching(self):
         with self.assertRaises(ValueError) as caught:
             pick_mod.pick(spec(), cache_path=self.cache,

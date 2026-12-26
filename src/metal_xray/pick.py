@@ -893,7 +893,10 @@ def read_pick(spec: Any, *, cache_path: Any = None, host: str | None = None) -> 
         _metal_std(document)
     except ValueError:
         return None
-    identity = device_identity(host)
+    try:
+        identity = device_identity(host)
+    except ValueError:
+        return None  # For example a Mac without developer tools: no identity, so no pick for it.
     key = cache_key(document, source, identity, variants)
     entry = _load_cache(_cache_path(cache_path))["picks"].get(key)
     # A contended measurement is not evidence an engine should act on.
