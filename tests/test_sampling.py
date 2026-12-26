@@ -95,6 +95,36 @@ class TestSampling(unittest.TestCase):
                 self.assertTrue(all(h.amdahl_speedup_if_2_0x is None for h in report.hotspots))
                 self.assertTrue(any("AMDAHL_UNAVAILABLE" in warning for warning in report.warnings))
 
+    def inline_report(self, sample, frames):
+        """Parse with an `atos -i` stand-in: frames maps an address to its lines, innermost first."""
+        self.lookups = []
+
+        def atos(argv, **kwargs):
+            addresses = argv[argv.index("-l") + 2:]
+            self.lookups.append(addresses)
+            text = "\n\n".join("\n".join(frames.get(a, [a])) for a in addresses)
+            return SimpleNamespace(returncode=0, stdout=text, stderr="")
+        with patch("cpu_xray.hotspot.demangle_symbols", side_effect=lambda names: {n: n for n in names}), \
+                patch("cpu_xray.hotspot.Path.is_file", return_value=True), \
+                patch("cpu_xray.hotspot.subprocess.run", side_effect=atos):
+            return parse_macos_sample_output("Load Address:  0x100000000\n" + sample, binary_path="/x/bench", top_k=30)
+
+    def test_inline_names_are_looked_up_for_the_hottest_addresses(self):
+        # The hottest function has the highest address.
+        rows = [(f"f{i}", f"0x10000{i:04x}", 10 * (i + 1)) for i in range(12)]
+        total = sum(count for _, _, count in rows)
+        sample = f"Call graph:\n    {total} main  (in bench) + 4  [0x100000004]\n" + "".join(
+            f"      {count} {name}  (in bench) + 8  [{addr}]\n" for name, addr, count in rows) + "Total number in stack:\n"
+        report = self.inline_report(sample, {
+            addr: [f"{name}_inlined (in bench) (a.c:{i + 1})", f"{name} (in bench) (a.c:99)"]
+            for i, (name, addr, _) in enumerate(rows)})
+        inlined = {h.symbol for h in report.hotspots if h.symbol.endswith("_inlined")}
+        self.assertEqual(inlined, {f"f{i}_inlined" for i in range(4, 12)})
+        warning, = [w for w in report.warnings if w.startswith("INLINE_NAMES_PARTIAL")]
+        self.assertIn("12.8% of the samples in bench, at 4 colder", warning)  # (10+20+30+40) / 780
+        few = self.inline_report(SAMPLE.replace("compute (in bench) + 0", "compute  (in bench) + 0  [0x100000010]"), {})
+        self.assertFalse([w for w in few.warnings if w.startswith("INLINE_NAMES_PARTIAL")])
+
     def _discover(self, *, exited=False, wall_ms=3000, warmup=0.5, sampler_exit=0):
         events = []
         child = Mock(pid=12345)

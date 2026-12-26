@@ -42,6 +42,8 @@ _SAMPLE_NODE_RE = re.compile(
     r"(?:\s+(?P<loc>\S+:\d+))?\s*$"
 )
 
+_MAX_INLINE_LOOKUPS = 8
+
 _SYSTEM_BINS = {
     "dyld",
     "libsystem_pthread.dylib",
@@ -304,17 +306,27 @@ def parse_macos_sample_output(
         for n in nodes
     )
 
+    warnings = ["AMDAHL_UNAVAILABLE: blocked or multiple thread stacks do not establish CPU-work shares."] \
+        if ambiguous_work else []
+
     # Resolve inlined DWARF leaf functions (`static` C / Rust LTO) on leaf nodes using `/usr/bin/atos -i` when binary_path is known
     atos_bin = "/usr/bin/atos"
     if binary_path and load_addr and Path(binary_path).is_file() and Path(atos_bin).is_file():
         target_bname = Path(binary_path).name
-        leaf_addrs = sorted(
-            {
-                n["first_addr"]
-                for n in nodes
-                if (n["count"] - n["children_sum"]) > 0 and n["bin"] == target_bname and n["first_addr"]
-            }
-        )
+        leaf_weight: collections.Counter[str] = collections.Counter()
+        for n in nodes:
+            if n["count"] > n["children_sum"] and n["bin"] == target_bname and n["first_addr"]:
+                leaf_weight[n["first_addr"]] += n["count"] - n["children_sum"]
+        # One atos call per address: only the hottest get one.
+        leaf_addrs = sorted(leaf_weight, key=lambda addr: (-leaf_weight[addr], addr))
+        if len(leaf_addrs) > _MAX_INLINE_LOOKUPS:
+            skipped = leaf_addrs[_MAX_INLINE_LOOKUPS:]
+            share = 100.0 * sum(leaf_weight[addr] for addr in skipped) / sum(leaf_weight.values())
+            warnings.append(
+                f"INLINE_NAMES_PARTIAL: inlined functions were looked up for the {_MAX_INLINE_LOOKUPS} hottest "
+                f"addresses only; {share:.1f}% of the samples in {target_bname}, at {len(skipped)} colder "
+                "addresses, may be shown under the enclosing function.")
+            leaf_addrs = leaf_addrs[:_MAX_INLINE_LOOKUPS]
         if leaf_addrs:
             try:
                 ap = subprocess.run(
@@ -325,9 +337,9 @@ def parse_macos_sample_output(
                 )
                 if ap.returncode == 0:
                     # `atos -i` separates multiple address results by blank lines, or prints inline stack per address
-                    # Query individually if <= 8 addresses for unambiguous mapping
+                    # Query individually for unambiguous mapping
                     addr_to_inline: dict[str, tuple[str, str, str | None]] = {}
-                    for addr in leaf_addrs[:8]:
+                    for addr in leaf_addrs:
                         sp_a = subprocess.run(
                             [atos_bin, "-i", "-o", str(binary_path), "-l", load_addr, addr],
                             capture_output=True,
@@ -456,8 +468,7 @@ def parse_macos_sample_output(
         total_weight=round(denom, 1),
         weight_unit="samples",
         hotspots=entries,
-        warnings=["AMDAHL_UNAVAILABLE: blocked or multiple thread stacks do not establish CPU-work shares."]
-        if ambiguous_work else [],
+        warnings=warnings,
     )
 
 
