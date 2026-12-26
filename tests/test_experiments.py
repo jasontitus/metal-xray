@@ -224,7 +224,12 @@ class MeasurementTests(unittest.TestCase):
         source += "#include <metal_simdgroup>\n#include <metal_math>\n"
         source += "#include <metal_logging>\n#include <metal_tensor>\n#include <metal_cooperative_tensor>\n"
         source += "constant uint count = 1'024;\n"
+        source += "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"  # demanded by --metal4-audit
         measurement.validate_source(source)
+        for header in ("MetalPerformancePrimitives/../mutable.h", "/tmp/MetalPerformancePrimitives.h",
+                       "MetalPerformancePrimitives/Other.h", "./metal_stdlib"):
+            with self.subTest(header=header), self.assertRaisesRegex(ValueError, "source include dependency"):
+                measurement.validate_source(f"#include <{header}>\n")
         with self.assertRaisesRegex(ValueError, "source include dependency"):
             measurement.validate_source(source + '#include "real.h"\n')
         with self.assertRaisesRegex(ValueError, "source include dependency"):

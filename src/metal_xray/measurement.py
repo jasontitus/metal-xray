@@ -34,6 +34,7 @@ _STANDARD_METAL_HEADERS = frozenset({
     "metal_assert", "metal_config", "metal_extended_vector", "metal_functional",
     "metal_initializer_list", "metal_new", "metal_texture", "metal_tuple",
     "metal_visible_function_table", "metal_command_buffer",
+    "MetalPerformancePrimitives/MetalPerformancePrimitives.h",
 })
 
 def validate_source(text: str) -> None:
@@ -48,7 +49,7 @@ def validate_source(text: str) -> None:
     plain = mask_comments(plain)
     marker = r"(?:#|%:)"
     directive = r"\s*" + marker + r"\s*(include|include_next|import|embed)\b"
-    standard = re.compile(r"\s*" + marker + r"\s*include\s*<([A-Za-z0-9_]+)>\s*")
+    standard = re.compile(r"\s*" + marker + r"\s*include\s*<([A-Za-z0-9_./]+)>\s*")
     for line, code_line in zip(plain.splitlines(), code.splitlines()):
         if re.match(directive, line) and re.match(directive, code_line):
             match = standard.fullmatch(line)
