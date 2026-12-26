@@ -1284,7 +1284,7 @@ def _calibrate_reps(binary: Path, staged_root: Path, timeout: float, env: dict[s
     rep comes from the difference between two rep counts. The share is None
     if the calibration failed.
     """
-    def child_ms(reps: int) -> float | None:
+    def child_ms(reps: int, limit: float) -> float | None:
         # The fastest of up to three runs, so that one interrupted run does not look like work.
         times: list[float] = []
         while len(times) < 3 and sum(times) < 500.0:
@@ -1293,7 +1293,7 @@ def _calibrate_reps(binary: Path, staged_root: Path, timeout: float, env: dict[s
                 proc = subprocess.run(
                     [str(binary), "iters", str(staged_root), str(reps)],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    timeout=min(timeout, 15.0), env=env,
+                    timeout=limit, env=env,
                 )
             except (OSError, subprocess.SubprocessError):
                 return None
@@ -1302,18 +1302,21 @@ def _calibrate_reps(binary: Path, staged_root: Path, timeout: float, env: dict[s
             times.append((time.monotonic() - t0) * 1000.0)
         return min(times)
 
-    single = child_ms(1)
+    single = child_ms(1, min(timeout, 15.0))
     if single is None:
         return 1, None
     reps = 2
     while True:
-        total = child_ms(reps)
+        total = child_ms(reps, timeout)
         if total is None:
             return 1, None
+        single = min(single, total)  # more reps cannot take less: the first child was slowed down
         replay = total - single
-        if replay >= _TARGET_CHILD_MS / 10 or reps >= _MAX_CALIBRATED_REPS:
+        # Close to the target, so that neither a hiccup nor a rep that gets slower decides the result.
+        if replay >= _TARGET_CHILD_MS / 2 or reps >= _MAX_CALIBRATED_REPS:
             break
-        reps = min(reps * 8, _MAX_CALIBRATED_REPS)
+        reps = min(reps * 8, max(reps + 1, int(reps * _TARGET_CHILD_MS / replay)) if replay > 0 else reps * 8,
+                   _MAX_CALIBRATED_REPS)
     if replay <= 0:
         return _MAX_CALIBRATED_REPS, None
     per_rep = replay / (reps - 1)

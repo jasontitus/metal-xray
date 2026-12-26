@@ -440,12 +440,16 @@ class SequenceTests(unittest.TestCase):
         self.assertEqual(cf_res.bug_category, "CONTROL_FAILED")
 
     def test_calibration_does_not_count_process_startup_as_replay_time(self):
-        def calibrate(startup_ms, rep_ms, *, hiccup_run=None, returncode=0):
+        def calibrate(startup_ms, rep_ms, *, hiccup_run=None, returncode=0, slow_ms=60, hiccup_runs=()):
             clock, calls = [0.0], []
 
             def run(command, **kwargs):
+                before = clock[0]
                 calls.append(int(command[-1]))
-                clock[0] += (startup_ms + calls[-1] * rep_ms + (60 if len(calls) == hiccup_run else 0)) / 1000
+                clock[0] += (startup_ms + calls[-1] * rep_ms + (
+                    slow_ms if len(calls) == hiccup_run or len(calls) in hiccup_runs else 0)) / 1000
+                if clock[0] - before > kwargs["timeout"]:
+                    raise subprocess.TimeoutExpired(command, kwargs["timeout"])
                 return subprocess.CompletedProcess(command, returncode)
 
             with patch.object(sequence.subprocess, "run", side_effect=run), \
@@ -459,6 +463,14 @@ class SequenceTests(unittest.TestCase):
                 replay = max(200, rep_ms)
                 self.assertAlmostEqual(reps * rep_ms, replay, delta=0.12 * replay)
                 self.assertAlmostEqual(share, startup_ms / (startup_ms + reps * rep_ms), places=3)
+        # A disturbed calibration must not end in children that are mostly startup, or in a false note.
+        for startup_ms, rep_ms, disturbance in (
+                (2, 0.005, {"hiccup_runs": (4, 5, 6)}), (2, 0.005, {"hiccup_run": 1, "slow_ms": 700}),
+                (2, 0.005, {"hiccup_run": 1, "slow_ms": 3000}), (5, 9000, {})):
+            with self.subTest(startup_ms=startup_ms, rep_ms=rep_ms, **disturbance):
+                reps, share = calibrate(startup_ms, rep_ms, **disturbance)
+                self.assertAlmostEqual(reps * rep_ms, max(200, rep_ms), delta=20)
+                self.assertLessEqual(share, 0.02)
         self.assertEqual(calibrate(2, 0.005, returncode=1), (1, None))
         self.assertEqual(calibrate(0, 0), (sequence._MAX_CALIBRATED_REPS, None))
 
