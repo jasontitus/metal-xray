@@ -239,10 +239,11 @@ class LlmprobeRunnerTests(unittest.TestCase):
 
         # Binned Max chips have a narrower memory bus, also when they detect themselves
         for name, bandwidth in (("m3_max:30c", 300.0), ("m3_max", 400.0), ("m4_max:32c", 410.0),
-                                ("m4_max", 546.0), ("m2_max:30c", 400.0), ("m4_pro:16c", 273.0)):
+                                ("m4_max", 546.0), ("m5_max:32c", 460.0), ("m5_max", 614.0), ("m2_max:30c", 400.0), ("m4_pro:16c", 273.0)):
             with self.subTest(name=name):
                 self.assertEqual(chip_profiles.resolve_chip_profile(name).dram_bw_gbs, bandwidth)
-        for model, cores, bandwidth in (("Apple M3 Max", 30, 300.0), ("Apple M4 Max", 32, 410.0)):
+        for model, cores, bandwidth in (("Apple M3 Max", 30, 300.0), ("Apple M4 Max", 32, 410.0),
+                                        ("Apple M5 Max", 32, 460.0)):
             fake = f'  |   "model" = "{model}"\n  |   "gpu-core-count" = {cores}\n'
             with self.subTest(model=model), patch.object(
                     chip_profiles.subprocess, "run",

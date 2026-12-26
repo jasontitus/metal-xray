@@ -598,6 +598,7 @@ _MODEL_TO_BASE_PROFILE: dict[str, str] = {
 _DRAM_BW_BY_CORES: dict[str, dict[int, float]] = {
     "m3_max": {30: 300.0, 40: 400.0},
     "m4_max": {32: 410.0, 40: 546.0},
+    "m5_max": {32: 460.0, 40: 614.0},
 }
 
 
