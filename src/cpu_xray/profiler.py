@@ -1,8 +1,10 @@
 """Native hardware-counter wrapper, empirical memory-latency calibrator, and palindromic ABBA benchmark harness."""
 from __future__ import annotations
 
+import atexit
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -25,6 +27,25 @@ HERE = Path(__file__).resolve().parent
 RUNNER_SRC = HERE / "native" / "cpu_runner.c"
 
 
+def claim_private_dir(path: Path) -> bool:
+    """Create ``path``, or accept an existing one only if no other user can have put files in it."""
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    except OSError:
+        return False
+    st = os.lstat(path)
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o022
+
+
+@lru_cache(maxsize=None)
+def _process_cache_root() -> Path:
+    root = tempfile.mkdtemp(prefix="cpu_xray_")
+    atexit.register(shutil.rmtree, root, ignore_errors=True)
+    return Path(root)
+
+
 def _get_cache_root() -> Path:
     env_dir = os.environ.get("CPU_XRAY_CACHE_DIR")
     if env_dir:
@@ -39,8 +60,7 @@ def _get_cache_root() -> Path:
         return home_cache
     except OSError:
         tmp_cache = Path("/tmp") / f"cpu_xray_{os.getuid()}"
-        tmp_cache.mkdir(parents=True, exist_ok=True)
-        return tmp_cache
+        return tmp_cache if claim_private_dir(tmp_cache) else _process_cache_root()
 
 
 def build_cpu_runner(out_bin: Path | None = None, *, deadline: float | None = None) -> Path:
