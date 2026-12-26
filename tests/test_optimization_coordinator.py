@@ -2043,6 +2043,36 @@ sys.exit(cli.main(["optimize-engine", "manifest.json", "--output", sys.argv[1]])
         self.assertEqual(self.run_coordinator(resume=True), report)
         self.assertEqual(len(self.searches), 3)
 
+    def test_thermal_failure_is_retried_beside_an_ordinary_failure(self):
+        self.manifest["iterations"] = 1
+        for hot, searches in ((1, 3), (3, 4)):  # Training attempts, then held-out.
+            with self.subTest(hot_attempts=hot):
+                self.output = self.root / f"mixed-{hot}"
+                self.searches.clear()
+
+                def result_override(request, result):
+                    if len(request["candidates"]) < 2:
+                        return result
+                    failed = [(result["candidates"][0], {"errors": ["correctness failed"]})]
+                    if len(self.searches) <= hot:
+                        failed.append((result["candidates"][1], {"errors": ["non-nominal GPU thermal state"],
+                                                                 "retryable_thermal": True}))
+                    for candidate, failure in failed:
+                        candidate["ok"] = False
+                        candidate["cases"][0].update(ok=False, **failure)
+                        result["ranking"] = [row for row in result["ranking"] if row["id"] != candidate["id"]]
+                    return result
+
+                self.manifest["candidates_per_iteration"] = 3
+                self.result_override = result_override
+                report = self.run_coordinator()
+                self.assertTrue(report["ok"], report)
+                self.assertEqual(len(self.searches), searches)
+                ranked = [row["id"] for row in report["rounds"][0]["attempts"] if "screening_speedup" in row]
+                self.assertEqual(ranked, ["r000-c01", "r000-c02"] if hot == 1 else ["r000-c02"])
+                self.assertEqual(self.run_coordinator(resume=True), report)
+                self.assertEqual(len(self.searches), searches)
+
     def test_valid_slow_and_incorrect_measurements_are_not_retried(self):
         self.manifest["iterations"] = 1
         for incorrect in (False, True):

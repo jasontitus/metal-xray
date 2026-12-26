@@ -1310,13 +1310,18 @@ def _await_nominal(directory, budget, deadline):
         budget.save(directory / "thermal-readiness.json", evidence)
 
 
-def _thermal_retryable(result):
+def _thermal_retryable(result, *, last=False):
+    """Whether a thermally invalid row calls for another attempt; other failures beside it do not matter.
+
+    The last attempt is kept if anything else failed too, because its remaining rows are valid.
+    """
     if not _authoritative(result) or result.get("errors"):
         return False
     failures = [row for candidate in result.get("candidates", [])
                 for row in candidate.get("cases", []) if row.get("ok") is not True]
     failures.extend(row for row in result.get("confirmation", []) if row.get("ok") is not True)
-    return bool(failures) and all(row.get("retryable_thermal") is True for row in failures)
+    thermal = [row.get("retryable_thermal") is True for row in failures]
+    return bool(thermal) and (all(thermal) if last else any(thermal))
 
 
 def _search_result(directory):
@@ -1341,7 +1346,7 @@ def _search_result(directory):
             if index < len(attempts) - 1:
                 if not _thermal_retryable(observed):
                     raise ValueError("non-thermal measurement was retried")
-            elif observed != result or _thermal_retryable(result):
+            elif observed != result or _thermal_retryable(result, last=True):
                 raise ValueError("selected thermal retry receipt drift")
     return result
 
@@ -1377,7 +1382,7 @@ def _run_search(manifest, candidates, cases, directory, budget, deadline, maximu
             raise ValueError("capture search mode mismatch")
         # Discard the entire thermal-invalid attempt, never cherry-pick its
         # favorable samples or retry a valid-but-slow measurement.
-        if _thermal_retryable(result):
+        if _thermal_retryable(result, last=index == 2):
             continue
         budget.save(directory / "search-manifest.json", request)
         budget.save(search / "search.json", result)
