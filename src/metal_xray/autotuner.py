@@ -155,7 +155,7 @@ def _communicate_owned(proc: subprocess.Popen, command: list[str], input: str | 
     except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         try:
             proc.communicate(timeout=1)
@@ -164,7 +164,7 @@ def _communicate_owned(proc: subprocess.Popen, command: list[str], input: str | 
         # The leader can exit before its children.
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         proc.communicate()
         kind = "interrupt" if isinstance(exc, KeyboardInterrupt) else "timeout"

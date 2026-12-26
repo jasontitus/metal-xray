@@ -640,7 +640,7 @@ def _terminate_process_group(process, grace=5.0):
     try:
         try:
             os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         try:
             process.wait(timeout=max(0.0, deadline - time.monotonic()))
@@ -651,11 +651,13 @@ def _terminate_process_group(process, grace=5.0):
                 os.killpg(process.pid, 0)
             except ProcessLookupError:
                 return
+            except PermissionError:  # macOS: only processes that exited but are not collected yet
+                pass
             time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
     finally:
         try:
             os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         process.wait()
 

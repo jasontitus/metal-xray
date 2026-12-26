@@ -232,7 +232,7 @@ def _wait_http_ready(
 def _terminate_process_group(proc: subprocess.Popen[Any], grace_s: float = 5.0) -> None:
     try:
         os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
     try:
         proc.wait(timeout=grace_s)
@@ -243,7 +243,7 @@ def _terminate_process_group(proc: subprocess.Popen[Any], grace_s: float = 5.0) 
         # even if an asynchronous signal interrupts the SIGTERM grace wait.
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         proc.wait()
 

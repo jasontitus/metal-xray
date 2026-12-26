@@ -882,7 +882,7 @@ class _OwnedServer:
             try:
                 try:
                     os.killpg(self.process.pid, signal.SIGTERM)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     pass
                 try:
                     self.process.wait(timeout=1)
@@ -890,7 +890,7 @@ class _OwnedServer:
                     pass
                 try:
                     os.killpg(self.process.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     pass
                 self.process.wait(timeout=2)
                 end = time.monotonic() + 2
@@ -904,6 +904,8 @@ class _OwnedServer:
                         self.stopped = True
                         self.timings["shutdown_seconds"] = time.monotonic() - shutdown_started
                         break
+                    except PermissionError:  # macOS: only processes that exited but are not collected yet
+                        pass
                     if time.monotonic() >= end:
                         raise RuntimeError("owned proposer process group did not exit; GPU work prohibited")
                     time.sleep(0.01)

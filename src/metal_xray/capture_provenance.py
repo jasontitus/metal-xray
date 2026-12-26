@@ -178,7 +178,7 @@ def _run(argv, cwd, environment, log, timeout=60, budget=None):
         except BaseException as exc:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             process.wait()
             if isinstance(exc, subprocess.TimeoutExpired):

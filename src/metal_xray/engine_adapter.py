@@ -53,7 +53,7 @@ def owned_process(command, cwd, environment, output):
             # A launcher may have exited while its children still own the socket.
             try:
                 os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             try:
                 process.wait(timeout=3)
@@ -61,7 +61,7 @@ def owned_process(command, cwd, environment, output):
                 pass
             try:
                 os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             process.wait()
 

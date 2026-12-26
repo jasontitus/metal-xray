@@ -93,7 +93,7 @@ def _execute(argv, cwd, environment, log, timeout):
         except BaseException:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             process.wait()
             raise
