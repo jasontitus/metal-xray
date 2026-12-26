@@ -131,6 +131,35 @@ class OptimizeRequestTests(unittest.TestCase):
         self.assertIn(33 * 128, self.shapes)
         self.assertIn(64 * 33, self.shapes)
 
+    def test_workload_with_only_one_shape_is_refused(self):
+        coupled = {"M": 64, "N": 128, "group_size": 32}
+        for workload, output, extra in (
+            (coupled, "M*N", ()),
+            (coupled, "M*N", ("--dims", "M,N")),
+            (coupled, "M*N", ("--cases", json.dumps([coupled]))),
+            ({"rows": 64, "N": 128.0}, "rows", ("--base-dispatch", '{"threads":[64],"grid":["rows"]}')),
+        ):
+            with self.subTest(workload=workload, extra=extra):
+                code, report, errors = self.optimize(
+                    *extra, workload=workload, output=output, buffers={"0": output, "1": 1},
+                    work={**WORK, "work": {"fixed": True, "operations": output}})
+                self.assertEqual((code, report, self.chats), (2, None, []))
+                self.assertIn("on the sample shape only", errors)
+
+    def test_winner_says_whether_ragged_tails_were_tested(self):
+        coupled = {"M": 64, "N": 128, "group_size": 32}
+        for extra, tested in ((("--cases", json.dumps([coupled, {**coupled, "M": 33}])), True),
+                              (("--cases", json.dumps([coupled, {**coupled, "M": 32}])), False),
+                              (("--dims", ""), False)):
+            for mode in ("best-of-k", "lazy-pass"):
+                with self.subTest(extra=extra, mode=mode):
+                    vault = self.root / f"{len(self.chats)}.jsonl"
+                    code, report, errors = self.optimize(*extra, "--mode", mode, "--emit-xray-trace", str(vault),
+                                                         workload=coupled)
+                    self.assertEqual((code, errors), (0, ""))
+                    self.assertIs(report["best_winner"]["ragged_tails_tested"], tested)
+                    self.assertIs(json.loads(vault.read_text())["metadata"]["ragged_tails_tested"], tested)
+
     def test_named_dimension_missing_from_the_workload_costs_no_model_call(self):
         code, report, errors = self.optimize("--dims", "M,N,K")
         self.assertEqual((code, report, self.chats), (2, None, []))

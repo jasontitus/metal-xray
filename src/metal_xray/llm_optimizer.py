@@ -310,6 +310,7 @@ def run_lazy_best_of_k_metal_optimization(
     eff_diff = diff_fn or run_differential_micro_fuzz
     temps = default_temperature_ladder(k)
     eff_cases = representative_cases if representative_cases else [dict(workload)]
+    vary_nothing = dims is not None and not dims
     dims = default_dims(workload) if dims is None else dims
     if diff_fn is None:
         if not work_contract:
@@ -338,6 +339,13 @@ def run_lazy_best_of_k_metal_optimization(
         )
         if not plan.ok:
             raise ValueError(f"{plan.diagnostic_summary} No model was called.")
+        if not plan.odd_shape and not vary_nothing:
+            raise ValueError(
+                "Every candidate would be checked on the sample shape only, so a kernel that is wrong on other shapes "
+                "could win. Add a case with odd extents to --cases (needed if the workload has stride, group or block "
+                "metadata), or name the dimensions with --dims. For a kernel that is only ever used with this shape, "
+                "pass --dims ''. No model was called."
+            )
 
     turn1_prompt = build_metal_turn1_prompt(
         baseline_code, function_name=function_name, chip=chip_prof.chip_id, dispatch=base_dispatch, workload=workload
@@ -515,7 +523,8 @@ def run_lazy_best_of_k_metal_optimization(
                 )
                 rollout_records.append(rec)
                 if v_lazy.parity_passed and isinstance(sp_lazy, (int, float)) and sp_lazy >= min_speedup:
-                    best_winner = {"label": f"t{turn_idx}_r{r_i}", "code": code, "speedup_x": sp_lazy, "turn": turn_idx}
+                    best_winner = {"label": f"t{turn_idx}_r{r_i}", "code": code, "speedup_x": sp_lazy, "turn": turn_idx,
+                                   "ragged_tails_tested": v_lazy.odd_ok}
                     break
             else:
                 compile_survivors.append(rec)
@@ -571,6 +580,7 @@ def run_lazy_best_of_k_metal_optimization(
                             "code": fin["code"],
                             "speedup_x": sp,
                             "turn": turn_idx,
+                            "ragged_tails_tested": verdict.odd_ok,
                         }
 
         all_turns_log.append({"turn": turn_idx, "rollouts": [
@@ -612,7 +622,8 @@ def run_lazy_best_of_k_metal_optimization(
             repair_trajectory=[
                 {"turn": best_winner["turn"], "repaired_from_turn1": best_winner["turn"] > 1}
             ],
-            metadata={"model": model, "k": k, "mode": mode, "llm_calls": llm_calls},
+            metadata={"model": model, "k": k, "mode": mode, "llm_calls": llm_calls,
+                      "ragged_tails_tested": best_winner["ragged_tails_tested"]},
         )
 
     return {

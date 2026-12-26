@@ -419,7 +419,8 @@ def run_differential_micro_fuzz(
     ``output_elements`` counts scalar values (including vector lanes).
     ``buffer_elements`` counts declared pointer elements at each input binding.
     Synthetic boundary cases are diagnostics, never representative timing inputs.
-    ``plan_only`` runs nothing: it only checks that every case can be built and timed.
+    ``plan_only`` runs nothing: it only checks that every case can be built and timed, and
+    returns as ``odd_shape`` a case whose extents differ from the sample, if there is one.
     """
     explicit_hosts = preferred_hosts is not None
     if preferred_hosts is None:
@@ -653,7 +654,9 @@ def run_differential_micro_fuzz(
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
                 return unavailable(f"Case {shape} cannot be timed: {exc}")
         return DiffTestVerdict(True, False, "NOT_RUN", f"{len(payloads)} cases planned; nothing was run.",
-                               aligned_shape=seed)
+                               aligned_shape=seed,
+                               odd_shape=next((shape for _, shape in cases[1:]
+                                               if _changed_extents(seed, shape, extent_names)), {}))
     records = []
     passing = set(range(len(candidate_variants)))
     first_failure: tuple[str, str, dict[str, Any]] | None = None
