@@ -292,7 +292,8 @@ class TestDiscoverWithRealTools(unittest.TestCase):
         probable = rows.get("hash_helper", {}).get("probable_pct", 0)
         check(abs(probable - 100 * cut_short / report["total_weight"]) < 0.1,
               f"{cut_short} samples of hash_helper are only probable, not {probable}%")
-        check(bool(cut_short) == any(w.startswith("INLINE_NAMES_PROBABLE") for w in report["warnings"]),
+        check(any(row["probable_pct"] for row in rows.values())
+              == any(w.startswith("INLINE_NAMES_PROBABLE") for w in report["warnings"]),
               "a warning says so exactly if there are such samples")
 
         # The report against the call graph itself.
@@ -475,6 +476,7 @@ class TestDispatchProfileOfSeveralProcesses(unittest.TestCase):
 ENGINE_M = r"""
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -522,6 +524,11 @@ int main(int argc, char **argv) {
             if (pread(file, data, sizeof data, 0) != sizeof data) return 98;
             nanosleep(&pause, NULL);
         }
+        // A plain read can be on a pipe, one with an offset cannot: stream-profile relies on that.
+        int ends[2];
+        if (pipe(ends) || write(ends[1], data, 1) != 1) return 97;
+        if (pread(ends[0], data, 1, 0) != -1 || errno != ESPIPE) return 96;
+        if (read(ends[0], data, 1) != 1) return 95;
         int count = option(argc, argv, "--gpu");
         if (count) {
             NSString *path = [[NSString stringWithUTF8String:argv[0]] stringByAppendingString:@".gpu"];
@@ -654,6 +661,7 @@ class TestStreamProfileWithRealXctrace(unittest.TestCase):
         if "syscall" in tables:
             self.assertGreaterEqual(answer["ssd"]["reads"], 50, "the engine reads a file 50 times" + evidence)
             self.assertGreaterEqual(answer["ssd"]["read_mb"], 0.19, "4 KiB each time" + evidence)
+            self.assertIn("ssd_calls_left_out", found, "the engine writes to a pipe and reads from it" + evidence)
 
 
 if __name__ == "__main__":
