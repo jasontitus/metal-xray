@@ -47,6 +47,25 @@ class PickTests(unittest.TestCase):
         self.identity = patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_runner_options_that_pick_does_not_forward_are_refused(self):
+        calls = []
+
+        def probe(payload):
+            calls.append(payload)
+            return rows()
+
+        for name, value in (("fast_math", False), ("defines", ["ROWS=7"]), ("constants", {"0": 1}),
+                            ("reference_index", 1)):
+            with self.subTest(name):
+                with self.assertRaisesRegex(ValueError, "unsupported keys: " + name):
+                    pick_mod.pick(spec(**{name: value}), cache_path=self.cache, probe=probe)
+                self.assertIsNone(pick_mod.read_pick(spec(**{name: value}), cache_path=self.cache))
+        self.assertEqual(calls, [])
+        # The values that every pick runs with anyway, and notes, change nothing.
+        self.assertTrue(pick_mod.pick(spec(fast_math=True, defines=[], description="demo"), cache_path=self.cache,
+                                      probe=probe)["ok"])
+        self.assertTrue(pick_mod.read_pick(spec(), cache_path=self.cache)["cached"])
+
     def test_picks_the_faster_variant_and_reuses_the_cache(self):
         calls = []
 

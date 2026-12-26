@@ -384,7 +384,16 @@ def _store_cache(path: Path, data: dict) -> None:
         raise
 
 
+# Options of the native runner that a spec cannot set, with the values that every pick runs with.
+_FIXED_RUNNER_OPTIONS = {"fast_math": True, "defines": [], "constants": {}, "reference_index": 0}
+
+
 def _payload(spec: dict, source: str, variants: list[dict], rounds: int, repeats: int, warmup: int) -> dict:
+    ignored = [name for name, fixed in _FIXED_RUNNER_OPTIONS.items()
+               if spec.get(name) is not None and spec[name] != fixed]
+    if ignored:
+        raise ValueError(f"spec has unsupported keys: {', '.join(ignored)} (write defines into the source; "
+                         "constants belong to a variant)")
     reset = spec.get("reset", "before_sample")
     if reset not in ("before_sample", "before_dispatch"):
         raise ValueError("spec `reset` must be 'before_sample' or 'before_dispatch'")
