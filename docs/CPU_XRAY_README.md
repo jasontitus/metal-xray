@@ -375,7 +375,8 @@ usable in explicit history evidence references.
 
 Add `work: {"bytes_per_operation": 631515, "operations": 1500}` to an experiment
 case, or pass `--bytes-per-operation 631515 --operations 1500 --fixed-work` to
-`abba`. Reports retain sample and median cycles/byte, instructions/byte and costs
+`abba`. The counts describe one run of the command, also with `--batch N`.
+Reports retain sample and median cycles/byte, instructions/byte and costs
 per operation. Zero-byte inputs have unavailable per-byte costs. Whole-process
 numbers still include setup, verification and teardown; work counts are explicit
 attestations. Normalization does not alter acceptance gates.

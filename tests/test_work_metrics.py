@@ -3,9 +3,11 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
+from cpu_xray.profiler import exec_batch
 from cpu_xray.work_metrics import (measure_regions, normalize_comparison,
                                    normalize_sample, parse_regions, validate_work)
 
@@ -19,6 +21,16 @@ class WorkMetricsTests(unittest.TestCase):
         self.assertEqual(report["roles"]["baseline"]["median"]["cycles_per_byte"], 20)
         self.assertEqual(report["roles"]["candidate"]["median"]["cycles_per_operation"], 100)
         self.assertEqual(report["roles"]["baseline"]["median"]["ns_per_operation"], 100000)
+
+    def test_batched_sample_is_divided_by_the_work_of_all_its_runs(self):
+        work = {"bytes_per_operation": 10, "operations": 20}
+        samples = [exec_batch([sys.executable, "-c", "pass"], batch=batch, label=label)
+                   for batch, label in ((3, "baseline"), (1, "candidate"))]
+        report = normalize_comparison({"samples": [sample.to_dict() for sample in samples]}, work)
+        for role, runs, sample in (("baseline", 3, samples[0]), ("candidate", 1, samples[1])):
+            normalized = report["roles"][role]["samples"][0]
+            self.assertEqual((normalized["operations"], normalized["bytes"]), (20 * runs, 200 * runs))
+            self.assertAlmostEqual(normalized["ns_per_byte"], sample.wall_ms * 1e6 / (200 * runs))
 
     def test_empty_inputs_and_unavailable_pmu_are_not_zero_cost(self):
         sample = dict(exit_code=0, wall_ms=1, pmu_ok=False, cycles=0, instructions=0)

@@ -28,7 +28,8 @@ def _number(value: Any, name: str, *, positive: bool = False) -> float:
 
 def normalize_sample(sample: dict, work: dict) -> dict:
     work = validate_work(work)
-    operations = work["operations"]
+    # A batched sample adds up several runs of the command; the work counts describe one run.
+    operations = work["operations"] * (sample.get("batch") or 1)
     total_bytes = operations * work["bytes_per_operation"]
     wall_ns = _number(sample.get("wall_ms"), "wall_ms") * 1e6
     valid = sample.get("exit_code") == 0 and sample.get("timed_out", False) is False

@@ -1268,7 +1268,8 @@ def build_parser() -> argparse.ArgumentParser:
     pab.add_argument("--bytes-per-operation", type=_nonnegative_int, default=None,
                      help="Attested input bytes per operation; requires --operations and --fixed-work")
     pab.add_argument("--operations", type=_positive_int, default=None,
-                     help="Attested fixed operation count for whole-process normalization")
+                     help="Attested fixed operation count of one run of the command, for whole-process "
+                          "normalization (do not multiply it by --batch)")
     pab.add_argument("--stdin", default=None, help="Regular file fed to both commands on standard input")
     pab.add_argument("--batch", type=_positive_int, default=1,
                      help="Run each command N times per sample (for workloads too short to time alone)")
