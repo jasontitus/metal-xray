@@ -40,6 +40,7 @@ from cpu_xray.autotuner import (
 )
 from cpu_xray.hotspot import extract_optimization_chunk
 from cpu_xray.cpu_profiles import resolve_cpu_profile
+from cpu_xray.llm_optimizer import chat_request_body, note_refused_field
 from cpu_xray.profiler import accepts_autotune_winner
 from cpu_xray.source_edit import apply_source_replacement
 
@@ -98,25 +99,30 @@ def call_chat_completions(
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    # urllib forwards ordinary headers across redirects, including to another
-    # origin. Authentication belongs only to the explicitly selected endpoint.
-    req.add_unredirected_header("Authorization", f"Bearer {api_key}")
-    for attempt in range(3):
+    attempt = 0
+    while True:
+        request_body = chat_request_body(payload, api_base)
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(request_body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        # urllib forwards ordinary headers across redirects, including to another
+        # origin. Authentication belongs only to the explicitly selected endpoint.
+        req.add_unredirected_header("Authorization", f"Bearer {api_key}")
         try:
             with urllib.request.urlopen(req, timeout=180) as resp:
                 raw = resp.read()
             break
         except urllib.error.HTTPError as exc:
             retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            refused = note_refused_field(exc, request_body, api_base)
             exc.close()
+            if refused:
+                continue
             if exc.code not in {429, 500, 502, 503, 504} or attempt == 2:
                 raise ChatCompletionError(f"Chat endpoint returned HTTP {exc.code} after {attempt + 1} attempt(s)") from exc
             time.sleep(_retry_delay(retry_after, attempt))
@@ -132,6 +138,7 @@ def call_chat_completions(
             if not transient or attempt == 2:
                 raise ChatCompletionError(f"Chat endpoint connection failed after {attempt + 1} attempt(s): {exc}") from exc
             time.sleep(_retry_delay(None, attempt))
+        attempt += 1
     try:
         body = json.loads(raw.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError) as exc:

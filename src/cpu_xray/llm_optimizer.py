@@ -106,6 +106,40 @@ def _retry_delay(retry_after: str | None, attempt: int) -> float:
     return min(30.0, max(0.0, delay)) if math.isfinite(delay) else 30.0
 
 
+# Request fields an endpoint refused for a model, so that only the first request finds out.
+_REFUSED_FIELDS: dict[tuple[str, str], set[str]] = {}
+
+
+def chat_request_body(payload: dict[str, Any], api_base: str) -> dict[str, Any]:
+    """Fit a request to the endpoint: OpenAI renamed `max_tokens`, and its reasoning
+    models accept no `temperature`."""
+    refused = _REFUSED_FIELDS.get((api_base, payload["model"]), set())
+    body = {key: value for key, value in payload.items() if key == "max_tokens" or key not in refused}
+    if "max_tokens" in refused or urllib.parse.urlsplit(api_base).hostname == "api.openai.com":
+        body["max_completion_tokens"] = body.pop("max_tokens")
+    return body
+
+
+def note_refused_field(exc: urllib.error.HTTPError, body: dict[str, Any], api_base: str) -> bool:
+    """Whether HTTP 400 names an optional field of this request; the next body then omits it."""
+    if exc.code != 400:
+        return False
+    try:
+        error = json.loads(exc.read(65536).decode("utf-8"))["error"]
+        field, code = error["param"], error["code"]
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+        return False
+    if field not in ("max_tokens", "temperature", "seed") or field not in body or not str(code).startswith("unsupported_"):
+        return False
+    _REFUSED_FIELDS.setdefault((api_base, body["model"]), set()).add(field)
+    return True
+
+
+def _sent_temperature(temperature: float, model: str, api_base: str) -> float | None:
+    """What to record for a rollout: None if the endpoint refused the field and used its own default."""
+    return None if "temperature" in _REFUSED_FIELDS.get((api_base, model), ()) else temperature
+
+
 def query_chat_completion(
     messages: list[dict[str, str]],
     *,
@@ -130,16 +164,17 @@ def query_chat_completion(
     if seed is not None:
         payload["seed"] = int(seed)
 
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload, allow_nan=False).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    req.add_unredirected_header("Authorization", f"Bearer {api_key}")
-
     raw = b""
-    for attempt in range(3):
+    attempt = 0
+    while True:
+        request_body = chat_request_body(payload, api_base)
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(request_body, allow_nan=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        req.add_unredirected_header("Authorization", f"Bearer {api_key}")
         try:
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 raw = resp.read(MAX_HTTP_BYTES + 1)
@@ -148,7 +183,10 @@ def query_chat_completion(
             break
         except urllib.error.HTTPError as exc:
             retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            refused = note_refused_field(exc, request_body, api_base)
             exc.close()
+            if refused:
+                continue
             if exc.code not in {429, 500, 502, 503, 504} or attempt == 2:
                 raise ChatEndpointError(f"Chat endpoint returned HTTP {exc.code}") from exc
             time.sleep(_retry_delay(retry_after, attempt))
@@ -164,6 +202,7 @@ def query_chat_completion(
             if not transient or attempt == 2:
                 raise ChatEndpointError(f"Chat endpoint connection failed: {exc}") from exc
             time.sleep(_retry_delay(None, attempt))
+        attempt += 1
 
     try:
         body = json.loads(raw.decode("utf-8"))
@@ -306,7 +345,7 @@ def run_lazy_best_of_k_cpu_optimization(
                 seed=(1000 * turn_idx + r_i) if temp > 0 else None,
             )
             llm_calls += 1
-            row: dict[str, Any] = {"rollout": r_i, "temperature": temp}
+            row: dict[str, Any] = {"rollout": r_i, "temperature": _sent_temperature(temp, model, api_base)}
             if err_s or not reply_txt:
                 row["status"] = "endpoint_error"
                 row["error"] = err_s or "empty_response"
