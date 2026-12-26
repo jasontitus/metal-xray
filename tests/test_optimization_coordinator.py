@@ -1169,6 +1169,16 @@ sys.exit(cli.main(["optimize-engine", "manifest.json", "--output", sys.argv[1]])
                 except ProcessLookupError:
                     pass
 
+    def test_a_hangup_ignored_by_nohup_stays_ignored(self):
+        from metal_xray import cli
+        previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        try:
+            with patch.object(cli, "cmd_optimize_report", lambda args: os.kill(os.getpid(), signal.SIGHUP) or 0):
+                self.assertEqual(cli.main(["optimize-report", "runs"]), 0)
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        finally:
+            signal.signal(signal.SIGHUP, previous)
+
     def test_termination_status_replaces_that_of_a_failed_report(self):
         from metal_xray import cli
         for reported, expected in ((130, 143), (2, 143), (0, 0)):
