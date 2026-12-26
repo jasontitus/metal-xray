@@ -30,7 +30,7 @@ from .cost_model import (
     render_synthesis_dossier,
     render_turn1_guardrails,
 )
-from .diff_tester import run_differential_micro_fuzz
+from .diff_tester import default_dims, run_differential_micro_fuzz
 from .fusion_planner import OpNode, SubgraphDAG, TensorEdge, plan_subgraph_fusion, render_fusion_plan_dossier
 from .source_loader import load_metal_source
 
@@ -45,6 +45,11 @@ def _load_json_arg(raw: str | None, default: Any) -> Any:
     except OSError:
         pass
     return json.loads(raw)
+
+
+def _dims_arg(raw: str | None) -> list[str] | None:
+    """--dims as a list; None if the option was not given."""
+    return None if raw is None else [name.strip() for name in raw.split(",") if name.strip()]
 
 
 def _load_optional_json_arg(raw: str | None, flag: str) -> Any:
@@ -549,7 +554,12 @@ def cmd_diff_test(args: argparse.Namespace) -> int:
     base_disp = _load_json_arg(args.base_dispatch, {"threads": [64, 1, 1], "grid": ["ceil_div(N, 64)", 1, 1]})
     cand_disp = _load_json_arg(args.cand_dispatch, base_disp)
     params_abi = _load_json_arg(args.params_abi, None)
-    dims = [d.strip() for d in args.dims.split(",") if d.strip()] if args.dims else []
+    workload = _load_json_arg(args.workload, None)
+    cases = _load_json_arg(args.cases, None)
+    dims = _dims_arg(args.dims)
+    if dims is None:
+        first_case = cases[0] if isinstance(cases, list) and cases else None
+        dims = default_dims(first_case if workload is None else workload)
     hosts = _host_list(args.hosts)
 
     verdict = run_differential_micro_fuzz(
@@ -563,9 +573,9 @@ def cmd_diff_test(args: argparse.Namespace) -> int:
         atol=args.atol,
         rtol=args.rtol,
         output_elements=args.output_elements,
-        sample_workload=_load_json_arg(args.workload, None),
+        sample_workload=workload,
         buffer_elements={int(k): v for k, v in _load_json_arg(args.buffer_elements, {}).items()},
-        representative_cases=_load_json_arg(args.cases, None),
+        representative_cases=cases,
         work_contract=_load_json_arg(args.work, None),
         check_nonfinite=bool(getattr(args, "check_nonfinite", False)),
         check_unaligned_slices=bool(getattr(args, "check_unaligned", False)),
@@ -947,7 +957,7 @@ def cmd_optimize(args: argparse.Namespace) -> int:
     if not isinstance(workload, dict) or not workload:
         raise ValueError("--workload JSON object is required for `metal-xray optimize`")
     buf_elems = {int(k): v for k, v in _load_json_arg(args.buffer_elements, {}).items()}
-    dims = [d.strip() for d in args.dims.split(",") if d.strip()] if args.dims else []
+    dims = _dims_arg(args.dims)
     hosts = _host_list(args.hosts)
     report = run_lazy_best_of_k_metal_optimization(
         args.baseline,
@@ -1123,7 +1133,7 @@ def build_parser() -> argparse.ArgumentParser:
     pt.add_argument("--base-dispatch", default=None, help="Baseline dispatch JSON")
     pt.add_argument("--cand-dispatch", default=None, help="Candidate dispatch JSON")
     pt.add_argument("--params-abi", default=None, help="Params struct ABI JSON list (`[{\"name\":\"N\",\"metal_type\":\"uint\"}]`)")
-    pt.add_argument("--dims", default="M,N,K", help="Comma-separated symbolic dimension names")
+    pt.add_argument("--dims", default=None, help="Comma-separated workload dimensions to vary for boundary shapes (default: those of M,N,K that the workload has as integers; '' varies none)")
     pt.add_argument("--hosts", default=None, help="Ordered worker hosts (default: $METAL_XRAY_WORKER_HOSTS or local)")
     pt.add_argument("--atol", type=float, default=1e-2, help="Absolute numeric parity tolerance (default: 0.01; pass --atol 0 --rtol 0 for bit-exact parity)")
     pt.add_argument("--rtol", type=float, default=1e-2, help="Relative numeric parity tolerance (default: 0.01; pass --atol 0 --rtol 0 for bit-exact parity)")
@@ -1298,7 +1308,7 @@ def build_parser() -> argparse.ArgumentParser:
     popt.add_argument("--cases", default=None, help="Representative timing workload cases JSON list")
     popt.add_argument("--work", default=None, help="Equal-work timing contract JSON, e.g. {\"work\":{\"fixed\":true,\"operations\":\"M*N\"},\"execution\":{\"idempotent\":true,\"reset\":\"before_sample\"}}; required, because without it nothing can be timed")
     popt.add_argument("--params-abi", default=None, help="Params struct ABI JSON list")
-    popt.add_argument("--dims", default="M,N,K", help="Comma-separated dimension names")
+    popt.add_argument("--dims", default=None, help="Comma-separated workload dimensions to vary for boundary shapes (default: those of M,N,K that the workload has as integers; '' varies none)")
     popt.add_argument("--atol", type=float, default=0.0, help="Absolute parity tolerance (default: 0.0 bit-exact)")
     popt.add_argument("--rtol", type=float, default=0.0, help="Relative parity tolerance (default: 0.0 bit-exact)")
     popt.add_argument("--no-check-nonfinite", action="store_true", help="Disable automatic IEEE NaN/±Inf/-Inf input canaries")

@@ -40,6 +40,7 @@ from .chip_profiles import resolve_chip_profile
 from .cost_model import evaluate_kernel_cost, render_turn1_guardrails
 from .diff_tester import (
     DiffTestVerdict,
+    default_dims,
     format_diff_test_llm_feedback,
     parse_kernel_buffer_signature,
     run_differential_micro_fuzz,
@@ -309,6 +310,7 @@ def run_lazy_best_of_k_metal_optimization(
     eff_diff = diff_fn or run_differential_micro_fuzz
     temps = default_temperature_ladder(k)
     eff_cases = representative_cases if representative_cases else [dict(workload)]
+    dims = default_dims(workload) if dims is None else dims
     if diff_fn is None:
         if not work_contract:
             raise ValueError(

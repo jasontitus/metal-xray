@@ -3,6 +3,8 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import re
+import shlex
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -23,6 +25,7 @@ kernel void {name}(device const float* a [[buffer(0)]], device const float* s [[
 BASELINE = kernel("out[tid] = a[tid] * s[0];")
 FASTER = kernel("float scale = s[0]; out[tid] = scale * a[tid];")
 WORK = {"work": {"fixed": True, "operations": "M*N"}, "execution": {"idempotent": True, "reset": "before_sample"}}
+SKILL = Path(__file__).parents[1] / "skills" / "metal-xray" / "SKILL.md"
 
 
 def native_sweep(payload, host):
@@ -115,6 +118,35 @@ class OptimizeRequestTests(unittest.TestCase):
         self.assertIn("GPU is busy", rollout["diagnostic_summary"])
         self.assertIn("NOT_PROVEN_FASTER", rollout["feedback"])
         self.assertNotIn("SLOW", rollout["feedback"])
+
+    def test_skill_example_runs_as_written(self):
+        text = SKILL.read_text(encoding="utf-8")
+        example = re.search(r"\./scripts/metal-xray optimize baseline\.metal .*?\n\s*```", text, re.DOTALL).group(0)
+        words = shlex.split(example.rstrip("` \n").replace("\\\n", " "))[3:]
+        vault = self.root / "vault.jsonl"
+        words[words.index("--emit-xray-trace") + 1] = str(vault)
+        code, report, errors = self.run_cli(*words, "--hosts", "local", "--chip", "m2_max_38c")
+        self.assertEqual((code, errors), (0, ""))
+        self.assertAlmostEqual(report["best_winner"]["speedup_x"], 2.0)
+        self.assertIn(33 * 128, self.shapes)
+        self.assertIn(64 * 33, self.shapes)
+
+    def test_named_dimension_missing_from_the_workload_costs_no_model_call(self):
+        code, report, errors = self.optimize("--dims", "M,N,K")
+        self.assertEqual((code, report, self.chats), (2, None, []))
+        self.assertIn("Dimension K", errors)
+
+    def test_diff_test_varies_the_dimensions_of_the_workload(self):
+        source = str(self.root / "baseline.metal")
+        common = ["diff-test", "--baseline", source, "--candidate", source, "--function", "my_kernel",
+                  "--hosts", "local", "--output-elements", "N", "--buffer-elements", '{"0":"N","1":"N"}']
+        for given in (["--workload", '{"N":128}'], ["--cases", '[{"N":128}]']):
+            with self.subTest(given=given), contextlib.redirect_stdout(io.StringIO()) as output, \
+                 patch.object(diff_tester, "_execute_probe_any_worker", side_effect=self.probe):
+                self.shapes.clear()
+                self.assertEqual(cli.main([*common, *given]), 0)
+                self.assertEqual(self.shapes, [128, 0, 1, 3, 5, 31, 32, 33])
+                self.assertTrue(json.loads(output.getvalue())["odd_ok"])
 
 
 if __name__ == "__main__":

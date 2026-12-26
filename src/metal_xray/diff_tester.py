@@ -382,6 +382,12 @@ def classify_mismatch_forensics(
     )
 
 
+def default_dims(workload: dict[str, Any] | None) -> list[str]:
+    """Dimensions to vary when the caller names none: those of M, N, K that the workload has as integers."""
+    return [name for name in ("M", "N", "K")
+            if isinstance(workload, dict) and type(workload.get(name)) is int and workload[name] >= 0]
+
+
 def _changed_extents(seed: dict[str, Any], shape: dict[str, Any], names: set[str]) -> list[int]:
     """Values of the named integer dimensions in which `shape` differs from the sample."""
     return [shape[name] for name in sorted(names)
