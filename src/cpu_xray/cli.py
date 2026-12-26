@@ -258,7 +258,7 @@ def cmd_discover(args: argparse.Namespace) -> int:
     ]
     for w in rep.warnings:
         lines.append(f"WARNING: {w}")
-    if rep.exec_counters:
+    if rep.exec_counters and not getattr(rep.exec_counters, "timed_out", False):
         ec = rep.exec_counters
         pcore = f"{ec.pcore_cycle_share * 100:.1f}%" if ec.pcore_cycle_share is not None else "unavailable"
         if ec.cycles > 0 and ec.instructions > 0:

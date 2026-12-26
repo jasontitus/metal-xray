@@ -612,6 +612,11 @@ def parse_xctrace_bundle(trace_path: str | Path, *, table: str = "cpu-profile", 
     )
 
 
+def probe_timeout_warning(seconds: float) -> str:
+    return (f"PROBE_TIMEOUT: the program was still running after the profiler's {seconds:g} s limit for the separate "
+            "counter run, so whole-process counters are unavailable. This is not a failure of the program.")
+
+
 def discover_hotspots_live(
     argv: list[str],
     *,
@@ -656,7 +661,9 @@ def discover_hotspots_live(
         env=env,
         clean_outputs=clean_outputs, stdin_path=stdin_path,
     )
-    if hw_sample.exit_code != 0:
+    if hw_sample.exit_code != 0 and hw_sample.timed_out:
+        warnings = [probe_timeout_warning(probe_timeout)]
+    elif hw_sample.exit_code != 0:
         return HotspotReport(
             mode="live_sample",
             total_weight=0.0,
@@ -672,7 +679,7 @@ def discover_hotspots_live(
 
     # A short process cannot be made representative by sampling another
     # same-named invocation. Ask for a persistent workload instead.
-    if hw_sample.wall_ms < (warmup_seconds + sample_seconds) * 1000:
+    if hw_sample.exit_code == 0 and hw_sample.wall_ms < (warmup_seconds + sample_seconds) * 1000:
         warnings.append("SHORT_WORKLOAD: extend the benchmark to cover startup delay plus the sampling interval.")
 
     if clean_outputs:

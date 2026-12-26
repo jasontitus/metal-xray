@@ -36,7 +36,8 @@ import time
 from typing import Any, Iterable, Optional, Tuple
 
 from .install_hints import install_command
-from .hotspot import HotspotEntry, HotspotReport, _compute_amdahl, demangle_symbols, short_symbol_leaf
+from .hotspot import (HotspotEntry, HotspotReport, _compute_amdahl, demangle_symbols, probe_timeout_warning,
+                      short_symbol_leaf)
 from .profiler import exec_with_counters, safe_unlink_regular
 from .sampled_code import (
     BUILD_ID_MISSING_MESSAGE, NativeCaller, _read_image, _symbolized_frames, read_artifact_identity, resolve_sampled_code,
@@ -915,7 +916,9 @@ def discover_hotspots_perf(
     counters = exec_with_counters(argv, label="profile_probe", cwd=cwd,
                                   timeout_s=probe_timeout, env=env, clean_outputs=clean_outputs,
                                   stdin_path=stdin_path)
-    if counters.exit_code != 0:
+    if counters.exit_code != 0 and counters.timed_out:
+        warnings = [probe_timeout_warning(probe_timeout)]
+    elif counters.exit_code != 0:
         return HotspotReport(mode="perf", total_weight=0.0, weight_unit="samples", exec_counters=counters,
                              warnings=[f"Target command exited with code {counters.exit_code}"])
     if find_perf() is None:
@@ -1170,7 +1173,7 @@ def discover_hot_instructions_perf(
     probe_timeout = timeout_s if timeout_s is not None else max(30, warmup_seconds + sample_seconds + 10)
     counters = exec_with_counters(command, label="instruction_profile_probe", cwd=cwd,
                                   timeout_s=probe_timeout, clean_outputs=clean_outputs)
-    if counters.exit_code:
+    if counters.exit_code and not counters.timed_out:
         report = _unavailable(f"TARGET_FAILED: counter run exited with code {counters.exit_code}")
         report.exec_counters = counters
         return report
@@ -1191,5 +1194,8 @@ def discover_hot_instructions_perf(
                                                  debug_file=debug_file, already_delayed=True)
             report.warnings.extend(record_warnings)
     report.exec_counters = counters
+    if counters.exit_code:
+        report.warnings.append(probe_timeout_warning(probe_timeout))
+        return report
     report.warnings.append("COUNTER_SCOPE: counters cover a separate whole-process run, not the instruction-sampling window.")
     return report

@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 
-from .hotspot import HotspotEntry, HotspotReport, demangle_symbols, short_symbol_leaf
+from .hotspot import HotspotEntry, HotspotReport, demangle_symbols, probe_timeout_warning, short_symbol_leaf
 from .linux_perf import _inline_project_index
 from .profiler import exec_with_counters, safe_unlink_regular
 from .sampled_code import NativeCaller, read_artifact_identity, resolve_sampled_code
@@ -351,7 +351,7 @@ def discover_hot_instructions_live(argv: list[str], *, cwd=None, sample_seconds=
     counters = exec_with_counters(command, label="instruction_profile_probe", cwd=directory,
                                   timeout_s=probe_timeout,
                                   clean_outputs=clean_outputs)
-    if counters.exit_code:
+    if counters.exit_code and not counters.timed_out:
         report = _unavailable(f"TARGET_FAILED: counter run exited with code {counters.exit_code}")
         report.exec_counters = counters
         return report
@@ -392,5 +392,8 @@ def discover_hot_instructions_live(argv: list[str], *, cwd=None, sample_seconds=
                 else:
                     report.warnings.append(f"TRACE_CAPTURE_FAILED: exit={result.returncode}; {result.stderr.strip()}")
     report.exec_counters = counters
+    if counters.exit_code:
+        report.warnings.append(probe_timeout_warning(probe_timeout))
+        return report
     report.warnings.append("COUNTER_SCOPE: counters cover a separate whole-process run, not the instruction-sampling window.")
     return report
