@@ -1322,6 +1322,34 @@ def _git_diff_vs_head(git_root: Path | None) -> tuple[bytes, list[str], list[str
     return patch, os.fsdecode(names).split("\0")[:-1], os.fsdecode(others).split("\0")[:-1]
 
 
+_SOURCE_BUILD_SUFFIXES = {
+    ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx",
+    ".inl", ".inc", ".ipp", ".s", ".S", ".rs", ".zig", ".go",
+}
+_SOURCE_BUILD_NAMES = {
+    "Makefile", "makefile", "GNUmakefile", "CMakeLists.txt",
+    "Cargo.toml", "Cargo.lock", "build.zig", "build.zig.zon",
+}
+
+
+def _untracked_sources(git_root: Path, untracked: list[str], sdir: Path) -> list[str]:
+    """The source and build files among `untracked`, without those of the session itself."""
+    return [rel for rel in untracked
+            if (Path(rel).suffix in _SOURCE_BUILD_SUFFIXES or Path(rel).name in _SOURCE_BUILD_NAMES)
+            and not any(part.endswith(".dSYM") for part in Path(rel).parts)
+            and not (git_root / rel).is_relative_to(sdir)]
+
+
+def _refuse_untracked_sources(git_root: Path, sources: list[str], action: str, then: str) -> None:
+    """`git diff HEAD` leaves these files out, so the patch alone could not rebuild the binary."""
+    if sources:
+        raise ValueError(
+            f"{action} refused: the patch leaves out {len(sources)} new source/build file(s) that git does not "
+            f"track. If the change needs them, run `git -C {shlex.quote(str(git_root))} add -N -- "
+            f"{shlex.join(sources)}` and {then}; if not, move them away or list them in .git/info/exclude"
+        )
+
+
 def _validate_candidate_patch(root: Path, patch: Path, expected_sha: str) -> None:
     if patch.is_symlink() or not patch.is_file() or _sha256(patch) != expected_sha:
         raise ValueError("candidate.patch missing or modified")
@@ -3445,15 +3473,18 @@ def _iterate_session_locked(
     )
     compared_label = "incumbent" if (against == "incumbent" and incumbent_iter > 0) else "baseline"
 
-    iter_num = _next_iteration_number(sdir, history)
-    iter_dir = sdir / "iterations" / f"iter_{iter_num:04d}"
-    iter_dir.mkdir(parents=True, exist_ok=False)
-
     recorded_git_state = _capture_git_tracked_state(git_root)
     current_git_head = (recorded_git_state or {}).get("head") or _git_head_sha(git_root)
     patch_bytes, changed_files, cur_untracked = _git_diff_vs_head(git_root)
     init_untracked_set = set(session.get("initial_untracked") or [])
     new_untracked = sorted(u for u in cur_untracked if u not in init_untracked_set)
+    if promote and git_root is not None:
+        _refuse_untracked_sources(git_root, _untracked_sources(git_root, new_untracked, sdir), "--promote",
+                                  "repeat (with --allow-unchanged-binary if `iterate` already measured this binary)")
+
+    iter_num = _next_iteration_number(sdir, history)
+    iter_dir = sdir / "iterations" / f"iter_{iter_num:04d}"
+    iter_dir.mkdir(parents=True, exist_ok=False)
     patch_path = iter_dir / "candidate.patch"
     _write_bytes_atomic(patch_path, patch_bytes)
     patch_sha = _sha256(patch_path)
@@ -4273,6 +4304,9 @@ def _confirm_session_locked(
         if git_root is not None:
             cur_patch_bytes, cur_changed, cur_untracked = _git_diff_vs_head(git_root)
             new_untracked = sorted(set(cur_untracked) - set(session.get("initial_untracked") or []))
+            _refuse_untracked_sources(
+                git_root, _untracked_sources(git_root, new_untracked, sdir), "`--use-current-binary`",
+                "repeat (if `iterate` already measured this binary, first repeat that with --allow-unchanged-binary)")
             cur_patch_sha = hashlib.sha256(cur_patch_bytes).hexdigest()
             if session.get("incumbent_sha256") == cand_sha and session.get("incumbent_patch_sha256"):
                 if cur_patch_sha != session["incumbent_patch_sha256"]:
@@ -4303,38 +4337,10 @@ def _confirm_session_locked(
                     for h in history
                 )
             )
-            _SOURCE_BUILD_SUFFIXES = {
-                ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx",
-                ".inl", ".inc", ".ipp", ".s", ".S", ".rs", ".zig", ".go",
-            }
-            _SOURCE_BUILD_NAMES = {
-                "Makefile", "makefile", "GNUmakefile", "CMakeLists.txt",
-                "Cargo.toml", "Cargo.lock", "build.zig", "build.zig.zon",
-            }
-
-            def _is_untracked_source_or_build(rel_path: str) -> bool:
-                pp = Path(rel_path)
-                if any(part.endswith(".dSYM") for part in pp.parts):
-                    return False
-                return pp.suffix in _SOURCE_BUILD_SUFFIXES or pp.name in _SOURCE_BUILD_NAMES
-
-            new_untracked_sources = [r for r in new_untracked if _is_untracked_source_or_build(r)]
             cand_mtime_ns = cand_exe.stat().st_mtime_ns
-            for rel_u in new_untracked_sources:
-                src_u = git_root / rel_u
-                try:
-                    st_u = os.lstat(src_u)
-                except OSError:
-                    continue
-                if stat.S_ISREG(st_u.st_mode) and st_u.st_mtime_ns > cand_mtime_ns:
-                    raise ValueError(
-                        f"untracked source/build file `{rel_u}` was modified after candidate binary `{cand_exe}` was built; "
-                        "rebuild the binary before `--use-current-binary`"
-                    )
             if not known_exact_patch:
                 if (
                     not cur_patch_bytes.strip()
-                    and not new_untracked_sources
                     and confirmed_base_commit == session.get("git_head_at_start")
                 ):
                     raise ValueError(
@@ -4400,6 +4406,13 @@ def _confirm_session_locked(
         _assert_not_symlink_path(cp, label="clean_outputs entry")
 
     advisories: list[str] = []
+    if git_root is not None and not use_current_binary:
+        # `iterate --promote` refuses these now; sessions of older versions can hold them.
+        promoted_row = next((h for h in history if h.get("iter") == incumbent_iter), {})
+        missing = _untracked_sources(git_root, promoted_row.get("new_untracked_files") or [], sdir)
+        if missing:
+            advisories.append("The patch leaves out new source/build file(s) that git did not track at promotion and "
+                              f"may not rebuild the confirmed binary: {', '.join(missing)}.")
     base_build_sha = session.get("build_cmd_sha256")
     if use_current_binary:
         cand_build_sha = None
