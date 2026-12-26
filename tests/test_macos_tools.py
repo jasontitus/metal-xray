@@ -35,11 +35,6 @@ def _skip(reason: str) -> unittest.SkipTest:
     return unittest.SkipTest(reason)
 
 
-def _show(name: str, evidence: str) -> None:
-    """For the first runs on a shared Mac: what the tools really said, also when the test passes."""
-    print(f"\n[macOS tools] {time.strftime('%H:%M:%S')} {name}{evidence}", file=sys.stderr)
-
-
 def _need(*tools: str) -> None:
     for tool in tools:
         if shutil.which(tool) is None:
@@ -227,7 +222,6 @@ class TestDiscoverWithRealTools(unittest.TestCase):
                     f"\n--- warnings ---\n" + "\n".join(w[:300] for w in report["warnings"])
                     + f"\n--- sample ---\n{_shorten(self.sample_text[start:end if end > 0 else None], 60)}"
                     f"\n--- atos ---\n{_shorten(chr(10).join(atos_log), 30)}\n")
-        _show(self._testMethodName, evidence)
         self.assertGreaterEqual(report["total_weight"], 100, "too few samples to judge" + evidence)
         return report, rows, evidence
 
@@ -454,7 +448,6 @@ class TestDispatchProfileOfSeveralProcesses(unittest.TestCase):
         report, code = run_dispatch_profile([str(part) for part in command], chip="m1_mini_8c",
                                             cache_dir=self.root / "cache", raw_out_path=raw, timeout=60)
         evidence = f"\nexit status {code} on {self.device}\n--- merged raw report ---\n{_shorten(raw.read_text(encoding='utf-8'), width=1200)}"
-        _show(self._testMethodName, evidence)
         self.assertEqual(code, 0, evidence)
         return report, {row["name"]: row["calls"] for row in report["kernels"]}, evidence
 
@@ -624,7 +617,6 @@ class TestStreamProfileWithRealXctrace(unittest.TestCase):
                 count, rows = _table(out / name, wanted)
                 parts += [f"--- {name}: {count} rows with {wanted} ---", rows]
         evidence = "\n".join(parts) + "\n"
-        _show(self._testMethodName, evidence)
         if answer is None:
             self.fail("no JSON answer" + evidence + _shorten(stdout))
         return process.returncode, answer, out, evidence
