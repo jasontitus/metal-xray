@@ -143,6 +143,18 @@ class PprofAnalysisTests(unittest.TestCase):
         profile = parse_profile(build_profile(STACKS, default_type="samples"))
         self.assertEqual(analyze_profile(profile)["sample_type"], "samples")
 
+    def test_packages_of_a_module_without_a_dot_are_project_code(self):
+        stacks = [([("strings.Index", "/usr/local/go/src/strings/strings.go", 3),
+                    ("myapp/internal/x.Find", "/p/internal/x/x.go", 12), ("main.main", "/p/main.go", 9)], 60),
+                  ([("myapp.Run", "/p/run.go", 5), ("main.main", "/p/main.go", 9)], 30),
+                  ([("internal/bytealg.Count", "/usr/local/go/src/internal/bytealg/count.go", 1),
+                    ("myapplication/y.F", "/q/y.go", 2), ("main.main", "/p/main.go", 9)], 10)]
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "go.mod").write_text("module myapp\n")
+            report = analyze_profile(parse_profile(build_profile(stacks)), project_root=Path(td))
+        self.assertEqual({r["function"]: r["attributed_pct"] for r in report["functions"]},
+                         {"myapp/internal/x.Find": 60.0, "myapp.Run": 30.0, "main.main": 10.0})
+
     def test_dependency_modules_are_library_code(self):
         stacks = [([("github.com/dep/lib.Hash", "/home/u/go/pkg/mod/github.com/dep/lib@v1/hash.go", 3),
                     ("main.main", "/p/main.go", 9)], 50)]

@@ -206,12 +206,13 @@ def analyze_profile(profile: dict[str, Any], *, sample_type: str | None = None, 
         return file_cache[path]
 
     def is_project(function: str, path: str) -> bool:
+        # First, because a module path without a dot looks like a standard-library package.
+        package = go_package(function)
+        if module and (package == module or package.startswith(module + "/") or package == "main"):
+            return True
         if _is_library_name(function):
             return False
         if module:
-            package = go_package(function)
-            if package == module or package.startswith(module + "/") or package == "main":
-                return True
             # Another module: a dependency unless its source sits inside the project tree.
             return project_file(path) and not ("/pkg/mod/" in path or "/vendor/" in path)
         if root is not None:
