@@ -217,13 +217,31 @@ def _cargo_crate_identity(entry: Path) -> tuple[str, Path] | None:
     return targets[0]["name"].replace("-", "_"), manifest
 
 
-def _cargo_extern_flags(entry: Path, manifest: Path, rust_target: str, deps_dirs: list[Path]) -> tuple[list[str], list[str], list[str]]:
+def _cargo_library_dirs(metadata: dict) -> list[Path]:
+    """Where Cargo's release builds keep libraries, in the build directory Cargo names.
+
+    Older versions put them all in `deps`; newer ones give each build of a
+    package its own directory, `build/<package>/<hash>/out`.
+    """
+    out: list[Path] = []
+    for root in dict.fromkeys(Path(metadata[key]) for key in ("build_directory", "target_directory") if metadata.get(key)):
+        if (root / "release" / "deps").is_dir():
+            out.append(root / "release" / "deps")
+        # The hash in the name tells a library from the output of a build script.
+        out.extend(sorted({depfile.parent for depfile in root.glob("release/build/*/*/out/*.d")
+                           if depfile.stem.endswith("-" + depfile.parent.parent.name)}))
+    return out
+
+
+def _cargo_extern_flags(entry: Path, manifest: Path, rust_target: str,
+                        deps_dirs: list[Path]) -> tuple[list[Path], list[str], list[str], list[str]]:
     """`--extern` flags for the direct dependencies of the crate, taken from its existing release build.
 
     `-L dependency=` covers only the dependencies of dependencies. Nothing is
-    built here. Returns the flags, the reason for each crate left out, and the
-    crates with several builds of the right version (other features, profile or
-    RUSTFLAGS), where the newest is taken.
+    built here. Returns the library directories, given and found, the flags,
+    the reason for each crate left out, and the crates with several builds of
+    the right version (other features, profile or RUSTFLAGS), where the newest
+    is taken.
     """
     proc = subprocess.run(
         [shutil.which("cargo") or "cargo", "metadata", "--offline", "--locked", "--format-version", "1",
@@ -231,13 +249,15 @@ def _cargo_extern_flags(entry: Path, manifest: Path, rust_target: str, deps_dirs
         capture_output=True, text=True, timeout=30,
     )
     if proc.returncode:
-        return [], [f"cargo metadata cannot list the dependencies: {proc.stderr.strip()[-600:]}"], []
+        return deps_dirs, [], [f"cargo metadata cannot list the dependencies: {proc.stderr.strip()[-600:]}"], []
     metadata = json.loads(proc.stdout)
     packages = {package["id"]: package for package in metadata["packages"]}
     nodes = {item["id"]: item for item in (metadata.get("resolve") or {}).get("nodes", [])}
+    library_dirs = list(dict.fromkeys([*deps_dirs, *_cargo_library_dirs(metadata)]))
     # Only this workspace's own build: a `target` directory further up belongs to someone else.
-    own = [Path(metadata[key]).resolve() for key in ("workspace_root", "target_directory")]
-    deps_dirs = [ddir for ddir in deps_dirs if any(ddir.resolve().is_relative_to(root) for root in own)]
+    own = [Path(metadata[key]).resolve() for key in ("workspace_root", "target_directory", "build_directory")
+           if metadata.get(key)]
+    own_dirs = [ddir for ddir in library_dirs if any(ddir.resolve().is_relative_to(root) for root in own)]
 
     def library_dependencies(package_id: str) -> list[dict]:
         return [dependency for dependency in nodes.get(package_id, {"deps": []})["deps"]
@@ -253,7 +273,7 @@ def _cargo_extern_flags(entry: Path, manifest: Path, rust_target: str, deps_dirs
         source = Path(target["src_path"]).resolve()
         artifacts: list[Path] = []
         stale = False
-        for depfile in sorted(path for ddir in deps_dirs for path in ddir.glob(f"{target['name'].replace('-', '_')}-*.d")):
+        for depfile in sorted(path for ddir in own_dirs for path in ddir.glob(f"{target['name'].replace('-', '_')}-*.d")):
             # Several versions of a crate can sit side by side; the depfile names the sources.
             rule = re.sub(r"\\\r?\n", "", depfile.read_text()).partition("\n")[0]
             sources = [(Path(metadata["workspace_root"]) / item).resolve()
@@ -297,7 +317,7 @@ def _cargo_extern_flags(entry: Path, manifest: Path, rust_target: str, deps_dirs
         else:
             missing.append(f"{dependency['name']} ({package['name']} {package['version']}): "
                            + ("sources are newer than the release build" if stale else "no release build found"))
-    return flags, missing, chosen
+    return library_dirs, flags, missing, chosen
 
 
 def _instrument_c_target_for_retention(src_text: str, target_fn: str) -> str:
@@ -395,14 +415,15 @@ def compile_source_to_ir_and_asm(
         if cargo_identity is not None:
             flags.extend(["--crate-name", cargo_identity[0]])
         dependency_dirs = _find_cargo_deps_dirs(entry)
-        for ddir in dependency_dirs:
-            flags.extend(["-L", f"dependency={ddir}"])
+        extern_flags: list[str] = []
         missing_externs: list[str] = []
         chosen_externs: list[str] = []
-        if dependency_dirs and cargo_identity is not None:
-            extern_flags, missing_externs, chosen_externs = _cargo_extern_flags(
+        if cargo_identity is not None:
+            dependency_dirs, extern_flags, missing_externs, chosen_externs = _cargo_extern_flags(
                 entry, cargo_identity[1], rust_target, dependency_dirs)
-            flags.extend(extern_flags)
+        for ddir in dependency_dirs:
+            flags.extend(["-L", f"dependency={ddir}"])
+        flags.extend(extern_flags)
         for k, v in defs.items():
             flags.extend(["--cfg", f'{k}="{v}"' if not isinstance(v, bool) else k])
     else:
@@ -434,7 +455,7 @@ def compile_source_to_ir_and_asm(
             "rustc source/include/environment dep-info; external crate binaries untracked, cache disabled"
             if dependency_dirs else "rustc source/include/environment dep-info"
         )
-        if missing_externs:
+        if missing_externs and dependency_dirs:
             context["missing_external_crates"] = missing_externs
         if chosen_externs:
             context["limitations"] += (" Newest of several release builds used for: " + ", ".join(chosen_externs)

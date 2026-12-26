@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -414,6 +415,15 @@ class ExternalCrateTests(unittest.TestCase):
         subprocess.run(["cargo", "build", "--release", "--offline"], cwd=self.root, check=True, capture_output=True,
                        env={**{k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}, **environment})
 
+    def move_libraries(self, destination):
+        """Rearrange the build into the layout of an older or newer Cargo."""
+        for depfile in [path for path in (self.root / "target/release").rglob("*.d") if re.search(r"-[0-9a-f]{16}$", path.stem)]:
+            crate, build = depfile.stem.rsplit("-", 1)
+            for path in list(depfile.parent.glob(f"*{crate}-{build}.*")):
+                target = self.root / "target/release" / destination.format(crate=crate.replace("_", "-"), build=build)
+                target.mkdir(parents=True, exist_ok=True)
+                path.rename(target / path.name)
+
     def compile(self):
         provenance = {}
         ir, _, _, _ = analyzer.compile_source_to_ir_and_asm(self.entry, cpu=self.cpu, provenance=provenance)
@@ -460,6 +470,55 @@ class ExternalCrateTests(unittest.TestCase):
         (self.root / "target").rename(outer / "target")
         with self.assertRaisesRegex(RuntimeError, r"renamed \(my-dep 0\.3\.0\): no release build found"):
             self.compile()
+
+    def test_libraries_are_found_in_the_layout_of_every_cargo_version(self):
+        # `inner` is needed through `renamed` only; the build script must not be taken for a library.
+        self.write("dep/Cargo.toml", '[package]\nname = "my-dep"\nversion = "0.3.0"\nedition = "2021"\n[dependencies]\n'
+                                     'inner = { path = "../inner" }\nattribute = { path = "../attribute" }\n')
+        self.write("dep/build.rs", "fn main() {}\n")
+        self.write("inner/Cargo.toml", '[package]\nname = "inner"\nversion = "0.1.0"\nedition = "2021"\n')
+        self.write("inner/src/lib.rs", "#[inline(never)]\npub fn two() -> u32 { 2 }\n")
+        self.write("attribute/Cargo.toml", '[package]\nname = "attribute"\nversion = "0.1.0"\nedition = "2021"\n'
+                                           "[lib]\nproc-macro = true\n")
+        self.write("attribute/src/lib.rs", "use proc_macro::TokenStream;\n#[proc_macro_attribute]\n"
+                                           "pub fn same(_: TokenStream, item: TokenStream) -> TokenStream { item }\n")
+        self.dependency.write_text("use attribute::same;\n#[same]\n#[inline(always)]\npub fn twice(x: u32) -> u32 { x * inner::two() }\n")
+        self.write("Cargo.toml", (self.root / "Cargo.toml").read_text() + 'attribute = { path = "attribute" }\n')
+        self.entry.write_text("use renamed::twice;\n#[attribute::same]\n#[inline(never)]\n"
+                              "pub fn hot(x: u32) -> u32 { twice(x) + 1 }\n")
+        self.build()
+        for destination in (None, "deps", "build/{crate}/{build}/out"):
+            with self.subTest(destination=destination):
+                if destination:
+                    self.move_libraries(destination)
+                ir, provenance = self.compile()
+                self.assertIn("two", ir)
+                self.assertNotIn("missing_external_crates", provenance)
+                self.assertNotIn("Newest of several", provenance["limitations"])
+
+    def test_configured_build_and_target_directories_are_used(self):
+        for name in ("CARGO_BUILD_BUILD_DIR", "CARGO_TARGET_DIR"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as elsewhere, \
+                    patch.dict(os.environ, {name: elsewhere}):
+                self.build(**{name: elsewhere})
+                self.assertIn("twice", self.compile()[0])
+                shutil.rmtree(self.root / "target", ignore_errors=True)
+
+    def test_crate_that_was_never_built_is_explained(self):
+        subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=self.root, check=True, capture_output=True)
+        with self.assertRaisesRegex(RuntimeError, r"(?s)unresolved import.*renamed \(my-dep 0\.3\.0\): no release build found.*"
+                                                  "cargo build --release"):
+            self.compile()
+        (self.root / "Cargo.lock").unlink()
+        with self.assertRaisesRegex(RuntimeError, "(?s)cannot list the dependencies.*cargo build --release"):
+            self.compile()
+        # Without a dependency there is nothing to build and nothing to report.
+        self.write("Cargo.toml", '[package]\nname = "my-app"\nversion = "0.1.0"\nedition = "2021"\n')
+        self.entry.write_text("#[inline(never)]\npub fn hot(x: u32) -> u32 { x + 1 }\n")
+        ir, provenance = self.compile()
+        self.assertIn("hot", ir)
+        self.assertTrue(provenance["cache_reusable"])
+        self.assertNotIn("missing_external_crates", provenance)
 
 
 if __name__ == "__main__":
