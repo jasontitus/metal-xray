@@ -520,6 +520,21 @@ class ExternalCrateTests(unittest.TestCase):
         self.assertTrue(provenance["cache_reusable"])
         self.assertNotIn("missing_external_crates", provenance)
 
+    def test_crate_is_compiled_with_its_own_edition(self):
+        sources = {
+            "2015": "mod inner { pub fn one() -> u32 { 1 } }\nuse inner::one;\nmod user { use inner::one;\n"
+                    "pub fn two() -> u32 { one() + 1 } }\npub fn hot(x: u32) -> u32 { x + one() + user::two() }\n",
+            "2024": "pub fn hot(x: Option<u32>) -> u32 { if let Some(v) = x && v > 3 { v } else { 0 } }\n",
+        }
+        for edition, source in sources.items():
+            with self.subTest(edition=edition):
+                self.write("Cargo.toml", f'[package]\nname = "my-app"\nversion = "0.1.0"\nedition = "{edition}"\n')
+                self.entry.write_text("#[inline(never)]\n" + source if edition == "2024" else source)
+                subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=self.root, check=True, capture_output=True)
+                ir, provenance = self.compile()
+                self.assertIn("hot", ir)
+                self.assertEqual(provenance["flags"][:2], ["--edition", edition])
+
 
 if __name__ == "__main__":
     unittest.main()

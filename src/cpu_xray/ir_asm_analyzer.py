@@ -189,8 +189,8 @@ def _find_cargo_deps_dirs(entry_rs: Path) -> list[Path]:
     return out
 
 
-def _cargo_crate_identity(entry: Path) -> tuple[str, Path] | None:
-    """Ask Cargo for the target name; never guess a release crate's name from lib.rs."""
+def _cargo_crate_identity(entry: Path) -> tuple[str, Path, str] | None:
+    """Ask Cargo for the target name, manifest and edition; never guess a release crate's name from lib.rs."""
     manifest = next((parent / "Cargo.toml" for parent in entry.parents
                      if (parent / "Cargo.toml").is_file()), None)
     if manifest is None:
@@ -214,7 +214,7 @@ def _cargo_crate_identity(entry: Path) -> tuple[str, Path] | None:
         return None  # A standalone source can live beside an unrelated Cargo target.
     if len(targets) != 1:
         raise RuntimeError(f"Cargo target identity ambiguous for {entry}")
-    return targets[0]["name"].replace("-", "_"), manifest
+    return targets[0]["name"].replace("-", "_"), manifest, targets[0].get("edition", "2021")
 
 
 def _cargo_library_dirs(metadata: dict) -> list[Path]:
@@ -408,7 +408,7 @@ def compile_source_to_ir_and_asm(
         # Preserve the compiler's OS/ABI while selecting the requested ISA.
         # Missing target libraries are a compiler error, never a host-ISA retry.
         rust_target = prof.isa + "-" + host_match.group(1).split("-", 1)[1]
-        flags = ["--edition", "2021", "-C", "opt-level=3", "-C", "debuginfo=1",
+        flags = ["--edition", cargo_identity[2] if cargo_identity else "2021", "-C", "opt-level=3", "-C", "debuginfo=1",
                  "-C", "link-dead-code", "-C", "remark=loop-vectorize",
                  "-C", "symbol-mangling-version=v0",
                  "--crate-type", "lib", "--target", rust_target, "-C", f"target-cpu={prof.llvm_mcpu}"]
