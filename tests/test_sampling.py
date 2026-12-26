@@ -133,6 +133,21 @@ Total number in stack:
                 self.assertEqual(set(rows), {"h", "other"})
                 self.assertEqual((rows["h"].exclusive_pct, rows["h"].probable_pct, rows["h"].top_caller), (80, 0, "outer"))
 
+    def test_answer_of_atos_that_is_not_text_does_not_stop_the_report(self):
+        with TemporaryDirectory() as d:
+            binary, atos = Path(d) / "bench", Path(d) / "atos"
+            binary.write_bytes(b"")
+            atos.write_text("#!/bin/sh\nprintf 'h\\377 (in bench) (bench.c:7)\\nouter (in bench) (bench.c:31)\\n'\n")
+            atos.chmod(0o755)
+            with patch("cpu_xray.hotspot._ATOS", str(atos)):
+                report = parse_macos_sample_output("""
+Load Address:    0x100000000
+Call graph:
+    100 outer (in bench) + 8  [0x100000008]  bench.c:7
+Total number in stack:
+""", binary_path=binary)
+        self.assertEqual([(h.symbol, h.exclusive_pct) for h in report.hotspots], [("h\ufffd", 100)])
+
     def test_leaf_inside_one_inlined_helper_is_still_named_after_it(self):
         same = ["helper (in bench) (bench.c:8)", "outer (in bench) (bench.c:32)"]
         chains = {"0x100000008": self.helper, "0x10000000c": same}

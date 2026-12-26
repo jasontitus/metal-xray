@@ -289,7 +289,7 @@ def _name_inlined_leaves(nodes: list[dict[str, Any]], binary: Path, load_addr: s
     try:
         for addr in addresses[:_MAX_INLINE_LOOKUPS]:
             result = subprocess.run([_ATOS, "-i", "-o", str(binary), "-l", load_addr, addr],
-                                    capture_output=True, text=True, timeout=3)
+                                    capture_output=True, text=True, errors="replace", timeout=3)
             if result.returncode:
                 continue
             # Innermost frame first: `LZ4MID_compress (in exe) (lz4hc.c:793)`
