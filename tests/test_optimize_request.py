@@ -25,6 +25,15 @@ kernel void {name}(device const float* a [[buffer(0)]], device const float* s [[
 BASELINE = kernel("out[tid] = a[tid] * s[0];")
 FASTER = kernel("float scale = s[0]; out[tid] = scale * a[tid];")
 WORK = {"work": {"fixed": True, "operations": "M*N"}, "execution": {"idempotent": True, "reset": "before_sample"}}
+AIR = """
+define void @{name}(float addrspace(1)* nocapture readonly %0, float addrspace(1)* nocapture readonly %1, float addrspace(1)* nocapture writeonly %2, i32 %3) {{
+  ret void
+}}
+!air.kernel = !{{!0}}
+!0 = !{{void (float addrspace(1)*, float addrspace(1)*, float addrspace(1)*, i32)* @{name}, !1, !1}}
+!1 = !{{}}
+; {source}
+"""
 SKILL = Path(__file__).parents[1] / "skills" / "metal-xray" / "SKILL.md"
 
 
@@ -47,6 +56,12 @@ def native_sweep(payload, host):
     }
 
 
+def compile_to_air(code, **options):
+    """AIR of the kernel that is really in the source, whatever name was asked for."""
+    name = re.search(r"kernel void (\w+)", code).group(1)
+    return AIR.format(name=name, source=hash(code)), "stand-in", None
+
+
 class OptimizeRequestTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -57,6 +72,7 @@ class OptimizeRequestTests(unittest.TestCase):
         self.chats = []
         self.shapes = []
         self.sweep = native_sweep
+        self.compile = lambda code, **options: (None, "none", "xcrun not found")
 
     def chat(self, messages, **options):
         self.chats.append(messages)
@@ -73,7 +89,7 @@ class OptimizeRequestTests(unittest.TestCase):
         """Exit code, report and stderr of one real CLI call."""
         output, errors = io.StringIO(), io.StringIO()
         with patch.object(llm_optimizer, "query_chat_completion", self.chat), \
-             patch.object(llm_optimizer, "compile_msl_to_air", return_value=(None, "none", "xcrun not found")), \
+             patch.object(llm_optimizer, "compile_msl_to_air", self.compile), \
              patch.object(diff_tester, "_execute_probe_any_worker", side_effect=self.probe), \
              patch.object(measurement, "_execute", side_effect=self.sweep), \
              contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
@@ -176,6 +192,54 @@ class OptimizeRequestTests(unittest.TestCase):
                 self.assertEqual(cli.main([*common, *given]), 0)
                 self.assertEqual(self.shapes, [128, 0, 1, 3, 5, 31, 32, 33])
                 self.assertTrue(json.loads(output.getvalue())["odd_ok"])
+
+    def test_unusable_reply_does_not_lose_the_other_rollouts(self):
+        renamed = kernel("out[tid] = a[tid] * s[0];", name="my_kernel_v2")
+        retyped = FASTER.replace("device const float* s", "device const half* s")
+        for compiler in (self.compile, compile_to_air):
+            for mode in ("best-of-k", "lazy-pass"):
+                with self.subTest(compiler=compiler, mode=mode):
+                    self.compile = compiler
+                    self.chats.clear()
+                    self.replies = [f"```metal\n{code}\n```" for code in (renamed, retyped, FASTER)]
+                    code, report, errors = self.optimize("--k", "3", "--concurrency", "1", "--mode", mode)
+                    self.assertEqual((code, errors), (0, ""))
+                    self.assertEqual(report["best_winner"]["label"], "t1_r2")
+                    rollouts = report["turns"][0]["rollouts"]
+                    self.assertEqual([row["status"] for row in rollouts],
+                                     ["contract_error", "contract_error", "compiled_unique"])
+                    self.assertIn("no kernel `my_kernel`", rollouts[0]["feedback"])
+                    self.assertIn("buffer parameters", rollouts[1]["feedback"])
+
+    def test_renamed_kernel_is_repaired_in_the_next_turn(self):
+        self.compile = compile_to_air
+        self.replies = [f"```metal\n{kernel('out[tid] = s[0] * a[tid];', name='other')}\n```", f"```metal\n{FASTER}\n```"]
+        code, report, _ = self.optimize()
+        self.assertEqual((code, report["best_winner"]["turn"]), (0, 2))
+        self.assertIn("Keep the entry name `my_kernel`", self.chats[1][-1]["content"])
+
+    def test_failing_evaluation_belongs_to_its_candidate(self):
+        """For example a Metal 4 kernel for a single worker that cannot run it."""
+        real = diff_tester.run_differential_micro_fuzz
+
+        def fuzz(baseline, dispatch, candidates, **options):
+            if "metal4" in candidates[0]["code"]:
+                raise ValueError("Host 'local' does not support Metal 4")
+            return real(baseline, dispatch, candidates, **options)
+
+        self.replies = [f"```metal\n{kernel('out[tid] = metal4(a[tid], s[0]);')}\n```", f"```metal\n{FASTER}\n```"]
+        with patch.object(llm_optimizer, "run_differential_micro_fuzz", fuzz):
+            code, report, _ = self.optimize("--k", "2", "--concurrency", "1")
+        self.assertEqual((code, report["best_winner"]["label"]), (0, "t1_r1"))
+        self.assertEqual(report["turns"][0]["rollouts"][0]["status"], "evaluation_error")
+        self.assertIn("does not support Metal 4", report["turns"][0]["rollouts"][0]["feedback"])
+
+    def test_winner_survives_a_failing_static_comparison(self):
+        with patch.object(diff_tester, "compare_kernel_forensics_delta", side_effect=ValueError("no such AIR")):
+            code, report, _ = self.optimize("--min-speedup", "3", "--turns", "1")
+        rollout = report["turns"][0]["rollouts"][0]
+        self.assertEqual((code, rollout["static_analysis_error"]), (2, "no such AIR"))
+        self.assertIn("CORRECT_BUT_SLOW (2.000x", rollout["feedback"])
 
 
 if __name__ == "__main__":
