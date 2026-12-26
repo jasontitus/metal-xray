@@ -1446,6 +1446,11 @@ def _source_lang(path: Path) -> str:
     return "c"
 
 
+def _requested_hotspot(hotspots: list[HotspotEntry], target_function: str) -> HotspotEntry | None:
+    return next((h for h in hotspots if any(
+        target_function in name for name in (_hotspot_name(h), h.bare_name, h.symbol) if name)), None)
+
+
 def _extract_target_brief(
     hotspots: list[HotspotEntry],
     repo: Path | None,
@@ -1469,11 +1474,7 @@ def _extract_target_brief(
         return {"available": False, "reason": "No hotspots sampled (workload may be too short or stripped)."}
     chosen: HotspotEntry | None = None
     if target_function:
-        for h in hotspots:
-            names = (_hotspot_name(h), h.bare_name, h.symbol)
-            if any(target_function == n or target_function in n for n in names if n):
-                chosen = h
-                break
+        chosen = _requested_hotspot(hotspots, target_function)
         if chosen is None:
             return {
                 "available": False,
@@ -2805,9 +2806,17 @@ def hunt_command(
                     prof_path = base_dir / "profile.json"
                     _write_json_atomic(prof_path, inst_rep.to_dict())
                     saved_profile = str(prof_path)
-                    profile_mode = inst_rep.mode
-                    if use_instructions or not actionable_sample:
+                    # The capture adds exact PCs and source lines. It does not charge libc/kernel
+                    # time to callers, so the first profile keeps ranking whenever it can. macOS
+                    # `sample` also counts blocked threads; then on-CPU samples are the better guide.
+                    blocked = hotspot_report.mode == "live_sample" and any(
+                        w.startswith("AMDAHL_UNAVAILABLE") for w in hotspot_report.warnings)
+                    if not actionable_sample or blocked or (
+                            target_function and _requested_hotspot(hotspots, target_function) is None
+                            and _requested_hotspot(inst_rep.hotspots, target_function) is not None):
                         hotspots = list(inst_rep.hotspots)
+                        profile_mode = inst_rep.mode
+                        warnings[:] = [w for w in warnings if not w.startswith("LIBRARY_TIME_ATTRIBUTED")]
                 elif use_instructions and inst_rep.warnings:
                     warnings.extend(inst_rep.warnings)
             except Exception as exc:
