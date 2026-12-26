@@ -1,7 +1,7 @@
 """Cross-boundary CPU / GPU / SSD streaming profiler, critical-path analyzer, and Perfetto exporter.
 
 Unifies two capture tiers onto one event schema (`sushi.timeline.v1`):
-- Tier 1 (zero instrumentation): macOS `xctrace` (`Metal System Trace` + `File Activity`) + `macmon`.
+- Tier 1 (zero instrumentation): macOS `xctrace` (`Metal System Trace` + `System Call Trace`) + `macmon`.
 - Tier 2 (exact Metal 4 causality): Sushi's opt-in `SUSHI_TIMELINE_TRACE=<path.jsonl>` hook.
 
 Produces:
@@ -322,7 +322,7 @@ def parse_timeline_jsonl(
 
 
 def parse_xctrace_file_activity(xml_text: str, *, pid: int | None = None) -> list[dict[str, Any]]:
-    """Parse `xctrace` File Activity / syscall XML table into `sushi.timeline.v1` SSD events."""
+    """Parse the `syscall` table of an `xctrace` System Call Trace into `sushi.timeline.v1` SSD events."""
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError as exc:
@@ -1068,7 +1068,8 @@ def stream_profile(
         run_cmd = [
             "xcrun", "xctrace", "record",
             "--template", "Metal System Trace",
-            "--instrument", "File Activity",
+            # An instrument, not the "File Activity" template; fills the "syscall" table read below.
+            "--instrument", "System Call Trace",
             "--time-limit", f"{seconds}s",
             "--no-prompt", *xctrace_env,
             "--output", str(trace_path),

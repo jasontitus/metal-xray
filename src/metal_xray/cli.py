@@ -1103,7 +1103,7 @@ def build_parser() -> argparse.ArgumentParser:
     psp.add_argument("--start-after", type=float, default=None)
     psp.add_argument("--end-before", type=float, default=None)
     psp.add_argument("--thermal-gate", type=float, default=None, help="Wait for GPU & CPU < TEMP_C via macmon before profiling")
-    psp.add_argument("--xctrace", action="store_true", help="Also capture Tier 1 xctrace Metal System Trace + File Activity")
+    psp.add_argument("--xctrace", action="store_true", help="Also capture Tier 1 xctrace Metal System Trace + System Call Trace")
     psp.add_argument("--dispatch", nargs="?", const="precise", default=None, choices=["precise", "relaxed"], dest="dispatch_mode", help="Enable Metal 4 per-dispatch MTL4CounterHeap kernel timing + live FC capture (`precise` or `relaxed`)")
     psp.add_argument("--nvme-ceiling-gbs", type=float, default=6.5)
     psp.add_argument("--perfetto", default=None, help="Optional custom output path for Perfetto JSON")
