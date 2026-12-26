@@ -224,8 +224,8 @@ class HotspotEntry:
     amdahl_max_ceiling: float | None = 1.0
     # The file of `source_location` as debug info records it, with its directory.
     source_path: str | None = None
-    # The part of exclusive_pct that is probably, but not provably, in this inlined function: macOS `sample`
-    # does not name every address, so some of these samples may belong to the function around it.
+    # The part of exclusive_pct that is probably, but not provably, in this function: macOS `sample` does not name
+    # every address, so some of these samples may belong to a function inlined there or around it.
     probable_pct: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
@@ -261,9 +261,9 @@ def _name_inlined_leaves(nodes: list[dict[str, Any]], binary: Path, load_addr: s
     Only the own samples move, to a new node below the enclosing function: its
     callees and its inclusive count stay with it. `sample` merges sampled
     addresses of one source line into a single node, names some of them, and does
-    not say how many samples each had. The samples stay with the physical function
-    if two of the addresses have no inlined function in common. If not every
-    address is known, the inlined function is only probable, and is marked so.
+    not say how many samples each had. They go to the innermost inlined function
+    that holds every known address, or stay with the physical function if there is
+    none. If not every address is known, either is only probable, and marked so.
     """
     leaves = [(idx, n) for idx, n in enumerate(nodes)
               if n["count"] > n["children_sum"] and n["bin"] == binary.name and n["addrs"]]
@@ -303,20 +303,21 @@ def _name_inlined_leaves(nodes: list[dict[str, Any]], binary: Path, load_addr: s
         found = [chains[addr] for addr in n["lookups"] if addr in chains]
         if not found:
             continue
-        # The innermost function that holds every known address; code inlined into a helper is part of the helper.
-        shared = len(os.path.commonprefix([[fn for fn, _ in reversed(chain)] for chain in found]))
-        frame = len(found[0]) - shared
-        caller = found[0][frame + 1][0] if shared > 1 else None
-        if shared == 1 and len({chain[0][0] for chain in found}) == 1 and all(len(chain) > 1 for chain in found):
-            frame = 0  # one helper, inlined in several places
-        if frame < len(found[0]) - 1:
+        partial = n["more_addrs"] or len(found) < len(n["lookups"])
+        # The innermost inlined function that holds every known address, wherever in the function it is inlined.
+        frame = next((i for i, (fn, _) in enumerate(found[0][:-1])
+                      if all(fn in [name for name, _ in chain[:-1]] for chain in found)), None)
+        if frame is not None:
             name, location = found[0][frame]
+            callers = {chain[[fn for fn, _ in chain].index(name) + 1][0] for chain in found}
             own_samples = n["count"] - n["children_sum"]
-            nodes.append({**n, "count": own_samples, "children_sum": 0.0, "parent_idx": idx,
-                          "sym": name, "loc": location or n["loc"], "inlined_into": caller,
-                          "probable": n["more_addrs"] or len(found) < len(n["lookups"])})
+            nodes.append({**n, "count": own_samples, "children_sum": 0.0, "parent_idx": idx, "sym": name,
+                          "loc": location or n["loc"], "probable": partial,
+                          "inlined_into": callers.pop() if len(callers) == 1 else found[0][-1][0]})
             n["children_sum"] += own_samples
-        elif all(len(chain) == 1 for chain in found):
+            continue
+        n["probable"] = partial
+        if all(len(chain) == 1 for chain in found):
             n["sym"], n["loc"] = found[0][0][0], found[0][0][1] or n["loc"]
         else:
             n["loc"] = found[0][-1][1]  # the first address can be in an inlined callee
@@ -495,7 +496,7 @@ def parse_macos_sample_output(
     if marked:
         warnings.append(
             "INLINE_NAMES_PROBABLE: `sample` did not name every address, or not every one could be looked up. The known "
-            "ones are in the inlined function, but part of these samples may belong to the function around it: "
+            "ones are in the function named, but part of these samples may belong to a function inlined there or around it: "
             + ", ".join(f"{e.bare_name} (up to {e.probable_pct:.1f}%)" for e in marked[:5])
             + (f" and {len(marked) - 5} more." if len(marked) > 5 else "."))
 

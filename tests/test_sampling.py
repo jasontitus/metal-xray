@@ -79,13 +79,22 @@ Total number in stack:
 
     def test_merged_addresses_are_not_credited_to_one_inlined_helper(self):
         chains = {"0x100000008": self.helper, "0x10000000c": self.tail}
-        for addresses in ("0x100000008,0x10000000c", "0x100000008,0x10000000c,..."):
+        for addresses, probable in (("0x100000008,0x10000000c", 0), ("0x100000008,0x10000000c,...", 80),
+                                    ("0x100000008,0x10000000c,0x1000000ff", 80)):
             with self.subTest(addresses=addresses):
                 rows = self.merged_leaf(addresses, chains)
                 self.assertNotIn("helper", rows)
                 self.assertEqual(rows["outer"].exclusive_pct, 80)
                 self.assertEqual(rows["outer"].source_location, "bench.c:31")
-                self.assertEqual(rows["outer"].probable_pct, 0)
+                self.assertEqual(rows["outer"].probable_pct, probable)
+
+    def test_unknown_addresses_beside_the_enclosing_function_are_marked(self):
+        chains = {"0x100000008": ["outer (in bench) (bench.c:31)"], "0x10000000c": ["outer (in bench) (bench.c:31)"]}
+        for addresses, probable in (("0x100000008,0x10000000c", 0), ("0x100000008,0x10000000c,...", 80),
+                                    ("0x100000008,0x1000000ff", 80)):
+            with self.subTest(addresses=addresses):
+                row = self.merged_leaf(addresses, chains)["outer"]
+                self.assertEqual((row.exclusive_pct, row.probable_pct), (80, probable))
 
     def test_helper_with_unknown_addresses_is_named_as_probable(self):
         chains = {"0x100000008": self.helper}
@@ -110,6 +119,19 @@ Total number in stack:
                 rows = self.merged_leaf("0x100000008,0x10000000c", dict(zip(("0x100000008", "0x10000000c"), chains)))
                 self.assertEqual((rows["helper"].exclusive_pct, rows["helper"].probable_pct), (80, 0))
                 self.assertEqual(rows["helper"].top_caller, "outer")
+
+    def test_innermost_helper_of_all_addresses_gets_the_name(self):
+        def chain(*names):
+            return [f"{name} (in bench) (bench.c:{line})" for line, name in enumerate((*names, "outer"), 1)]
+
+        for name, first, second in (
+                ("deeper in one place", chain("x", "h", "s1"), chain("h", "s2")),
+                ("deeper in the other", chain("h", "s2"), chain("x", "h", "s1")),
+                ("in one middle function", chain("h", "s1", "m"), chain("h", "s2", "m"))):
+            with self.subTest(name):
+                rows = self.merged_leaf("0x100000008,0x10000000c", {"0x100000008": first, "0x10000000c": second})
+                self.assertEqual(set(rows), {"h", "other"})
+                self.assertEqual((rows["h"].exclusive_pct, rows["h"].probable_pct, rows["h"].top_caller), (80, 0, "outer"))
 
     def test_leaf_inside_one_inlined_helper_is_still_named_after_it(self):
         same = ["helper (in bench) (bench.c:8)", "outer (in bench) (bench.c:32)"]
@@ -279,7 +301,7 @@ Total number in stack (recursive counted multiple, when >=5):
         with patch("cpu_xray.cli.discover_hotspots_live", return_value=report), redirect_stdout(output):
             self.assertEqual(cli.main(["discover", "--", "bench"]), 0)
         text = output.getvalue()
-        self.assertIn("`hash_helper`<br>probable: up to 11.1% may belong", text)
+        self.assertIn("`hash_helper`<br>probable: up to 11.1% may belong to a function inlined there or around it", text)
         self.assertEqual(text.count("<br>probable"), 1)
 
     def test_merged_line_with_callees_keeps_them_and_moves_only_its_own_samples(self):

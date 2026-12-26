@@ -57,7 +57,7 @@ class InstructionCaptureRankingTests(unittest.TestCase):
         session = self.hunt([row(1, "compare", 65.0, probable_pct=40.0), row(2, "parse", 9.0)], self.capture())
         self.assertEqual([item["probable_pct"] for item in session["hotspots"]], [40.0, 0.0])
         brief = (self.root / "session" / "turn1_brief.md").read_text()
-        self.assertIn("| `compare` (probable: up to 40.0% may belong to the function around it) |", brief)
+        self.assertIn("| `compare` (probable: up to 40.0% may belong to a function inlined there or around it) |", brief)
         self.assertIn("| `parse` |", brief)
 
     def test_capture_ranks_when_the_first_profile_cannot(self):
