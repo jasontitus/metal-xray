@@ -20,9 +20,17 @@ from unittest.mock import patch
 from metal_xray import optimization_coordinator as coordinator
 
 
-def alarm_is_set():
-    """The byte watchdog is a one-shot alarm that its handler sets again; read in between, it is 0."""
-    return any(signal.getitimer(signal.ITIMER_REAL)[0] > 0 for _ in range(1000))
+def alarm_is_set(patience=2.0):
+    """The byte watchdog is a one-shot alarm that its handler sets again; read in between, it is 0.
+
+    macOS reads 0 from the moment the alarm is due until the signal arrives, which takes a while on a busy machine.
+    """
+    give_up = time.monotonic() + patience
+    while signal.getitimer(signal.ITIMER_REAL)[0] <= 0:
+        if time.monotonic() > give_up:
+            return False
+        time.sleep(0.001)
+    return True
 
 
 class OptimizationCoordinatorTests(unittest.TestCase):
@@ -214,6 +222,12 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertGreaterEqual(calls, 3)
         self.assertEqual(signal.getsignal(signal.SIGALRM), previous)
         self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+
+    def test_alarm_is_set_waits_for_a_late_signal_but_not_for_a_dead_watchdog(self):
+        due = time.monotonic() + 0.05
+        with patch.object(signal, "getitimer", side_effect=lambda _: (float(time.monotonic() > due), 0.0)):
+            self.assertTrue(alarm_is_set())
+        self.assertFalse(alarm_is_set(patience=0.1))
 
     def test_guard_for_timed_work_interrupts_once_at_the_deadline(self):
         budget = coordinator._Budget(self.root, self.manifest["budgets"])
