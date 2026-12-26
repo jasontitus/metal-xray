@@ -2155,6 +2155,7 @@ def analyze_ir_function(
 # ---------------------------------------------------------------------------
 
 # ELF AArch64 comments start with `//`; Mach-O AArch64 with `;`; x86 with `#`.
+_ASM_DATA_DIRECTIVE_RE = re.compile(r"^\.(?:inst|[1248]?byte|short|hword|word|long|int|quad|xword|zero)\b")
 _ASM_LABEL_DEF_RE = re.compile(r"^([A-Za-z0-9_$.]+):\s*(?:(?://|[;#@]).*)?$")
 
 
@@ -2320,7 +2321,8 @@ def _extract_innermost_asm_loop(asm_lines: list[str]) -> tuple[list[str], str]:
         if label:
             cur_bb = new_block(label.group(1))
             continue
-        if s.startswith((";", "//", "#")):
+        # `.size` and other directives are not instructions; data in the code can be one (`.inst`).
+        if s.startswith((";", "//", "#")) or (s.startswith(".") and not _ASM_DATA_DIRECTIVE_RE.match(s)):
             continue
 
         ins_clean = re.sub(r"(?:;.*|//.*|\s+#\s+.*)$", "", s).strip()

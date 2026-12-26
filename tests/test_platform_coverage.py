@@ -5,6 +5,8 @@ import io
 import os
 from pathlib import Path
 import platform
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -224,6 +226,39 @@ f:                                      // @f
         insns, method = _extract_innermost_asm_loop(functions["f"])
         self.assertEqual([line.split()[0] for line in insns], ["ldr", "add", "cmp"])
         self.assertEqual(method, "cfg_cycle")
+
+    def test_directives_at_the_end_are_not_instructions(self):
+        asm = """\
+f:                                      # @f
+.Lfunc_begin0:
+\t.cfi_startproc
+# %bb.0:
+\tleaq\t(%rdi,%rsi), %rax
+\tretq
+.Lfunc_end0:
+\t.size\tf, .Lfunc_end0-f
+\t.cfi_endproc
+"""
+        insns, method = _extract_innermost_asm_loop(_extract_asm_functions(asm)["f"])
+        self.assertEqual(method, "straight_line_function")
+        self.assertEqual([line.split()[0] for line in insns], ["leaq"])
+        # An instruction written as data must not vanish from a complete block.
+        coded = asm.replace("\tretq\n", "\t.byte\t0x90\n\tretq\n")
+        insns, _ = _extract_innermost_asm_loop(_extract_asm_functions(coded)["f"])
+        self.assertEqual(len(insns), 2)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang required")
+    def test_clang_elf_output_of_a_loop_free_function_is_straight_line(self):
+        source = "long f(long a, long b) { return a * 3 + (b ^ a); }\n"
+        for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
+            with self.subTest(target=target):
+                asm = subprocess.run(["clang", "-O2", f"--target={target}", "-S", "-x", "c", "-o", "-", "-"],
+                                     input=source, capture_output=True, text=True)
+                if asm.returncode:
+                    self.skipTest(asm.stderr)
+                self.assertIn(".size", asm.stdout)
+                _, method = _extract_innermost_asm_loop(_extract_asm_functions(asm.stdout)["f"])
+                self.assertEqual(method, "straight_line_function")
 
     def test_block_comments_reach_the_loop_header_patterns(self):
         label = _ASM_BB_LABEL_RE.match(".LBB0_1:                // =>This Inner Loop Header: Depth=1")
