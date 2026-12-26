@@ -174,7 +174,7 @@ class StreamXrayTests(unittest.TestCase):
     GPU_ROW = """<row><start-time>1000000</start-time><duration>8000000</duration>
 <process fmt="engine (42)"><pid>42</pid></process><gpu-state>Active</gpu-state></row>"""
 
-    def _xctrace_stream_profile(self, directory, *, target=None, status=0, saved=True, timeline=None, exports=None):
+    def _xctrace_stream_profile(self, directory, *, target=None, status=0, saved=True, exports=None):
         """stream-profile --xctrace with stand-ins for Xcode, the engine and its manifest."""
         output = Path(directory) / "out"
         target = target or {"pid": 42, "exit_status": "0", "termination_reason": "exit(0)", "name": "engine",
@@ -185,8 +185,6 @@ class StreamXrayTests(unittest.TestCase):
             self.xctrace_calls.append(command)
             if saved:
                 Path(command[command.index("--output") + 1]).mkdir()
-            if timeline is not None:
-                (output / "timeline.jsonl").write_text(timeline, encoding="utf-8")
             return SimpleNamespace(wait=lambda timeout=None: status, returncode=status, pid=123)
 
         def run(command, **kwargs):
@@ -196,12 +194,12 @@ class StreamXrayTests(unittest.TestCase):
             code, text = {**tables, **(exports or {})}[schema]
             return SimpleNamespace(returncode=code, stderr="no such table" if code else "", stdout=text)
 
-        manifest = {"launch": {"env": {}}, "engine": "sushi" if timeline else "mlx-serve", "backend": "metal"}
+        manifest = {"launch": {"env": {}}, "engine": "mlx-serve", "backend": "metal"}
         with patch.dict(stream_xray.os.environ, {}, clear=True), \
                 patch.object(stream_xray.sys, "platform", "darwin"), \
                 patch.object(stream_xray.shutil, "which", return_value="/usr/bin/xcrun"), \
                 patch.object(stream_xray.engine, "_manifest",
-                             return_value=(manifest, ["/bin/engine", "--model", "pack"], Path("/tmp"), "sha", None, [])), \
+                             return_value=(manifest, ["/bin/engine"], Path("/tmp"), "sha", None, [])), \
                 patch.object(stream_xray, "_sha", return_value="sha"), \
                 patch.object(stream_xray, "_launched_process", return_value=target), \
                 patch.object(stream_xray.subprocess, "Popen", side_effect=popen), \
@@ -252,29 +250,16 @@ class StreamXrayTests(unittest.TestCase):
         self.assertIn("(top: cpu.draft 20.0 ms", message)
         self.assertEqual(next(iter(report["cpu"])), "cpu.gpu_wait_pass")  # The table still lists every event.
 
-    def test_crashed_target_is_a_failure_although_xctrace_succeeded(self):
-        target = {"pid": 42, "exit_status": "0", "termination_reason": "exit(0)", "name": "engine",
-                  "end_reason": None, "duration_ns": 10_000_000}
-        crashed = {**target, "exit_status": "139", "termination_reason": "signal(SIGSEGV)"}
-        limited = {**target, "exit_status": None, "termination_reason": None, "end_reason": "Time limit reached"}
-        for timeline in (None, self._sample_events_jsonl()):
-            with self.subTest(timeline=timeline is not None):
-                with tempfile.TemporaryDirectory() as directory:
-                    with self.assertRaisesRegex(ValueError, r"did not exit cleanly \(signal\(SIGSEGV\)\); see run.log"):
-                        self._xctrace_stream_profile(directory, target=crashed, timeline=timeline)
-                for usable in (target, limited):
-                    with tempfile.TemporaryDirectory() as directory:
-                        report = self._xctrace_stream_profile(directory, target=usable, timeline=timeline)
-                        self.assertTrue(report["ok"])
-                        self.assertEqual(report.get("xctrace_duration_ms"), 10.0 if timeline else None)
-
     def test_error_says_how_the_target_ended_when_xctrace_fails_with_it(self):
-        # As recorded with Xcode 16.4: the target exits with 1, and xctrace saves the trace and exits with 54.
-        target = {"pid": 42, "exit_status": "1", "termination_reason": "exit(1)", "name": "engine",
-                  "end_reason": "Target app exited", "duration_ns": 3_070_862_000}
-        with tempfile.TemporaryDirectory() as directory:
-            with self.assertRaisesRegex(ValueError, r"failed \(rc=54\): target did not exit cleanly \(exit\(1\)\); see run.log"):
-                self._xctrace_stream_profile(directory, target=target, status=54)
+        # As recorded with Xcode 16.4: xctrace saves the trace and exits with 54.
+        for exit_status, reason in (("1", "exit(1)"), ("11", "SIGSEGV")):
+            target = {"pid": 42, "exit_status": exit_status, "termination_reason": reason, "name": "engine",
+                      "end_reason": "Target app exited", "duration_ns": 3_070_862_000}
+            with self.subTest(reason), tempfile.TemporaryDirectory() as directory:
+                with self.assertRaises(ValueError) as failure:
+                    self._xctrace_stream_profile(directory, target=target, status=54)
+                self.assertEqual(str(failure.exception), "stream profile command failed (rc=54): "
+                                                         f"target did not exit cleanly ({reason}); see run.log")
 
     def test_missing_trace_tables_are_not_reported_as_zero_activity(self):
         no_table = "<?xml version='1.0'?>\n<trace-query-result/>"

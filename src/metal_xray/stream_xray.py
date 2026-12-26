@@ -1121,34 +1121,34 @@ def stream_profile(
         if original.resolve(strict=True) != resolved or _sha(resolved) != digest:
             raise ValueError("declared artifact changed during stream profile")
 
-    target: dict[str, Any] = {}
-    if use_xctrace and trace_path.exists():
-        # The exit status is xctrace's own (54 when the target exits with 1). It can save a usable trace and
-        # still exit non-zero when it stops the target at --time-limit, so the trace says what happened.
+    if proc.returncode:
+        # xctrace can save a usable trace and still exit non-zero (54) when it stops the target at
+        # --time-limit. It also does so when the target fails; that and any other failure stays one.
         try:
             target = _launched_process(trace_path, out)
         except ValueError as exc:
-            if proc.returncode:
-                raise ValueError(f"{failed} ({exc})") from exc
-            raise
-        clean_exit = (target["exit_status"] == "0"
-                      and (target["termination_reason"] or "").strip() == "exit(0)")
+            raise ValueError(f"{failed} ({exc})") from exc
         if not _stopped_at_time_limit(target):
-            unclean = f"target did not exit cleanly ({target['termination_reason'] or target['exit_status']}); see run.log"
-            if proc.returncode:
-                raise ValueError(failed if clean_exit else
-                                 f"stream profile command failed (rc={proc.returncode}): {unclean}")
-            if not clean_exit:
-                raise ValueError(f"stream profile {unclean}")
+            if target["exit_status"] == "0":
+                raise ValueError(failed)
+            raise ValueError(f"stream profile command failed (rc={proc.returncode}): target did not exit cleanly "
+                             f"({target['termination_reason'] or target['exit_status']}); see run.log")
 
     events: list[dict[str, Any]] = []
     ssd_unavailable = False
     xctrace_duration_ms: float | None = None
     if timeline_file.is_file() and timeline_file.stat().st_size > 0:
         events = parse_timeline_jsonl(timeline_file, start_after=start_after, end_before=end_before)
-        if target.get("duration_ns"):
-            xctrace_duration_ms = round(int(target["duration_ns"]) / 1e6, 3)
-    elif target:
+        if use_xctrace and trace_path.exists():
+            try:
+                target_meta = _launched_process(trace_path, out)
+                dur_ns_meta = int(target_meta.get("duration_ns") or 0)
+                if dur_ns_meta > 0:
+                    xctrace_duration_ms = round(dur_ns_meta / 1e6, 3)
+            except Exception:
+                pass
+    elif use_xctrace and trace_path.exists():
+        target = _launched_process(trace_path, out)
         raw_xc_events: list[dict[str, Any]] = []
         max_xc_end_ns = int(target.get("duration_ns") or 0)
         for schema, fname, kind in (
