@@ -12,13 +12,13 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 _SRC = str(Path(__file__).resolve().parents[1] / "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from cpu_xray import cachegrind, cpu_profiles, dependencies as dep, linux_perf, sampled_code  # noqa: E402
+from cpu_xray import cachegrind, cpu_profiles, dependencies as dep, hotspot, linux_perf, sampled_code, trace_instructions  # noqa: E402
 from cpu_xray.profiler import ExecSample, _cpu_time_evidence  # noqa: E402
 
 BINARY = "/opt/app/bench"
@@ -211,6 +211,73 @@ class ImageIdentityTests(unittest.TestCase):
             subprocess.run(["cc", "-Wl,--build-id=none", str(source), "-o", str(binary)], check=True)
             with binary.open("rb") as stream, self.assertRaisesRegex(ValueError, "build-id"):
                 sampled_code._read_image(stream, "x86_64")
+
+
+class LaunchNameTests(unittest.TestCase):
+    """A venv's python or a multi-call binary depends on the name it is started by."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.real = self.root / "real-tool"
+        self.real.write_text("#!/bin/sh\nexit 0\n")
+        self.real.chmod(0o755)
+        self.link = self.root / "bin" / "applet"
+        self.link.parent.mkdir()
+        self.link.symlink_to(self.real)
+
+    def test_perf_records_the_command_by_its_symlink(self):
+        launched = []
+
+        def record(argv, data, **kwargs):
+            launched.append(argv)
+            return {"event": "cycles"}, []
+
+        parsed = []
+
+        def parse(data, binary, **kwargs):
+            parsed.append(binary)
+            return hotspot.HotspotReport(mode="perf", total_weight=0, weight_unit="samples")
+
+        ok = Mock(exit_code=0)
+        with patch.object(linux_perf, "exec_with_counters", return_value=ok), \
+                patch.object(linux_perf, "find_perf", return_value="perf"), \
+                patch.object(linux_perf, "record_command", side_effect=record), \
+                patch.object(linux_perf, "parse_perf_instruction_data", side_effect=parse), \
+                patch.dict(os.environ, {"PATH": str(self.link.parent)}):
+            for argv, cwd in ((["bin/applet", "x"], self.root), (["applet", "x"], None)):
+                linux_perf.discover_hotspots_perf(argv, cwd=cwd)
+                linux_perf.discover_hot_instructions_perf(argv, cwd=cwd, trace_output=None)
+        self.assertEqual(launched, [[str(self.link), "x"]] * 4)
+
+        with patch.object(linux_perf, "exec_with_counters", return_value=ok), \
+                patch.object(linux_perf, "find_perf", return_value="perf"), \
+                patch.object(linux_perf, "record_command",
+                                  side_effect=lambda argv, data, **kw: (data.write_bytes(b""), ({}, []))[1]), \
+                patch.object(linux_perf, "parse_perf_instruction_data", side_effect=parse):
+            linux_perf.discover_hot_instructions_perf([str(self.link)])
+        self.assertEqual(parsed, [self.real])
+
+    def test_instruments_launches_the_command_by_its_symlink(self):
+        commands = []
+
+        def run(argv, **kwargs):
+            commands.append(argv)
+            return Mock(returncode=1, stderr="stand-in")
+
+        with patch.object(trace_instructions.platform, "system", return_value="Darwin"), \
+                patch.object(trace_instructions, "exec_with_counters", return_value=Mock(exit_code=0)) as probe, \
+                patch.object(trace_instructions.subprocess, "run", side_effect=run):
+            trace_instructions.discover_hot_instructions_live(["bin/applet", "x"], cwd=self.root)
+        self.assertEqual(probe.call_args.args[0], [str(self.link), "x"])
+        self.assertEqual(commands[0][-2:], [str(self.link), "x"])
+
+    def test_renamed_interpreter_is_still_recognised(self):
+        link = self.root / "bin" / "app-interpreter"
+        link.symlink_to(Path(sys.executable).resolve())
+        support = linux_perf.python_perf_support([str(link)])
+        self.assertEqual(support["version"], "%d.%d" % sys.version_info[:2])
 
 
 class CPUDetectionTests(unittest.TestCase):

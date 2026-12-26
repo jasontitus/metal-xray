@@ -342,8 +342,8 @@ def discover_hot_instructions_live(argv: list[str], *, cwd=None, sample_seconds=
     binary = Path(argv[0])
     if not binary.is_absolute():
         binary = directory / binary if "/" in argv[0] else Path(shutil.which(argv[0]) or directory / binary)
+    command = [str(binary.absolute()), *argv[1:]]  # venv pythons and multi-call binaries need this name
     binary = binary.resolve()
-    command = [str(binary), *argv[1:]]
     if trace_output is not None and Path(trace_output).exists():
         raise ValueError("trace_output already exists; refusing to overwrite it")
     probe_timeout = timeout_s if timeout_s is not None else max(30, warmup_seconds + sample_seconds + 10)

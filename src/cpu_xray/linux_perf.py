@@ -842,7 +842,7 @@ def python_perf_support(argv: list[str], cwd: str | Path | None = None) -> dict[
     Returns None for non-Python targets, else {"version", "perf_maps"}. The
     perf trampoline exists from CPython 3.12 on Linux when built with it.
     """
-    if not argv or not _PYTHON_RE.fullmatch(Path(argv[0]).name):
+    if not argv or not any(_PYTHON_RE.fullmatch(name) for name in (Path(argv[0]).name, Path(argv[0]).resolve().name)):
         return None
     try:
         result = subprocess.run(
@@ -989,11 +989,16 @@ def parse_perf_hotspots(data: str | Path, *, top_k: int = 12, include_system: bo
 
 
 def _resolve_argv(argv: list[str], cwd: str | Path | None) -> list[str]:
+    """Name the executable by absolute path without following symlinks.
+
+    A virtual environment's python and multi-call binaries depend on the name
+    they are started by.
+    """
     directory = Path(cwd).resolve() if cwd is not None else Path.cwd()
     binary = Path(argv[0])
     if not binary.is_absolute():
         binary = directory / binary if "/" in argv[0] else Path(shutil.which(argv[0]) or directory / binary)
-    return [str(binary.resolve()), *argv[1:]]
+    return [str(binary.absolute()), *argv[1:]]
 
 
 # ---------------------------------------------------------------------------
@@ -1144,7 +1149,7 @@ def discover_hot_instructions_perf(
     if not math.isfinite(sample_seconds) or sample_seconds <= 0:
         raise ValueError("sample_seconds must be finite and positive")
     command = _resolve_argv(argv, cwd)
-    binary = Path(command[0])
+    binary = Path(command[0]).resolve()  # the artifact perf maps, not the name it is started by
     if trace_output is not None and Path(trace_output).exists():
         raise ValueError("trace_output already exists; refusing to overwrite it")
     probe_timeout = timeout_s if timeout_s is not None else max(30, warmup_seconds + sample_seconds + 10)
