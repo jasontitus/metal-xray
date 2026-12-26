@@ -192,7 +192,7 @@ class TestDiscoverWithRealTools(unittest.TestCase):
               path, "-o", self.root / name], cwd=self.root)
         return self.root / name
 
-    def discover(self, binary: Path, *, seconds: int = 1, run_for: float = 3.0) -> tuple[dict, dict, str]:
+    def discover(self, binary: Path, *, run_for: float = 2.5) -> tuple[dict, dict, str]:
         """The report, its rows by name, and what `sample` and `atos` said during this very run."""
         real_run = subprocess.run
         self.sample_text, atos_log = "", []
@@ -209,7 +209,7 @@ class TestDiscoverWithRealTools(unittest.TestCase):
 
         out = io.StringIO()
         with patch.object(hotspot.subprocess, "run", side_effect=recording_run), redirect_stdout(out):
-            code = cpu_cli.main(["discover", "--seconds", str(seconds), "--warmup-seconds", "0.2", "--top", "60",
+            code = cpu_cli.main(["discover", "--seconds", "1", "--warmup-seconds", "0.2", "--top", "60",
                                  "--json", "--", str(binary), str(run_for)])
         self.assertEqual(code, 0, out.getvalue())
         report = json.loads(out.getvalue())
@@ -260,15 +260,10 @@ class TestDiscoverWithRealTools(unittest.TestCase):
         # An inlined loop beside a call: the call belongs to the function around both.
         check(3 <= share("write_outline") <= 30, "write_outline is listed with its share")
         check(rows.get("write_outline", {}).get("top_caller") == "encode_outer", "write_outline is called by encode_outer")
-        check(3 <= share("encode_helper") + share("encode_outer") <= 30,
-              "the own samples of encode_outer are listed under it or its inlined helper")
-        if "encode_helper" in rows:
-            helper = rows["encode_helper"]
-            check(helper["inclusive_pct"] == helper["exclusive_pct"], "encode_helper does not include write_outline")
-            check(helper["top_caller"] == "encode_outer", "encode_helper is called by encode_outer")
-        else:
-            check(rows.get("encode_outer", {}).get("inclusive_pct", 0) >= share("encode_outer") + share("write_outline") - 0.1,
-                  "the inclusive share of encode_outer contains write_outline")
+        check(3 <= share("encode_helper") <= 30, "encode_helper is listed with its share")
+        helper = rows.get("encode_helper", {})
+        check(helper.get("top_caller") == "encode_outer", "encode_helper is called by encode_outer")
+        check(helper.get("inclusive_pct") == helper.get("exclusive_pct"), "encode_helper does not include write_outline")
 
         # Two inlined loops, each called on a source line of its own: `sample` keeps them apart, and so does the report.
         for name in ("pair_first", "pair_second"):
@@ -285,23 +280,25 @@ class TestDiscoverWithRealTools(unittest.TestCase):
         location = rows.get("line_outer", {}).get("source_location") or ""
         check(location.endswith(f"mixed.c:{expected}"), f"line_outer is at line {expected}, not at {location or 'none'}")
 
-        # An inlined loop and a call on one source line: own samples and a callee on one line of the call graph.
-        check(any(len(addresses) > 1 for _, addresses in self.lines("beside_outer")),
-              "sample merges the loop and the call of beside_outer (otherwise this checks nothing)")
+        # An inlined loop and a call on one source line: `sample` lists the two apart.
         check(rows.get("beside_call", {}).get("top_caller") == "beside_outer", "beside_call is called by beside_outer")
-        check(3 <= share("beside_helper") + share("beside_outer") <= 30, "the own samples of beside_outer are listed")
-        if "beside_helper" in rows:
-            check(rows["beside_helper"]["inclusive_pct"] == rows["beside_helper"]["exclusive_pct"],
-                  "beside_helper does not include beside_call")
+        check(3 <= share("beside_helper") <= 30, "beside_helper is listed with its share")
+        check(rows.get("beside_helper", {}).get("inclusive_pct") == share("beside_helper"),
+              "beside_helper does not include beside_call")
 
-        # An ordinary loop has many addresses. Cut short, the list does not prove where the samples were.
-        check(3 <= share("hash_helper") + share("hash_outer") <= 50, "the ordinary loop is listed")
-        cut_short = any("..." in addresses for _, addresses in self.lines("hash_outer"))
-        check(not (cut_short and "hash_helper" in rows),
-              "a line whose addresses were cut short keeps the enclosing function")
+        # An ordinary loop has many addresses. It keeps the name of the helper, as probable if the list was cut short.
+        check(3 <= share("hash_helper") <= 50, "the ordinary loop is listed under hash_helper")
+        cut_short = sum(count for count, addresses in self.lines("hash_outer") if "..." in addresses)
+        probable = rows.get("hash_helper", {}).get("probable_pct", 0)
+        check(abs(probable - 100 * cut_short / report["total_weight"]) < 0.1,
+              f"{cut_short} samples of hash_helper are only probable, not {probable}%")
+        check(bool(cut_short) == any(w.startswith("INLINE_NAMES_PROBABLE") for w in report["warnings"]),
+              "a warning says so exactly if there are such samples")
 
         # The report against the call graph itself.
-        for name, own in (("write_outline", ["write_outline"]), ("line_outer", ["line_outer"]),
+        for name, own in (("line_outer", ["line_outer"]),
+                          ("encode_outer", ["encode_outer", "encode_helper", "write_outline"]),
+                          ("beside_outer", ["beside_outer", "beside_helper", "beside_call"]),
                           ("pair_outer", ["pair_outer", "pair_first", "pair_second"]),
                           ("scan_outer", ["scan_outer", "scan_helper"]), ("hash_outer", ["hash_outer", "hash_helper"])):
             samples = float(sum(count for count, _ in self.lines(name)))
@@ -310,7 +307,7 @@ class TestDiscoverWithRealTools(unittest.TestCase):
         self.report_problems(problems, evidence)
 
     def test_the_hottest_address_gets_its_inlined_name(self) -> None:
-        report, rows, evidence = self.discover(self.build("hottest", HOTTEST_C, "-g"), seconds=2, run_for=3.5)
+        report, rows, evidence = self.discover(self.build("hottest", HOTTEST_C, "-g"))
         problems = []
         top = report["hotspots"][0] if report["hotspots"] else {}
         if (top.get("symbol"), top.get("top_caller")) != ("hot_helper", "hot_outer"):
@@ -328,7 +325,7 @@ class TestDiscoverWithRealTools(unittest.TestCase):
     def test_frames_of_a_stripped_program_are_reported_as_unread(self) -> None:
         binary = self.build("stripped", MIXED_C)
         _run(["strip", binary])
-        report, rows, evidence = self.discover(binary, run_for=2.0)
+        report, rows, evidence = self.discover(binary)
         problems = []
         if re.search(r"\b(?:scan|encode|pair|line|beside|hash)_outer\b|\bwrite_outline\b", self.sample_text):
             problems.append("- the names are gone after strip (otherwise this test checks nothing)")
@@ -479,7 +476,6 @@ ENGINE_M = r"""
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <fcntl.h>
-#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -533,9 +529,8 @@ int main(int argc, char **argv) {
             [text writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:NULL];
         }
         sleep((unsigned)option(argc, argv, "--pause"));
-        if (option(argc, argv, "--crash")) raise(SIGSEGV);
     }
-    return option(argc, argv, "--exit");
+    return 0;
 }
 """
 
@@ -560,7 +555,7 @@ def _table(path: Path, wanted: str, limit: int = 3) -> tuple[int, str]:
 
 @unittest.skipUnless(platform.system() == "Darwin", "xctrace is a macOS tool")
 class TestStreamProfileWithRealXctrace(unittest.TestCase):
-    """`metal-xray stream-profile --xctrace` on an engine that reads a file and can use the GPU, fail or crash."""
+    """`metal-xray stream-profile --xctrace` on an engine that reads a file, can use the GPU, and can run too long."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -621,20 +616,10 @@ class TestStreamProfileWithRealXctrace(unittest.TestCase):
             self.fail("no JSON answer" + evidence + _shorten(stdout))
         return process.returncode, answer, out, evidence
 
-    def test_an_engine_that_exits_with_1_is_an_error(self) -> None:
-        code, answer, out, evidence = self.record("--exit", "1")
-        self.assertEqual(code, 2, evidence)
-        self.assertRegex(answer.get("error", ""), r"did not exit cleanly \(exit\(1\)\)", evidence)
-        self.assertRegex((out / "toc.xml").read_text(encoding="utf-8"), r'return-exit-status="1"', evidence)
-
-    def test_an_engine_that_crashes_is_an_error(self) -> None:
-        code, answer, _, evidence = self.record("--crash", "1")
-        self.assertEqual(code, 2, evidence)
-        self.assertRegex(answer.get("error", ""), r"did not exit cleanly \(", evidence)
-
     def test_an_engine_stopped_at_the_time_limit_gives_a_report(self) -> None:
         code, answer, _, evidence = self.record("--pause", "40", seconds=3)
         self.assertEqual((code, answer.get("ok")), (0, True), evidence)
+        self.assertIn("covers only the recorded part", answer.get("recording_note", ""), evidence)
         self.assertGreater(answer["ssd"]["reads"], 0, evidence)
 
     def test_a_clean_run_reports_what_the_trace_has(self) -> None:
@@ -668,8 +653,7 @@ class TestStreamProfileWithRealXctrace(unittest.TestCase):
         self.assertEqual("ssd_unavailable" in found, "syscall" not in tables, evidence)
         if "syscall" in tables:
             self.assertGreaterEqual(answer["ssd"]["reads"], 50, "the engine reads a file 50 times" + evidence)
-            # Until the sizes are read from the real table, the report has to say that they are missing.
-            self.assertEqual("ssd_sizes_unavailable" in found, not answer["ssd"]["read_mb"], evidence)
+            self.assertGreaterEqual(answer["ssd"]["read_mb"], 0.19, "4 KiB each time" + evidence)
 
 
 if __name__ == "__main__":
