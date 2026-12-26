@@ -65,6 +65,8 @@ class PickTests(unittest.TestCase):
         self.assertTrue(pick_mod.pick(spec(fast_math=True, defines=[], description="demo"), cache_path=self.cache,
                                       probe=probe)["ok"])
         self.assertTrue(pick_mod.read_pick(spec(), cache_path=self.cache)["cached"])
+        # The runner spells "no constants" as an empty list, a hand-written spec can use either form.
+        self.assertTrue(pick_mod.read_pick(spec(constants=[], defines={}), cache_path=self.cache)["cached"])
 
     def test_picks_the_faster_variant_and_reuses_the_cache(self):
         calls = []

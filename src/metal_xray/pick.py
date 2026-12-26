@@ -395,7 +395,7 @@ _FIXED_RUNNER_OPTIONS = {"fast_math": True, "defines": [], "constants": {}, "ref
 
 def _payload(spec: dict, source: str, variants: list[dict], rounds: int, repeats: int, warmup: int) -> dict:
     ignored = [name for name, fixed in _FIXED_RUNNER_OPTIONS.items()
-               if spec.get(name) is not None and spec[name] != fixed]
+               if spec.get(name) is not None and spec[name] != fixed and (spec[name] or fixed)]  # [] is {}: none
     if ignored:
         raise ValueError(f"spec has unsupported keys: {', '.join(ignored)} (write defines into the source; "
                          "constants belong to a variant)")
