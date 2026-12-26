@@ -88,6 +88,9 @@ class RequestedFunctionTests(unittest.TestCase):
                 (["parse_header", "sparse_mul", "parse"], "parse", "parse"),
                 (["app::parse_header(int)", "app::parse(char const*)"], "parse", "app::parse(char const*)"),
                 (["lib::io::parse_header", "lib::io::parse::<u32>"], "io::parse", "lib::io::parse::<u32>"),
+                (["parse_header(int)", "(anonymous namespace)::parse(int)"], "parse", "(anonymous namespace)::parse(int)"),
+                (["parse_header(int)", "void parse<int>(int)"], "parse", "void parse<int>(int)"),
+                (["parse_header", "parse.constprop.0"], "parse", "parse.constprop.0"),
                 (["parse_header", "main"], "parse", "parse_header")):
             with self.subTest(names=names):
                 target = self.target(names, wanted)

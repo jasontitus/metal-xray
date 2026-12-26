@@ -180,13 +180,15 @@ def demangle_symbols(symbols: list[str]) -> dict[str, str]:
 
 def _source_function_path(demangled: str) -> str:
     """Strip type arguments/signatures only for locating a source declaration."""
-    no_gen = re.sub(r"<[^<>]*>", "", demangled)
+    no_gen = re.sub(r"<[^<>]*>", "", demangled.replace("(anonymous namespace)::", ""))
     while "<" in no_gen and ">" in no_gen:
         nxt = re.sub(r"<[^<>]*>", "", no_gen)
         if nxt == no_gen:
             break
         no_gen = nxt
-    return no_gen.split("(", 1)[0].strip().rstrip(":")
+    path = no_gen.split("(", 1)[0].strip().rstrip(":")
+    # C++ template functions are demangled with their return type: `void parse<int>(int)`.
+    return path if re.search(r"operator|\[", path) else path.rsplit(" ", 1)[-1]
 
 
 def short_symbol_leaf(demangled: str) -> str:
