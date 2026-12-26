@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -704,6 +705,31 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(result["selected_candidate"], "fast")
         self.assertIsNone(result["accepted_candidate"])
         self.assertIn("device or toolchain changed", result["confirmation"]["error"])
+        self.assertEqual((result["status"], result["ok"]), ("failed", False))
+        self.assertIn("device or toolchain changed", " ".join(result["errors"]))
+
+    def test_failed_measurement_is_not_reported_as_a_rejection(self):
+        def hot(p, host):
+            raw = response(p)
+            raw["device"]["thermal_state_after"] = "serious"
+            return raw
+        result = self.run_bundle(hot)
+        self.assertEqual((result["status"], result["ok"]), ("failed", False))
+        self.assertEqual(len(result["errors"]), 1)
+        self.assertIn("screening of fast, case small on local: ValueError: thermal state", result["errors"][0])
+        self.assertTrue(experiments.validate_artifacts(self.root / "bundle")["ok"])
+
+    def test_valid_loss_or_wrong_output_stays_a_completed_rejection(self):
+        def wrong(p, host):
+            raw = response(p)
+            if p["candidates"][0] != p["candidates"][1]:
+                raw["results"][1]["parity_ok"] = False
+            return raw
+        for name, executor in (("slower", lambda p, h: response(p, 0.9)), ("wrong output", wrong)):
+            with self.subTest(name):
+                result = self.run_bundle(executor)
+                self.assertEqual((result["status"], result["ok"], result["errors"]), ("rejected", True, []))
+                shutil.rmtree(self.root / "bundle")
 
     def test_device_case_mismatch_never_selects(self):
         self.manifest["cases"][0]["device"] = "Different GPU"

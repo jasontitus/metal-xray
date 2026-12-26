@@ -229,6 +229,27 @@ def summarize_matrix(candidate_id: str, rows: list) -> dict:
             "verified_gain": verified, "eligible": bool(valid and geomean > 1 and verified)}
 
 
+def _missing_evidence(report: dict) -> list[str]:
+    """Reasons why cases have no valid measurement; a candidate with wrong output is a valid rejection."""
+    errors = []
+    phases = [("screening", item) for item in report["screening"]]
+    if report["confirmation"]:
+        phases.append(("confirmation", report["confirmation"]))
+    for phase, summary in phases:
+        for row in summary["cases"]:
+            result = row["result"]
+            outputs = (result.get("measurement") or {}).get("results") or []
+            wrong_output = (len(outputs) == 2 and outputs[0].get("parity_ok") is True
+                            and outputs[1].get("ok") is True and outputs[1].get("parity_ok") is False)
+            if result.get("ok") is not True and not wrong_output:
+                errors.append("%s of %s, case %s on %s: %s" % (
+                    phase, summary["candidate_id"], row["case_id"], row["host"],
+                    result.get("error") or "no valid measurement"))
+        if summary.get("error"):
+            errors.append("%s of %s: %s" % (phase, summary["candidate_id"], summary["error"]))
+    return errors
+
+
 def run_experiment(manifest_path: Any, output_dir: Any) -> dict:
     """Freeze, screen once, independently confirm once; never retry next winner."""
     output = Path(output_dir).resolve()
@@ -347,7 +368,11 @@ def run_experiment(manifest_path: Any, output_dir: Any) -> dict:
             if confirmation["eligible"]:
                 integrity()
                 report["accepted_candidate"] = candidate["id"]
-        report.update(status="accepted" if report["accepted_candidate"] else "rejected", ok=True)
+        if report["accepted_candidate"] is None:
+            report["errors"].extend(_missing_evidence(report))
+        # Without valid evidence there is no verdict: "rejected" would read as "not faster".
+        report.update(status="accepted" if report["accepted_candidate"] else
+                      "failed" if report["errors"] else "rejected", ok=not report["errors"])
     except KeyboardInterrupt:
         report.update(status="interrupted", accepted_candidate=None)
         report["errors"].append("experiment interrupted; completed evidence retained")

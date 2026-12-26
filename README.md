@@ -867,7 +867,9 @@ metal-xray evaluate-search holdout.json
 - Matrix acceptance requires per-case nonregression (95% interval lower bound
   at least 0.98), positive equal-case geometric gain and a verified gain.
   Selection happens once; fresh confirmation cannot switch to another winner.
-  A completed experiment may correctly report `accepted_candidate: null`.
+  A completed experiment may correctly report `accepted_candidate: null`
+  (`status: rejected`). If nothing was accepted and a measurement failed, the
+  status is `failed`, `ok` is false and `errors` gives the reasons.
 - Counter-set enumeration is not collection. Supported counters report scope,
   units and availability; unsupported diagnostics remain unavailable. GPU
   timestamps are not PMU stall attribution. This tool does **not** recover
