@@ -126,6 +126,20 @@ class StreamXrayTests(unittest.TestCase):
         self.assertEqual(rep["critical_path"]["attribution_mode"], "temporal_overlap")
         self.assertAlmostEqual(rep["critical_path"]["stalled_on_ssd_ms"], 2.0)
 
+    def test_only_read_and_write_calls_count_as_ssd_transfers(self):
+        # A System Call Trace has every call of the process; "bsdthread" contains "read".
+        def events(call):
+            return stream_xray.parse_xctrace_file_activity(self.SYSCALL_XML.replace("pread", call), pid=42)
+
+        for call in ("bsdthread_create", "thread_selfid", "__pthread_kill", "readlink", "mach_vm_read_overwrite_trap",
+                     "psynch_rw_rdlock", "open"):
+            with self.subTest(call):
+                self.assertEqual(events(call), [])
+        for call, name in (("read", "ssd.pread"), ("BSC_pread_nocancel", "ssd.pread"), ("preadv", "ssd.pread"),
+                           ("File Read", "ssd.pread"), ("write", "ssd.pwrite"), ("guarded_pwrite_np", "ssd.pwrite")):
+            with self.subTest(call):
+                self.assertEqual([event["event"] for event in events(call)], [name])
+
     SYSCALL_XML = """<trace-query-result><node><schema name="syscall">
 <col><mnemonic>start</mnemonic></col><col><mnemonic>duration</mnemonic></col>
 <col><mnemonic>syscall</mnemonic></col><col><mnemonic>process</mnemonic></col></schema>

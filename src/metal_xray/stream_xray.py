@@ -20,6 +20,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -322,6 +323,11 @@ def parse_timeline_jsonl(
     return _window_normalize_events(raw_events, start_s=start_s, end_s=end_s)
 
 
+# read, pread, readv, pread_nocancel, BSC_write, guarded_pwrite_np, "File Read"; the table has every
+# call of the process, so not `bsdthread_create`, `readlink` or `mach_vm_read_overwrite`.
+_FILE_IO_CALL_RE = re.compile(r"(?<![a-z])(?<!vm_)p?(read|write)v?(?![a-z])")
+
+
 def parse_xctrace_file_activity(xml_text: str, *, pid: int | None = None) -> list[dict[str, Any]]:
     """Parse the `syscall` table of an `xctrace` System Call Trace into `sushi.timeline.v1` SSD events."""
     try:
@@ -375,12 +381,13 @@ def parse_xctrace_file_activity(xml_text: str, *, pid: int | None = None) -> lis
                     nbytes = int(txt)
             path_node = _first("path", "file-path")
             fpath = ((path_node.get("fmt") or path_node.text or "") if path_node is not None else "").strip()
-            if "write" in op:
-                ev_name = "ssd.kvp_write" if fpath.endswith(".kvp") else "ssd.pwrite"
-            elif "read" in op:
-                ev_name = "ssd.kvp_read" if fpath.endswith(".kvp") else "ssd.pread"
-            else:
+            call = _FILE_IO_CALL_RE.search(op)
+            if call is None:
                 continue
+            if call.group(1) == "write":
+                ev_name = "ssd.kvp_write" if fpath.endswith(".kvp") else "ssd.pwrite"
+            else:
+                ev_name = "ssd.kvp_read" if fpath.endswith(".kvp") else "ssd.pread"
             events.append({
                 "v": 1,
                 "ts_ns": ts_ns,
