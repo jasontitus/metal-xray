@@ -1120,8 +1120,8 @@ def stream_profile(
 
     target: dict[str, Any] = {}
     if use_xctrace and trace_path.exists():
-        # The exit status is xctrace's own. It can save a usable trace and still exit non-zero when
-        # it stops the target at --time-limit, and it can exit with 0 after the target crashed.
+        # The exit status is xctrace's own (54 when the target exits with 1). It can save a usable trace and
+        # still exit non-zero when it stops the target at --time-limit, so the trace says what happened.
         try:
             target = _launched_process(trace_path, out)
         except ValueError as exc:
@@ -1131,11 +1131,12 @@ def stream_profile(
         clean_exit = (target["exit_status"] == "0"
                       and (target["termination_reason"] or "").strip() == "exit(0)")
         if not _stopped_at_time_limit(target):
+            unclean = f"target did not exit cleanly ({target['termination_reason'] or target['exit_status']}); see run.log"
             if proc.returncode:
-                raise ValueError(failed)
+                raise ValueError(failed if clean_exit else
+                                 f"stream profile command failed (rc={proc.returncode}): {unclean}")
             if not clean_exit:
-                raise ValueError("stream profile target did not exit cleanly "
-                                 f"({target['termination_reason'] or target['exit_status']}); see run.log")
+                raise ValueError(f"stream profile {unclean}")
 
     events: list[dict[str, Any]] = []
     ssd_unavailable = False

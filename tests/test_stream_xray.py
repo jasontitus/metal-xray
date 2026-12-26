@@ -255,6 +255,14 @@ class StreamXrayTests(unittest.TestCase):
                         self.assertTrue(report["ok"])
                         self.assertEqual(report.get("xctrace_duration_ms"), 10.0 if timeline else None)
 
+    def test_error_says_how_the_target_ended_when_xctrace_fails_with_it(self):
+        # As recorded with Xcode 16.4: the target exits with 1, and xctrace saves the trace and exits with 54.
+        target = {"pid": 42, "exit_status": "1", "termination_reason": "exit(1)", "name": "engine",
+                  "end_reason": "Target app exited", "duration_ns": 3_070_862_000}
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, r"failed \(rc=54\): target did not exit cleanly \(exit\(1\)\); see run.log"):
+                self._xctrace_stream_profile(directory, target=target, status=54)
+
     def test_missing_trace_tables_are_not_reported_as_zero_activity(self):
         no_table = "<?xml version='1.0'?>\n<trace-query-result/>"
         for export in ((1, ""), (0, ""), (0, no_table)):
