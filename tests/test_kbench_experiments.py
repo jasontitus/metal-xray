@@ -94,6 +94,34 @@ class FusionScoringTests(unittest.TestCase):
                     self.score(host_problem)
                 self.assertEqual(len(self.probes), self.fusion.SCORING_ATTEMPTS)
 
+    def test_ctrl_c_during_a_probe_is_not_retried(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.score({"ok": False, "error_kind": "interrupt", "error": "Probe interrupted"})
+        self.assertEqual((len(self.probes), self.waits), (1, []))
+
+    def test_a_host_that_fails_later_does_not_cost_the_finished_models(self):
+        scored = []
+
+        def score(task, answer, allow_sweep):
+            scored.append(answer)
+            if "second" in answer:
+                raise RuntimeError("scoring host gave no usable result")
+            return {"status": "correct", "speedup": 2.0}
+
+        def post_chat(base_url, api_key, body, **options):
+            return {"choices": [{"message": {"content": body["model"]}}]}, 0.1
+
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "results.json"
+            with patch.object(self.fusion, "load_api_key", return_value="none"), \
+                    patch.object(self.fusion, "post_chat", side_effect=post_chat), \
+                    patch.object(self.fusion, "score_fused_candidate_m4", side_effect=score), \
+                    patch.object(sys, "argv", ["experiment", "--models", "lab/first", "lab/second", "--out", str(out)]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, "no usable result"):
+                    self.fusion.main()
+            self.assertEqual(list(json.loads(out.read_text())), ["lab/first"])
+
     def test_a_failing_reference_is_not_the_fault_of_the_candidate(self):
         blamed = {"ok": False, "parity_ok": False, "error": "reference failed: GPU error"}
         unusable = {"ok": True, "parity_ok": False, "error": "reference correctness failed"}

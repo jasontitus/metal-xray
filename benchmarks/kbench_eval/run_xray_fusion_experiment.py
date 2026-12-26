@@ -426,6 +426,8 @@ def probe_scoring_host(payload: dict[str, Any]) -> dict[str, Any]:
             time.sleep(SCORING_RETRY_WAIT_S)
         res = run_probe_on_remote_mac(MINI_HOST, payload, require_free_lock=True)
         rows = res.get("results") or []
+        if res.get("error_kind") == "interrupt":
+            raise KeyboardInterrupt
         if failure := host_failure(res):
             problem = failure
         elif res.get("error_kind") == "timeout" and not timed_out:
@@ -736,9 +738,10 @@ def main() -> None:
                 "per_task": {r["task_id"]: r["final"] for r in recs},
             }
         out_all[model_id] = summary_arms
+        # After every model: a scoring host that fails later must not cost the finished ones.
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(out_all, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(out_all, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print("\n=== GATE 4 MULTI-KERNEL SUBGRAPH FUSION SUMMARY ===")
     print(json.dumps(out_all, indent=2))
     print(f"Saved fusion summary to {args.out}")
