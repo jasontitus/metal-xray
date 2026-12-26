@@ -405,11 +405,12 @@ def active_items(context: CContext):
 
 def original_span(item) -> tuple[int, int] | None:
     """Validate whole raw declaration boundaries before allowing source rewrites."""
-    from .hotspot import _find_matching_brace, _scan_c_items_linear
+    from .hotspot import _find_matching_brace, _mask_c_comments, _scan_c_items_linear
 
     path = Path(item.file_path)
     text = path.read_text()
-    if re.search(r"^\s*#\s*(?:line\b|\d)", text, re.MULTILINE):
+    code = _mask_c_comments(text)
+    if re.search(r"^\s*#\s*(?:line\b|\d)", code, re.MULTILINE):
         return None
     lines = text.splitlines()
     candidates = [
@@ -420,7 +421,14 @@ def original_span(item) -> tuple[int, int] | None:
     if len(candidates) != 1:
         return None
     candidate = candidates[0]
-    snippet = "\n".join(lines[candidate.start_line - 1:candidate.end_line])
+    masked = code.splitlines()[candidate.start_line - 1:candidate.end_line]
+    # The splice replaces whole lines: a comment before the first token of the
+    # first line, or after the closing brace, would be lost with it.
+    raw_last = lines[candidate.end_line - 1]
+    indent = len(masked[0]) - len(masked[0].lstrip())
+    if lines[candidate.start_line - 1][:indent].strip() or raw_last[len(masked[-1].rstrip()):].strip():
+        return None
+    snippet = "\n".join(masked)
     declaration = re.search(rf"\b{re.escape(item.name)}\s*\([^;{{}}]*\)\s*\{{", snippet)
     if declaration is None or any(c in snippet[:declaration.start()] for c in ";{}#"):
         return None

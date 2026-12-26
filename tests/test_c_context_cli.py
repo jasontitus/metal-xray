@@ -142,6 +142,37 @@ class TestCContextCLI(unittest.TestCase):
                             str(driver), "-o", str(executable)], check=True, capture_output=True)
             subprocess.run([str(executable)], check=True, capture_output=True)
 
+    def test_comments_above_a_function_survive_the_splice(self):
+        comments = (
+            "/* Licence; see {LICENSE}\n# 12 in the tracker */\n",
+            "// NOLINTNEXTLINE(foo) fixes #123; { don't }\n",
+            "/** Doubles x.\n * kernel(int x) { return 2 * x; }\n */\n// \"quoted\n\n",
+            "/* long */\n" + "// filler } ; # text\n" * 80,
+        )
+        function = "static __attribute__((section(\".text//hot\"))) /* #1; */\nint kernel(int x) { return x + 1; }\n"
+        winner = "int kernel(int x) { return 1 + x; }"
+        for comment in comments:
+            with self.subTest(comment=comment[:20]):
+                original = "int before;\n\n" + comment + function + "int after;\n"
+                self.source.write_text(original)
+                chunk = extract_optimization_chunk(self.source, "kernel")
+                require_spliceable_chunk(chunk)
+                self.assertEqual(
+                    splice_candidate_into_file_text(original, chunk.start_line, chunk.end_line, winner),
+                    "int before;\n\n" + comment + winner + "\nint after;\n",
+                )
+
+    def test_comment_on_the_lines_of_the_function_is_not_replaced(self):
+        for source in (
+            "/* two\nlines */ int kernel(int x) { return x; }\n",
+            "/* note */ int kernel(int x) { return x; }\n",
+            "int kernel(int x) { return x; } // note\n",
+        ):
+            with self.subTest(source=source):
+                self.source.write_text(source)
+                with self.assertRaises(CPreprocessingError):
+                    require_spliceable_chunk(extract_optimization_chunk(self.source, "kernel"))
+
     def test_macro_generated_function_cannot_be_applied_to_unverified_raw_lines(self):
         self.source.write_text(
             "#define DEFINE(name) int name(int x) { return x + 5; }\nDEFINE(kernel)\n"

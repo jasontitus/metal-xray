@@ -777,6 +777,19 @@ def _find_matching_brace(text: str, open_pos: int) -> int:
     return n - 1
 
 
+_C_TOKEN_RE = re.compile(
+    r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|/\*.*?(?:\*/|\Z)|//(?:\\\r?\n|[^\n])*', re.DOTALL,
+)
+_C_LEADING_SPACE_RE = re.compile(r"\s+|/\*.*?\*/|//(?:\\\r?\n|[^\n])*", re.DOTALL)
+
+
+def _mask_c_comments(text: str) -> str:
+    """Blank C/C++ comments, keeping string literals, offsets and line numbers."""
+    return _C_TOKEN_RE.sub(
+        lambda m: re.sub(r"\S", " ", m[0]) if m[0][0] == "/" else m[0], text,
+    )
+
+
 def _mask_rust_noncode(text: str) -> str:
     """Preserve offsets while hiding comments and literals from structural scans."""
     token = re.compile(r'//[^\n]*|/\*|(?:b?r)(?P<hashes>\#*)\"|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'', re.DOTALL)
@@ -1033,7 +1046,11 @@ def _scan_c_items_linear(
             continue
 
         if ch == "{":
-            header_raw = txt[max(last_top_delim, i - 900) : i]
+            # A comment above a definition is not part of it.
+            sig_start = last_top_delim
+            while lead := _C_LEADING_SPACE_RE.match(txt, sig_start, i):
+                sig_start = lead.end()
+            header_raw = txt[max(sig_start, i - 900) : i]
             # Clean comments inside `header_raw`
             header_clean = re.sub(r"/\*.*?\*/", " ", header_raw, flags=re.DOTALL)
             header_clean = re.sub(r"//[^\n]*", " ", header_clean).strip()
@@ -1103,9 +1120,6 @@ def _scan_c_items_linear(
                                 and not (fn_name.isupper() and "_" in fn_name and "inline" not in before_fn.lower())
                             ):
                                 # Compute start line of signature
-                                sig_start = last_top_delim
-                                while sig_start < i and txt[sig_start].isspace():
-                                    sig_start += 1
                                 s_line = line_of(sig_start)
                                 e_line = line_of(end_pos)
                                 snippet = "\n".join(lines[s_line - 1 : e_line])
@@ -1710,7 +1724,8 @@ def extract_optimization_chunk(
         preprocessing_provenance["spliceable"] = span is not None
         preprocessing_provenance["splice_reason"] = (
             "Unique whole-line original definition verified" if span else
-            "Expanded definition has no unique whole-line original declaration"
+            "Expanded definition has no unique original declaration on lines of its own "
+            "(a macro, other code or a comment shares them)"
         )
         if span is not None:
             chosen.start_line, chosen.end_line = span
