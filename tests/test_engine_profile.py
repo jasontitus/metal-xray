@@ -563,12 +563,12 @@ class ShaderProfileTests(unittest.TestCase):
     def manifest(self):
         return {"launch": {"env": {}}, "engine": "mlx-serve", "backend": "metal"}
 
-    def launch(self, output, target, export="", *, wait_side_effect=None, sha_values=None):
+    def launch(self, output, target, export="", *, wait_side_effect=None, sha_values=None, record_status=0):
         def wait(timeout=None):
             if wait_side_effect is not None and timeout is not None and timeout > 10:
                 raise wait_side_effect
             return 0
-        popen = SimpleNamespace(wait=wait, returncode=0, pid=123)
+        popen = SimpleNamespace(wait=wait, returncode=record_status, pid=123)
         run = SimpleNamespace(returncode=0, stdout=export, stderr="")
         shas = iter(sha_values) if sha_values is not None else None
         sha_mock = (lambda path: next(shas)) if shas is not None else (lambda path: "sha")
@@ -629,6 +629,46 @@ class ShaderProfileTests(unittest.TestCase):
                     stack.enter_context(cm)
                 report = profile.shader_profile("m", output, "p")
         self.assertFalse(report["ok"])
+
+    def test_shader_profile_reads_the_trace_when_xctrace_exits_nonzero(self):
+        def record(target, *, saved=True):
+            with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+                output = Path(directory) / "out"
+                for cm in self.launch(output, target, self.XML, record_status=54):
+                    stack.enter_context(cm)
+                popen = profile.subprocess.Popen.return_value
+
+                def start(*args, **kwargs):
+                    if saved:
+                        (output / "metal.trace").mkdir()
+                    return popen
+
+                profile.subprocess.Popen.side_effect = start
+                if isinstance(target, Exception):
+                    profile._launched_process.side_effect = target
+                report = profile.shader_profile("m", output, "p")
+                self.assertEqual(json.loads((output / "shader-profile.json").read_text())["ok"], report["ok"])
+                return report
+
+        timed = {"pid": 42, "exit_status": None, "termination_reason": None, "name": "engine",
+                 "end_reason": "Time limit reached"}
+        report = record(timed)
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["kernels"])
+        self.assertTrue(any("time-limit" in item for item in report["limitations"]))
+        self.assertTrue(any("exited with status 54" in item for item in report["limitations"]))
+
+        crashed = {"pid": 42, "exit_status": "1", "termination_reason": "exit(1)", "name": "engine", "end_reason": None}
+        report = record(crashed)
+        self.assertFalse(report["ok"])
+        self.assertIn("did not exit cleanly", report["reason"])
+        self.assertEqual(report["kernels"], [])
+
+        clean = {"pid": 42, "exit_status": "0", "termination_reason": "exit(0)", "name": "engine", "end_reason": None}
+        for name, target, saved in (("no trace", timed, False), ("target exited cleanly", clean, True),
+                                    ("unreadable trace", ValueError("trace target export failed"), True)):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "xctrace record failed.*54"):
+                record(target, saved=saved)
 
     def test_shader_profile_kills_process_group_on_timeout_and_interrupt(self):
         target = {"pid": 42, "exit_status": "0", "termination_reason": "exit(0)", "name": "engine", "end_reason": None}
