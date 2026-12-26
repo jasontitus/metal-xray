@@ -607,10 +607,6 @@ def _copy_over(src: Path, dst: Path) -> None:
         target.truncate()
 
 
-def _exit_on_signal(signum: int, _frame: Any) -> None:
-    raise SystemExit(128 + signum)
-
-
 class _InputBackup(NamedTuple):
     backup: Path | None  # None: too large to copy and no hard link was possible
     size: int
@@ -682,9 +678,16 @@ class _ProtectedInputs:
         if threading.current_thread() is threading.main_thread():
             for signum in (signal.SIGTERM, signal.SIGHUP):
                 if signal.getsignal(signum) == signal.SIG_DFL:
-                    signal.signal(signum, _exit_on_signal)
+                    signal.signal(signum, self._exit_on_signal)
                     self._signals.append(signum)
         return self
+
+    def _exit_on_signal(self, signum: int, _frame: Any) -> None:
+        # `timeout` signals the process and then its group, a closing terminal does much the same: a second
+        # signal must not cut off stopping the workload or the restore. Ctrl-C still can.
+        for ours in self._signals:
+            signal.signal(ours, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
 
     def _hard_link_backup(self, path: Path, staged: Path) -> Path | None:
         # The stage directory's random name keeps a backup kept by an earlier run from being in the way.

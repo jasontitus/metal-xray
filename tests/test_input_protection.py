@@ -192,6 +192,26 @@ class RestoreTests(InputProtectionCase):
                 self.assertEqual(self.input.read_bytes(), ORIGINAL)
                 self.assertFalse((self.root / "session").exists())
 
+    def test_second_signal_does_not_cut_off_the_restore(self):
+        # `timeout` signals the command and then its whole process group.
+        real = autopilot._copy_over
+
+        def copy_over(src, dst):
+            os.truncate(dst, 0)
+            os.kill(os.getpid(), signal.SIGTERM)
+            real(src, dst)
+
+        before = signal.getsignal(signal.SIGTERM)
+        with mock.patch.object(autopilot, "_copy_over", side_effect=copy_over):
+            with self.assertRaises(SystemExit) as caught:
+                with _ProtectedInputs([self.input], set()):
+                    self.input.write_bytes(b"corrupted")
+                    os.kill(os.getpid(), signal.SIGTERM)
+        self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(self.input.read_bytes(), ORIGINAL)
+        self.assertNotIn("interrupted", self.stderr.getvalue())
+        self.assertIs(signal.getsignal(signal.SIGTERM), before)
+
     def test_signal_handlers_are_put_back(self):
         ours = signal.signal(signal.SIGTERM, signal.SIG_IGN)
         self.addCleanup(signal.signal, signal.SIGTERM, ours)
