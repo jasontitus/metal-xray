@@ -1645,6 +1645,10 @@ def _run_abba_comparison_inner(
         verdict = "REGRESSION"
     else:
         verdict = "NEAR_PARITY"
+    if verdict == "VERIFIED_FASTER" and sequential is not None and sequential["decision"] != "gain":
+        verdict = "UNCERTAINTY"
+        warnings.append(f"Sequential stopping ended {sequential['decision']}: the corrected intervals do not "
+                        "prove the gain that the medians show.")
 
     result = ABBAResult(
         ok=True,

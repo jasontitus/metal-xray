@@ -52,6 +52,21 @@ class TestABBAControls(unittest.TestCase):
         self.assertEqual([r['wall_speedup'] for r in payload['controls']], [1, 1])
         self.assertEqual([len(r['samples']) for r in payload['controls']], [4, 4])
 
+    def test_undecided_sequential_test_is_not_reported_as_verified_faster(self):
+        def rounds(first, second):
+            base, one, two = sample(), sample(first, first / 10), sample(second, second / 10)
+            return [base, one, one, base, two, base, base, two]
+        for second, decision, verdict in ((990, 'undecided', 'UNCERTAINTY'), (900, 'gain', 'VERIFIED_FASTER')):
+            with self.subTest(decision=decision), patch.object(
+                    profiler, 'query_host_status', return_value={'ok': True, 'quiet_for_timing': True}), \
+                    patch.object(profiler, 'exec_with_counters', side_effect=rounds(900, second)):
+                result = profiler.run_abba_comparison(['base'], ['candidate'], warmup=False, rounds=2,
+                                                      max_rounds=2, fixed_work=True)
+                self.assertGreater(result.cycle_reduction_ratio, 1.02)
+                self.assertEqual(result.sequential['decision'], decision)
+                self.assertEqual(result.verdict, verdict)
+                self.assertEqual(any('Sequential stopping' in w for w in result.warnings), decision != 'gain')
+
     def test_control_ratio_boundaries_use_unrounded_evidence(self):
         for numerator, accepted in ((98000, True), (102000, True), (101999, True),
                                     (98001, True), (97999, False), (102001, False)):
