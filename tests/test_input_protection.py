@@ -269,6 +269,20 @@ class RestoreTests(InputProtectionCase):
                 self.assertEqual(self.input.read_bytes(), ORIGINAL)
                 self.assertFalse((self.root / "session").exists())
 
+    def test_child_of_a_case_cannot_change_the_input_after_the_restore(self):
+        for name, end in (("timeout", "sleep 30"), ("exit", "exit 0")):
+            with self.subTest(run=name):
+                self.tool(f'(sleep 1; printf late > "$1"; : > {name}) >/dev/null 2>&1 & {end}')
+                with _ProtectedInputs([self.input], set()) as guard:
+                    run = autopilot._run_case(
+                        ["./tool", "data.bin"], cwd=self.work, stdin_path=None, timeout_s=0.5, outputs=[],
+                        stdout_path=self.root / "out", exe_paths=())
+                    guard.restore_all()
+                self.assertEqual("error" in run, name == "timeout")
+                time.sleep(1.5)
+                self.assertFalse((self.work / name).exists())
+                self.assertEqual(self.input.read_bytes(), ORIGINAL)
+
     def test_second_signal_does_not_cut_off_the_restore(self):
         # `timeout` signals the command and then its whole process group.
         real = autopilot._copy_over

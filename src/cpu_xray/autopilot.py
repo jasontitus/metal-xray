@@ -2305,9 +2305,16 @@ def _run_case(argv: list[str], *, cwd: Path, stdin_path: str | None, timeout_s: 
     stdin_handle = open(stdin_path, "rb") if stdin_path is not None else None  # noqa: SIM115
     started = time.monotonic()
     try:
-        with stdout_path.open("wb") as out:
-            proc = subprocess.run(argv, cwd=str(cwd), stdin=stdin_handle or subprocess.DEVNULL, stdout=out,
-                                  stderr=subprocess.PIPE, timeout=timeout_s)
+        with stdout_path.open("wb") as out, \
+                subprocess.Popen(argv, cwd=str(cwd), stdin=stdin_handle or subprocess.DEVNULL, stdout=out,
+                                 stderr=subprocess.PIPE, start_new_session=True) as proc:
+            try:
+                _, stderr = proc.communicate(timeout=timeout_s)
+            finally:
+                # Children left behind could still write to the inputs and outputs, as in `_exec_runner`.
+                with contextlib.suppress(ProcessLookupError, PermissionError):  # macOS: EPERM for a zombie
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
     except subprocess.TimeoutExpired:
         return {"error": f"timed out after {timeout_s:g}s"}
     except OSError as exc:
@@ -2317,7 +2324,6 @@ def _run_case(argv: list[str], *, cwd: Path, stdin_path: str | None, timeout_s: 
             stdin_handle.close()
     if proc.returncode < 0:
         return {"error": f"killed by signal {-proc.returncode}"}
-    stderr = proc.stderr
     # Error messages name argv[0], which differs between the frozen baseline and the candidate.
     for exe in exe_paths:
         stderr = stderr.replace(exe.encode(), b"<exe>")
