@@ -11,6 +11,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 from metal_xray import cli, reporting, stream_xray
+from test_engine_profile import native_xml
 
 
 class StreamXrayTests(unittest.TestCase):
@@ -146,7 +147,10 @@ class StreamXrayTests(unittest.TestCase):
 <row><start>2000000</start><duration>3000000</duration><syscall fmt="pread"/>
 <process fmt="engine (42)"><pid id="p42">42</pid></process></row></node></trace-query-result>"""
 
-    def _xctrace_stream_profile(self, directory, *, target=None, status=0, saved=True, timeline=None):
+    GPU_ROW = """<row><start-time>1000000</start-time><duration>8000000</duration>
+<process fmt="engine (42)"><pid>42</pid></process><gpu-state>Active</gpu-state></row>"""
+
+    def _xctrace_stream_profile(self, directory, *, target=None, status=0, saved=True, timeline=None, exports=None):
         """stream-profile --xctrace with stand-ins for Xcode, the engine and its manifest."""
         output = Path(directory) / "out"
         target = target or {"pid": 42, "exit_status": "0", "termination_reason": "exit(0)", "name": "engine",
@@ -163,8 +167,10 @@ class StreamXrayTests(unittest.TestCase):
 
         def run(command, **kwargs):
             self.xctrace_calls.append(command)
-            return SimpleNamespace(returncode=0, stderr="",
-                                   stdout=self.SYSCALL_XML if '"syscall"' in command[-1] else "")
+            schema = "syscall" if '"syscall"' in command[-1] else "metal-gpu-intervals"
+            tables = {"syscall": (0, self.SYSCALL_XML), "metal-gpu-intervals": (0, native_xml(self.GPU_ROW))}
+            code, text = {**tables, **(exports or {})}[schema]
+            return SimpleNamespace(returncode=code, stderr="no such table" if code else "", stdout=text)
 
         manifest = {"launch": {"env": {}}, "engine": "sushi" if timeline else "mlx-serve", "backend": "metal"}
         with patch.dict(stream_xray.os.environ, {}, clear=True), \
@@ -230,6 +236,23 @@ class StreamXrayTests(unittest.TestCase):
                         report = self._xctrace_stream_profile(directory, target=usable, timeline=timeline)
                         self.assertTrue(report["ok"])
                         self.assertEqual(report.get("xctrace_duration_ms"), 10.0 if timeline else None)
+
+    def test_missing_trace_tables_are_not_reported_as_zero_activity(self):
+        no_table = "<?xml version='1.0'?>\n<trace-query-result/>"
+        for export in ((1, ""), (0, ""), (0, no_table)):
+            with self.subTest(export=export), tempfile.TemporaryDirectory() as directory:
+                with self.assertRaisesRegex(ValueError, "no metal-gpu-intervals table .*see gpu-intervals-export.log"):
+                    self._xctrace_stream_profile(directory, exports={"metal-gpu-intervals": export})
+                self.assertTrue((Path(directory) / "out" / "gpu-intervals-export.log").is_file())
+            with self.subTest(export=export), tempfile.TemporaryDirectory() as directory:
+                report = self._xctrace_stream_profile(directory, exports={"syscall": export})
+                self.assertAlmostEqual(report["critical_path"]["gpu_busy_ms"], 8.0)
+                self.assertIn("SSD activity was not measured", reporting.format_stream_report(report, fmt="markdown"))
+                self.assertTrue((Path(directory) / "out" / "file-activity-export.log").is_file())
+        with tempfile.TemporaryDirectory() as directory:
+            report = self._xctrace_stream_profile(directory, exports={"metal-gpu-intervals": (0, native_xml(""))})
+        self.assertEqual(report["critical_path"]["gpu_busy_ms"], 0)  # An empty table is a measurement.
+        self.assertNotIn("not measured", json.dumps(report))
 
     def test_leading_trailing_stalls_strict_pid_and_validation_guards(self):
         # 1) Leading SSD stall [0, 8ms] -> GPU pass [8ms, 10ms] -> trailing CPU verify_build [10ms, 15ms]

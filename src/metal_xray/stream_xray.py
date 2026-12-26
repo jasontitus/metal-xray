@@ -1138,6 +1138,7 @@ def stream_profile(
                                  f"({target['termination_reason'] or target['exit_status']}); see run.log")
 
     events: list[dict[str, Any]] = []
+    ssd_unavailable = False
     xctrace_duration_ms: float | None = None
     if timeline_file.is_file() and timeline_file.stat().st_size > 0:
         events = parse_timeline_jsonl(timeline_file, start_after=start_after, end_before=end_before)
@@ -1155,7 +1156,14 @@ def stream_profile(
                 ["xcrun", "xctrace", "export", "--input", str(trace_path), "--xpath", xp],
                 capture_output=True, text=True, timeout=60,
             )
-            if exp.returncode == 0 and exp.stdout.strip():
+            if exp.returncode or "<schema" not in exp.stdout:
+                # No table is not the same as an empty one: nothing was measured.
+                log_name = Path(fname).stem + "-export.log"
+                _write_private(out / log_name, exp.stderr or exp.stdout or "")
+                if kind == "gpu":
+                    raise ValueError(f"xctrace export gave no {schema} table (rc={exp.returncode}); see {log_name}")
+                ssd_unavailable = True
+            else:
                 _write_private(out / fname, exp.stdout)
                 if kind == "gpu":
                     parsed_gpu = parse_metal_intervals(exp.stdout, target["pid"])
@@ -1178,6 +1186,13 @@ def stream_profile(
 
     report = analyze_stream_timeline(events, nvme_ceiling_gbs=ceiling_gbs)
     report["output_dir"] = str(out)
+    if ssd_unavailable:
+        report["findings"].insert(0, {
+            "severity": "medium",
+            "category": "ssd_unavailable",
+            "message": "SSD activity was not measured: xctrace export gave no syscall table (see "
+                       "file-activity-export.log). The SSD figures of this report are missing data, not zero activity.",
+        })
     if proc.returncode:
         report["recording_note"] = (f"xctrace stopped the target at --time-limit and exited with status "
                                     f"{proc.returncode}; the timeline covers only the recorded part.")
