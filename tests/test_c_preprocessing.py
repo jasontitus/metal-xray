@@ -11,7 +11,7 @@ from unittest.mock import patch
 from cpu_xray.c_context import CPreprocessingError, preprocess, resolve_c_context
 from cpu_xray.cost_model import render_synthesis_dossier
 from cpu_xray.cpu_profiles import resolve_cpu_profile
-from cpu_xray.hotspot import extract_optimization_chunk
+from cpu_xray.hotspot import extract_optimization_chunk, index_source_tree
 from cpu_xray.ir_asm_analyzer import MCALoopSimulation, analyze_source_function
 
 
@@ -137,6 +137,23 @@ int work(void) {
         self.assertFalse(chunk.preprocessing_provenance["spliceable"])
         source.write_text("int neighbor(void) { return 0; } int work(void) { return 1; }\n")
         self.assertFalse(extract_optimization_chunk(source, "work").preprocessing_provenance["spliceable"])
+
+    def test_functions_in_every_kind_of_namespace_are_found(self):
+        for opening in ("namespace a::b", "namespace a::inline v1", "inline namespace v1", "namespace",
+                        'namespace [[deprecated("x")]] a', "namespace a API_EXPORT",
+                        'namespace a __attribute__((visibility("default")))', 'extern "C++"', 'extern "C"'):
+            with self.subTest(opening=opening):
+                source = self.source(
+                    "#define API_EXPORT\n" + opening + " {\nstruct item { int v; };\nint work(int n) { return n; }\n}\n", "work.cpp")
+                items = {(item.kind, item.name) for item in index_source_tree(source)}
+                self.assertLessEqual({("struct", "item"), ("fn", "work")}, items)
+                self.assertNotIn(("fn", "__attribute__"), items)
+                chunk = extract_optimization_chunk(source, "work")
+                self.assertEqual((chunk.start_line, chunk.end_line), (4, 4))
+                self.assertTrue(chunk.preprocessing_provenance["spliceable"])
+        # `namespace` is an ordinary identifier in C.
+        source = self.source("int work(int namespace __attribute__((unused))) { if (1) { return 1; } return 2; }\n")
+        self.assertEqual([item.name for item in index_source_tree(source)], ["work"])
 
     def test_cpp_overloads_are_ambiguous_and_c_has_no_rust_constraints(self):
         source = self.source("int work(int n) { return n; }\nint work(long n) { return (int)n; }\n", "work.cpp")

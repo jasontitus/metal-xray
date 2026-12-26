@@ -973,6 +973,14 @@ def _estimate_c_struct_table_bytes(struct_body: str, known_consts: dict[str, int
     return total if total >= 64 else None
 
 
+# Blocks whose contents are still top-level: `extern "C"`, `namespace`, `namespace a::inline b`,
+# and namespaces with attributes or a visibility macro.
+_C_TRANSPARENT_BLOCK_RE = re.compile(
+    r'''\bextern\s*"C(?:\+\+)?"$|\bnamespace(?:\s*\[\[[^\]]*\]\]|\s*__attribute__\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)'''
+    r'''|\s+\w+(?:\s*::\s*(?:inline\s+)?\w+)*)*$'''
+)
+
+
 def _scan_c_items_linear(
     fp: Path,
     txt: str,
@@ -1056,7 +1064,7 @@ def _scan_c_items_linear(
             header_clean = re.sub(r"//[^\n]*", " ", header_clean).strip()
 
             # Do not skip the entire header body on `extern "C" {` or `namespace foo {`!
-            if header_clean.endswith('extern "C"') or re.search(r"\bnamespace(?:\s+\w+)?\s*$", header_clean):
+            if _C_TRANSPARENT_BLOCK_RE.search(header_clean):
                 i += 1
                 last_top_delim = i
                 continue
