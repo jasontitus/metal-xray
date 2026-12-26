@@ -1,6 +1,7 @@
 """Self-contained unit test suite for `metal-xray` v0.2."""
 from __future__ import annotations
 
+import re
 import struct
 import unittest
 
@@ -111,6 +112,85 @@ for (int i = tid; i < D; i += TG) {
 }
 """
 
+# `opt -S` prints a switch over several lines: inside a loop, ahead of a loop, and inside a helper.
+SWITCH_IN_LOOP_IR = r"""
+target triple = "air64_v29-apple-macosx27.2.0"
+
+declare void @air.wg.barrier(i32, i32)
+
+define void @switch_kern(float addrspace(1)* nocapture readonly %x, float addrspace(1)* nocapture writeonly %y, i32 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %latch ]
+  %acc = phi float [ 0.0, %entry ], [ %sum, %latch ]
+  %kind = and i32 %i, 3
+  switch i32 %kind, label %other [
+    i32 0, label %first
+    i32 1, label %second
+  ], !prof !9
+first:
+  %p1 = getelementptr inbounds float, float addrspace(1)* %x, i32 %i
+  %v1 = load float, float addrspace(1)* %p1, align 4
+  br label %latch
+second:
+  %p2 = getelementptr inbounds float, float addrspace(1)* %x, i32 %i
+  %v2 = load float, float addrspace(1)* %p2, align 4
+  call void @air.wg.barrier(i32 2, i32 1)
+  br label %latch
+other:
+  br label %latch
+latch:
+  %v = phi float [ %v1, %first ], [ %v2, %second ], [ 0.0, %other ]
+  %sum = fadd fast float %acc, %v
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %n
+  br i1 %more, label %loop, label %done
+done:
+  store float %sum, float addrspace(1)* %y, align 4
+  ret void
+}
+
+define void @switch_first(float addrspace(1)* nocapture readonly %x, float addrspace(1)* nocapture writeonly %y, i32 %n) {
+entry:
+  switch i32 %n, label %loop [
+    i32 0, label %done
+    i32 1, label %done
+  ]
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %latch ]
+  %p = getelementptr inbounds float, float addrspace(1)* %x, i32 %i
+  %v = load float, float addrspace(1)* %p, align 4
+  br label %latch
+latch:
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %n
+  br i1 %more, label %loop, label %done
+done:
+  ret void
+}
+
+define void @calls_helper(float addrspace(1)* nocapture readonly %x, float addrspace(1)* nocapture writeonly %y, i32 %n) {
+entry:
+  call void @helper(float addrspace(1)* %x, float addrspace(1)* %y, i32 %n)
+  ret void
+}
+
+HELPER
+!air.kernel = !{!0, !3, !4}
+!0 = !{void (float addrspace(1)*, float addrspace(1)*, i32)* @switch_kern, !1, !2}
+!1 = !{}
+!2 = !{!5, !6, !7}
+!3 = !{void (float addrspace(1)*, float addrspace(1)*, i32)* @switch_first, !1, !2}
+!4 = !{void (float addrspace(1)*, float addrspace(1)*, i32)* @calls_helper, !1, !2}
+!5 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"x"}
+!6 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"y"}
+!7 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"n"}
+!9 = !{!"branch_weights", i32 1, i32 1, i32 1}
+"""
+SWITCH_IN_LOOP_IR = SWITCH_IN_LOOP_IR.replace("HELPER\n", re.search(
+    r"define void @switch_kern.*?\n}\n", SWITCH_IN_LOOP_IR, re.DOTALL).group(0).replace("@switch_kern", "@helper"))
+
 
 class TestMetalXRayV02(unittest.TestCase):
     def test_dominator_loops_and_row_major_coalescing(self) -> None:
@@ -128,6 +208,22 @@ class TestMetalXRayV02(unittest.TestCase):
         self.assertEqual(prof.num_loops, 1)
         self.assertEqual(prof.loop_strided_or_gather_loads, 1)
         self.assertEqual(prof.loop_vec_coalesced_loads, 0)
+
+    def test_switch_printed_over_several_lines_keeps_its_edges(self) -> None:
+        split = SWITCH_IN_LOOP_IR
+        joined = re.sub(r"\[\n(.*?)\n\s*\]", lambda m: "[ " + " ".join(m.group(1).split()) + " ]", split, flags=re.DOTALL)
+        self.assertNotEqual(split, joined)
+        for name, loads in (("switch_kern", 2), ("switch_first", 1), ("calls_helper", 2)):
+            with self.subTest(kernel=name):
+                prof = parse_air_llvm_ir(split, function_name=name)
+                self.assertEqual((prof.num_loops, prof.max_loop_depth), (1, 1))
+                self.assertEqual(prof.barriers_in_loop, 1 if loads == 2 else 0)
+                self.assertEqual(prof.loop_uniform_loads, loads)
+                other = parse_air_llvm_ir(joined, function_name=name)
+                same, expected = prof.to_dict(), other.to_dict()
+                for profile in (same, expected):  # only the hash of the text may differ
+                    del profile["specialization_identity"]["air_sha256"]
+                self.assertEqual(same, expected)
 
     def test_tiled_vs_untiled_matmul_traffic_separation(self) -> None:
         untiled_prof = parse_air_llvm_ir(STRIDED_GATHER_IR)

@@ -2101,9 +2101,14 @@ def _analyze_ir_function(
     blocks: list[tuple[str, list[str]]] = []
     cur_label = str(len(ir_param_names))
     cur_insns: list[str] = []
+    in_multiline_switch = False
     for raw in body_lines:
         s = raw.strip()
         if not s or s.startswith(";"):
+            continue
+        if in_multiline_switch:  # LLVM prints `switch ... [`, one case per line, and `]`
+            cur_insns[-1] += " " + s
+            in_multiline_switch = "]" not in s
             continue
         lbl_m = re.match(r"^([A-Za-z0-9_$.]+):\s*(?:;.*)?$", s)
         if lbl_m:
@@ -2113,6 +2118,7 @@ def _analyze_ir_function(
             cur_insns = []
         else:
             cur_insns.append(s)
+            in_multiline_switch = s.startswith("switch ") and "[" in s and "]" not in s
     if cur_insns:
         blocks.append((cur_label, cur_insns))
 
