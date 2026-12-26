@@ -6,8 +6,9 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from cpu_xray import cli, profiler
 
@@ -17,6 +18,12 @@ def sample(cycles=1000, wall=100, **changes):
         'sample', 0, wall, cycles, cycles * 2, 2, 0.99, None, 1,
         pmu_ok=True, residency_known=True,
     ), **changes)
+
+
+def fake_clock(now, sleep):
+    """The time module as only the profiler sees it. Patched globally, sleep() also counted the short
+    naps subprocess takes while it waits for a host query, as on macOS."""
+    return Mock(wraps=time, monotonic=lambda: now[0], sleep=sleep)
 
 
 def steady():
@@ -111,9 +118,8 @@ class TestABBAControls(unittest.TestCase):
         def sleep(seconds):
             now[0] += seconds
         hosts = [{'quiet_for_timing': q} for q in (True, False, True, True, True, True)]
-        with patch.object(profiler.time, 'monotonic', side_effect=lambda: now[0]), patch.object(
-            profiler.time, 'sleep', side_effect=sleep,
-        ), patch.object(profiler, 'query_host_status', side_effect=hosts), patch.object(
+        with patch.object(profiler, 'time', fake_clock(now, sleep)), patch.object(
+            profiler, 'query_host_status', side_effect=hosts), patch.object(
             profiler, 'exec_with_counters', side_effect=faster(),
         ):
             result = profiler.run_abba_comparison(
@@ -131,9 +137,7 @@ class TestABBAControls(unittest.TestCase):
             now = [0.0]
             def sleep(seconds):
                 now[0] += seconds
-            with self.subTest(host=host), patch.object(
-                profiler.time, 'monotonic', side_effect=lambda: now[0],
-            ), patch.object(profiler.time, 'sleep', side_effect=sleep), patch.object(
+            with self.subTest(host=host), patch.object(profiler, 'time', fake_clock(now, sleep)), patch.object(
                 profiler, 'query_host_status', return_value=host,
             ), patch.object(profiler, 'exec_with_counters') as execute:
                 result = profiler.run_abba_comparison(['base'], ['cand'], wait_quiet_s=0.5)
@@ -149,9 +153,8 @@ class TestABBAControls(unittest.TestCase):
         def sleep(seconds):
             now[0] += seconds
 
-        with patch.object(profiler.time, 'monotonic', side_effect=lambda: now[0]), patch.object(
-            profiler.time, 'sleep', side_effect=sleep,
-        ), patch.object(profiler, 'query_host_status', return_value={
+        with patch.object(profiler, 'time', fake_clock(now, sleep)), patch.object(
+            profiler, 'query_host_status', return_value={
             'ok': True, 'quiet_for_timing': False,
         }) as query, patch.object(profiler, 'exec_with_counters') as execute:
             result = profiler.run_abba_comparison(['base'], ['cand'], wait_quiet_s=0.5)
