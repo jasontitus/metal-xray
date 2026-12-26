@@ -21,9 +21,11 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+import xml.etree.ElementTree as ET
 
 from cpu_xray import cli as cpu_cli
 from cpu_xray import hotspot
+from metal_xray import dispatch_profile
 from metal_xray.dispatch_profile import run_dispatch_profile
 
 
@@ -108,6 +110,28 @@ OUTLINED pair_outer(uint64_t n) {
     uint64_t r = pair_first(n);
     return pair_second(n) * 7 + r;
 }
+INLINED line_first(uint64_t n) {
+    SPIN(n);
+    return n + 6;
+}
+INLINED line_second(uint64_t n) {
+    SPIN(n);
+    return n + 7;
+}
+OUTLINED line_outer(uint64_t n) {
+    return line_first(n) * 11 + line_second(n);
+}
+INLINED beside_helper(uint64_t n) {
+    SPIN(n);
+    return n + 8;
+}
+OUTLINED beside_call(uint64_t n) {
+    SPIN(n);
+    return n + 9;
+}
+OUTLINED beside_outer(uint64_t n) {
+    return beside_helper(n) * 13 + beside_call(n);
+}
 INLINED hash_helper(uint64_t h, uint64_t n) {
     for (uint64_t i = 0; i < n; i++) {
         h ^= h << 13;
@@ -127,6 +151,8 @@ int main(int argc, char **argv) {
         sink += scan_outer(n);
         sink += encode_outer(n);
         sink += pair_outer(n);
+        sink += line_outer(n);
+        sink += beside_outer(n);
         sink += hash_outer(n);
     }
     return argc == 2 ? 0 : 2;
@@ -197,9 +223,9 @@ class TestDiscoverWithRealTools(unittest.TestCase):
         end = self.sample_text.find("Total number in stack", start)
         table = "\n".join(f"{r['exclusive_pct']:6.2f}% {r['inclusive_pct']:6.2f}%  {r['symbol']}  <- {r['top_caller']}  "
                           f"{r['source_location']}" for r in report["hotspots"])
-        evidence = (f"\n--- rows (exclusive, inclusive, caller, location) ---\n{_shorten(table, 20)}"
+        evidence = (f"\n--- rows (exclusive, inclusive, caller, location) ---\n{_shorten(table, 25)}"
                     f"\n--- warnings ---\n" + "\n".join(w[:300] for w in report["warnings"])
-                    + f"\n--- sample ---\n{_shorten(self.sample_text[start:end if end > 0 else None])}"
+                    + f"\n--- sample ---\n{_shorten(self.sample_text[start:end if end > 0 else None], 60)}"
                     f"\n--- atos ---\n{_shorten(chr(10).join(atos_log), 30)}\n")
         _show(self._testMethodName, evidence)
         self.assertGreaterEqual(report["total_weight"], 100, "too few samples to judge" + evidence)
@@ -209,11 +235,11 @@ class TestDiscoverWithRealTools(unittest.TestCase):
         if problems:
             self.fail("\n".join(["the report does not match the program:", *problems]) + evidence)
 
-    def sampled(self, name: str) -> tuple[float, bool]:
-        """Samples of the lines of one function in the call graph, and whether an address list was cut short."""
+    def lines(self, name: str) -> list[tuple[int, list[str]]]:
+        """Samples and addresses of each line of one function in the call graph."""
         graph = self.sample_text[self.sample_text.find("Call graph:"):self.sample_text.find("Total number in stack")]
-        lines = re.findall(rf"^[\s+!:|]*(\d+)\s+{name}\s+\(in [^)]+\)(.*)$", graph, flags=re.MULTILINE)
-        return float(sum(int(count) for count, _ in lines)), any("..." in rest for _, rest in lines)
+        found = re.findall(rf"^[\s+!:|]*(\d+)\s+{name}\s+\(in [^)]+\)[^\[\n]*\[([^\]]+)\]", graph, flags=re.MULTILINE)
+        return [(int(count), addresses.split(",")) for count, addresses in found]
 
     def test_samples_go_to_the_function_that_ran(self) -> None:
         binary = self.build("mixed", MIXED_C, "-g")
@@ -233,14 +259,14 @@ class TestDiscoverWithRealTools(unittest.TestCase):
         check(90 <= total <= 100.5, f"the shares add up to nearly all samples, not {total:.1f}%")
 
         # One inlined loop and nothing else: the inlined function gets the name.
-        check(5 <= share("scan_helper") <= 50, "scan_helper is listed with its share")
+        check(3 <= share("scan_helper") <= 30, "scan_helper is listed with its share")
         check(rows.get("scan_helper", {}).get("top_caller") == "scan_outer", "scan_helper is called by scan_outer")
         check(share("scan_outer") < 2, "scan_outer has next to no samples of its own")
 
         # An inlined loop beside a call: the call belongs to the function around both.
-        check(5 <= share("write_outline") <= 50, "write_outline is listed with its share")
+        check(3 <= share("write_outline") <= 30, "write_outline is listed with its share")
         check(rows.get("write_outline", {}).get("top_caller") == "encode_outer", "write_outline is called by encode_outer")
-        check(5 <= share("encode_helper") + share("encode_outer") <= 50,
+        check(3 <= share("encode_helper") + share("encode_outer") <= 30,
               "the own samples of encode_outer are listed under it or its inlined helper")
         if "encode_helper" in rows:
             helper = rows["encode_helper"]
@@ -250,25 +276,41 @@ class TestDiscoverWithRealTools(unittest.TestCase):
             check(rows.get("encode_outer", {}).get("inclusive_pct", 0) >= share("encode_outer") + share("write_outline") - 0.1,
                   "the inclusive share of encode_outer contains write_outline")
 
-        # Two inlined loops on one line of the call graph: neither gets the whole.
-        check("pair_first" not in rows and "pair_second" not in rows,
+        # Two inlined loops, each called on a source line of its own: `sample` keeps them apart, and so does the report.
+        for name in ("pair_first", "pair_second"):
+            check(3 <= share(name) <= 30, f"{name} is listed with its share")
+            check(rows.get(name, {}).get("top_caller") == "pair_outer", f"{name} is called by pair_outer")
+
+        # Both called on one source line: `sample` merges their addresses, and neither may get the whole.
+        merged = [addresses for _, addresses in self.lines("line_outer") if len(addresses) > 1]
+        check(merged, "sample merges the addresses of one source line (otherwise this checks nothing)")
+        check("line_first" not in rows and "line_second" not in rows,
               "a line with addresses in two inlined functions is not credited to one of them")
-        check(10 <= share("pair_outer") <= 70, "pair_outer keeps the samples of both")
-        text = MIXED_C.split("\n")
-        first = text.index("OUTLINED pair_outer(uint64_t n) {") + 1
-        location = rows.get("pair_outer", {}).get("source_location") or ""
-        check(re.search(r"mixed\.c:(\d+)$", location) and first <= int(location.rsplit(":", 1)[1]) <= first + 3,
-              f"pair_outer has a source line of its own ({first} to {first + 3}), not {location or 'none'}")
+        check(6 <= share("line_outer") <= 50, "line_outer keeps the samples of both")
+        expected = MIXED_C.split("\n").index("    return line_first(n) * 11 + line_second(n);") + 1
+        location = rows.get("line_outer", {}).get("source_location") or ""
+        check(location.endswith(f"mixed.c:{expected}"), f"line_outer is at line {expected}, not at {location or 'none'}")
+
+        # An inlined loop and a call on one source line: own samples and a callee on one line of the call graph.
+        check(any(len(addresses) > 1 for _, addresses in self.lines("beside_outer")),
+              "sample merges the loop and the call of beside_outer (otherwise this checks nothing)")
+        check(rows.get("beside_call", {}).get("top_caller") == "beside_outer", "beside_call is called by beside_outer")
+        check(3 <= share("beside_helper") + share("beside_outer") <= 30, "the own samples of beside_outer are listed")
+        if "beside_helper" in rows:
+            check(rows["beside_helper"]["inclusive_pct"] == rows["beside_helper"]["exclusive_pct"],
+                  "beside_helper does not include beside_call")
 
         # An ordinary loop has many addresses. Cut short, the list does not prove where the samples were.
         check(3 <= share("hash_helper") + share("hash_outer") <= 50, "the ordinary loop is listed")
-        check(not (self.sampled("hash_outer")[1] and "hash_helper" in rows),
+        cut_short = any("..." in addresses for _, addresses in self.lines("hash_outer"))
+        check(not (cut_short and "hash_helper" in rows),
               "a line whose addresses were cut short keeps the enclosing function")
 
         # The report against the call graph itself.
-        for name, own in (("write_outline", ["write_outline"]), ("pair_outer", ["pair_outer"]),
+        for name, own in (("write_outline", ["write_outline"]), ("line_outer", ["line_outer"]),
+                          ("pair_outer", ["pair_outer", "pair_first", "pair_second"]),
                           ("scan_outer", ["scan_outer", "scan_helper"]), ("hash_outer", ["hash_outer", "hash_helper"])):
-            samples = self.sampled(name)[0]
+            samples = float(sum(count for count, _ in self.lines(name)))
             listed = sum(rows[key]["exclusive_weight"] for key in own if key in rows)
             check(samples > 0 and abs(samples - listed) <= 1, f"{name}: {samples:g} samples taken, {listed:g} listed")
         self.report_problems(problems, evidence)
@@ -294,7 +336,7 @@ class TestDiscoverWithRealTools(unittest.TestCase):
         _run(["strip", binary])
         report, rows, evidence = self.discover(binary, run_for=2.0)
         problems = []
-        if re.search(r"\b(?:scan|encode|pair|hash)_outer\b|\bwrite_outline\b", self.sample_text):
+        if re.search(r"\b(?:scan|encode|pair|line|beside|hash)_outer\b|\bwrite_outline\b", self.sample_text):
             problems.append("- the names are gone after strip (otherwise this test checks nothing)")
         unread = [w for w in report["warnings"] if w.startswith("CALL_GRAPH_LINES_UNREAD(")]
         if len(unread) != 1 or "stripped" not in unread[0].split("First:")[-1]:
@@ -411,7 +453,7 @@ class TestDispatchProfileOfSeveralProcesses(unittest.TestCase):
         raw = self.root / f"{self._testMethodName}.json"
         report, code = run_dispatch_profile([str(part) for part in command], chip="m1_mini_8c",
                                             cache_dir=self.root / "cache", raw_out_path=raw, timeout=60)
-        evidence = f"\nexit status {code} on {self.device}\n--- merged raw report ---\n{_shorten(raw.read_text(encoding='utf-8'))}"
+        evidence = f"\nexit status {code} on {self.device}\n--- merged raw report ---\n{_shorten(raw.read_text(encoding='utf-8'), width=1200)}"
         _show(self._testMethodName, evidence)
         self.assertEqual(code, 0, evidence)
         return report, {row["name"]: row["calls"] for row in report["kernels"]}, evidence
@@ -430,34 +472,102 @@ class TestDispatchProfileOfSeveralProcesses(unittest.TestCase):
     def test_a_forked_copy_does_not_count_the_work_again(self) -> None:
         report, kernels, evidence = self.profile(self.program, "fork", 4)
         self.assertEqual((report["total_dispatches"], report["gpu_processes"], kernels), (4, 1, {"mx_parent": 4}), evidence)
+        # The same program with a profiler that lets the copy report: without the rule it does count twice.
+        source, rule = dispatch_profile.DISPATCH_PROF_SRC.read_text(encoding="utf-8"), " || getpid() != g_owner_pid"
+        self.assertEqual(source.count(rule), 1)
+        changed = self.root / "without_rule.mm"
+        changed.write_text(source.replace(rule, ""), encoding="utf-8")
+        with patch.object(dispatch_profile, "DISPATCH_PROF_SRC", changed):
+            report, kernels, evidence = self.profile(self.program, "fork", 4)
+        self.assertEqual((report["total_dispatches"], report["gpu_processes"], kernels), (8, 2, {"mx_parent": 8}), evidence)
 
 
-ENGINE_C = r"""
+ENGINE_M = r"""
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-int main(int argc, char **argv) {
-    static char data[65536];
-    int status = 0;
+static int option(int argc, char **argv, const char *name) {
     for (int i = 1; i + 1 < argc; i++)
-        if (!strcmp(argv[i], "--exit")) status = atoi(argv[i + 1]);
-    int file = open(argv[0], O_RDONLY);
-    if (file < 0) return 99;
-    for (int i = 0; i < 50; i++) {
-        struct timespec pause = {0, 10000000};
-        if (pread(file, data, sizeof data, 0) <= 0) return 98;
-        nanosleep(&pause, NULL);
+        if (!strcmp(argv[i], name)) return atoi(argv[i + 1]);
+    return 0;
+}
+
+// Dispatches that finished; 0 without a Metal device.
+static int gpu_work(int count) {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) return 0;
+    id<MTLLibrary> library = [device newLibraryWithSource:
+        @"kernel void burn(device float *o [[buffer(0)]], uint i [[thread_position_in_grid]]) {"
+         "  float x = o[i]; for (int k = 0; k < 2000; k++) x = x * 0.999f + 0.5f; o[i] = x; }" options:nil error:NULL];
+    id<MTLFunction> function = [library newFunctionWithName:@"burn"];
+    id<MTLComputePipelineState> pso = function ? [device newComputePipelineStateWithFunction:function error:NULL] : nil;
+    id<MTLBuffer> buffer = [device newBufferWithLength:4 * 64 * 1024 options:MTLResourceStorageModeShared];
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    int done = 0;
+    for (int i = 0; pso && i < count; i++) {
+        id<MTLCommandBuffer> commands = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+        [encoder setComputePipelineState:pso];
+        [encoder setBuffer:buffer offset:0 atIndex:0];
+        [encoder dispatchThreadgroups:MTLSizeMake(1024, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [encoder endEncoding];
+        [commands commit];
+        [commands waitUntilCompleted];
+        done += commands.status == MTLCommandBufferStatusCompleted;
     }
-    return status;
+    return done;
+}
+
+int main(int argc, char **argv) {
+    static char data[4096];
+    @autoreleasepool {
+        int file = open(argv[0], O_RDONLY);
+        if (file < 0) return 99;
+        for (int i = 0; i < 50; i++) {
+            struct timespec pause = {0, 10000000};
+            if (pread(file, data, sizeof data, 0) != sizeof data) return 98;
+            nanosleep(&pause, NULL);
+        }
+        int count = option(argc, argv, "--gpu");
+        if (count) {
+            NSString *path = [[NSString stringWithUTF8String:argv[0]] stringByAppendingString:@".gpu"];
+            NSString *text = [NSString stringWithFormat:@"%d", gpu_work(count)];
+            [text writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:NULL];
+        }
+        sleep((unsigned)option(argc, argv, "--pause"));
+        if (option(argc, argv, "--crash")) raise(SIGSEGV);
+    }
+    return option(argc, argv, "--exit");
 }
 """
 
 
+def _table(path: Path, wanted: str, limit: int = 3) -> tuple[int, str]:
+    """Rows of an exported trace table that contain `wanted`, and the columns with the first of these rows, resolved."""
+    root = ET.fromstring(path.read_text(encoding="utf-8"))
+    known = {node.get("id"): node for node in root.iter() if node.get("id")}
+    columns = [col.findtext("mnemonic") for col in root.iter("col")]
+    rows = []
+    for row in root.iter("row"):
+        cells = [known.get(cell.get("ref"), cell) for cell in row]
+        if any(re.search(wanted, f"{cell.get('fmt')} {cell.text}") for cell in cells):
+            rows.append(cells)
+    shown = [f"columns ({len(columns)}): {', '.join(map(str, columns))}"]
+    for cells in rows[:limit]:
+        names = columns if len(columns) == len(cells) else ["?"] * len(cells)
+        shown.append(f"row ({len(cells)}): " + "; ".join(
+            f"{name}=<{cell.tag}> {cell.get('fmt')} | {(cell.text or '').strip()}"[:90] for name, cell in zip(names, cells)))
+    return len(rows), "\n".join(shown)
+
+
 @unittest.skipUnless(platform.system() == "Darwin", "xctrace is a macOS tool")
 class TestStreamProfileWithRealXctrace(unittest.TestCase):
-    """`metal-xray stream-profile --xctrace` on an engine that only reads a file."""
+    """`metal-xray stream-profile --xctrace` on an engine that reads a file and can use the GPU, fail or crash."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -467,24 +577,23 @@ class TestStreamProfileWithRealXctrace(unittest.TestCase):
         directory = tempfile.TemporaryDirectory(prefix="xray-macos-stream-")
         cls.addClassCleanup(directory.cleanup)
         cls.root = Path(directory.name)
-        source = cls.root / "engine.c"
-        source.write_text(ENGINE_C, encoding="utf-8")
-        _run(["clang", "-O1", source, "-o", cls.root / "engine"])
+        source = cls.root / "engine.m"
+        source.write_text(ENGINE_M, encoding="utf-8")
+        _run(["clang", "-O1", "-fobjc-arc", "-framework", "Foundation", "-framework", "Metal", source, "-o", cls.root / "engine"])
 
-    def record(self, status: int) -> tuple[int, dict, Path, str]:
+    def record(self, *options: str, seconds: int = 10) -> tuple[int, dict, Path, str]:
         """Exit status, report or error, evidence directory and a digest of both for the log."""
-        manifest = self.root / f"exit{status}.json"
+        manifest = self.root / f"{self._testMethodName}.json"
         manifest.write_text(json.dumps({
             "version": 1, "engine": "mlx-serve", "backend": "mlx", "model": "none",
-            "base_url": "http://127.0.0.1:9", "launch": {"argv": [str(self.root / "engine"), "--exit", str(status)]},
+            "base_url": "http://127.0.0.1:9", "launch": {"argv": [str(self.root / "engine"), *options]},
             "request": {"model": "none", "max_tokens": 1, "messages": [{"role": "user", "content": "x"}]}}), encoding="utf-8")
-        out = self.root / f"out{status}"
+        out = self.root / self._testMethodName
         source_dir = str(Path(__file__).resolve().parents[1] / "src")
-        environment = {**os.environ, "PYTHONPATH": source_dir}
         process = subprocess.Popen(
             [sys.executable, "-m", "metal_xray.cli", "stream-profile", str(manifest), "--output", str(out),
-             "--xctrace", "--prompt", "x", "--seconds", "10"],
-            env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+             "--xctrace", "--prompt", "x", "--seconds", str(seconds)],
+            env={**os.environ, "PYTHONPATH": source_dir}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         started = time.monotonic()
         try:
             stdout, stderr = process.communicate(timeout=90)
@@ -496,25 +605,52 @@ class TestStreamProfileWithRealXctrace(unittest.TestCase):
                 process.kill()
                 stdout, stderr = process.communicate()
             stderr += "\n(the test stopped it after 90 s)"
-        parts = [f"\nstream-profile ended with {process.returncode} after {time.monotonic() - started:.0f} s",
-                 "--- stdout ---", _shorten(stdout, 30), "--- stderr ---", _shorten(stderr, 15)]
-        for name, lines in (("run.log", 15), ("toc.xml", 45), ("export.log", 5), ("gpu-intervals-export.log", 5),
-                            ("file-activity-export.log", 5), ("gpu-intervals.xml", 6), ("file-activity.xml", 6)):
-            if (out / name).is_file():
-                parts += [f"--- {name} ---", _shorten((out / name).read_text(encoding="utf-8", errors="replace"), lines, 700)]
-        evidence = "\n".join(parts)
-        _show(self._testMethodName, evidence)
         try:
             answer = json.loads(stdout if stdout.strip() else stderr.strip().splitlines()[-1])
         except (ValueError, IndexError):
-            self.fail("no JSON answer" + evidence)
+            answer = None
+        brief = {key: answer.get(key) for key in ("ok", "error", "event_count", "critical_path", "ssd", "findings",
+                                                  "recording_note") if key in answer} if answer else {}
+        parts = [f"\nstream-profile {' '.join(options)} ended with {process.returncode} after {time.monotonic() - started:.0f} s",
+                 json.dumps(brief)[:2500], "--- stderr ---", _shorten(stderr, 15)]
+        if (out / "toc.xml").is_file():
+            info = (out / "toc.xml").read_text(encoding="utf-8").split("<data>")[0]
+            parts += ["--- toc.xml ---", *re.findall(r"<process [^>]*type=\"launched\"[^>]*>|<(?:duration|end-reason)>.*", info)]
+        for name in ("run.log", "export.log", "gpu-intervals-export.log", "file-activity-export.log"):
+            if (out / name).is_file():
+                parts += [f"--- {name} ---", _shorten((out / name).read_text(encoding="utf-8", errors="replace"), 10)]
+        for name, wanted in (("gpu-intervals.xml", r"\bengine\b"), ("file-activity.xml", r"\bpread\b")):
+            if (out / name).is_file():
+                count, rows = _table(out / name, wanted)
+                parts += [f"--- {name}: {count} rows with {wanted} ---", rows]
+        evidence = "\n".join(parts) + "\n"
+        _show(self._testMethodName, evidence)
+        if answer is None:
+            self.fail("no JSON answer" + evidence + _shorten(stdout))
         return process.returncode, answer, out, evidence
 
     def test_an_engine_that_exits_with_1_is_an_error(self) -> None:
-        code, answer, out, evidence = self.record(1)
+        code, answer, out, evidence = self.record("--exit", "1")
         self.assertEqual(code, 2, evidence)
         self.assertRegex(answer.get("error", ""), r"did not exit cleanly \(exit\(1\)\)", evidence)
         self.assertRegex((out / "toc.xml").read_text(encoding="utf-8"), r'return-exit-status="1"', evidence)
+
+    def test_an_engine_that_crashes_is_an_error(self) -> None:
+        code, answer, _, evidence = self.record("--crash", "1")
+        self.assertEqual(code, 2, evidence)
+        self.assertRegex(answer.get("error", ""), r"did not exit cleanly \(", evidence)
+
+    def test_an_engine_stopped_at_the_time_limit_gives_a_report(self) -> None:
+        code, answer, _, evidence = self.record("--pause", "40", seconds=3)
+        self.assertEqual((code, answer.get("ok")), (0, True), evidence)
+        self.assertGreater(answer["ssd"]["reads"], 0, evidence)
+
+    def test_a_clean_run_reports_what_the_trace_has(self) -> None:
+        code, answer, out, evidence = self.record("--gpu", "20")
+        tables = set(re.findall(r'schema="([^"]+)"', (out / "toc.xml").read_text(encoding="utf-8")
+                                if (out / "toc.xml").is_file() else ""))
+        self.assertTrue(tables, "no table of contents" + evidence)
+
         # stream-profile takes a table that is not there from the missing schema element.
         export = subprocess.run(["xcrun", "xctrace", "export", "--input", str(out / "stream.trace"), "--xpath",
                                  '/trace-toc/run[1]/data/table[@schema="no-such-table"]'],
@@ -522,21 +658,26 @@ class TestStreamProfileWithRealXctrace(unittest.TestCase):
         self.assertTrue(export.returncode or "<schema" not in export.stdout,
                         f"rc={export.returncode}\n{_shorten(export.stdout + export.stderr)}{evidence}")
 
-    def test_a_clean_run_reports_the_tables_that_the_trace_has(self) -> None:
-        code, answer, out, evidence = self.record(0)
-        tables = set(re.findall(r'schema="([^"]+)"', (out / "toc.xml").read_text(encoding="utf-8")
-                                if (out / "toc.xml").is_file() else ""))
-        self.assertTrue(tables, "no table of contents" + evidence)
         if "metal-gpu-intervals" not in tables:
             self.assertEqual(code, 2, evidence)
             self.assertIn("gave no metal-gpu-intervals table", answer.get("error", ""), evidence)
             return
         self.assertEqual((code, answer.get("ok")), (0, True), evidence)
-        self.assertEqual(answer["critical_path"]["gpu_busy_ms"], 0, evidence)  # the engine does not use the GPU
-        missing = [f for f in answer["findings"] if f.get("category") == "ssd_unavailable"]
-        self.assertEqual(bool(missing), "syscall" not in tables, evidence)
-        if not missing:
-            self.assertGreater(answer["ssd"]["reads"], 0, "the engine reads a file 50 times" + evidence)
+        dispatched = int((self.root / "engine.gpu").read_text(encoding="utf-8"))
+        recorded = _table(out / "gpu-intervals.xml", r"\bengine\b")[0]
+        if dispatched and recorded:
+            self.assertGreater(answer["critical_path"]["gpu_busy_ms"], 0, evidence)
+        else:
+            print(f"\n[macOS tools] NOT CHECKED: GPU activity in a trace ({dispatched} dispatches done, "
+                  f"{recorded} intervals recorded)", file=sys.stderr)
+            self.assertEqual(answer["critical_path"]["gpu_busy_ms"], 0, evidence)
+
+        found = {finding.get("category") for finding in answer["findings"]}
+        self.assertEqual("ssd_unavailable" in found, "syscall" not in tables, evidence)
+        if "syscall" in tables:
+            self.assertGreaterEqual(answer["ssd"]["reads"], 50, "the engine reads a file 50 times" + evidence)
+            # Until the sizes are read from the real table, the report has to say that they are missing.
+            self.assertEqual("ssd_sizes_unavailable" in found, not answer["ssd"]["read_mb"], evidence)
 
 
 if __name__ == "__main__":
