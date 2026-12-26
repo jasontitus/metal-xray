@@ -366,26 +366,34 @@ def run_lazy_best_of_k_cpu_optimization(
                 continue
             seen_fps.add(fp)
 
-            rep = eff_eval(
-                reply_txt,
-                source_path=source_path,
-                function_name=function_name,
-                target_cpus=cpus,
-                family=family,
-                working_set_kb=working_set_kb,
-                baseline_standalone_file=baseline_standalone_file,
-                diff_abi=diff_abi,
-                output_capacity=output_capacity,
-                project_root=project_root,
-                test_cmd=test_cmd,
-                build_cmd=build_cmd,
-                baseline_bench_cmd=baseline_bench_cmd,
-                candidate_bench_cmd=candidate_bench_cmd,
-                abba_rounds=abba_rounds,
-                fixed_work=fixed_work,
-                expected_source=(Path(chunk.file_path).resolve(), original_bytes),
-                check_unaligned=check_unaligned,
-            )
+            try:
+                rep = eff_eval(
+                    reply_txt,
+                    source_path=source_path,
+                    function_name=function_name,
+                    target_cpus=cpus,
+                    family=family,
+                    working_set_kb=working_set_kb,
+                    baseline_standalone_file=baseline_standalone_file,
+                    diff_abi=diff_abi,
+                    output_capacity=output_capacity,
+                    project_root=project_root,
+                    test_cmd=test_cmd,
+                    build_cmd=build_cmd,
+                    baseline_bench_cmd=baseline_bench_cmd,
+                    candidate_bench_cmd=candidate_bench_cmd,
+                    abba_rounds=abba_rounds,
+                    fixed_work=fixed_work,
+                    expected_source=(Path(chunk.file_path).resolve(), original_bytes),
+                    check_unaligned=check_unaligned,
+                )
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                if Path(chunk.file_path).read_bytes() != original_bytes:
+                    raise  # Every further evaluation would fail, and no winner could be applied.
+                row["status"] = "evaluation_error"
+                row["error"] = str(exc)
+                rollout_rows.append(row)
+                continue
             accepted = accepts_autotune_winner(rep.abba_result, parity_passed=rep.parity_passed)
             cyc_sp = float(rep.abba_result.cycle_reduction_ratio) if (rep.abba_result and rep.abba_result.cycle_reduction_ratio) else 0.0
             wall_sp = float(rep.abba_result.wall_speedup) if (rep.abba_result and rep.abba_result.wall_speedup) else 0.0

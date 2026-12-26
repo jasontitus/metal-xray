@@ -126,6 +126,43 @@ class TestCPUXRaySmoothnessUpgrades(unittest.TestCase):
                 self.assertEqual(evaluated, [[host]])
                 self.assertEqual(json.loads(vault.read_text())["hardware_id"], cpu_id)
 
+    def test_rollout_that_raises_does_not_lose_the_winner_before_it(self) -> None:
+        source = "pub fn sum(p: &[u8]) -> u64 { p.iter().map(|&b| b as u64).sum() }\n"
+        for user_edits_source in (False, True):
+            replies = [source, source + "// 2\n", source + "// 3\n"]
+            evaluated = []
+            with self.subTest(user_edits_source=user_edits_source), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch("cpu_xray.llm_optimizer.accepts_autotune_winner", return_value=True):
+                src_f = Path(tmp) / "lib.rs"
+                src_f.write_text(source, encoding="utf-8")
+
+                def fake_eval(raw_reply, **kwargs):
+                    evaluated.append(raw_reply)
+                    if len(evaluated) == 2:
+                        if user_edits_source:
+                            src_f.write_text(source + "// edited\n", encoding="utf-8")
+                        raise ValueError("Cannot specialize multiline macro XRAY_K")
+                    return AutotuneSweepReport(
+                        ok=True, function_name="sum", parsed_variants_count=1, compiling_variants_count=1,
+                        winning_label="default", winning_code=source, parity_passed=True,
+                        abba_result=mock.Mock(cycle_reduction_ratio=2.0, wall_speedup=2.0))
+
+                def optimize():
+                    return run_lazy_best_of_k_cpu_optimization(
+                        src_f, function_name="sum", model="mock", api_base="http://127.0.0.1:1/v1",
+                        target_cpus=["m2_max"], baseline_standalone_file=src_f, k=3, turns=1, concurrency=1,
+                        mode="best-of-k", chat_fn=lambda *a, **k: f"```rust\n{replies.pop(0)}```", eval_fn=fake_eval)
+
+                if user_edits_source:  # Nothing after this could be measured or applied.
+                    with self.assertRaisesRegex(ValueError, "multiline macro"):
+                        optimize()
+                    continue
+                res = optimize()
+                self.assertTrue(res["ok"])
+                rows = res["turns"][0]["rollouts"]
+                self.assertEqual([r["status"] for r in rows], ["accepted", "evaluation_error", "accepted"])
+                self.assertIn("multiline macro", rows[1]["error"])
+
     def test_ir_vault_quarantine_and_lazy_best_of_k_cpu_optimizer(self) -> None:
         self.assertEqual(default_temperature_ladder(4), [0.0, 0.35, 0.35, 0.35])
         with tempfile.TemporaryDirectory() as tmp:
