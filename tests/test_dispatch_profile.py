@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -240,7 +241,7 @@ class TestRunDispatchProfileMocked(unittest.TestCase):
 
         def fake_run(cmd, *, env=None, cwd=None, timeout=None, check=False):
             captured_env.update(env or {})
-            out_path = Path(captured_env["METAL_XRAY_DISPATCH_OUT"])
+            out_path = Path(captured_env["METAL_XRAY_DISPATCH_OUT"] + ".4711")
             out_path.write_text(json.dumps(_sample_raw_report()), encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0)
 
@@ -263,6 +264,49 @@ class TestRunDispatchProfileMocked(unittest.TestCase):
             raw_file = Path(report["raw_path"])
             self.assertTrue(raw_file.is_file())
             raw_file.unlink(missing_ok=True)
+
+    def test_every_process_of_the_command_is_counted(self) -> None:
+        """A stand-in for the native library: each process writes its report when it exits, the launcher last."""
+        worker = _sample_raw_report()
+        other = json.loads(json.dumps(worker))
+        other["kernels"][0].update(static_tg_bytes=2048, sample_grid=[2, 1, 1], total_tgs=None)
+        other["kernels"][1]["name"] = "only_here"
+        empty = {**worker, "device_name": "", "kernels": [], **{key: 0 for key in worker if key.startswith("total_")}}
+        script = """import atexit, json, os, subprocess, sys
+reports = json.loads(sys.argv[1])
+def write():
+    with open(f"{os.environ['METAL_XRAY_DISPATCH_OUT']}.{os.getpid()}", "w") as out:
+        json.dump(reports[0], out)
+atexit.register(write)
+for child in reports[1:]:
+    subprocess.run([sys.executable, __file__, json.dumps([child])], check=True)
+"""
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "launcher.py"
+            path.write_text(script, encoding="utf-8")
+
+            def profile(*reports: dict) -> dict:
+                harmless = Path("/usr/lib/libSystem.B.dylib")  # macOS refuses to start with a missing library
+                with mock.patch("metal_xray.dispatch_profile.build_dispatch_profiler_dylib", return_value=harmless):
+                    report, code = run_dispatch_profile(
+                        [sys.executable, str(path), json.dumps(reports)], env={**os.environ, "DYLD_INSERT_LIBRARIES": ""})
+                self.assertEqual(code, 0)
+                return report
+
+            single = profile(empty, worker)
+            self.assertEqual((single["total_dispatches"], single["gpu_processes"]), (150, 1))
+            self.assertEqual(single["chip"]["chip_id"], "m1_mini_8c")
+            both = profile(empty, worker, other)
+            self.assertEqual((both["total_dispatches"], both["total_gpu_ms"], both["gpu_processes"]), (300, 200.0, 2))
+            kernels = {row["name"]: row for row in both["kernels"]}
+            self.assertEqual(len(kernels), 4)
+            self.assertEqual(sum(row["share_pct"] for row in kernels.values()), 100.0)
+            self.assertEqual((kernels["sdpa_decode_gqa"]["calls"], kernels["sdpa_decode_gqa"]["total_tgs"]), (40, 320))
+            self.assertNotIn("mixed_pso", kernels["sdpa_decode_gqa"])
+            mixed = kernels["rms_norm_f16"]
+            self.assertEqual((mixed["mixed_pso"], mixed["mixed_geometry"], mixed["total_tgs"]), (True, True, None))
+            self.assertIn("2 GPU processes", render_dispatch_markdown(both))
+            self.assertIn("No Metal compute dispatches", render_dispatch_markdown(profile({**empty, "device_name": "Apple M1"})))
 
     def test_missing_output_raises_file_not_found(self) -> None:
         def fake_run(cmd, *, env=None, cwd=None, timeout=None, check=False):

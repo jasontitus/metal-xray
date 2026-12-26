@@ -10,9 +10,9 @@
 //   - Pipeline metadata: `staticThreadgroupMemoryLength`,
 //     `maxTotalThreadsPerThreadgroup`, and `threadExecutionWidth`.
 //
-// Writes an atomic JSON report on process exit to `METAL_XRAY_DISPATCH_OUT`.
+// Writes an atomic JSON report on process exit to `METAL_XRAY_DISPATCH_OUT` + "." + process ID.
 // Optional env vars:
-//   - `METAL_XRAY_DISPATCH_OUT`: Output JSON path (enables profiling by default).
+//   - `METAL_XRAY_DISPATCH_OUT`: Start of the output JSON path (enables profiling by default).
 //   - `METAL_XRAY_DISPATCH_ACTIVE`: `"0"` starts inactive (for manual C API control);
 //     `"1"` forces active even if `METAL_XRAY_DISPATCH_OUT` is unset.
 
@@ -564,6 +564,8 @@ static void metal_xray_dispatch_fini(void) {
     if (!g_state) return;
     std::lock_guard<std::mutex> lk(g_state->mu);
     if (!g_state->out_path.empty()) {
-        write_json_report_locked(g_state, g_state->out_path.c_str());
+        // The environment, and with it this path, is inherited by child processes: one file for each.
+        const std::string own_path = g_state->out_path + "." + std::to_string((long)getpid());
+        write_json_report_locked(g_state, own_path.c_str());
     }
 }

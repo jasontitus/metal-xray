@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -393,6 +394,7 @@ def parse_dispatch_report(
         "command": list(command) if command else None,
         "raw_path": raw_path,
         "device_name": device_name,
+        "gpu_processes": int(data.get("gpu_processes") or 1),
         "chip": {
             "chip_id": chip_prof.chip_id,
             "display_name": chip_prof.display_name,
@@ -447,6 +449,8 @@ def render_dispatch_markdown(report: dict[str, Any], *, top_n: int = 25) -> str:
             f"(per-op=`{bool(report.get('per_op'))}`, exact CB ratio=`{report.get('exact_dispatch_ratio', 0.0):.1%}`)",
         ]
     )
+    if report.get("gpu_processes", 1) > 1:
+        lines.append(f"- **Processes**: the work of {report['gpu_processes']} GPU processes is added up")
     if report.get("command"):
         lines.append(f"- **Command**: `{' '.join(report['command'])}`")
     lines.append("")
@@ -514,6 +518,32 @@ def render_dispatch_markdown(report: dict[str, Any], *, top_n: int = 25) -> str:
     return "\n".join(lines)
 
 
+def _merge_process_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
+    """Add up the raw reports of the processes that dispatched work; a launcher's empty one adds nothing."""
+    active = [report for report in reports if report.get("total_dispatches")]
+    if len(active) < 2:
+        return (active or reports)[0]
+    merged = {**active[0], "gpu_processes": len(active)}
+    for key in ("total_gpu_ms", "total_dispatches", "total_command_buffers", "timed_command_buffers",
+                "skipped_command_buffers"):
+        merged[key] = sum(report.get(key) or 0 for report in active)
+    kernels: dict[str, dict[str, Any]] = {}
+    for item in (item for report in active for item in report.get("kernels") or []):
+        known = kernels.get(item["name"])
+        if known is None:
+            kernels[item["name"]] = dict(item)
+            continue
+        pso_keys, geometry_keys = ("static_tg_bytes", "max_threads_per_tg", "simd_width"), ("sample_grid", "sample_tg")
+        for flag, keys in (("mixed_pso", pso_keys), ("mixed_geometry", geometry_keys)):
+            known[flag] = bool(known.get(flag) or item.get(flag) or any(known.get(k) != item.get(k) for k in keys))
+        for key in ("gpu_ms", "calls", "exact_cb_calls"):
+            known[key] += item[key]
+        groups = (known["total_tgs"], item["total_tgs"])
+        known["total_tgs"] = None if None in groups else sum(groups)
+    merged["kernels"] = list(kernels.values())
+    return merged
+
+
 def run_dispatch_profile(
     command: list[str],
     *,
@@ -547,22 +577,29 @@ def run_dispatch_profile(
     run_env = dict(os.environ if env is None else env)
     existing_dyld = run_env.get("DYLD_INSERT_LIBRARIES", "").strip()
     run_env["DYLD_INSERT_LIBRARIES"] = f"{dylib}:{existing_dyld}" if existing_dyld else str(dylib)
-    run_env["METAL_XRAY_DISPATCH_OUT"] = str(out_path)
     run_env.setdefault("METAL_XRAY_DISPATCH_ACTIVE", "1")
     if per_op:
         run_env["MLX_MAX_OPS_PER_BUFFER"] = "1"
 
     try:
-        proc = subprocess.run(
-            command,
-            env=run_env,
-            cwd=str(cwd) if cwd is not None else None,
-            timeout=timeout,
-            check=False,
-        )
-        if not out_path.is_file():
+        # Every process that the command starts inherits the profiler and writes its own report.
+        with tempfile.TemporaryDirectory(prefix="metal-xray-dispatch-") as directory:
+            run_env["METAL_XRAY_DISPATCH_OUT"] = str(Path(directory) / "dispatch.json")
+            proc = subprocess.run(
+                command,
+                env=run_env,
+                cwd=str(cwd) if cwd is not None else None,
+                timeout=timeout,
+                check=False,
+            )
+            reports = [json.loads(path.read_text(encoding="utf-8"))
+                       for path in sorted(Path(directory).iterdir())
+                       if re.fullmatch(r"dispatch\.json\.\d+", path.name)]
+        if reports:
+            out_path.write_text(json.dumps(_merge_process_reports(reports)), encoding="utf-8")
+        else:
             raise FileNotFoundError(
-                f"Dispatch profiler did not produce output JSON at {out_path} "
+                "Dispatch profiler did not produce output JSON "
                 f"(target exit code {proc.returncode}). "
                 "If invoking a SIP-protected binary like /usr/bin/python3, use a non-SIP binary "
                 "(e.g., Homebrew/uv/conda python) so macOS honors DYLD_INSERT_LIBRARIES."
