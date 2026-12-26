@@ -273,7 +273,7 @@ def discover_python_profile(
                     if os.name == "posix":
                         try:
                             os.killpg(process.pid, signal.SIGKILL)
-                        except ProcessLookupError:
+                        except (ProcessLookupError, PermissionError):
                             pass
                     else:
                         process.kill()

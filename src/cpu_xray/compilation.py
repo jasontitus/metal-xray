@@ -468,7 +468,7 @@ def _run(argv: list[str], cwd: Path, environment: dict[str, str], log: Path, tim
             finally:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     pass
                 process.wait()
     except subprocess.TimeoutExpired as error:

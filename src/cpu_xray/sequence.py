@@ -1124,7 +1124,7 @@ def _run(binary: Path, mode: str, root: Path, reps: int, timeout: float, *,
                 finally:
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
+                    except (ProcessLookupError, PermissionError):
                         pass
                     proc.wait()
                 returncode = proc.returncode

@@ -663,8 +663,8 @@ def _exec_runner(cmd: list[str], timeout_s: float, *, cwd: str | Path | None = N
         finally:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass  # The owned process group has already exited.
+            except (ProcessLookupError, PermissionError):
+                pass  # The group is gone, or (EPERM on macOS) only zombies are left in it.
             # Do not drain pipes here: a detached descendant can retain them
             # after leaving our group. Reap only the runner; __exit__ closes pipes.
             proc.wait()

@@ -15,6 +15,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from cpu_xray import compilation, profiler
 from metal_xray import engine_adapter, engine_profile, llmprobe_runner, optimization_coordinator
 
 CRASH = [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"]
@@ -77,6 +78,16 @@ class CrashedEngineCleanupTests(unittest.TestCase):
         with optimization_coordinator._OwnedServer(proposer, self.root) as server:
             wait_for_crash(server.process)
         self.assertTrue(server.stopped)
+
+    def test_cpu_runs_survive_a_child_that_is_not_collected_yet(self):
+        """The command ended well; only a zombie of one of its children is left in the group."""
+        def refused(group, signum):
+            raise PermissionError(1, "Operation not permitted")
+
+        with patch.object(os, "killpg", refused):
+            result = profiler._exec_runner([sys.executable, "-c", "print(1)"], 30)
+            self.assertEqual((result.returncode, result.stdout), (0, "1\n"))
+            compilation._run([sys.executable, "-c", "print(1)"], self.root, {}, self.root / "log", 30)
 
 
 if __name__ == "__main__":
