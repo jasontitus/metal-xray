@@ -423,6 +423,20 @@ def _inventory(root, skip=()):
     return result
 
 
+def _final_inventory(final, recorded=None):
+    """Evidence under final/, without the two isolated engine build trees.
+
+    Both trees come from the same recipe, which may create symlinks, and each has
+    its own build receipt. Terminal receipts written before the baseline tree was
+    skipped too list its files; those are still checked in full.
+    """
+    engine = Path(final) / "engine"
+    skip = {engine / "build", engine / "baseline-build"}
+    if isinstance(recorded, dict) and any(name.startswith("engine/baseline-build/") for name in recorded):
+        skip.remove(engine / "baseline-build")
+    return _inventory(final, skip=skip)
+
+
 def _size(root):
     total = 0
     for directory, _, files in os.walk(root):
@@ -1906,8 +1920,7 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
             report = _json(final_path.read_bytes())
             if report["identity"] != identity or report["rounds"] != rounds:
                 raise ValueError("terminal receipt identity drift")
-            if report.get("final_artifacts") != _inventory(
-                    root / "final", skip={root / "final" / "engine" / "build"}):
+            if report.get("final_artifacts") != _final_inventory(root / "final", report.get("final_artifacts")):
                 raise ValueError("final evidence content drift")
             _verify_terminal(report, rounds, manifest, root)
             return report
@@ -2128,8 +2141,7 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
             # Hash and assemble only within the remaining run budget. If interrupted
             # mid-inventory, discard uncommitted final evidence rather than rehashing it.
             with budget.guard(root, budget.deadline, manifest["budgets"]["total_bytes"]):
-                report["final_artifacts"] = _inventory(
-                    final, skip={final / "engine" / "build"})
+                report["final_artifacts"] = _final_inventory(final)
                 budget.check()
                 report["retained_bytes_before_report"] = _size(root)
                 report["elapsed_seconds"] = elapsed + time.monotonic() - started

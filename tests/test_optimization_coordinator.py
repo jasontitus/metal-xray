@@ -837,6 +837,49 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "symlinks are not permitted"):
             coordinator._inventory(self.root / "final")
 
+    def test_symlinks_in_either_engine_build_keep_the_served_result(self):
+        _, comparisons, response, build, served, _ = self.finalization_fixture()
+        response.update(ok=True, accepted_optimization=True, verdict="SERVED_VERIFIED_FASTER",
+                        evidence_kind="owned_uninstrumented_http")
+
+        def linked_build(path, output):
+            result = build(path, output)
+            (Path(output) / "libengine.1.dylib").write_bytes(b"library")
+            (Path(output) / "libengine.dylib").symlink_to("libengine.1.dylib")
+            return result
+
+        with patch.object(coordinator.engine_build, "run_recipe", side_effect=linked_build), \
+                patch.object(coordinator.engine_benchmark, "run_served_experiment", side_effect=served):
+            report = self.run_coordinator()
+            self.assertTrue(report["ok"], report["errors"])
+            self.assertEqual(report["verdict"], "SERVED_VERIFIED_FASTER")
+            self.assertEqual(self.run_coordinator(resume=True), report)
+        self.assertEqual(len(comparisons), 1)
+        self.assertIn("engine/served/result.json", report["final_artifacts"])
+        self.assertFalse([name for name in report["final_artifacts"] if "build/" in name])
+        # A symlink anywhere else in the final evidence is still refused.
+        (self.output / "final" / "engine" / "served" / "extra").symlink_to("result.json")
+        with self.assertRaisesRegex(ValueError, "symlinks are not permitted"):
+            self.run_coordinator(resume=True)
+
+    def test_terminal_receipt_that_lists_the_baseline_build_still_resumes(self):
+        _, _, response, build, served, _ = self.finalization_fixture()
+        response.update(ok=True, accepted_optimization=True, verdict="SERVED_VERIFIED_FASTER",
+                        evidence_kind="owned_uninstrumented_http")
+        with patch.object(coordinator.engine_build, "run_recipe", side_effect=build), \
+                patch.object(coordinator.engine_benchmark, "run_served_experiment", side_effect=served):
+            self.run_coordinator()
+            final = self.output / "final"
+            path = self.output / "optimization.json"
+            report = json.loads(path.read_text())
+            report["final_artifacts"] = coordinator._inventory(final, skip={final / "engine" / "build"})
+            self.assertIn("engine/baseline-build/build-receipt.json", report["final_artifacts"])
+            path.write_text(json.dumps(report))
+            self.assertEqual(self.run_coordinator(resume=True), report)
+            (final / "engine" / "baseline-build" / "build-receipt.json").write_text("{}")
+            with self.assertRaisesRegex(ValueError, "final evidence content drift"):
+                self.run_coordinator(resume=True)
+
     def test_legacy_manifest_and_partial_body_scope_fail_before_generation(self):
         for legacy in (True, False):
             with self.subTest(legacy=legacy):
