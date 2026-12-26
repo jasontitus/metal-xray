@@ -451,6 +451,8 @@ def render_dispatch_markdown(report: dict[str, Any], *, top_n: int = 25) -> str:
     )
     if report.get("gpu_processes", 1) > 1:
         lines.append(f"- **Processes**: the work of {report['gpu_processes']} GPU processes is added up")
+    if report.get("incomplete"):
+        lines.append(f"- **Incomplete**: {report['incomplete']}")
     if report.get("command"):
         lines.append(f"- **Command**: `{' '.join(report['command'])}`")
     lines.append("")
@@ -595,12 +597,15 @@ def run_dispatch_profile(
             reports = [json.loads(path.read_text(encoding="utf-8"))
                        for path in sorted(Path(directory).iterdir())
                        if re.fullmatch(r"dispatch\.json\.\d+", path.name)]
+        # A process writes its report when it exits. How the children ended is not known here, only the command itself.
+        killed = (f"The command was ended by signal {-proc.returncode}, so it wrote no report of its own dispatches."
+                  if proc.returncode < 0 else "")
         if reports:
             out_path.write_text(json.dumps(_merge_process_reports(reports)), encoding="utf-8")
         else:
             raise FileNotFoundError(
                 "Dispatch profiler did not produce output JSON "
-                f"(target exit code {proc.returncode}). "
+                f"(target exit code {proc.returncode}). " + (f"{killed} " if killed else "") +
                 "If invoking a SIP-protected binary like /usr/bin/python3, use a non-SIP binary "
                 "(e.g., Homebrew/uv/conda python) so macOS honors DYLD_INSERT_LIBRARIES."
             )
@@ -612,6 +617,8 @@ def run_dispatch_profile(
             raw_path=str(out_path) if (keep_raw or raw_out_path is not None) else None,
         )
         report["exit_code"] = int(proc.returncode)
+        if killed:
+            report["incomplete"] = killed
         return report, int(proc.returncode)
     finally:
         if cleanup_raw:

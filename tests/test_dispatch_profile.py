@@ -308,6 +308,31 @@ for child in reports[1:]:
             self.assertIn("2 GPU processes", render_dispatch_markdown(both))
             self.assertIn("No Metal compute dispatches", render_dispatch_markdown(profile({**empty, "device_name": "Apple M1"})))
 
+    def test_command_killed_by_a_signal_is_said_to_lack_its_own_work(self) -> None:
+        # The stand-in worker writes its report; the launcher is killed before it can write one.
+        script = """import json, os, signal, sys
+with open(os.environ["METAL_XRAY_DISPATCH_OUT"] + ".4711", "w") as out:
+    out.write(sys.argv[1])
+if sys.argv[2] == "none":
+    os.unlink(out.name)
+if sys.argv[2] != "exit":
+    os.kill(os.getpid(), signal.SIGTERM)
+"""
+        harmless = Path("/usr/lib/libSystem.B.dylib")  # macOS refuses to start with a missing library
+
+        def profile(end: str) -> dict:
+            with mock.patch("metal_xray.dispatch_profile.build_dispatch_profiler_dylib", return_value=harmless):
+                return run_dispatch_profile([sys.executable, "-c", script, json.dumps(_sample_raw_report()), end],
+                                            env={**os.environ, "DYLD_INSERT_LIBRARIES": ""})[0]
+
+        killed = profile("kill")
+        self.assertEqual((killed["exit_code"], killed["total_dispatches"]), (-15, 150))
+        self.assertIn("ended by signal 15", killed["incomplete"])
+        self.assertIn(killed["incomplete"], render_dispatch_markdown(killed))
+        self.assertNotIn("incomplete", profile("exit"))
+        with self.assertRaisesRegex(FileNotFoundError, "ended by signal 15"):
+            profile("none")
+
     def test_missing_output_raises_file_not_found(self) -> None:
         def fake_run(cmd, *, env=None, cwd=None, timeout=None, check=False):
             return subprocess.CompletedProcess(cmd, 0)
