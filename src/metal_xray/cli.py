@@ -999,7 +999,9 @@ def cmd_optimize(args: argparse.Namespace) -> int:
         out_j.parent.mkdir(parents=True, exist_ok=True)
         out_j.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2, allow_nan=False))
-    return 0 if report.get("ok") else 2
+    if report.get("ok"):
+        return 0
+    return 130 if report.get("interrupted") else 2
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(

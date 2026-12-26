@@ -234,6 +234,48 @@ class OptimizeRequestTests(unittest.TestCase):
         self.assertEqual(report["turns"][0]["rollouts"][0]["status"], "evaluation_error")
         self.assertIn("does not support Metal 4", report["turns"][0]["rollouts"][0]["feedback"])
 
+    def test_worker_failure_is_no_reason_for_a_repair(self):
+        broken_baseline = {"ok": False, "results": [{"ok": False, "parity_ok": False, "error": "GPU lost"},
+                                                    {"ok": True, "parity_ok": True}]}
+        for response, reason in (
+            ({"ok": False, "error_kind": "unavailable", "error": "no unlocked Metal worker reachable"}, "no unlocked"),
+            ({"ok": False, "error_kind": "lock", "skipped_busy_lock": True, "lock_status": "held by eval"}, "held by eval"),
+            ({"ok": False, "error_kind": "exit", "returncode": 255, "error": "connection closed"}, "connection closed"),
+            (broken_baseline, "GPU lost"),
+        ):
+            with self.subTest(response=response):
+                self.chats.clear()
+                self.probe = lambda payload, hosts: (response, hosts[0])
+                code, report, _ = self.optimize()
+                self.assertEqual((code, len(self.chats)), (2, 1))  # no second, paid turn
+                rollout = report["turns"][0]["rollouts"][0]
+                self.assertEqual(rollout["status"], "not_tested")
+                self.assertIn(reason, rollout["error"])
+                self.assertNotIn("feedback", rollout)
+
+    def test_interrupt_ends_the_run(self):
+        probes = []
+
+        def probe(payload, hosts):
+            probes.append(payload)
+            return {"ok": False, "error_kind": "interrupt", "error": "Probe interrupted"}, hosts[0]
+
+        self.probe = probe
+        self.replies = [f"```metal\n{FASTER}\n```", f"```metal\n{kernel('out[tid] = s[0] * a[tid];')}\n```"]
+        for mode in ("best-of-k", "lazy-pass"):
+            with self.subTest(mode=mode):
+                self.chats.clear()
+                probes.clear()
+                code, report, _ = self.optimize("--k", "2", "--concurrency", "1", "--mode", mode)
+                self.assertEqual((code, report["interrupted"], len(probes)), (130, True, 1))
+
+    def test_candidate_failure_is_still_repaired(self):
+        rows = [{"ok": True, "parity_ok": True}, {"ok": False, "parity_ok": False, "error": "threads 4096 exceeds PSO"}]
+        self.probe = lambda payload, hosts: ({"ok": False, "results": rows}, hosts[0])
+        self.optimize()
+        self.assertEqual(len(self.chats), 2)
+        self.assertIn("exceeds PSO", self.chats[1][-1]["content"])
+
     def test_winner_survives_a_failing_static_comparison(self):
         with patch.object(diff_tester, "compare_kernel_forensics_delta", side_effect=ValueError("no such AIR")):
             code, report, _ = self.optimize("--min-speedup", "3", "--turns", "1")

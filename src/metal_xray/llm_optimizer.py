@@ -36,6 +36,7 @@ import urllib.parse
 import urllib.request
 
 from .air_analyzer import compile_msl_to_air, parse_air_llvm_ir
+from .autotuner import host_failure
 from .chip_profiles import resolve_chip_profile
 from .cost_model import evaluate_kernel_cost, render_turn1_guardrails
 from .diff_tester import (
@@ -267,6 +268,21 @@ def _contract_problem(code: str, function_name: str, base_sig: list[dict[str, An
     return f"The buffer parameters of `{function_name}` differ from the baseline."
 
 
+def _not_tested_reason(verdict: DiffTestVerdict) -> str | None:
+    """Why the verdict says nothing about the candidate: the worker or the baseline failed. None if it does."""
+    if verdict.bug_category == "INTERRUPTED":
+        return verdict.diagnostic_summary
+    if verdict.bug_category != "RUNNER_OR_REFERENCE_ERROR" or not verdict.case_results:
+        return None
+    response = verdict.case_results[-1].get("response")
+    if reason := host_failure(response):
+        return reason
+    rows = response.get("results")
+    if isinstance(rows, list) and rows and isinstance(rows[0], dict) and rows[0].get("ok") is False:
+        return f"the baseline itself failed: {rows[0].get('error')}"
+    return None
+
+
 def _estimated_gpu_us(
     ir_txt: str, code: str, *, function_name: str, backend: Any, chip_prof: Any,
     dispatch: dict[str, Any], workload: dict[str, Any],
@@ -389,12 +405,14 @@ def run_lazy_best_of_k_metal_optimization(
     best_winner: dict[str, Any] | None = None
     repair_seed: dict[str, Any] | None = None
     llm_calls = 0
+    interrupted = False
 
     def _evaluate(rec: dict[str, Any], turn: int) -> dict[str, Any] | None:
         """Test and time one compiled candidate, note the outcome in `rec`, and return it if it won.
 
         A failure here belongs to this candidate; the other paid rollouts must survive it.
         """
+        nonlocal interrupted
         label = f"t{turn}_r{rec['rollout']}"
         try:
             verdict = eff_diff(
@@ -426,6 +444,13 @@ def run_lazy_best_of_k_metal_optimization(
         rec["bug_category"] = verdict.bug_category
         rec["speedup_x"] = speedup
         rec["diagnostic_summary"] = verdict.diagnostic_summary
+        interrupted = interrupted or verdict.bug_category == "INTERRUPTED"
+        not_tested = _not_tested_reason(verdict)
+        if not_tested:
+            # Not a fault of this kernel, so there is nothing to repair.
+            rec["status"] = "not_tested"
+            rec["error"] = not_tested
+            return None
         sources = {"baseline_source": baseline_code, "candidate_source": rec["code"], "function_name": function_name}
         for options in (sources, {}):  # without the static comparison if that one fails
             try:
@@ -577,7 +602,7 @@ def run_lazy_best_of_k_metal_optimization(
                 # Evaluate immediately and stop early if >= min_speedup!
                 rollout_records.append(rec)
                 best_winner = _evaluate(rec, turn_idx)
-                if best_winner is not None:
+                if best_winner is not None or interrupted:
                     break
             else:
                 compile_survivors.append(rec)
@@ -590,6 +615,8 @@ def run_lazy_best_of_k_metal_optimization(
             # Evaluate each finalist cleanly so one parity failure still gives exact per-candidate feedback
             # while passing finalists compete for peak measured speedup.
             for fin in finalists:
+                if interrupted:
+                    break
                 won = _evaluate(fin, turn_idx)
                 if won is not None and (best_winner is None or won["speedup_x"] > best_winner["speedup_x"]):
                     best_winner = won
@@ -598,7 +625,7 @@ def run_lazy_best_of_k_metal_optimization(
             {k_r: v_r for k_r, v_r in r.items() if k_r != "code"} for r in rollout_records
         ]})
 
-        if best_winner is not None:
+        if best_winner is not None or interrupted:
             break
 
         # Pick best Turn-1 near-miss (`correct_but_slow` > `parity_failed` > `compile_error`) for Turn-2 repair!
@@ -639,6 +666,7 @@ def run_lazy_best_of_k_metal_optimization(
 
     return {
         "ok": best_winner is not None,
+        "interrupted": interrupted,
         "function": function_name,
         "model": model,
         "mode": mode,

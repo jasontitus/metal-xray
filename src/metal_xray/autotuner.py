@@ -75,6 +75,23 @@ class _ProbeFailure(RuntimeError):
         self.result = {"ok": False, "error_kind": kind, "error": message, **details}
 
 
+_HOST_ERROR_KINDS = frozenset({
+    "interrupt", "lock", "unavailable", "setup", "spawn", "cache_integrity", "validation", "cleanup",
+})
+
+
+def host_failure(response: Any) -> str | None:
+    """Why a probe response says nothing about its kernels (busy, unreachable or broken worker), or None."""
+    if not isinstance(response, dict):
+        return "no probe response"
+    kind = response.get("error_kind")
+    if kind in _HOST_ERROR_KINDS or response.get("skipped_busy_lock") or response.get("reachable") is False \
+            or response.get("returncode") == 255:  # 255: ssh itself failed
+        detail = response.get("error") or response.get("lock_status") or response.get("quiet_marker")
+        return f"{kind or 'unreachable'}: {detail or 'worker busy'}"
+    return None
+
+
 def _sanitized_lock_int_env(name: str, default: str) -> str:
     raw = os.environ.get(name)
     if raw is not None:
