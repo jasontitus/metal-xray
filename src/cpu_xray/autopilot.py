@@ -1346,10 +1346,12 @@ def _untracked_sources(git_root: Path, untracked: list[str], sdir: Path) -> list
 def _refuse_untracked_sources(git_root: Path, sources: list[str], action: str, then: str) -> None:
     """`git diff HEAD` leaves these files out, so the patch alone could not rebuild the binary."""
     if sources:
+        # A new build folder or a vendored tree that git does not ignore can hold thousands.
+        listed = shlex.join(sources[:10]) + (f" ... ({len(sources) - 10} more)" if len(sources) > 10 else "")
         raise ValueError(
             f"{action} refused: the patch leaves out {len(sources)} new source/build file(s) that git does not "
             f"track. If the change needs them, run `git -C {shlex.quote(str(git_root))} add -N -- "
-            f"{shlex.join(sources)}` and {then}; if not, move them away or list them in .git/info/exclude"
+            f"{listed}` and {then}; if not, move them away or list them in .git/info/exclude"
         )
 
 
@@ -4441,7 +4443,8 @@ def _confirm_session_locked(
         missing = _untracked_sources(git_root, promoted_row.get("new_untracked_files") or [], sdir)
         if missing:
             advisories.append("The patch leaves out new source/build file(s) that git did not track at promotion and "
-                              f"may not rebuild the confirmed binary: {', '.join(missing)}.")
+                              f"may not rebuild the confirmed binary: {', '.join(missing[:10])}"
+                              + (f" and {len(missing) - 10} more." if len(missing) > 10 else "."))
     head_at_start = session.get("git_head_at_start")
     if confirmed_patch_sha and head_at_start and confirmed_base_commit != head_at_start:
         advisories.append(

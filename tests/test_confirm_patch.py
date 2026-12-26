@@ -119,6 +119,18 @@ class ConfirmPatchTests(unittest.TestCase):
         note, = advice(self.confirm())
         self.assertIn("uncommitted changes when `hunt` started", note)
 
+    def test_a_new_build_folder_does_not_flood_the_message(self):
+        self.hunt()
+        self.write("prog.c", FAST.replace('#include "fast.h"', '#define FAST "7"'))
+        (self.repo / "build").mkdir()
+        for number in range(300):
+            self.write(f"build/generated_{number:03}.c", "")
+        with self.assertRaisesRegex(ValueError, r"300 new source/build file.*\(290 more\).*info/exclude") as caught:
+            self.iterate(promote=True)
+        self.assertLess(len(str(caught.exception)), 1500)
+        (self.repo / ".git" / "info" / "exclude").write_text("build/\n")
+        self.assertTrue(self.iterate(promote=True)["promoted"])
+
     def test_diff_noprefix_does_not_break_promote_and_revert(self):
         self.git("config", "diff.noprefix", "true")
         self.hunt()
