@@ -67,6 +67,15 @@ class InstructionCaptureRankingTests(unittest.TestCase):
                 shutil.rmtree(self.root / "session")
 
 
+class ActionableNameTests(unittest.TestCase):
+    def test_generic_rust_method_is_not_a_placeholder(self):
+        for name, actionable in (("<foo::S as foo::Tr>::run::<u32>", True), ("<foo::S as foo::Tr>::run", True),
+                                 ("<foo::S>::run::<alloc::vec::Vec<u8>>", True), ("<unknown>", False),
+                                 ("<deduplicated_symbol>", False), ("<redacted name>", False)):
+            with self.subTest(name=name):
+                self.assertIs(autopilot._is_actionable_hotspot(row(1, name, 50.0)), actionable)
+
+
 class RequestedFunctionTests(unittest.TestCase):
     """`--target-function parse` means parse, not a hotter function whose name contains it."""
 

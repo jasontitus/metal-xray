@@ -205,7 +205,7 @@ def _is_actionable_hotspot(entry: HotspotEntry) -> bool:
     if (
         not name
         or name in ("?", "???")
-        or (name.startswith("<") and name.endswith(">"))
+        or re.fullmatch(r"<[^<>]*>", name)  # A placeholder, unlike `<S as Tr>::run::<u32>`.
         or re.fullmatch(r"0x[0-9a-fA-F]+", name)
     ):
         return False
