@@ -1141,18 +1141,24 @@ def stream_profile(
         if original.resolve(strict=True) != resolved or _sha(resolved) != digest:
             raise ValueError("declared artifact changed during stream profile")
 
-    if proc.returncode:
-        # xctrace can save a usable trace and still exit non-zero (54) when it stops the target at
-        # --time-limit. It also does so when the target fails; that and any other failure stays one.
+    target: dict[str, Any] = {}
+    time_limited = False
+    if use_xctrace and trace_path.exists():
+        # The trace says how the target ended; the exit status of xctrace alone does not. Version 16.4 saves a usable
+        # trace and exits with 54 both when it stops the target at --time-limit and when the target fails.
         try:
             target = _launched_process(trace_path, out)
         except ValueError as exc:
-            raise ValueError(f"{failed} ({exc})") from exc
-        if not _stopped_at_time_limit(target):
-            if target["exit_status"] == "0":
-                raise ValueError(failed)
+            if proc.returncode:
+                raise ValueError(f"{failed} ({exc})") from exc
+            raise
+        time_limited = _stopped_at_time_limit(target)
+        reason = (target["termination_reason"] or "").strip()
+        if not time_limited and (target["exit_status"] != "0" or reason != "exit(0)"):
             raise ValueError(f"stream profile command failed (rc={proc.returncode}): target did not exit cleanly "
-                             f"({target['termination_reason'] or target['exit_status']}); see run.log")
+                             f"({reason or target['exit_status']}); see run.log")
+        if not time_limited and proc.returncode:
+            raise ValueError(failed)
 
     events: list[dict[str, Any]] = []
     ssd_unavailable = False
@@ -1160,16 +1166,9 @@ def stream_profile(
     xctrace_duration_ms: float | None = None
     if timeline_file.is_file() and timeline_file.stat().st_size > 0:
         events = parse_timeline_jsonl(timeline_file, start_after=start_after, end_before=end_before)
-        if use_xctrace and trace_path.exists():
-            try:
-                target_meta = _launched_process(trace_path, out)
-                dur_ns_meta = int(target_meta.get("duration_ns") or 0)
-                if dur_ns_meta > 0:
-                    xctrace_duration_ms = round(dur_ns_meta / 1e6, 3)
-            except Exception:
-                pass
-    elif use_xctrace and trace_path.exists():
-        target = _launched_process(trace_path, out)
+        if target.get("duration_ns"):
+            xctrace_duration_ms = round(int(target["duration_ns"]) / 1e6, 3)
+    elif target:
         raw_xc_events: list[dict[str, Any]] = []
         max_xc_end_ns = int(target.get("duration_ns") or 0)
         for schema, fname, kind in (
@@ -1238,7 +1237,7 @@ def stream_profile(
             "message": "SSD activity was not measured: xctrace export gave no syscall table (see "
                        "file-activity-export.log). The SSD figures of this report are missing data, not zero activity.",
         })
-    if proc.returncode:
+    if time_limited:
         report["recording_note"] = (f"xctrace stopped the target at --time-limit and exited with status "
                                     f"{proc.returncode}; the timeline covers only the recorded part.")
     if xctrace_duration_ms is not None:

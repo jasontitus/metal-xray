@@ -313,6 +313,24 @@ class StreamXrayTests(unittest.TestCase):
                 self.assertEqual(str(failure.exception), "stream profile command failed (rc=54): "
                                                          f"target did not exit cleanly ({reason}); see run.log")
 
+    def test_target_that_failed_is_an_error_although_xctrace_exits_with_0(self):
+        # Made up: xctrace of Xcode 16.4 exits with 54 then, but nothing says that every version does.
+        clean = {"pid": 42, "exit_status": "0", "termination_reason": "exit(0)", "name": "engine",
+                 "end_reason": "Target app exited", "duration_ns": 10_000_000}
+        limited = {**clean, "exit_status": "9", "termination_reason": "SIGKILL", "end_reason": "Time limit reached"}
+        for timeline in (None, self._sample_events_jsonl()):
+            for exit_status, reason in (("11", "SIGSEGV"), ("1", "exit(1)"), ("9", "SIGKILL")):
+                with self.subTest(reason, timeline=bool(timeline)), tempfile.TemporaryDirectory() as directory:
+                    with self.assertRaisesRegex(ValueError, "did not exit cleanly .*see run.log"):
+                        self._xctrace_stream_profile(directory, timeline=timeline, target={
+                            **clean, "exit_status": exit_status, "termination_reason": reason})
+            for target in (clean, limited):
+                with self.subTest(target["end_reason"], timeline=bool(timeline)), \
+                        tempfile.TemporaryDirectory() as directory:
+                    report = self._xctrace_stream_profile(directory, timeline=timeline, target=target)
+                    self.assertTrue(report["ok"])
+                    self.assertEqual("recording_note" in report, target is limited)
+
     def test_missing_trace_tables_are_not_reported_as_zero_activity(self):
         no_table = "<?xml version='1.0'?>\n<trace-query-result/>"
         for export in ((1, ""), (0, ""), (0, no_table)):
