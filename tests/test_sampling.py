@@ -50,6 +50,47 @@ class TestSampling(unittest.TestCase):
         blocked = parse_macos_sample_output(tree.replace("copy", "wait"), attribute_library=True)
         self.assertIsNone(blocked.hotspots[0].amdahl_max_ceiling)
 
+    def merged_leaf(self, addresses, chains):
+        """Rows for `sample` output with one 80-sample leaf line, with a stand-in for atos."""
+        tree = f"""
+Load Address:    0x100000000
+Call graph:
+    100 main (in bench) + 4  [0x100000004]  bench.c:90
+      80 outer (in bench) + 8,12  [{addresses}]  bench.c:7
+      20 other (in bench) + 4  [0x100000300]  bench.c:50
+Total number in stack:
+"""
+        with TemporaryDirectory() as d:
+            binary, atos = Path(d) / "bench", Path(d) / "atos"
+            binary.write_bytes(b"")
+            cases = "".join(f"{address}) printf '%s\\n' {' '.join(repr(line) for line in chain)};;\n"
+                            for address, chain in chains.items())
+            atos.write_text(f'#!/bin/sh\nfor last; do :; done\ncase "$last" in\n{cases}*) exit 1;;\nesac\n')
+            atos.chmod(0o755)
+            with patch("cpu_xray.hotspot._ATOS", str(atos)):
+                report = parse_macos_sample_output(tree, binary_path=binary)
+        return {h.symbol: h for h in report.hotspots}
+
+    helper = ["helper (in bench) (bench.c:7)", "outer (in bench) (bench.c:31)"]
+    tail = ["tail (in bench) (bench.c:9)", "outer (in bench) (bench.c:33)"]
+
+    def test_merged_addresses_are_not_credited_to_one_inlined_helper(self):
+        chains = {"0x100000008": self.helper, "0x10000000c": self.tail}
+        for addresses in ("0x100000008,0x10000000c", "0x100000008,...", "0x100000008,0x1000000ff"):
+            with self.subTest(addresses=addresses):
+                rows = self.merged_leaf(addresses, chains)
+                self.assertNotIn("helper", rows)
+                self.assertEqual(rows["outer"].exclusive_pct, 80)
+                self.assertEqual(rows["outer"].source_location, "bench.c:31")
+
+    def test_leaf_inside_one_inlined_helper_is_still_named_after_it(self):
+        same = ["helper (in bench) (bench.c:8)", "outer (in bench) (bench.c:32)"]
+        chains = {"0x100000008": self.helper, "0x10000000c": same}
+        for addresses in ("0x100000008", "0x100000008,0x10000000c"):
+            with self.subTest(addresses=addresses):
+                row = self.merged_leaf(addresses, chains)["helper"]
+                self.assertEqual((row.exclusive_pct, row.source_location, row.top_caller), (80, "bench.c:7", "outer"))
+
     def test_macos_stdin_reopened_for_profile_and_sample(self):
         with TemporaryDirectory() as d:
             path = Path(d) / "input"
@@ -115,9 +156,10 @@ class TestSampling(unittest.TestCase):
         total = sum(count for _, _, count in rows)
         sample = f"Call graph:\n    {total} main  (in bench) + 4  [0x100000004]\n" + "".join(
             f"      {count} {name}  (in bench) + 8  [{addr}]\n" for name, addr, count in rows) + "Total number in stack:\n"
-        report = self.inline_report(sample, {
-            addr: [f"{name}_inlined (in bench) (a.c:{i + 1})", f"{name} (in bench) (a.c:99)"]
-            for i, (name, addr, _) in enumerate(rows)})
+        with patch("cpu_xray.hotspot._MAX_INLINE_LOOKUPS", 8):
+            report = self.inline_report(sample, {
+                addr: [f"{name}_inlined (in bench) (a.c:{i + 1})", f"{name} (in bench) (a.c:99)"]
+                for i, (name, addr, _) in enumerate(rows)})
         inlined = {h.symbol for h in report.hotspots if h.symbol.endswith("_inlined")}
         self.assertEqual(inlined, {f"f{i}_inlined" for i in range(4, 12)})
         warning, = [w for w in report.warnings if w.startswith("INLINE_NAMES_PARTIAL")]
@@ -140,6 +182,25 @@ Total number in stack:
         self.assertEqual({name: (h.exclusive_pct, h.inclusive_pct, h.top_caller) for name, h in rows.items()},
                          {"write_block": (70.0, 70.0, "encode"), "hash": (30.0, 30.0, "encode")})
         self.assertEqual((rows["hash"].source_location, rows["write_block"].source_location), ("hash.h:7", "enc.c:81"))
+
+    def test_merged_line_with_callees_keeps_them_and_moves_only_its_own_samples(self):
+        sample = """
+Call graph:
+    100 encode  (in bench) + 8,12  [0x100000010,0x100000014]  enc.c:50
+      70 write_block  (in bench) + 0  [0x100000020]  enc.c:80
+Total number in stack:
+"""
+        for second, expected in (("hash", ("hash", 30.0, "encode")), ("copy", ("encode", 100.0, "(root)"))):
+            with self.subTest(second=second):
+                report = self.inline_report(sample, {
+                    "0x100000010": ["hash (in bench) (hash.h:7)", "encode (in bench) (enc.c:51)"],
+                    "0x100000014": [f"{second} (in bench) (hash.h:9)", "encode (in bench) (enc.c:52)"],
+                    "0x100000020": ["write_block (in bench) (enc.c:81)"]})
+                rows = {h.symbol: h for h in report.hotspots}
+                self.assertEqual(rows.pop("write_block").top_caller, "encode")
+                (name, row), = rows.items()
+                self.assertEqual((name, row.inclusive_pct, row.top_caller), expected)
+                self.assertEqual(row.exclusive_pct, 30.0)
 
     def test_unreadable_frames_are_reported(self):
         frame = "10 ???  (in bench)  load address 0x100000000 + 0x3f2c  [0x100003f2c]"
