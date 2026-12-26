@@ -721,7 +721,9 @@ class _ProtectedInputs:
                 return _sha256(path) != rec.sha256
             except OSError:
                 return True
-        return False
+            return False
+        # Too large to hash: another file under this name can have the same size and time.
+        return not self._is_original(path, rec)
 
     def restore_all(self) -> list[Path]:
         """Restore every changed input; return the paths that really hold their original content again."""
@@ -737,6 +739,10 @@ class _ProtectedInputs:
                 if rec.backup is not None and self._backup_intact(rec):
                     self._keep.add(rec.backup)
                     reason += f"; its backup is kept at {rec.backup}"
+                elif rec.backup is not None and rec.sha256 is None and not self._is_original(p, rec):
+                    # The link is the last name of the original file, changed as it is.
+                    self._keep.add(rec.backup)
+                    reason += f"; what is left of it is kept at {rec.backup}"
                 self._failed[p] = reason
             else:
                 self._failed.pop(p, None)
@@ -769,6 +775,14 @@ class _ProtectedInputs:
         return text
 
     @staticmethod
+    def _is_original(path: Path, rec: _InputBackup) -> bool:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        return stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) == rec.inode
+
+    @staticmethod
     def _backup_intact(rec: _InputBackup) -> bool:
         assert rec.backup is not None
         try:
@@ -784,7 +798,7 @@ class _ProtectedInputs:
             st: os.stat_result | None = os.lstat(p)
         except (FileNotFoundError, NotADirectoryError):
             st = None
-        same_inode = st is not None and stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) == rec.inode
+        same_inode = self._is_original(p, rec)
         if same_inode:
             with contextlib.suppress(OSError):  # not ours, but perhaps writable
                 os.chmod(p, stat.S_IMODE(rec.mode) | 0o600)
@@ -881,12 +895,16 @@ class _ProtectedInputs:
                     shutil.copytree(p, kept, symlinks=True)
             else:
                 kept.unlink(missing_ok=True)
-                try:
-                    if rewrite:
-                        raise OSError("a link would change with the file")
-                    os.link(p, kept)
-                except OSError:
-                    shutil.copy2(p, kept)
+                places = [] if rewrite else [kept]  # a link to a file that is written to would change with it
+                if places and os.lstat(p).st_size > _MAX_PROTECTED_INPUT_COPY_BYTES:
+                    places.append(p.parent / f".{self._stage.name}-{kept.name}")  # as in _hard_link_backup
+                for link in places:
+                    with contextlib.suppress(OSError):
+                        os.link(p, link)
+                        self._keep.add(link)
+                        self._replaced[p] = link
+                        return
+                shutil.copy2(p, kept)
         except OSError:
             self._keep.discard(kept)
             if kept.is_dir():

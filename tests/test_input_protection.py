@@ -314,6 +314,45 @@ class LargeInputTests(InputProtectionCase):
         self.assertNotIn("was restored", message)
         self.assertIn("could NOT be restored", message)
 
+    def test_replacement_with_the_same_size_and_time_is_undone(self):
+        # As `exiftool -P` does: a new file under the old name, with the old modification time.
+        inode = self.input.stat().st_ino
+        message = self.hunt_error('tr a-z b-za < "$1" > t; touch -r "$1" t; mv t "$1"')
+        self.assertIn("was restored", message)
+        self.assertEqual(self.input.read_bytes(), ORIGINAL)
+        self.assertEqual(self.input.stat().st_ino, inode)
+
+    def test_input_on_another_file_system_than_the_backups(self):
+        # The usual case where /tmp is a tmpfs: too large to copy there, before or after the run.
+        link, copy2 = os.link, shutil.copy2
+
+        def no_link(src, dst, **kwargs):
+            if self.stage in Path(src).parents or self.stage in Path(dst).parents:
+                raise OSError(18, "Invalid cross-device link")
+            link(src, dst, **kwargs)
+
+        def full(src, dst, **kwargs):
+            if str(dst).endswith(".after"):
+                raise OSError(28, "No space left on device")
+            return copy2(src, dst, **kwargs)
+
+        with mock.patch.object(autopilot.os, "link", side_effect=no_link), \
+                mock.patch.object(autopilot.shutil, "copy2", side_effect=full):
+            message = self.hunt_error('rm "$1"; printf "edited meanwhile" > "$1"')
+        self.assertIn("was restored", message)
+        self.assertEqual(self.input.read_bytes(), ORIGINAL)
+        kept = Path(re.search(r"kept at (\S+?\.after)", message).group(1))
+        self.assertEqual(kept.read_bytes(), b"edited meanwhile")
+        self.assertEqual(sorted(p.name for p in self.work.iterdir()), sorted([kept.name, "data.bin", "tool"]))
+
+    def test_original_changed_then_replaced_is_kept_as_it_is(self):
+        # Something was appended to it: the original bytes are still in there.
+        message = self.hunt_error('printf more >> "$1"; rm "$1"; printf new > "$1"')
+        self.assertIn("could NOT be restored", message)
+        self.assertEqual(self.input.read_bytes(), b"new")
+        damaged = Path(re.search(r"what is left of it is kept at (\S+?\.bak)", message).group(1))
+        self.assertEqual(damaged.read_bytes(), ORIGINAL + b"more")
+
     def test_input_without_any_backup_is_reported(self):
         with mock.patch.object(autopilot.os, "link", side_effect=OSError(1, "Operation not permitted")):
             message = self.hunt_error('rm "$1"')
