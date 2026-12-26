@@ -907,11 +907,13 @@ def run_c_api_harness(
                     exact_capacity_probes=probes,
                     compilation_provenance=compilation_info,
                 )
+            byte_exact = byte_exact and u_base == u_cand
         bench_cand, category, error = _probe(cand_bin, ["verify_bench", corpus_str], timeout_seconds, env=run_env)
         if category or len(bench_cand) != 1:
             return failure("CANDIDATE_BENCHMARK_" + (category or "EXEC_FAILED"), error or "Missing benchmark verification")
         if not verify_call_expr and bench_base != bench_cand:
             return failure("VALUE_MISMATCH", "Outputs differ on the benchmark corpus.")
+        byte_exact = byte_exact and bench_base == bench_cand
 
         expected_stress = [f"seeded_{n}" for n in _stress_lengths("byte_transform", output_capacity)]
         reference = None
@@ -928,6 +930,7 @@ def run_c_api_harness(
             elif not verify_call_expr and stress != reference:
                 case = next(r["case"] for r, actual in zip(reference, stress) if r != actual)
                 return failure("VALUE_MISMATCH", f"Outputs differ on {case}")
+            byte_exact = byte_exact and stress == reference
             # Sealed comparisons must retain their exact compiler and flags.
             if sealed_manifest is not None:
                 continue

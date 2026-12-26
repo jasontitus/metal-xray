@@ -59,7 +59,7 @@ class HarnessReviewTests(unittest.TestCase):
             run_abba_on_pass=kwargs.pop("run_abba_on_pass", False), **kwargs,
         )
 
-    def api(self, baseline=C_API_COPY, candidate=C_API_COPY, **kwargs):
+    def api(self, baseline=C_API_COPY, candidate=C_API_COPY, with_corpus=True, **kwargs):
         base = self.root / "base_api.c"
         cand = self.root / "cand_api.c"
         header = self.root / "api.h"
@@ -72,7 +72,7 @@ class HarnessReviewTests(unittest.TestCase):
             ok=True, baseline_median_ms=1.0, candidate_median_ms=1.0,
         )):
             return c_harness.run_c_api_harness(
-                [base], candidate_sources=[cand], headers=[str(header)], corpus_path=corpus,
+                [base], candidate_sources=[cand], headers=[str(header)], corpus_path=corpus if with_corpus else None,
                 call_expr="kernel(IN, IN_LEN, OUT, OUT_CAP)", **kwargs,
             )
 
@@ -228,6 +228,19 @@ pub fn kernel(inp: &[u8], out: &mut [u8]) -> usize {
         invalid = self.api(candidate=overrun, verify_call_expr=verifier)
         self.assertFalse(invalid.parity_passed)
         self.assertEqual(invalid.bug_category, "CANDIDATE_CANARY_OOB_OVERWRITE")
+
+    @unittest.skipUnless(shutil.which("clang"), "clang required")
+    def test_byte_identical_covers_every_output_that_was_compared(self):
+        verifier = "(memcpy(VERIFY_BUF, OUT, IN_LEN), (int64_t)IN_LEN)"
+        for where, condition in (("seeded input", "n == 4099"), ("benchmark input", "n == 256 * 1024"),
+                                 ("nowhere", "n == 77777")):
+            with self.subTest(where=where):
+                candidate = C_API_COPY.replace(
+                    "return (long long)n;", f"if ({condition}) {{ out[n] = 17; return (long long)n + 1; }}\n"
+                    "    return (long long)n;")
+                result = self.api(candidate=candidate, with_corpus=False, verify_call_expr=verifier)
+                self.assertTrue(result.parity_passed, result.error)
+                self.assertIs(result.byte_identical, where == "nowhere")
 
     @unittest.skipUnless(shutil.which("clang") and shutil.which("rustc"), "C and Rust compilers required")
     def test_c_and_rust_receive_identical_edge_and_benchmark_bytes(self):
