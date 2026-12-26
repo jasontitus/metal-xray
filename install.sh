@@ -83,13 +83,28 @@ if not token:
     if tp.is_file():
         token = tp.read_text(encoding="utf-8").strip()
 
-headers = {"User-Agent": "xray-stdlib-installer/1.0"}
-if token:
-    headers["Authorization"] = f"Bearer {token}"
+HUB = "https://huggingface.co"
 
-api_url = f"https://huggingface.co/api/models/{repo_id}"
-req = urllib.request.Request(api_url, headers=headers)
-with urllib.request.urlopen(req, timeout=60) as resp:
+
+def authorize(req):
+    """Send the token to the Hub only: never to the storage host it redirects large files to."""
+    if token and urllib.parse.urlsplit(req.full_url)[:2] == urllib.parse.urlsplit(HUB)[:2]:
+        # Unlike a normal header, this one is not copied to the target of a redirect.
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
+    return req
+
+
+class HubRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        req = super().redirect_request(*args)
+        return req and authorize(req)
+
+
+opener = urllib.request.build_opener(HubRedirects)
+headers = {"User-Agent": "xray-stdlib-installer/1.0"}
+
+req = authorize(urllib.request.Request(f"{HUB}/api/models/{repo_id}", headers=headers))
+with opener.open(req, timeout=60) as resp:
     info = json.loads(resp.read().decode("utf-8"))
 
 siblings = [s["rfilename"] for s in info.get("siblings", []) if s.get("rfilename") and not s["rfilename"].startswith(".gitattributes")]
@@ -97,11 +112,10 @@ for idx, rel in enumerate(siblings, 1):
     dst = out_root / rel
     dst.parent.mkdir(parents=True, exist_ok=True)
     quoted = "/".join(urllib.parse.quote(p, safe="") for p in rel.split("/"))
-    f_url = f"https://huggingface.co/{repo_id}/resolve/main/{quoted}"
-    f_req = urllib.request.Request(f_url, headers=headers)
+    f_req = authorize(urllib.request.Request(f"{HUB}/{repo_id}/resolve/main/{quoted}", headers=headers))
     tmp_dst = dst.with_name(dst.name + ".part")
     print(f"  [{idx}/{len(siblings)}] {rel}", flush=True)
-    with urllib.request.urlopen(f_req, timeout=300) as r, tmp_dst.open("wb") as wf:
+    with opener.open(f_req, timeout=300) as r, tmp_dst.open("wb") as wf:
         shutil.copyfileobj(r, wf, length=4 << 20)
     tmp_dst.replace(dst)
 print(f"Downloaded {len(siblings)} files to {out_root}")
