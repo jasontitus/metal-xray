@@ -72,6 +72,18 @@ class ImportBenchTests(unittest.TestCase):
         entry = load_results(self.write("go.txt", text))["BenchmarkParse"]
         self.assertEqual(entry["samples_ns"], [1200.0, 1000.0])
 
+    def test_go_bench_keeps_different_configurations_apart(self):
+        for names in (("BenchmarkParse", "BenchmarkParse-2", "BenchmarkParse-4"),    # -cpu 1,2,4
+                      ("BenchmarkX/size-1024", "BenchmarkX/size-2048"),              # GOMAXPROCS=1
+                      ("BenchmarkX/size-1024", "BenchmarkY")):
+            with self.subTest(names=names):
+                text = "".join(f"{name} \t 1000\t {i + 1} ns/op\n" for i, name in enumerate(names))
+                results = load_results(self.write("go.txt", text * 2))
+                self.assertEqual({name: entry["samples_ns"] for name, entry in results.items()},
+                                 {name: [i + 1.0] * 2 for i, name in enumerate(names)})
+        text = "BenchmarkX/size-1024-8 10 1 ns/op\nBenchmarkX/size-2048-8 10 2 ns/op\n"
+        self.assertEqual(set(load_results(self.write("go.txt", text))), {"BenchmarkX/size-1024", "BenchmarkX/size-2048"})
+
     def test_unrecognized(self):
         with self.assertRaises(ValueError):
             load_results(self.write("x.json", {"foo": 1}))

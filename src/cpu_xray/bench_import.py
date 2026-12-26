@@ -28,7 +28,7 @@ from typing import Any
 from .stats import t_ppf
 
 _UNIT_NS = {"ns": 1.0, "us": 1e3, "µs": 1e3, "ms": 1e6, "s": 1e9}
-_GO_LINE = re.compile(r"^(Benchmark\S+?)(?:-\d+)?\s+(\d+)\s+([0-9.]+)\s+ns/op(.*)$")
+_GO_LINE = re.compile(r"^(Benchmark\S*)\s+(\d+)\s+([0-9.]+)\s+ns/op(.*)$")
 
 
 def _entry(source: str, samples: list[float], point: float | None = None, **extra: Any) -> dict[str, Any]:
@@ -97,11 +97,14 @@ def _criterion_file(path: Path, root: Path) -> tuple[str, dict[str, Any]]:
 
 
 def _go_bench(text: str) -> dict[str, dict[str, Any]]:
+    rows = [match.groups() for match in map(_GO_LINE.match, map(str.strip, text.splitlines())) if match]
+    # Go appends -GOMAXPROCS unless it is 1. Only a suffix that all lines share is surely that:
+    # `-cpu 1,2,4` gives different ones, and a sub-benchmark name can end in a number itself.
+    suffixes = {re.search(r"(?:-\d+)?$", row[0]).group() for row in rows}
+    suffix = suffixes.pop() if len(suffixes) == 1 else ""
     grouped: dict[str, list[float]] = {}
-    for line in text.splitlines():
-        match = _GO_LINE.match(line.strip())
-        if match:
-            grouped.setdefault(match.group(1), []).append(float(match.group(3)))
+    for row in rows:
+        grouped.setdefault(row[0].removesuffix(suffix), []).append(float(row[2]))
     return {name: _entry("go-test", values, statistic="ns/op; median of -count runs")
             for name, values in grouped.items()}
 
