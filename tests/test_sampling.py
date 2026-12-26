@@ -50,6 +50,47 @@ class TestSampling(unittest.TestCase):
         blocked = parse_macos_sample_output(tree.replace("copy", "wait"), attribute_library=True)
         self.assertIsNone(blocked.hotspots[0].amdahl_max_ceiling)
 
+    def merged_leaf(self, addresses, chains):
+        """Rows for `sample` output with one 80-sample leaf line, with a stand-in for atos."""
+        tree = f"""
+Load Address:    0x100000000
+Call graph:
+    100 main (in bench) + 4  [0x100000004]  bench.c:90
+      80 outer (in bench) + 8,12  [{addresses}]  bench.c:7
+      20 other (in bench) + 4  [0x100000300]  bench.c:50
+Total number in stack:
+"""
+        with TemporaryDirectory() as d:
+            binary, atos = Path(d) / "bench", Path(d) / "atos"
+            binary.write_bytes(b"")
+            cases = "".join(f"{address}) printf '%s\\n' {' '.join(repr(line) for line in chain)};;\n"
+                            for address, chain in chains.items())
+            atos.write_text(f'#!/bin/sh\nfor last; do :; done\ncase "$last" in\n{cases}*) exit 1;;\nesac\n')
+            atos.chmod(0o755)
+            with patch("cpu_xray.hotspot._ATOS", str(atos), create=True):
+                report = parse_macos_sample_output(tree, binary_path=binary)
+        return {h.symbol: h for h in report.hotspots}
+
+    helper = ["helper (in bench) (bench.c:7)", "outer (in bench) (bench.c:31)"]
+    tail = ["tail (in bench) (bench.c:9)", "outer (in bench) (bench.c:33)"]
+
+    def test_merged_addresses_are_not_credited_to_one_inlined_helper(self):
+        chains = {"0x100000008": self.helper, "0x10000000c": self.tail}
+        for addresses in ("0x100000008,0x10000000c", "0x100000008,...", "0x100000008,0x1000000ff"):
+            with self.subTest(addresses=addresses):
+                rows = self.merged_leaf(addresses, chains)
+                self.assertNotIn("helper", rows)
+                self.assertEqual(rows["outer"].exclusive_pct, 80)
+                self.assertEqual(rows["outer"].source_location, "bench.c:31")
+
+    def test_leaf_inside_one_inlined_helper_is_still_named_after_it(self):
+        same = ["helper (in bench) (bench.c:8)", "outer (in bench) (bench.c:32)"]
+        chains = {"0x100000008": self.helper, "0x10000000c": same}
+        for addresses in ("0x100000008", "0x100000008,0x10000000c"):
+            with self.subTest(addresses=addresses):
+                row = self.merged_leaf(addresses, chains)["helper"]
+                self.assertEqual((row.exclusive_pct, row.source_location, row.top_caller), (80, "bench.c:7", "outer"))
+
     def test_macos_stdin_reopened_for_profile_and_sample(self):
         with TemporaryDirectory() as d:
             path = Path(d) / "input"

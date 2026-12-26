@@ -247,6 +247,51 @@ def _compute_amdahl(share_0_to_1: float) -> tuple[float, float, float]:
     return round(s15, 3), round(s20, 3), round(min(20.0, smax), 3)
 
 
+_ATOS = "/usr/bin/atos"
+_MAX_ATOS_ADDRESSES = 24
+
+
+def _name_inlined_leaves(nodes: list[dict[str, Any]], binary: Path, load_addr: str) -> None:
+    """Name a leaf node after the function inlined at its sampled address.
+
+    `sample` can merge several addresses of one function into a single node and
+    does not say how many samples each had. Such a node is renamed only when all
+    of its addresses are in the same inlined function; otherwise it stays the
+    physical function, located at that function's own source line.
+    """
+    leaves = [n for n in nodes if n["count"] > n["children_sum"] and n["bin"] == binary.name and n["addrs"]]
+    leaves.sort(key=lambda n: n["count"] - n["children_sum"], reverse=True)
+    addresses = list(dict.fromkeys(
+        addr for n in leaves for addr in (n["addrs"][:1] if n["more_addrs"] else n["addrs"])))
+    chains: dict[str, list[tuple[str, str]]] = {}
+    try:
+        for addr in addresses[:_MAX_ATOS_ADDRESSES]:
+            # One query per address: the output does not mark where the next one begins.
+            result = subprocess.run([_ATOS, "-i", "-o", str(binary), "-l", load_addr, addr],
+                                    capture_output=True, text=True, timeout=3)
+            if result.returncode:
+                continue
+            # Innermost frame first: `LZ4MID_compress (in exe) (lz4hc.c:793)`
+            frames = [re.match(r"^(?P<fn>.+?)\s+\(in\s+[^)]+\)(?:\s+\((?P<loc>[^)]+:\d+)\))?", line.strip())
+                      for line in result.stdout.splitlines() if line.strip()]
+            if frames and frames[0] and not frames[0]["fn"].startswith("0x"):
+                chains[addr] = [(frame["fn"].strip(), frame["loc"] or "") for frame in frames if frame]
+    except (OSError, subprocess.SubprocessError):
+        pass  # keep what was resolved
+    for n in leaves:
+        found = [chains[addr] for addr in n["addrs"] if addr in chains]
+        if not found:
+            continue
+        if not n["more_addrs"] and len(found) == len(n["addrs"]) and len({chain[0][0] for chain in found}) == 1:
+            n["sym"], location = found[0][0]
+            n["loc"] = location or n["loc"]
+            callers = {chain[1][0] if len(chain) > 1 else "" for chain in found}
+            if len(callers) == 1 and "" not in callers:
+                n["inlined_into"] = callers.pop()
+        elif len(found[0]) > 1:
+            n["loc"] = found[0][-1][1]  # the first address is in an inlined callee
+
+
 def parse_macos_sample_output(
     sample_txt: str,
     *,
@@ -271,7 +316,7 @@ def parse_macos_sample_output(
             continue
         depth = len(m.group("prefix") or "")
         raw_addrs = (m.group("addrs") or "").strip()
-        first_hex_addr = next((a for a in raw_addrs.split(",") if a.strip().startswith("0x")), "")
+        addrs = [a.strip() for a in raw_addrs.split(",") if a.strip()]
         nodes.append(
             {
                 "depth": depth,
@@ -279,7 +324,8 @@ def parse_macos_sample_output(
                 "sym": m.group("sym").strip(),
                 "bin": m.group("bin").strip(),
                 "offsets": (m.group("offsets") or "").strip(),
-                "first_addr": first_hex_addr.strip(),
+                "addrs": [a for a in addrs if a.startswith("0x")],
+                "more_addrs": any(not a.startswith("0x") for a in addrs),  # `sample` cut the list with `...`
                 "loc": (m.group("loc") or "").strip(),
                 "children_sum": 0.0,
                 "parent_idx": -1,
@@ -302,58 +348,9 @@ def parse_macos_sample_output(
         for n in nodes
     )
 
-    # Resolve inlined DWARF leaf functions (`static` C / Rust LTO) on leaf nodes using `/usr/bin/atos -i` when binary_path is known
-    atos_bin = "/usr/bin/atos"
-    if binary_path and load_addr and Path(binary_path).is_file() and Path(atos_bin).is_file():
-        target_bname = Path(binary_path).name
-        leaf_addrs = sorted(
-            {
-                n["first_addr"]
-                for n in nodes
-                if (n["count"] - n["children_sum"]) > 0 and n["bin"] == target_bname and n["first_addr"]
-            }
-        )
-        if leaf_addrs:
-            try:
-                ap = subprocess.run(
-                    [atos_bin, "-i", "-o", str(binary_path), "-l", load_addr, *leaf_addrs],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                if ap.returncode == 0:
-                    # `atos -i` separates multiple address results by blank lines, or prints inline stack per address
-                    # Query individually if <= 8 addresses for unambiguous mapping
-                    addr_to_inline: dict[str, tuple[str, str, str | None]] = {}
-                    for addr in leaf_addrs[:8]:
-                        sp_a = subprocess.run(
-                            [atos_bin, "-i", "-o", str(binary_path), "-l", load_addr, addr],
-                            capture_output=True,
-                            text=True,
-                            timeout=3,
-                        )
-                        inl_lines = [ln.strip() for ln in sp_a.stdout.splitlines() if ln.strip()]
-                        if inl_lines:
-                            # Top line is innermost inlined frame: `LZ4MID_compress (in exe) (lz4hc.c:793)`
-                            im = re.match(r"^(?P<fn>.+?)\s+\(in\s+[^)]+\)(?:\s+\((?P<loc>[^)]+:\d+)\))?", inl_lines[0])
-                            caller_inl = None
-                            if len(inl_lines) >= 2:
-                                cm = re.match(r"^(?P<fn>.+?)\s+\(in\s+[^)]+\)", inl_lines[1])
-                                if cm:
-                                    caller_inl = cm.group("fn").strip()
-                            if im:
-                                addr_to_inline[addr] = (im.group("fn").strip(), im.group("loc") or "", caller_inl)
-                    for n in nodes:
-                        if (n["count"] - n["children_sum"]) > 0 and n["first_addr"] in addr_to_inline:
-                            inl_fn, inl_loc, inl_caller = addr_to_inline[n["first_addr"]]
-                            if inl_fn and not inl_fn.startswith("0x"):
-                                n["sym"] = inl_fn
-                                if inl_loc:
-                                    n["loc"] = inl_loc
-                                if inl_caller:
-                                    n["inlined_into"] = inl_caller
-            except Exception:
-                pass
+    # Resolve inlined DWARF leaf functions (`static` C / Rust LTO) on leaf nodes using `atos -i` when binary_path is known
+    if binary_path and load_addr and Path(binary_path).is_file() and Path(_ATOS).is_file():
+        _name_inlined_leaves(nodes, Path(binary_path), load_addr)
 
     excl = collections.Counter()
     incl = collections.Counter()
