@@ -406,12 +406,14 @@ def run_differential_micro_fuzz(
     work_contract: dict[str, Any] | None = None,
     check_nonfinite: bool = False,
     check_unaligned_slices: bool = False,
+    plan_only: bool = False,
 ) -> DiffTestVerdict:
     """Check explicit extents; report winners only after a confirmed actual-case matrix.
 
     ``output_elements`` counts scalar values (including vector lanes).
     ``buffer_elements`` counts declared pointer elements at each input binding.
     Synthetic boundary cases are diagnostics, never representative timing inputs.
+    ``plan_only`` runs nothing: it only checks that every case can be built and timed.
     """
     explicit_hosts = preferred_hosts is not None
     if preferred_hosts is None:
@@ -623,6 +625,29 @@ def run_differential_micro_fuzz(
         ]
     except (ValueError, KeyError, TypeError) as exc:
         return unavailable(f"Invalid declared workload metadata: {exc}")
+
+    def timing_payload(index: int, shape: dict[str, Any]) -> dict[str, Any]:
+        payload = payload_for(shape, [index])
+        payload["mode"] = "sweep"
+        contract = work_contract or {}
+        work = dict(contract.get("work", {}))
+        for key in ("operations", "bytes", "tokens"):
+            if key in work:
+                work[key] = eval_grid_dim_strict(work[key], shape)
+        payload["work"] = work
+        payload["execution"] = dict(contract.get("execution", {}))
+        return payload
+
+    if plan_only:
+        from .measurement import validate_request
+
+        for shape in actual_cases:
+            try:
+                validate_request(timing_payload(0, shape), 5)
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                return unavailable(f"Case {shape} cannot be timed: {exc}")
+        return DiffTestVerdict(True, False, "NOT_RUN", f"{len(payloads)} cases planned; nothing was run.",
+                               aligned_shape=seed)
     records = []
     passing = set(range(len(candidate_variants)))
     first_failure: tuple[str, str, dict[str, Any]] | None = None
@@ -682,15 +707,7 @@ def run_differential_micro_fuzz(
         from .measurement import controlled_compare
 
         def compare_case(index: int, shape: dict[str, Any], host: str) -> dict[str, Any]:
-            payload = payload_for(shape, [index])
-            payload["mode"] = "sweep"
-            work = dict(work_contract.get("work", {}))
-            for key in ("operations", "bytes", "tokens"):
-                if key in work:
-                    work[key] = eval_grid_dim_strict(work[key], shape)
-            payload["work"] = work
-            payload["execution"] = dict(work_contract.get("execution", {}))
-            return controlled_compare(payload, host=host, rounds=5)
+            return controlled_compare(timing_payload(index, shape), host=host, rounds=5)
 
         def compare_matrix(index: int, host: str) -> list[dict[str, Any]]:
             matrix = []
@@ -754,6 +771,12 @@ def run_differential_micro_fuzz(
     selected = next(iter(winners.values()), None)
     summary = f"Passed {len(payloads)} declared/diagnostic cases with independent native guards."
     summary += " Confirmed GPU-timestamp winner on supplied cases." if selected else " No confirmed performance winner; representative cases and eligible controlled comparisons are required."
+    if not selected:
+        refusals = sorted({str(row["error"]) for results in comparisons.values() for entry in results.values()
+                           for row in (entry, *entry.get("initial", []), *entry.get("confirmation", []))
+                           if row.get("error")})
+        if refusals:
+            summary += " Timing was refused: " + "; ".join(refusals[:3]) + "."
     if not tail_shapes:
         summary += (" Ragged tails were NOT tested: " + (
             "the workload has stride, group or block metadata, so no boundary shapes are generated from the dimensions"
@@ -1081,13 +1104,19 @@ def format_diff_test_llm_feedback(
             "all aligned, odd-tail, and guard canaries" if verdict.odd_ok
             else "the supplied shapes only (no ragged-tail shape ran, so tail handling is untested)"
         )
-        spd_txt = f"{spd:.3f}x" if isinstance(spd, (int, float)) else "untimed"
+        if not isinstance(spd, (int, float)):
+            verdict_txt = "CORRECT_BUT_NOT_PROVEN_FASTER"
+            outcome = "but no speed-up over the baseline was confirmed. This does not show that the kernel is slow."
+            spd_txt = "no confirmed speed-up"
+        else:
+            verdict_txt, outcome = "CORRECT_BUT_SLOW", "but GPU throughput missed the target."
+            spd_txt = f"{spd:.3f}x"
         if isinstance(spd, (int, float)) and spd >= min_speedup:
             lines.append(f"- **Verdict**: `VERIFIED_FAST ({spd_txt} >= {min_speedup:.2f}x)` — parity passed on {checked}.")
             return "\n".join(lines)
         lines.append(
-            f"- **Verdict**: `CORRECT_BUT_SLOW ({spd_txt} vs baseline; target >= {min_speedup:.2f}x)` — "
-            f"functional parity passed on {checked}, but GPU throughput missed the target."
+            f"- **Verdict**: `{verdict_txt} ({spd_txt} vs baseline; target >= {min_speedup:.2f}x)` — "
+            f"functional parity passed on {checked}, {outcome}"
         )
 
     if baseline_source and candidate_source and function_name:

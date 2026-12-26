@@ -162,8 +162,10 @@ To let the domain-tuned **Inkling-2-Mini Metal-Loop (`r6`, `t=3`)** adapter prop
    ./scripts/metal-xray optimize baseline.metal --function my_kernel \
      --model my-local-model --api-base http://127.0.0.1:11434/v1 --k 8 --turns 2 \
      --workload '{"M":64,"N":128}' --output-elements 'M*N' --buffer-elements '{"0":"M*N","1":"N"}' \
+     --work '{"work":{"fixed":true,"operations":"M*N"},"execution":{"idempotent":true,"reset":"before_sample"}}' \
      --emit-xray-trace ~/.xray/ir_vault.jsonl --trace-split train
    ```
+   `--work` is required: without it nothing can be timed. It is your statement that baseline and candidate do the same work per dispatch, and `idempotent` that running the kernel twice on the same buffers gives the same output; pass `false` if it does not.
    `llmprobe` and `stream-profile` also sample active-window `vm_stat` paging deltas and emit `io_paging_clamped: true` (`IO_PAGING_CLAMPED`) whenever SSD/swap demand-paging masks GPU compute gains, while `pick` and `diff-test` automatically route Metal 4 (`cooperative_tensor` / `matmul2d`) kernels to `Apple9/10` workers when multi-host pools are configured.
 
 ## Reporting rules

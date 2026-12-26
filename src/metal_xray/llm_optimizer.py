@@ -309,7 +309,33 @@ def run_lazy_best_of_k_metal_optimization(
     eff_diff = diff_fn or run_differential_micro_fuzz
     temps = default_temperature_ladder(k)
     eff_cases = representative_cases if representative_cases else [dict(workload)]
-    eff_work = work_contract if work_contract else {"work": {"operations": output_elements}, "execution": {}}
+    if diff_fn is None:
+        if not work_contract:
+            raise ValueError(
+                "No candidate can be timed without a work contract (--work), and no model was called. Example: "
+                '{"work":{"fixed":true,"operations":"M*N"},"execution":{"idempotent":true,"reset":"before_sample"}}. '
+                "State idempotence only if it is true for this kernel."
+            )
+        # Everything that would make the harness refuse every candidate has to come up before the first paid call.
+        plan = run_differential_micro_fuzz(
+            baseline_code,
+            base_dispatch,
+            [{"label": "plan", "code": baseline_code, "dispatch": base_dispatch}],
+            function_name=function_name,
+            params_abi=params_abi,
+            dims=dims,
+            sample_workload=workload,
+            preferred_hosts=hosts,
+            output_elements=output_elements,
+            buffer_elements=buffer_elements,
+            representative_cases=eff_cases,
+            work_contract=work_contract,
+            check_nonfinite=check_nonfinite,
+            check_unaligned_slices=check_unaligned,
+            plan_only=True,
+        )
+        if not plan.ok:
+            raise ValueError(f"{plan.diagnostic_summary} No model was called.")
 
     turn1_prompt = build_metal_turn1_prompt(
         baseline_code, function_name=function_name, chip=chip_prof.chip_id, dispatch=base_dispatch, workload=workload
@@ -467,7 +493,7 @@ def run_lazy_best_of_k_metal_optimization(
                     output_elements=output_elements,
                     buffer_elements=buffer_elements,
                     representative_cases=eff_cases,
-                    work_contract=eff_work,
+                    work_contract=work_contract,
                     check_nonfinite=check_nonfinite,
                     check_unaligned_slices=check_unaligned,
                 )
@@ -475,6 +501,7 @@ def run_lazy_best_of_k_metal_optimization(
                 rec["parity_passed"] = v_lazy.parity_passed
                 rec["bug_category"] = v_lazy.bug_category
                 rec["speedup_x"] = sp_lazy
+                rec["diagnostic_summary"] = v_lazy.diagnostic_summary
                 rec["feedback"] = format_diff_test_llm_feedback(
                     v_lazy,
                     baseline_source=baseline_code,
@@ -517,7 +544,7 @@ def run_lazy_best_of_k_metal_optimization(
                     output_elements=output_elements,
                     buffer_elements=buffer_elements,
                     representative_cases=eff_cases,
-                    work_contract=eff_work,
+                    work_contract=work_contract,
                     check_nonfinite=check_nonfinite,
                     check_unaligned_slices=check_unaligned,
                 )
@@ -525,6 +552,7 @@ def run_lazy_best_of_k_metal_optimization(
                 fin["parity_passed"] = verdict.parity_passed
                 fin["bug_category"] = verdict.bug_category
                 fin["speedup_x"] = sp
+                fin["diagnostic_summary"] = verdict.diagnostic_summary
                 fin["feedback"] = format_diff_test_llm_feedback(
                     verdict,
                     baseline_source=baseline_code,

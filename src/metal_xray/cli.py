@@ -1296,7 +1296,7 @@ def build_parser() -> argparse.ArgumentParser:
     popt.add_argument("--workload", required=True, help="Concrete shape/parameter JSON, e.g. {\"M\":64,\"N\":128}")
     popt.add_argument("--base-dispatch", default=None, help="Baseline dispatch JSON")
     popt.add_argument("--cases", default=None, help="Representative timing workload cases JSON list")
-    popt.add_argument("--work", default=None, help="Equal-work timing contract JSON")
+    popt.add_argument("--work", default=None, help="Equal-work timing contract JSON, e.g. {\"work\":{\"fixed\":true,\"operations\":\"M*N\"},\"execution\":{\"idempotent\":true,\"reset\":\"before_sample\"}}; required, because without it nothing can be timed")
     popt.add_argument("--params-abi", default=None, help="Params struct ABI JSON list")
     popt.add_argument("--dims", default="M,N,K", help="Comma-separated dimension names")
     popt.add_argument("--atol", type=float, default=0.0, help="Absolute parity tolerance (default: 0.0 bit-exact)")
