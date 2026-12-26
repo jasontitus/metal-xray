@@ -2336,16 +2336,19 @@ def _cachegrind_hotspots(
         return found
 
     rows = attribute_to_project(total, functions, lambda raw: project_file(raw) is not None)
-    # Merge GCC/LLVM clones (`f.constprop.0`, `f.cold`, `f.llvm.123`) and recursion levels (`f'2`).
+    # Merge GCC/LLVM clones (`f.constprop.0`, `f.cold`, `f.llvm.123`), recursion levels (`f'2`) and closures
+    # with their function, but not `A::run` with `B::run`.
     merged: dict[tuple[str, str], dict[str, Any]] = {}
     for row in rows:
         path = project_file(row["file"])
         if path is None or not row["attributed_ir"]:
             continue
         bare = _GCC_CLONE_SUFFIX.sub("", re.sub(r"'\d+$", "", short_symbol_leaf(row["function"]))) or row["function"]
-        slot = merged.get((bare, str(path)))
+        full = re.sub(r"'\d+$", "", row["function"])
+        full = re.sub(r"( \[clone [^\]]*\])+$|(::\{+[^{}]*\}+)+$", "", _GCC_CLONE_SUFFIX.sub("", full))
+        slot = merged.get((full, str(path)))
         if slot is None:
-            merged[(bare, str(path))] = dict(row, bare=bare, path=path)
+            merged[(full, str(path))] = dict(row, bare=bare, path=path)
         else:
             if row["attributed_ir"] > slot["attributed_ir"]:
                 slot["hot_line"], slot["function"] = row["hot_line"], row["function"]

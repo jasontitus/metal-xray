@@ -257,6 +257,25 @@ class CallgrindAttributionTests(unittest.TestCase):
         self.assertEqual(entries[0].exclusive_weight, 900.0)
         self.assertTrue(any(w.startswith("MULTIPLE_PROCESSES(2)") for w in warnings))
 
+    def test_functions_that_share_a_leaf_name_stay_apart(self):
+        from unittest.mock import patch
+        from cpu_xray import autopilot
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "prog.cc"
+            src.write_text("int main(){return 0;}\n")
+            text = f"events: Ir\nfl={src}\n" + "".join(f"fn={name}\n{line} {count}\n" for name, line, count in (
+                ("A::run(int)", 1, 300), ("B::run(int)", 2, 200), ("B::run(long)", 3, 100),
+                ("A::run(int)'2", 1, 30), ("A::run(int) [clone .constprop.0]", 1, 20),
+                ("<t::S as t::Tr>::go", 4, 50), ("<t::T as t::Tr>::go", 5, 40), ("<t::T as t::Tr>::go::{closure#0}", 5, 5)))
+            with patch("cpu_xray.cachegrind.find_valgrind", return_value="/usr/bin/valgrind"), \
+                    patch("cpu_xray.cachegrind.callgrind_command", return_value=([text], "", 0)):
+                entries, _ = autopilot._cachegrind_hotspots(
+                    ["x"], cwd=Path(td), exe_path=Path(td) / "x", native_wall_ms=10.0, clean_outputs=[])
+        self.assertEqual([(e.symbol, e.bare_name, e.exclusive_weight) for e in entries], [
+            ("A::run(int)", "run", 350.0), ("B::run(int)", "run", 200.0), ("B::run(long)", "run", 100.0),
+            ("<t::S as t::Tr>::go", "go", 50.0), ("<t::T as t::Tr>::go", "go", 45.0)])
+
     def test_clang_comp_dir_double_slash_and_relative_paths_resolve(self):
         from unittest.mock import patch
         from cpu_xray import autopilot
