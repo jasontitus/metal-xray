@@ -1036,6 +1036,12 @@ def _launched_process(trace, output=None):
             "end_reason": end_reason, "duration_ns": duration_ns}
 
 
+def _stopped_at_time_limit(target):
+    """The recorder ended the run at --time-limit; a target that failed by itself does not count."""
+    return (target["exit_status"] in (None, "0")
+            and bool(target.get("end_reason") and "time limit" in target["end_reason"].lower()))
+
+
 def shader_profile(
     manifest_path,
     output,
@@ -1118,18 +1124,27 @@ def shader_profile(
         finally:
             if recorder is not None:
                 telemetry = recorder.stop()
-    if process.returncode:
-        raise ValueError("xctrace record failed; see record.log")
+    # xctrace can save a usable trace and still exit non-zero, for example when it
+    # stops the target at --time-limit; the trace then says what happened.
+    record_failed = f"xctrace record failed (exit status {process.returncode}); see record.log"
+    if process.returncode and not trace.exists():
+        raise ValueError(record_failed)
     if _sha(command[0]) != executable_hash:
         raise ValueError("launch executable changed during shader profile")
     for original, resolved, digest in frozen:
         if original.resolve(strict=True) != resolved or _sha(resolved) != digest:
             raise ValueError("declared artifact changed during shader profile")
-    target = _launched_process(trace, output)
+    try:
+        target = _launched_process(trace, output)
+    except ValueError as exc:
+        if process.returncode:
+            raise ValueError(f"{record_failed} ({exc})") from exc
+        raise
     clean_exit = (target["exit_status"] == "0"
                   and (target["termination_reason"] or "").strip() == "exit(0)")
-    time_limited = (target["exit_status"] in (None, "0")
-                    and bool(target.get("end_reason") and "time limit" in target["end_reason"].lower()))
+    time_limited = _stopped_at_time_limit(target)
+    if process.returncode and clean_exit and not time_limited:
+        raise ValueError(record_failed)
     scope = "sampled Metal shader profiler intervals from one offline run; not an acceptance benchmark"
     limitations = [
         "Shader profiler intervals are statistical GPU samples, not exact total kernel runtime or served throughput.",
@@ -1147,6 +1162,8 @@ def shader_profile(
         limitations.append(f"Filtered shader samples to trace window [{start_after_s or 0.0}s, {end_before_s if end_before_s is not None else 'end'}s).")
     if time_limited:
         limitations.append("Recording stopped at --time-limit before prompt completion; kernel shares reflect the sampled window only.")
+    if process.returncode:
+        limitations.append(f"xctrace exited with status {process.returncode} after saving the trace; see record.log.")
     if not (clean_exit or time_limited):
         report = {"version": 1, "kind": "shader_profile", "ok": False, "prompt": prompt,
                   "max_tokens": max_tokens, "executable_sha256": executable_hash,

@@ -44,8 +44,17 @@ _RESERVE = 1024 * 1024
 _MAX_EXTERNAL_ARTIFACT_BYTES = 128 * 1024**3
 
 
-class _ResumeIntegrityError(ValueError):
+class _RoundAborted(ValueError):
+    """Stop the run without a receipt, so the round can still be resumed."""
+
+
+class _ResumeIntegrityError(_RoundAborted):
     """Tampered or incompatible mid-round resume state; must abort cleanly."""
+
+
+class _EndpointOccupied(_RoundAborted):
+    """Another process holds the proposer port; no proposal was attempted."""
+
 
 class _InputIdentities:
     """Run-private digests pinned to open files and their original path bindings."""
@@ -423,6 +432,20 @@ def _inventory(root, skip=()):
     return result
 
 
+def _final_inventory(final, recorded=None):
+    """Evidence under final/, without the two isolated engine build trees.
+
+    Both trees come from the same recipe, which may create symlinks, and each has
+    its own build receipt. Terminal receipts written before the baseline tree was
+    skipped too list its files; those are still checked in full.
+    """
+    engine = Path(final) / "engine"
+    skip = {engine / "build", engine / "baseline-build"}
+    if isinstance(recorded, dict) and any(name.startswith("engine/baseline-build/") for name in recorded):
+        skip.remove(engine / "baseline-build")
+    return _inventory(final, skip=skip)
+
+
 def _size(root):
     total = 0
     for directory, _, files in os.walk(root):
@@ -576,9 +599,14 @@ class _Budget:
         self.deadline = time.monotonic() + max(0, limits["total_seconds"] - elapsed)
         self.lock = threading.Lock()
 
-    def check(self, directory=None, deadline=None, maximum=None):
-        if time.monotonic() >= min(self.deadline, deadline or self.deadline):
+    def _remaining(self, deadline=None):
+        remaining = min(self.deadline, deadline or self.deadline) - time.monotonic()
+        if remaining <= 0:
             raise TimeoutError("optimization time budget exhausted")
+        return remaining
+
+    def check(self, directory=None, deadline=None, maximum=None):
+        self._remaining(deadline)
         if _size(self.root) > self.limits["total_bytes"] - _RESERVE:
             raise ValueError("optimization total byte budget exhausted")
         if directory is not None and _size(directory) > maximum - _RESERVE:
@@ -596,7 +624,14 @@ class _Budget:
                 stream.write(data)
 
     @contextmanager
-    def guard(self, directory, deadline, maximum):
+    def guard(self, directory, deadline, maximum, *, timed_work=False):
+        """Enforce the budgets while the body runs.
+
+        With timed_work the only interruption is one alarm at the deadline, and the
+        byte budgets are checked before and after the body: the handler runs on the
+        thread that takes the timestamps, so a scan of the output tree would be
+        measured as latency.
+        """
         # POSIX main-thread alarms interrupt blocking native/build APIs. Their
         # owned-process finally blocks run before the exception reaches us.
         if threading.current_thread() is not threading.main_thread():
@@ -610,12 +645,15 @@ class _Budget:
             # Rearm only after it returns: periodic alarms can recursively enter
             # this handler until Python's stack is exhausted.
             signal.setitimer(signal.ITIMER_REAL, 0)
-            self.check(directory, deadline, maximum)
-            signal.setitimer(signal.ITIMER_REAL, 0.05)
+            if not timed_work:
+                self.check(directory, deadline, maximum)
+            remaining = self._remaining(deadline)
+            signal.setitimer(signal.ITIMER_REAL, remaining if timed_work else 0.05)
 
         self.check(directory, deadline, maximum)
+        remaining = self._remaining(deadline)
         signal.signal(signal.SIGALRM, alarm)
-        signal.setitimer(signal.ITIMER_REAL, 0.05)
+        signal.setitimer(signal.ITIMER_REAL, remaining if timed_work else 0.05)
         try:
             yield
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -716,7 +754,7 @@ def _http(endpoint, method, suffix, body, deadline, maximum, destination=None):
 @contextmanager
 def _defer_cancellation():
     # Python handlers only: blocked signal masks would be inherited by children.
-    signals = (signal.SIGINT, signal.SIGALRM)
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGALRM)
     previous = {signum: signal.getsignal(signum) for signum in signals}
     pending = set()
 
@@ -764,7 +802,12 @@ class _OwnedServer:
             index += 1
 
     def __enter__(self):
-        adapter._port_free(self.endpoint)
+        try:
+            adapter._port_free(self.endpoint)
+        except ValueError as exc:
+            raise _EndpointOccupied(
+                str(exc) + ". If an earlier run was killed, its proposer may still be running: stop the process on port "
+                + str(self.endpoint.port) + ", then run the same command with --resume") from exc
         launch = self.proposer["launch"]
         log_path = self._next_log_path()
         try:
@@ -1139,7 +1182,7 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline,
             digest_source = replay_candidate if replay_candidate is not None else candidate
             attempt.update(status="proposed", source_sha256=_sha(digest_source.encode()))
             return (candidate, replay_candidate)
-        except _ResumeIntegrityError:
+        except _RoundAborted:
             raise
         except _ERRORS as exc:
             attempt["errors"].append(str(exc)[:4096])
@@ -1172,7 +1215,7 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline,
                     else:
                         budget.save(req_path, request)
                     requests.append(request)
-                except _ResumeIntegrityError:
+                except _RoundAborted:
                     raise
                 except ValueError as exc:
                     attempt["errors"].append(str(exc)[:4096])
@@ -1220,7 +1263,7 @@ def _generate(manifest, source, history, iteration, directory, budget, deadline,
                     futures = [pool.submit(generate, index) for index in range(count)]
                     candidates = [future.result() for future in futures]
                     server.timings["requests_seconds"] = time.monotonic() - requests_started
-    except _ResumeIntegrityError:
+    except _RoundAborted:
         raise
     except _ERRORS as exc:
         failure = str(exc)[:4096]
@@ -1554,6 +1597,7 @@ def _finalize(manifest, finalist, directory, budget, *, overlay_source=None):
         benchmark["candidate"] = {"manifest": str(candidate_manifest), "build_receipt": str(build / "build-receipt.json")}
         comparison = directory / "served-manifest.json"
         budget.save(comparison, benchmark)
+    with budget.guard(directory, budget.deadline, manifest["budgets"]["total_bytes"], timed_work=True):
         result = engine_benchmark.run_served_experiment(comparison, directory / "served")
         if _json((directory / "served" / "result.json").read_bytes()) != result:
             raise ValueError("served benchmark receipt differs from actual result")
@@ -1906,8 +1950,7 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
             report = _json(final_path.read_bytes())
             if report["identity"] != identity or report["rounds"] != rounds:
                 raise ValueError("terminal receipt identity drift")
-            if report.get("final_artifacts") != _inventory(
-                    root / "final", skip={root / "final" / "engine" / "build"}):
+            if report.get("final_artifacts") != _final_inventory(root / "final", report.get("final_artifacts")):
                 raise ValueError("final evidence content drift")
             _verify_terminal(report, rounds, manifest, root)
             return report
@@ -2022,7 +2065,7 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
                         if not _authoritative(result):
                             receipt["search"]["published_failure"] = _published_search_failure(result)
                             receipt["errors"].append("training capture search failed: " + str(result.get("errors", []))[:4096])
-                except _ResumeIntegrityError:
+                except _RoundAborted:
                     raise
                 except _ERRORS as exc:
                     receipt["errors"].append(str(exc)[:4096])
@@ -2110,7 +2153,7 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
             if _inputs(manifest, identity_cache) != inputs:
                 raise ValueError("input identity drift before publication")
             report["ok"] = True
-        except _ResumeIntegrityError:
+        except _RoundAborted:
             raise
         except (*_ERRORS, RuntimeError) as exc:
             report.update(ok=False, confirmed_kernel_candidate=None, accepted_engine_improvement=False,
@@ -2128,8 +2171,7 @@ def _run_optimization(manifest_path, output, *, resume, identity_cache, on_progr
             # Hash and assemble only within the remaining run budget. If interrupted
             # mid-inventory, discard uncommitted final evidence rather than rehashing it.
             with budget.guard(root, budget.deadline, manifest["budgets"]["total_bytes"]):
-                report["final_artifacts"] = _inventory(
-                    final, skip={final / "engine" / "build"})
+                report["final_artifacts"] = _final_inventory(final)
                 budget.check()
                 report["retained_bytes_before_report"] = _size(root)
                 report["elapsed_seconds"] = elapsed + time.monotonic() - started

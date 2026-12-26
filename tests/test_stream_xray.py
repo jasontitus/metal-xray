@@ -5,8 +5,10 @@ import io
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
 
 from metal_xray import cli, reporting, stream_xray
 
@@ -123,6 +125,81 @@ class StreamXrayTests(unittest.TestCase):
         self.assertTrue(rep["ok"])
         self.assertEqual(rep["critical_path"]["attribution_mode"], "temporal_overlap")
         self.assertAlmostEqual(rep["critical_path"]["stalled_on_ssd_ms"], 2.0)
+
+    def test_only_read_and_write_calls_count_as_ssd_transfers(self):
+        # A System Call Trace has every call of the process; "bsdthread" contains "read".
+        def events(call):
+            return stream_xray.parse_xctrace_file_activity(self.SYSCALL_XML.replace("pread", call), pid=42)
+
+        for call in ("bsdthread_create", "thread_selfid", "__pthread_kill", "readlink", "mach_vm_read_overwrite_trap",
+                     "psynch_rw_rdlock", "open"):
+            with self.subTest(call):
+                self.assertEqual(events(call), [])
+        for call, name in (("read", "ssd.pread"), ("BSC_pread_nocancel", "ssd.pread"), ("preadv", "ssd.pread"),
+                           ("File Read", "ssd.pread"), ("write", "ssd.pwrite"), ("guarded_pwrite_np", "ssd.pwrite")):
+            with self.subTest(call):
+                self.assertEqual([event["event"] for event in events(call)], [name])
+
+    SYSCALL_XML = """<trace-query-result><node><schema name="syscall">
+<col><mnemonic>start</mnemonic></col><col><mnemonic>duration</mnemonic></col>
+<col><mnemonic>syscall</mnemonic></col><col><mnemonic>process</mnemonic></col></schema>
+<row><start>2000000</start><duration>3000000</duration><syscall fmt="pread"/>
+<process fmt="engine (42)"><pid id="p42">42</pid></process></row></node></trace-query-result>"""
+
+    def _xctrace_stream_profile(self, directory, *, target=None, status=0, saved=True):
+        """stream-profile --xctrace with stand-ins for Xcode, the engine and its manifest."""
+        output = Path(directory) / "out"
+        target = target or {"pid": 42, "exit_status": "0", "termination_reason": "exit(0)", "name": "engine",
+                            "end_reason": None, "duration_ns": 10_000_000}
+        self.xctrace_calls = []
+
+        def popen(command, **kwargs):
+            self.xctrace_calls.append(command)
+            if saved:
+                Path(command[command.index("--output") + 1]).mkdir()
+            return SimpleNamespace(wait=lambda timeout=None: status, returncode=status, pid=123)
+
+        def run(command, **kwargs):
+            self.xctrace_calls.append(command)
+            return SimpleNamespace(returncode=0, stderr="",
+                                   stdout=self.SYSCALL_XML if '"syscall"' in command[-1] else "")
+
+        manifest = {"launch": {"env": {}}, "engine": "mlx-serve", "backend": "metal"}
+        with patch.dict(stream_xray.os.environ, {}, clear=True), \
+                patch.object(stream_xray.sys, "platform", "darwin"), \
+                patch.object(stream_xray.shutil, "which", return_value="/usr/bin/xcrun"), \
+                patch.object(stream_xray.engine, "_manifest",
+                             return_value=(manifest, ["/bin/engine"], Path("/tmp"), "sha", None, [])), \
+                patch.object(stream_xray, "_sha", return_value="sha"), \
+                patch.object(stream_xray, "_launched_process", return_value=target), \
+                patch.object(stream_xray.subprocess, "Popen", side_effect=popen), \
+                patch.object(stream_xray.subprocess, "run", side_effect=run):
+            return stream_xray.stream_profile("m", output, prompt="p", use_xctrace=True)
+
+    def test_xctrace_records_the_instrument_whose_table_is_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = self._xctrace_stream_profile(directory)
+        record = self.xctrace_calls[0]
+        self.assertEqual(record[record.index("--template") + 1], "Metal System Trace")
+        # "File Activity" is a template; xctrace knows no instrument of that name.
+        self.assertEqual(record[record.index("--instrument") + 1], "System Call Trace")
+        self.assertTrue(any('@schema="syscall"' in part for call in self.xctrace_calls[1:] for part in call))
+        self.assertIn("ssd", json.dumps(report))
+
+    def test_trace_saved_at_the_time_limit_is_read_despite_the_exit_status(self):
+        timed = {"pid": 42, "exit_status": None, "termination_reason": None, "name": "engine",
+                 "end_reason": "Time limit reached", "duration_ns": 10_000_000}
+        with tempfile.TemporaryDirectory() as directory:
+            report = self._xctrace_stream_profile(directory, target=timed, status=54)
+            self.assertIn("exited with status 54", report["recording_note"])
+            self.assertTrue((Path(directory) / "out" / "stream-report.json").is_file())
+        crashed = {**timed, "exit_status": "1", "termination_reason": "exit(1)"}
+        clean = {**timed, "exit_status": "0", "termination_reason": "exit(0)", "end_reason": None}
+        for name, options in (("target failed", {"target": crashed}), ("target exited cleanly", {"target": clean}),
+                              ("no trace", {"target": timed, "saved": False})):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                with self.assertRaisesRegex(ValueError, "command failed .rc=54"):
+                    self._xctrace_stream_profile(directory, status=54, **options)
 
     def test_leading_trailing_stalls_strict_pid_and_validation_guards(self):
         # 1) Leading SSD stall [0, 8ms] -> GPU pass [8ms, 10ms] -> trailing CPU verify_build [10ms, 15ms]

@@ -382,6 +382,18 @@ def classify_mismatch_forensics(
     )
 
 
+def default_dims(workload: dict[str, Any] | None) -> list[str]:
+    """Dimensions to vary when the caller names none: those of M, N, K that the workload has as integers."""
+    return [name for name in ("M", "N", "K")
+            if isinstance(workload, dict) and type(workload.get(name)) is int and workload[name] >= 0]
+
+
+def _changed_extents(seed: dict[str, Any], shape: dict[str, Any], names: set[str]) -> list[int]:
+    """Values of the named integer dimensions in which `shape` differs from the sample."""
+    return [shape[name] for name in sorted(names)
+            if type(shape.get(name)) is int and shape[name] != seed.get(name)]
+
+
 def run_differential_micro_fuzz(
     baseline_source: str,
     baseline_dispatch: dict[str, Any],
@@ -400,12 +412,15 @@ def run_differential_micro_fuzz(
     work_contract: dict[str, Any] | None = None,
     check_nonfinite: bool = False,
     check_unaligned_slices: bool = False,
+    plan_only: bool = False,
 ) -> DiffTestVerdict:
     """Check explicit extents; report winners only after a confirmed actual-case matrix.
 
     ``output_elements`` counts scalar values (including vector lanes).
     ``buffer_elements`` counts declared pointer elements at each input binding.
     Synthetic boundary cases are diagnostics, never representative timing inputs.
+    ``plan_only`` runs nothing: it only checks that every case can be built and timed, and
+    returns as ``odd_shape`` a case whose extents differ from the sample, if there is one.
     """
     explicit_hosts = preferred_hosts is not None
     if preferred_hosts is None:
@@ -479,6 +494,12 @@ def run_differential_micro_fuzz(
     for index, case in enumerate(actual_cases):
         if case not in [item[1] for item in cases]:
             cases.append((f"representative_{index}", case))
+    # Only dimensions that size a buffer or the dispatch can produce a tail; a changed flag cannot.
+    extent_names = {"M", "N", "K", *(dims or [])}
+    for expression in (output_elements, buffer_elements, baseline_dispatch):
+        extent_names.update(re.findall(r"[A-Za-z_]\w*", str(expression)))
+    tail_shapes = [shape for _, shape in cases[1:]
+                   if any(value % 32 for value in _changed_extents(seed, shape, extent_names))]
     _, _, check_dtype = _DTYPE_INFO[output["type"]]
     scalar_width = {"f32": 4, "f16": 2, "bf16": 2}.get(check_dtype)
     if scalar_width is None:
@@ -611,6 +632,31 @@ def run_differential_micro_fuzz(
         ]
     except (ValueError, KeyError, TypeError) as exc:
         return unavailable(f"Invalid declared workload metadata: {exc}")
+
+    def timing_payload(index: int, shape: dict[str, Any]) -> dict[str, Any]:
+        payload = payload_for(shape, [index])
+        payload["mode"] = "sweep"
+        contract = work_contract or {}
+        work = dict(contract.get("work", {}))
+        for key in ("operations", "bytes", "tokens"):
+            if key in work:
+                work[key] = eval_grid_dim_strict(work[key], shape)
+        payload["work"] = work
+        payload["execution"] = dict(contract.get("execution", {}))
+        return payload
+
+    if plan_only:
+        from .measurement import validate_request
+
+        for shape in actual_cases:
+            try:
+                validate_request(timing_payload(0, shape), 5)
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                return unavailable(f"Case {shape} cannot be timed: {exc}")
+        return DiffTestVerdict(True, False, "NOT_RUN", f"{len(payloads)} cases planned; nothing was run.",
+                               aligned_shape=seed,
+                               odd_shape=next((shape for _, shape in cases[1:]
+                                               if _changed_extents(seed, shape, extent_names)), {}))
     records = []
     passing = set(range(len(candidate_variants)))
     first_failure: tuple[str, str, dict[str, Any]] | None = None
@@ -670,15 +716,7 @@ def run_differential_micro_fuzz(
         from .measurement import controlled_compare
 
         def compare_case(index: int, shape: dict[str, Any], host: str) -> dict[str, Any]:
-            payload = payload_for(shape, [index])
-            payload["mode"] = "sweep"
-            work = dict(work_contract.get("work", {}))
-            for key in ("operations", "bytes", "tokens"):
-                if key in work:
-                    work[key] = eval_grid_dim_strict(work[key], shape)
-            payload["work"] = work
-            payload["execution"] = dict(work_contract.get("execution", {}))
-            return controlled_compare(payload, host=host, rounds=5)
+            return controlled_compare(timing_payload(index, shape), host=host, rounds=5)
 
         def compare_matrix(index: int, host: str) -> list[dict[str, Any]]:
             matrix = []
@@ -742,8 +780,20 @@ def run_differential_micro_fuzz(
     selected = next(iter(winners.values()), None)
     summary = f"Passed {len(payloads)} declared/diagnostic cases with independent native guards."
     summary += " Confirmed GPU-timestamp winner on supplied cases." if selected else " No confirmed performance winner; representative cases and eligible controlled comparisons are required."
-    return DiffTestVerdict(True, True, "NONE", summary, aligned_shape=seed, odd_shape=cases[-1][1],
-                           aligned_ok=True, odd_ok=True,
+    if not selected:
+        refusals = sorted({str(row["error"]) for results in comparisons.values() for entry in results.values()
+                           for row in (entry, *entry.get("initial", []), *entry.get("confirmation", []))
+                           if row.get("error")})
+        if refusals:
+            summary += " Timing was refused: " + "; ".join(refusals[:3]) + "."
+    if not tail_shapes:
+        summary += (" Ragged tails were NOT tested: " + (
+            "the workload has stride, group or block metadata, so no boundary shapes are generated from the dimensions"
+            if coupled else "no dimension was varied")
+            + ". Supply a case with an odd extent in representative_cases (--cases).")
+    return DiffTestVerdict(True, True, "NONE", summary, aligned_shape=seed,
+                           odd_shape=tail_shapes[-1] if tail_shapes else {},
+                           aligned_ok=True, odd_ok=bool(tail_shapes),
                            winning_variant_label=selected["best_variant"] if selected else None,
                            measured_speedup_vs_baseline=selected["speedup"] if selected else None,
                            per_host_winners=winners, case_results=records, comparisons=comparisons)
@@ -1059,13 +1109,23 @@ def format_diff_test_llm_feedback(
         for fx in fixes:
             lines.append(f"  1. {fx}")
     else:
-        spd_txt = f"{spd:.3f}x" if isinstance(spd, (int, float)) else "untimed"
+        checked = (
+            "all aligned, odd-tail, and guard canaries" if verdict.odd_ok
+            else "the supplied shapes only (no ragged-tail shape ran, so tail handling is untested)"
+        )
+        if not isinstance(spd, (int, float)):
+            verdict_txt = "CORRECT_BUT_NOT_PROVEN_FASTER"
+            outcome = "but no speed-up over the baseline was confirmed. This does not show that the kernel is slow."
+            spd_txt = "no confirmed speed-up"
+        else:
+            verdict_txt, outcome = "CORRECT_BUT_SLOW", "but GPU throughput missed the target."
+            spd_txt = f"{spd:.3f}x"
         if isinstance(spd, (int, float)) and spd >= min_speedup:
-            lines.append(f"- **Verdict**: `VERIFIED_FAST ({spd_txt} >= {min_speedup:.2f}x)` — bit-exact / canary-clean.")
+            lines.append(f"- **Verdict**: `VERIFIED_FAST ({spd_txt} >= {min_speedup:.2f}x)` — parity passed on {checked}.")
             return "\n".join(lines)
         lines.append(
-            f"- **Verdict**: `CORRECT_BUT_SLOW ({spd_txt} vs baseline; target >= {min_speedup:.2f}x)` — "
-            "functional parity passed on all aligned, odd-tail, and guard canaries, but GPU throughput missed the target."
+            f"- **Verdict**: `{verdict_txt} ({spd_txt} vs baseline; target >= {min_speedup:.2f}x)` — "
+            f"functional parity passed on {checked}, {outcome}"
         )
 
     if baseline_source and candidate_source and function_name:

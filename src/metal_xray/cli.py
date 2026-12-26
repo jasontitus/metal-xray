@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import threading
+import time
 from typing import Any
 
 from . import __version__
@@ -30,7 +34,7 @@ from .cost_model import (
     render_synthesis_dossier,
     render_turn1_guardrails,
 )
-from .diff_tester import run_differential_micro_fuzz
+from .diff_tester import default_dims, run_differential_micro_fuzz
 from .fusion_planner import OpNode, SubgraphDAG, TensorEdge, plan_subgraph_fusion, render_fusion_plan_dossier
 from .source_loader import load_metal_source
 
@@ -45,6 +49,11 @@ def _load_json_arg(raw: str | None, default: Any) -> Any:
     except OSError:
         pass
     return json.loads(raw)
+
+
+def _dims_arg(raw: str | None) -> list[str] | None:
+    """--dims as a list; None if the option was not given."""
+    return None if raw is None else [name.strip() for name in raw.split(",") if name.strip()]
 
 
 def _load_optional_json_arg(raw: str | None, flag: str) -> Any:
@@ -549,7 +558,12 @@ def cmd_diff_test(args: argparse.Namespace) -> int:
     base_disp = _load_json_arg(args.base_dispatch, {"threads": [64, 1, 1], "grid": ["ceil_div(N, 64)", 1, 1]})
     cand_disp = _load_json_arg(args.cand_dispatch, base_disp)
     params_abi = _load_json_arg(args.params_abi, None)
-    dims = [d.strip() for d in args.dims.split(",") if d.strip()] if args.dims else []
+    workload = _load_json_arg(args.workload, None)
+    cases = _load_json_arg(args.cases, None)
+    dims = _dims_arg(args.dims)
+    if dims is None:
+        first_case = cases[0] if isinstance(cases, list) and cases else None
+        dims = default_dims(first_case if workload is None else workload)
     hosts = _host_list(args.hosts)
 
     verdict = run_differential_micro_fuzz(
@@ -563,9 +577,9 @@ def cmd_diff_test(args: argparse.Namespace) -> int:
         atol=args.atol,
         rtol=args.rtol,
         output_elements=args.output_elements,
-        sample_workload=_load_json_arg(args.workload, None),
+        sample_workload=workload,
         buffer_elements={int(k): v for k, v in _load_json_arg(args.buffer_elements, {}).items()},
-        representative_cases=_load_json_arg(args.cases, None),
+        representative_cases=cases,
         work_contract=_load_json_arg(args.work, None),
         check_nonfinite=bool(getattr(args, "check_nonfinite", False)),
         check_unaligned_slices=bool(getattr(args, "check_unaligned", False)),
@@ -947,7 +961,7 @@ def cmd_optimize(args: argparse.Namespace) -> int:
     if not isinstance(workload, dict) or not workload:
         raise ValueError("--workload JSON object is required for `metal-xray optimize`")
     buf_elems = {int(k): v for k, v in _load_json_arg(args.buffer_elements, {}).items()}
-    dims = [d.strip() for d in args.dims.split(",") if d.strip()] if args.dims else []
+    dims = _dims_arg(args.dims)
     hosts = _host_list(args.hosts)
     report = run_lazy_best_of_k_metal_optimization(
         args.baseline,
@@ -989,7 +1003,9 @@ def cmd_optimize(args: argparse.Namespace) -> int:
         out_j.parent.mkdir(parents=True, exist_ok=True)
         out_j.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2, allow_nan=False))
-    return 0 if report.get("ok") else 2
+    if report.get("ok"):
+        return 0
+    return 130 if report.get("interrupted") else 2
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -1088,7 +1104,7 @@ def build_parser() -> argparse.ArgumentParser:
     psp.add_argument("--start-after", type=float, default=None)
     psp.add_argument("--end-before", type=float, default=None)
     psp.add_argument("--thermal-gate", type=float, default=None, help="Wait for GPU & CPU < TEMP_C via macmon before profiling")
-    psp.add_argument("--xctrace", action="store_true", help="Also capture Tier 1 xctrace Metal System Trace + File Activity")
+    psp.add_argument("--xctrace", action="store_true", help="Also capture Tier 1 xctrace Metal System Trace + System Call Trace")
     psp.add_argument("--dispatch", nargs="?", const="precise", default=None, choices=["precise", "relaxed"], dest="dispatch_mode", help="Enable Metal 4 per-dispatch MTL4CounterHeap kernel timing + live FC capture (`precise` or `relaxed`)")
     psp.add_argument("--nvme-ceiling-gbs", type=float, default=6.5)
     psp.add_argument("--perfetto", default=None, help="Optional custom output path for Perfetto JSON")
@@ -1123,7 +1139,7 @@ def build_parser() -> argparse.ArgumentParser:
     pt.add_argument("--base-dispatch", default=None, help="Baseline dispatch JSON")
     pt.add_argument("--cand-dispatch", default=None, help="Candidate dispatch JSON")
     pt.add_argument("--params-abi", default=None, help="Params struct ABI JSON list (`[{\"name\":\"N\",\"metal_type\":\"uint\"}]`)")
-    pt.add_argument("--dims", default="M,N,K", help="Comma-separated symbolic dimension names")
+    pt.add_argument("--dims", default=None, help="Comma-separated workload dimensions to vary for boundary shapes (default: those of M,N,K that the workload has as integers; '' varies none)")
     pt.add_argument("--hosts", default=None, help="Ordered worker hosts (default: $METAL_XRAY_WORKER_HOSTS or local)")
     pt.add_argument("--atol", type=float, default=1e-2, help="Absolute numeric parity tolerance (default: 0.01; pass --atol 0 --rtol 0 for bit-exact parity)")
     pt.add_argument("--rtol", type=float, default=1e-2, help="Relative numeric parity tolerance (default: 0.01; pass --atol 0 --rtol 0 for bit-exact parity)")
@@ -1296,9 +1312,9 @@ def build_parser() -> argparse.ArgumentParser:
     popt.add_argument("--workload", required=True, help="Concrete shape/parameter JSON, e.g. {\"M\":64,\"N\":128}")
     popt.add_argument("--base-dispatch", default=None, help="Baseline dispatch JSON")
     popt.add_argument("--cases", default=None, help="Representative timing workload cases JSON list")
-    popt.add_argument("--work", default=None, help="Equal-work timing contract JSON")
+    popt.add_argument("--work", default=None, help="Equal-work timing contract JSON, e.g. {\"work\":{\"fixed\":true,\"operations\":\"M*N\"},\"execution\":{\"idempotent\":true,\"reset\":\"before_sample\"}}; required, because without it nothing can be timed")
     popt.add_argument("--params-abi", default=None, help="Params struct ABI JSON list")
-    popt.add_argument("--dims", default="M,N,K", help="Comma-separated dimension names")
+    popt.add_argument("--dims", default=None, help="Comma-separated workload dimensions to vary for boundary shapes (default: those of M,N,K that the workload has as integers; '' varies none)")
     popt.add_argument("--atol", type=float, default=0.0, help="Absolute parity tolerance (default: 0.0 bit-exact)")
     popt.add_argument("--rtol", type=float, default=0.0, help="Relative parity tolerance (default: 0.0 bit-exact)")
     popt.add_argument("--no-check-nonfinite", action="store_true", help="Disable automatic IEEE NaN/±Inf/-Inf input canaries")
@@ -1388,6 +1404,46 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+_CLEANUP_GRACE_S = 10.0  # owned processes get at most 5 s to end before they are killed
+
+
+@contextmanager
+def _termination_as_interrupt():
+    """Handle SIGTERM and a closed terminal like Ctrl-C.
+
+    Servers and native tools run in their own sessions, so the default action
+    would leave them running. Yields the list of signals that arrived. A handler
+    or an ignore (nohup) that someone else installed stays.
+
+    A closed terminal can send SIGHUP twice, from the kernel and from the shell. A
+    second interrupt would break off the clean-up that the first one started, so
+    repeats are ignored for a while; Ctrl-C still works.
+    """
+    received: list[int] = []
+    cleanup_until = 0.0
+
+    def interrupt(signum, frame):
+        nonlocal cleanup_until
+        now = time.monotonic()
+        if now < cleanup_until:
+            return
+        cleanup_until = now + _CLEANUP_GRACE_S
+        received.append(signum)
+        raise KeyboardInterrupt
+
+    replaced = []
+    if threading.current_thread() is threading.main_thread():
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(signum) == signal.SIG_DFL:
+                signal.signal(signum, interrupt)
+                replaced.append(signum)
+    try:
+        yield received
+    finally:
+        for signum in replaced:
+            signal.signal(signum, signal.SIG_DFL)
+
+
 def main(argv: list[str] | None = None) -> int:
     eff_argv = list(sys.argv[1:] if argv is None else argv)
     if eff_argv and eff_argv[0] == "stream-profile":
@@ -1401,14 +1457,17 @@ def main(argv: list[str] | None = None) -> int:
                 eff_argv[idx_a] = "--dispatch=precise"
     parser = build_parser()
     args = parser.parse_args(eff_argv)
-    try:
-        return int(args.func(args))
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
-        return 2
-    except KeyboardInterrupt:
-        print(json.dumps({"ok": False, "error": "interrupted"}), file=sys.stderr)
-        return 130
+    with _termination_as_interrupt() as received:
+        try:
+            status = int(args.func(args))
+            # Some commands turn the interrupt into a failed report and return a status of their own.
+            return 128 + received[-1] if received and status else status
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+            return 2
+        except KeyboardInterrupt:
+            print(json.dumps({"ok": False, "error": "interrupted"}), file=sys.stderr)
+            return 128 + (received[-1] if received else signal.SIGINT)
 
 
 if __name__ == "__main__":

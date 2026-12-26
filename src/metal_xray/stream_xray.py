@@ -1,7 +1,7 @@
 """Cross-boundary CPU / GPU / SSD streaming profiler, critical-path analyzer, and Perfetto exporter.
 
 Unifies two capture tiers onto one event schema (`sushi.timeline.v1`):
-- Tier 1 (zero instrumentation): macOS `xctrace` (`Metal System Trace` + `File Activity`) + `macmon`.
+- Tier 1 (zero instrumentation): macOS `xctrace` (`Metal System Trace` + `System Call Trace`) + `macmon`.
 - Tier 2 (exact Metal 4 causality): Sushi's opt-in `SUSHI_TIMELINE_TRACE=<path.jsonl>` hook.
 
 Produces:
@@ -20,6 +20,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -32,6 +33,7 @@ from .engine_profile import (
     _launched_process,
     _parse_nonneg_seconds,
     _process_pid,
+    _stopped_at_time_limit,
     _prompt_argv,
     _save,
     _sha,
@@ -321,8 +323,13 @@ def parse_timeline_jsonl(
     return _window_normalize_events(raw_events, start_s=start_s, end_s=end_s)
 
 
+# read, pread, readv, pread_nocancel, BSC_write, guarded_pwrite_np, "File Read"; the table has every
+# call of the process, so not `bsdthread_create`, `readlink` or `mach_vm_read_overwrite`.
+_FILE_IO_CALL_RE = re.compile(r"(?<![a-z])(?<!vm_)p?(read|write)v?(?![a-z])")
+
+
 def parse_xctrace_file_activity(xml_text: str, *, pid: int | None = None) -> list[dict[str, Any]]:
-    """Parse `xctrace` File Activity / syscall XML table into `sushi.timeline.v1` SSD events."""
+    """Parse the `syscall` table of an `xctrace` System Call Trace into `sushi.timeline.v1` SSD events."""
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError as exc:
@@ -374,12 +381,13 @@ def parse_xctrace_file_activity(xml_text: str, *, pid: int | None = None) -> lis
                     nbytes = int(txt)
             path_node = _first("path", "file-path")
             fpath = ((path_node.get("fmt") or path_node.text or "") if path_node is not None else "").strip()
-            if "write" in op:
-                ev_name = "ssd.kvp_write" if fpath.endswith(".kvp") else "ssd.pwrite"
-            elif "read" in op:
-                ev_name = "ssd.kvp_read" if fpath.endswith(".kvp") else "ssd.pread"
-            else:
+            call = _FILE_IO_CALL_RE.search(op)
+            if call is None:
                 continue
+            if call.group(1) == "write":
+                ev_name = "ssd.kvp_write" if fpath.endswith(".kvp") else "ssd.pwrite"
+            else:
+                ev_name = "ssd.kvp_read" if fpath.endswith(".kvp") else "ssd.pread"
             events.append({
                 "v": 1,
                 "ts_ns": ts_ns,
@@ -1068,7 +1076,8 @@ def stream_profile(
         run_cmd = [
             "xcrun", "xctrace", "record",
             "--template", "Metal System Trace",
-            "--instrument", "File Activity",
+            # An instrument, not the "File Activity" template; fills the "syscall" table read below.
+            "--instrument", "System Call Trace",
             "--time-limit", f"{seconds}s",
             "--no-prompt", *xctrace_env,
             "--output", str(trace_path),
@@ -1098,13 +1107,24 @@ def stream_profile(
         if recorder is not None:
             telemetry = recorder.stop()
 
-    if proc.returncode:
-        raise ValueError(f"stream profile command failed (rc={proc.returncode}); see run.log")
+    failed = f"stream profile command failed (rc={proc.returncode}); see run.log"
+    if proc.returncode and not (use_xctrace and trace_path.exists()):
+        raise ValueError(failed)
     if _sha(command[0]) != executable_hash:
         raise ValueError("launch executable changed during stream profile")
     for original, resolved, digest in frozen:
         if original.resolve(strict=True) != resolved or _sha(resolved) != digest:
             raise ValueError("declared artifact changed during stream profile")
+
+    if proc.returncode:
+        # xctrace can save a usable trace and still exit non-zero when it stops
+        # the target at --time-limit; any other failure stays one.
+        try:
+            stopped = _stopped_at_time_limit(_launched_process(trace_path, out))
+        except ValueError as exc:
+            raise ValueError(f"{failed} ({exc})") from exc
+        if not stopped:
+            raise ValueError(failed)
 
     events: list[dict[str, Any]] = []
     xctrace_duration_ms: float | None = None
@@ -1154,6 +1174,9 @@ def stream_profile(
 
     report = analyze_stream_timeline(events, nvme_ceiling_gbs=ceiling_gbs)
     report["output_dir"] = str(out)
+    if proc.returncode:
+        report["recording_note"] = (f"xctrace stopped the target at --time-limit and exited with status "
+                                    f"{proc.returncode}; the timeline covers only the recorded part.")
     if xctrace_duration_ms is not None:
         report["xctrace_duration_ms"] = xctrace_duration_ms
     if timeline_file.is_file():

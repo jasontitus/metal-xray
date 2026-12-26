@@ -36,10 +36,12 @@ import urllib.parse
 import urllib.request
 
 from .air_analyzer import compile_msl_to_air, parse_air_llvm_ir
+from .autotuner import host_failure
 from .chip_profiles import resolve_chip_profile
 from .cost_model import evaluate_kernel_cost, render_turn1_guardrails
 from .diff_tester import (
     DiffTestVerdict,
+    default_dims,
     format_diff_test_llm_feedback,
     parse_kernel_buffer_signature,
     run_differential_micro_fuzz,
@@ -294,6 +296,51 @@ def build_metal_turn1_prompt(
     )
 
 
+def _contract_problem(code: str, function_name: str, base_sig: list[dict[str, Any]]) -> str | None:
+    """What makes a reply unusable as a drop-in for the baseline kernel, or None."""
+    contract = [[(p["index"], p["type"], p["kind"], p["writable"]) for p in sig]
+                for sig in (parse_kernel_buffer_signature(code, function_name), base_sig)]
+    if contract[0] == contract[1]:
+        return None
+    if not contract[0]:
+        return f"The reply has no kernel `{function_name}` with a readable buffer signature."
+    return f"The buffer parameters of `{function_name}` differ from the baseline."
+
+
+def _not_tested_reason(verdict: DiffTestVerdict) -> str | None:
+    """Why the verdict says nothing about the candidate: the worker or the baseline failed. None if it does."""
+    if verdict.bug_category == "INTERRUPTED":
+        return verdict.diagnostic_summary
+    if verdict.bug_category != "RUNNER_OR_REFERENCE_ERROR" or not verdict.case_results:
+        return None
+    response = verdict.case_results[-1].get("response")
+    if reason := host_failure(response):
+        return reason
+    rows = response.get("results")
+    if isinstance(rows, list) and rows and isinstance(rows[0], dict) and rows[0].get("ok") is False:
+        return f"the baseline itself failed: {rows[0].get('error')}"
+    return None
+
+
+def _estimated_gpu_us(
+    ir_txt: str, code: str, *, function_name: str, backend: Any, chip_prof: Any,
+    dispatch: dict[str, Any], workload: dict[str, Any],
+) -> float:
+    air_prof = parse_air_llvm_ir(
+        ir_txt, function_name=function_name, backend_tag=backend, metal_std=chip_prof.metal_std, original_msl=code
+    )
+    est_d = evaluate_kernel_cost(air_prof, dispatch, [workload], chip_prof).to_dict()
+    raw_us = next(
+        (est_d[k_us] for k_us in ("est_total_us", "est_latency_us", "est_gpu_us", "median_est_us") if isinstance(est_d.get(k_us), (int, float))),
+        None,
+    )
+    if raw_us is None and isinstance(est_d.get("per_workload"), list) and est_d["per_workload"]:
+        w0 = est_d["per_workload"][0]
+        if isinstance(w0, dict):
+            raw_us = next((v for k_w, v in w0.items() if k_w.endswith("_us") and isinstance(v, (int, float))), None)
+    return float(raw_us) if isinstance(raw_us, (int, float)) else float("inf")
+
+
 def run_lazy_best_of_k_metal_optimization(
     baseline_path: str | Path,
     *,
@@ -348,7 +395,42 @@ def run_lazy_best_of_k_metal_optimization(
     eff_diff = diff_fn or run_differential_micro_fuzz
     temps = default_temperature_ladder(k)
     eff_cases = representative_cases if representative_cases else [dict(workload)]
-    eff_work = work_contract if work_contract else {"work": {"operations": output_elements}, "execution": {}}
+    vary_nothing = dims is not None and not dims
+    dims = default_dims(workload) if dims is None else dims
+    if diff_fn is None:
+        if not work_contract:
+            raise ValueError(
+                "No candidate can be timed without a work contract (--work), and no model was called. Example: "
+                '{"work":{"fixed":true,"operations":"M*N"},"execution":{"idempotent":true,"reset":"before_sample"}}. '
+                "State idempotence only if it is true for this kernel."
+            )
+        # Everything that would make the harness refuse every candidate has to come up before the first paid call.
+        plan = run_differential_micro_fuzz(
+            baseline_code,
+            base_dispatch,
+            [{"label": "plan", "code": baseline_code, "dispatch": base_dispatch}],
+            function_name=function_name,
+            params_abi=params_abi,
+            dims=dims,
+            sample_workload=workload,
+            preferred_hosts=hosts,
+            output_elements=output_elements,
+            buffer_elements=buffer_elements,
+            representative_cases=eff_cases,
+            work_contract=work_contract,
+            check_nonfinite=check_nonfinite,
+            check_unaligned_slices=check_unaligned,
+            plan_only=True,
+        )
+        if not plan.ok:
+            raise ValueError(f"{plan.diagnostic_summary} No model was called.")
+        if not plan.odd_shape and not vary_nothing:
+            raise ValueError(
+                "Every candidate would be checked on the sample shape only, so a kernel that is wrong on other shapes "
+                "could win. Add a case with odd extents to --cases (needed if the workload has stride, group or block "
+                "metadata), or name the dimensions with --dims. For a kernel that is only ever used with this shape, "
+                "pass --dims ''. No model was called."
+            )
 
     turn1_prompt = build_metal_turn1_prompt(
         baseline_code, function_name=function_name, chip=chip_prof.chip_id, dispatch=base_dispatch, workload=workload
@@ -362,6 +444,65 @@ def run_lazy_best_of_k_metal_optimization(
     best_winner: dict[str, Any] | None = None
     repair_seed: dict[str, Any] | None = None
     llm_calls = 0
+    interrupted = False
+
+    def _evaluate(rec: dict[str, Any], turn: int) -> dict[str, Any] | None:
+        """Test and time one compiled candidate, note the outcome in `rec`, and return it if it won.
+
+        A failure here belongs to this candidate; the other paid rollouts must survive it.
+        """
+        nonlocal interrupted
+        label = f"t{turn}_r{rec['rollout']}"
+        try:
+            verdict = eff_diff(
+                baseline_code,
+                base_dispatch,
+                [{"label": label, "code": rec["code"], "dispatch": base_dispatch}],
+                function_name=function_name,
+                params_abi=params_abi,
+                dims=dims,
+                sample_workload=workload,
+                preferred_hosts=hosts,
+                atol=atol,
+                rtol=rtol,
+                output_elements=output_elements,
+                buffer_elements=buffer_elements,
+                representative_cases=eff_cases,
+                work_contract=work_contract,
+                check_nonfinite=check_nonfinite,
+                check_unaligned_slices=check_unaligned,
+            )
+        except Exception as exc:
+            rec["status"] = "evaluation_error"
+            rec["error"] = f"{type(exc).__name__}: {exc}"
+            if isinstance(exc, ValueError):  # such as a Metal 4 kernel for a worker that cannot run it
+                rec["feedback"] = f"### Metal-XRay Turn-2 Feedback\n- **Verdict**: `REJECTED`\n- {exc}"
+            return None
+        speedup = verdict.measured_speedup_vs_baseline
+        rec["parity_passed"] = verdict.parity_passed
+        rec["bug_category"] = verdict.bug_category
+        rec["speedup_x"] = speedup
+        rec["diagnostic_summary"] = verdict.diagnostic_summary
+        interrupted = interrupted or verdict.bug_category == "INTERRUPTED"
+        not_tested = _not_tested_reason(verdict)
+        if not_tested:
+            # Not a fault of this kernel, so there is nothing to repair.
+            rec["status"] = "not_tested"
+            rec["error"] = not_tested
+            return None
+        sources = {"baseline_source": baseline_code, "candidate_source": rec["code"], "function_name": function_name}
+        for options in (sources, {}):  # without the static comparison if that one fails
+            try:
+                rec["feedback"] = format_diff_test_llm_feedback(
+                    verdict, measured_speedup=speedup, min_speedup=min_speedup, chip=chip_prof.chip_id, **options
+                )
+                break
+            except ValueError as exc:
+                rec["static_analysis_error"] = str(exc)
+        if verdict.parity_passed and isinstance(speedup, (int, float)) and speedup >= min_speedup:
+            return {"label": label, "code": rec["code"], "speedup_x": speedup, "turn": turn,
+                    "ragged_tails_tested": verdict.odd_ok}
+        return None
 
     for turn_idx in range(1, turns + 1):
         if turn_idx == 1:
@@ -464,6 +605,18 @@ def run_lazy_best_of_k_metal_optimization(
                 rollout_records.append(rec)
                 continue
 
+            contract_problem = _contract_problem(code, function_name, base_sig)
+            if contract_problem:
+                rec["status"] = "contract_error"
+                rec["code"] = code
+                rec["feedback"] = (
+                    "### Metal-XRay Turn-2 Kernel Contract Feedback\n"
+                    f"- **Verdict**: `CONTRACT_ERROR`\n- {contract_problem}\n"
+                    f"- Keep the entry name `{function_name}` and every `[[buffer(i)]]` type and index of the baseline."
+                )
+                rollout_records.append(rec)
+                continue
+
             est_cost_us = float("inf")
             if ir_txt:
                 air_hash = hashlib.sha256(ir_txt.encode("utf-8")).hexdigest()
@@ -472,60 +625,23 @@ def run_lazy_best_of_k_metal_optimization(
                     rollout_records.append(rec)
                     continue
                 seen_air_hashes.add(air_hash)
-                air_prof = parse_air_llvm_ir(
-                    ir_txt, function_name=function_name, backend_tag=backend, metal_std=chip_prof.metal_std, original_msl=code
-                )
-                est = evaluate_kernel_cost(air_prof, base_dispatch, [workload], chip_prof)
-                est_d = est.to_dict()
-                raw_us = next(
-                    (est_d[k_us] for k_us in ("est_total_us", "est_latency_us", "est_gpu_us", "median_est_us") if isinstance(est_d.get(k_us), (int, float))),
-                    None,
-                )
-                if raw_us is None and isinstance(est_d.get("per_workload"), list) and est_d["per_workload"]:
-                    w0 = est_d["per_workload"][0]
-                    if isinstance(w0, dict):
-                        raw_us = next((v for k_w, v in w0.items() if k_w.endswith("_us") and isinstance(v, (int, float))), None)
-                est_cost_us = float(raw_us) if isinstance(raw_us, (int, float)) else float("inf")
+                try:
+                    est_cost_us = _estimated_gpu_us(
+                        ir_txt, code, function_name=function_name, backend=backend, chip_prof=chip_prof,
+                        dispatch=base_dispatch, workload=workload,
+                    )
+                except Exception as exc:
+                    # The estimate only orders the finalists; the measurement decides.
+                    rec["static_analysis_error"] = str(exc)
                 rec["est_gpu_us"] = est_cost_us if math.isfinite(est_cost_us) else None
 
             rec["status"] = "compiled_unique"
             rec["code"] = code
             if mode == "lazy-pass":
                 # Evaluate immediately and stop early if >= min_speedup!
-                v_lazy = eff_diff(
-                    baseline_code,
-                    base_dispatch,
-                    [{"label": f"t{turn_idx}_r{r_i}", "code": code, "dispatch": base_dispatch}],
-                    function_name=function_name,
-                    params_abi=params_abi,
-                    dims=dims,
-                    sample_workload=workload,
-                    preferred_hosts=hosts,
-                    atol=atol,
-                    rtol=rtol,
-                    output_elements=output_elements,
-                    buffer_elements=buffer_elements,
-                    representative_cases=eff_cases,
-                    work_contract=eff_work,
-                    check_nonfinite=check_nonfinite,
-                    check_unaligned_slices=check_unaligned,
-                )
-                sp_lazy = v_lazy.measured_speedup_vs_baseline
-                rec["parity_passed"] = v_lazy.parity_passed
-                rec["bug_category"] = v_lazy.bug_category
-                rec["speedup_x"] = sp_lazy
-                rec["feedback"] = format_diff_test_llm_feedback(
-                    v_lazy,
-                    baseline_source=baseline_code,
-                    candidate_source=code,
-                    function_name=function_name,
-                    measured_speedup=sp_lazy,
-                    min_speedup=min_speedup,
-                    chip=chip_prof.chip_id,
-                )
                 rollout_records.append(rec)
-                if v_lazy.parity_passed and isinstance(sp_lazy, (int, float)) and sp_lazy >= min_speedup:
-                    best_winner = {"label": f"t{turn_idx}_r{r_i}", "code": code, "speedup_x": sp_lazy, "turn": turn_idx}
+                best_winner = _evaluate(rec, turn_idx)
+                if best_winner is not None or interrupted:
                     break
             else:
                 compile_survivors.append(rec)
@@ -535,58 +651,20 @@ def run_lazy_best_of_k_metal_optimization(
         if mode == "best-of-k" and compile_survivors:
             compile_survivors.sort(key=lambda r: float(r["est_gpu_us"]) if isinstance(r.get("est_gpu_us"), (int, float)) else float("inf"))
             finalists = compile_survivors[:max_finalists]
-            cand_specs = [
-                {"label": f"t{turn_idx}_r{r['rollout']}", "code": r["code"], "dispatch": base_dispatch}
-                for r in finalists
-            ]
             # Evaluate each finalist cleanly so one parity failure still gives exact per-candidate feedback
             # while passing finalists compete for peak measured speedup.
-            for fin, cspec in zip(finalists, cand_specs):
-                verdict = eff_diff(
-                    baseline_code,
-                    base_dispatch,
-                    [cspec],
-                    function_name=function_name,
-                    params_abi=params_abi,
-                    dims=dims,
-                    sample_workload=workload,
-                    preferred_hosts=hosts,
-                    atol=atol,
-                    rtol=rtol,
-                    output_elements=output_elements,
-                    buffer_elements=buffer_elements,
-                    representative_cases=eff_cases,
-                    work_contract=eff_work,
-                    check_nonfinite=check_nonfinite,
-                    check_unaligned_slices=check_unaligned,
-                )
-                sp = verdict.measured_speedup_vs_baseline
-                fin["parity_passed"] = verdict.parity_passed
-                fin["bug_category"] = verdict.bug_category
-                fin["speedup_x"] = sp
-                fin["feedback"] = format_diff_test_llm_feedback(
-                    verdict,
-                    baseline_source=baseline_code,
-                    candidate_source=fin["code"],
-                    function_name=function_name,
-                    measured_speedup=sp,
-                    min_speedup=min_speedup,
-                    chip=chip_prof.chip_id,
-                )
-                if verdict.parity_passed and isinstance(sp, (int, float)) and sp >= min_speedup:
-                    if best_winner is None or sp > best_winner["speedup_x"]:
-                        best_winner = {
-                            "label": cspec["label"],
-                            "code": fin["code"],
-                            "speedup_x": sp,
-                            "turn": turn_idx,
-                        }
+            for fin in finalists:
+                if interrupted:
+                    break
+                won = _evaluate(fin, turn_idx)
+                if won is not None and (best_winner is None or won["speedup_x"] > best_winner["speedup_x"]):
+                    best_winner = won
 
         all_turns_log.append({"turn": turn_idx, "rollouts": [
             {k_r: v_r for k_r, v_r in r.items() if k_r != "code"} for r in rollout_records
         ]})
 
-        if best_winner is not None:
+        if best_winner is not None or interrupted:
             break
 
         # Pick best Turn-1 near-miss (`correct_but_slow` > `parity_failed` > `compile_error`) for Turn-2 repair!
@@ -621,11 +699,13 @@ def run_lazy_best_of_k_metal_optimization(
             repair_trajectory=[
                 {"turn": best_winner["turn"], "repaired_from_turn1": best_winner["turn"] > 1}
             ],
-            metadata={"model": model, "k": k, "mode": mode, "llm_calls": llm_calls},
+            metadata={"model": model, "k": k, "mode": mode, "llm_calls": llm_calls,
+                      "ragged_tails_tested": best_winner["ragged_tails_tested"]},
         )
 
     return {
         "ok": best_winner is not None,
+        "interrupted": interrupted,
         "function": function_name,
         "model": model,
         "mode": mode,

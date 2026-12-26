@@ -282,6 +282,19 @@ class AcquisitionSafetyTests(unittest.TestCase):
         self.assertEqual(result["returncode"], 17)
         self.assertIn("another owner", result["error"])
 
+    def test_a_worker_that_could_not_start_the_runner_says_nothing_about_a_kernel(self):
+        def remote(error):
+            with patch.object(autotuner, "_run_owned",
+                              side_effect=autotuner._ProbeFailure("exit", error, returncode=1)):
+                return autotuner.run_probe_on_remote_mac("worker", {}, require_free_lock=False)
+
+        self.assertIn("developer path", autotuner.host_failure(remote("xcrun: error: invalid active developer path")))
+        self.assertIsNone(autotuner.host_failure(remote("XRAY_RUNNER=" + "a" * 64 + "\nmetal_runner: assertion failed")))
+        for kind in ("exit", "timeout"):
+            with patch.object(autotuner, "build_local_runner_binary",
+                              side_effect=autotuner._ProbeFailure(kind, "clang++ failed", returncode=1)):
+                self.assertIn("clang++ failed", autotuner.host_failure(autotuner.run_probe_local({})))
+
     def test_timeout_and_interrupt_kill_only_owned_process_group(self):
         for failure, kind in ((subprocess.TimeoutExpired("runner", .01), "timeout"), (KeyboardInterrupt(), "interrupt")):
             with self.subTest(kind=kind):
