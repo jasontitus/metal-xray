@@ -219,9 +219,16 @@ class StreamXrayTests(unittest.TestCase):
             report = self._xctrace_stream_profile(directory, target=timed, status=54)
             self.assertIn("exited with status 54", report["recording_note"])
             self.assertTrue((Path(directory) / "out" / "stream-report.json").is_file())
+        # As recorded with Xcode 16.4: xctrace kills the target at the limit.
+        with tempfile.TemporaryDirectory() as directory:
+            report = self._xctrace_stream_profile(
+                directory, target={**timed, "exit_status": "9", "termination_reason": "SIGKILL"}, status=54)
+            self.assertIn("covers only the recorded part", report["recording_note"])
         crashed = {**timed, "exit_status": "1", "termination_reason": "exit(1)"}
+        killed = {**timed, "exit_status": "9", "termination_reason": "SIGKILL", "end_reason": "Target app exited"}
         clean = {**timed, "exit_status": "0", "termination_reason": "exit(0)", "end_reason": None}
-        for name, options in (("target failed", {"target": crashed}), ("target exited cleanly", {"target": clean}),
+        for name, options in (("target failed", {"target": crashed}), ("killed by others", {"target": killed}),
+                              ("target exited cleanly", {"target": clean}),
                               ("no trace", {"target": timed, "saved": False})):
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
                 with self.assertRaisesRegex(ValueError, "command failed .rc=54"):

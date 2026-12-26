@@ -657,6 +657,10 @@ class ShaderProfileTests(unittest.TestCase):
         self.assertTrue(report["kernels"])
         self.assertTrue(any("time-limit" in item for item in report["limitations"]))
         self.assertTrue(any("exited with status 54" in item for item in report["limitations"]))
+        # As recorded with Xcode 16.4: xctrace kills the target at the limit.
+        killed = {**timed, "exit_status": "9", "termination_reason": "SIGKILL"}
+        self.assertTrue(record(killed)["ok"])
+        self.assertFalse(record({**killed, "end_reason": "Target app exited"})["ok"])
 
         crashed = {"pid": 42, "exit_status": "1", "termination_reason": "exit(1)", "name": "engine", "end_reason": None}
         report = record(crashed)

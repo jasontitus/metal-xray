@@ -1040,7 +1040,9 @@ def _launched_process(trace, output=None):
 
 def _stopped_at_time_limit(target):
     """The recorder ended the run at --time-limit; a target that failed by itself does not count."""
-    return (target["exit_status"] in (None, "0")
+    # xctrace of Xcode 16.4 kills the target then, and the trace says so.
+    killed = (target["exit_status"], (target.get("termination_reason") or "").strip()) == ("9", "SIGKILL")
+    return ((killed or target["exit_status"] in (None, "0"))
             and bool(target.get("end_reason") and "time limit" in target["end_reason"].lower()))
 
 
