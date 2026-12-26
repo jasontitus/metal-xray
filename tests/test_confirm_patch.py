@@ -94,6 +94,31 @@ class ConfirmPatchTests(unittest.TestCase):
         self.assertFalse([a for a in report["advisories"] if "fast.h" in a])
         self.assert_rebuilds(report["patch_path"])
 
+    def test_patch_that_differs_from_the_measured_change_is_reported(self):
+        def advice(report):
+            return [a for a in report["advisories"] if "against commit" in a or "uncommitted changes" in a]
+        first = SLOW.replace("fflush(stdout); ", "")
+        second = SLOW.replace("putchar('7')", "puts(\"7\"); return 0")
+        self.hunt()
+        start = self.git("rev-parse", "HEAD")[:12]
+        self.write("prog.c", first)
+        self.assertTrue(self.iterate(promote=True)["promoted"])
+        self.assertEqual(advice(self.confirm()), [])
+        # The first win is committed, so the second patch holds only the second one.
+        self.git("commit", "-qam", "first win")
+        self.write("prog.c", second)
+        self.assertTrue(self.iterate(promote=True)["promoted"])
+        note, = advice(self.confirm())
+        self.assertIn(start, note)
+        self.assertIn(self.git("rev-parse", "HEAD")[:12], note)
+        # Uncommitted edits that were already in the baseline.
+        shutil.rmtree(self.session)
+        self.hunt()
+        self.write("prog.c", SLOW)
+        self.assertTrue(self.iterate(promote=True)["promoted"])
+        note, = advice(self.confirm())
+        self.assertIn("uncommitted changes when `hunt` started", note)
+
     def test_diff_noprefix_does_not_break_promote_and_revert(self):
         self.git("config", "diff.noprefix", "true")
         self.hunt()

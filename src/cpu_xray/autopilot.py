@@ -4441,6 +4441,16 @@ def _confirm_session_locked(
         if missing:
             advisories.append("The patch leaves out new source/build file(s) that git did not track at promotion and "
                               f"may not rebuild the confirmed binary: {', '.join(missing)}.")
+    head_at_start = session.get("git_head_at_start")
+    if confirmed_patch_sha and head_at_start and confirmed_base_commit != head_at_start:
+        advisories.append(
+            f"The patch is against commit {str(confirmed_base_commit)[:12]}, but the speedup is measured against the "
+            f"binary frozen at `hunt` (commit {head_at_start[:12]}): what was committed in between is part of the "
+            "measured change and missing from the patch.")
+    if confirmed_patch_sha and session.get("git_clean_at_start") is False:
+        advisories.append(
+            "The repository had uncommitted changes when `hunt` started. They are in the patch, but may already have "
+            "been in the baseline binary, so the measured speedup may not include them.")
     base_build_sha = session.get("build_cmd_sha256")
     if use_current_binary:
         cand_build_sha = None
