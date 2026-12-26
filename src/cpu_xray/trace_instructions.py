@@ -269,7 +269,7 @@ def parse_instruction_tables(raw_xml: str, profile_xml: str, binary_path: str | 
             owner = chain[skip]
             names = tuple(frame.function for frame in chain[skip:]) + caller_names
             helpers[owner.function][chain[0].function] += weight
-            locations[owner.function][f"{Path(owner.file).name}:{owner.line}"] += weight
+            locations[owner.function][owner.file, owner.line] += weight
         exclusive[names[0]] += weight
         inclusive.update({name: weight for name in set(names)})
         callers[names[0]][names[1] if len(names) > 1 else "(root)"] += weight
@@ -280,12 +280,13 @@ def parse_instruction_tables(raw_xml: str, profile_xml: str, binary_path: str | 
     entries = []
     for rank, (name, weight) in enumerate(exclusive.most_common(top_k), 1):
         caller = callers[name].most_common(1)[0][0]
+        source, line = locations[name].most_common(1)[0][0] if locations[name] else (None, None)
         entries.append(HotspotEntry(
             rank=rank, symbol=name, demangled=demangled.get(name, name),
             bare_name=short_symbol_leaf(demangled.get(name, name)), binary=symbol_images[name],
             exclusive_pct=100 * weight / total, inclusive_pct=100 * inclusive[name] / total,
             exclusive_weight=weight, inclusive_weight=inclusive[name], top_caller=demangled.get(caller, caller),
-            source_location=locations[name].most_common(1)[0][0] if locations[name] else None,
+            source_location=f"{Path(source).name}:{line}" if source else None, source_path=source,
             inlined_library_helpers=[
                 {"function": demangled.get(helper, helper), "exclusive_pct": 100 * value / total}
                 for helper, value in helpers[name].most_common()

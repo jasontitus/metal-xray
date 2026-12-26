@@ -206,7 +206,7 @@ class PythonAttributionTests(unittest.TestCase):
 
     def test_python_function_name_parsing(self):
         self.assertEqual(linux_perf._python_function("py::A.f:/x/a.py"), "A.f")
-        self.assertEqual(linux_perf._python_file("py::A.f:/x/a.py"), "a.py")
+        self.assertEqual(linux_perf._python_path("py::A.f:/x/a.py"), "/x/a.py")
         self.assertEqual(linux_perf._python_function("py::<module>:<frozen abc>"), "<module>")
 
 

@@ -1169,6 +1169,10 @@ def _detect_repo_and_build(
             if p.is_absolute() and p.exists():
                 search_starts.append(p.parent)
         search_starts.append(exe_path.parent)
+        # Last, because the top row can be a dependency with a repository of its own.
+        search_starts.extend(Path(h.source_path).parent for h in hotspots[:8]
+                             if h.source_path and not _DEPENDENCY_SOURCE_RE.search(h.source_path)
+                             and Path(h.source_path).is_absolute() and Path(h.source_path).is_file())
         repo = _find_repo_root(search_starts)
 
     if explicit_build is not None:
@@ -1366,12 +1370,47 @@ def _index_sampled_site_locations(inst_rep: Any) -> tuple[dict[str, tuple[str, i
     return by_fn, paths
 
 
+# Sources that belong to a dependency or toolchain wherever they were built.
+_DEPENDENCY_SOURCE_RE = re.compile(
+    r"^/(?:usr|Library|System|Applications)/|^/rustc/|/registry/src/|/git/checkouts/|/pkg/mod/|/site-packages/")
+
+
+def _locate_recorded_source(hotspot: HotspotEntry, repo: Path | None) -> Path | None:
+    """The file debug info names for the hot line, here or in a checkout at another place.
+
+    A file with only the same basename is a different file: every Rust crate
+    has a `lib.rs`.
+    """
+    recorded = Path(hotspot.source_path or "")
+    if recorded.is_absolute() and recorded.is_file():
+        return recorded.resolve()
+    if repo is None or _DEPENDENCY_SOURCE_RE.search(str(recorded)):
+        return None
+    parts = [part for part in recorded.parts if part not in ("/", ".", "..")]
+    for count in range(len(parts), 0, -1):
+        candidate = repo.joinpath(*parts[-count:])
+        if not candidate.is_file():
+            continue
+        # A binary built elsewhere: more than the basename must agree, and the function must be there.
+        if count == 1 and len(parts) > 1 and parts[-2] != repo.name:
+            return None
+        name = re.escape(hotspot.bare_name or hotspot.symbol)
+        text = candidate.read_text(encoding="utf-8", errors="replace")
+        return candidate.resolve() if re.search(rf"(?<!\w){name}(?!\w)", text) else None
+    return None
+
+
 def _resolve_hotspot_file(
     hotspot: HotspotEntry,
     repo: Path | None,
     extra_locs: dict[str, tuple[str, int]] | None = None,
 ) -> tuple[Path | None, int | None]:
-    # 1. Check full-path mapping from sampled_code sites first (handles xctrace skip==0!).
+    if hotspot.source_path:
+        found = _locate_recorded_source(hotspot, repo)
+        if found is not None:
+            return found, _parse_source_location(hotspot.source_location)[1]
+
+    # 1. Check full-path mapping from sampled_code sites (handles xctrace skip==0!).
     if extra_locs:
         for key in (_hotspot_name(hotspot), hotspot.symbol, hotspot.bare_name):
             if key and key in extra_locs:
@@ -1382,7 +1421,7 @@ def _resolve_hotspot_file(
 
     # 2. Check HotspotEntry.source_location.
     sf, line = _parse_source_location(hotspot.source_location)
-    if sf:
+    if sf and not hotspot.source_path:
         p = Path(sf)
         if p.is_absolute() and p.is_file():
             return p.resolve(), line
@@ -1508,7 +1547,8 @@ def _extract_target_brief(
         "source_location": chosen.source_location,
         # Library code charged to this function (called libc/kernel code, or inlined toolchain helpers).
         "library_helpers": list(chosen.inlined_library_helpers or []),
-        "source_file": str(src_path) if src_path else _parse_source_location(chosen.source_location)[0],
+        "source_file": str(src_path) if src_path else (
+            chosen.source_path or _parse_source_location(chosen.source_location)[0]),
         "source_line": src_line,
         "chunk_extracted": False,
         "regime": None,
@@ -1523,7 +1563,7 @@ def _extract_target_brief(
     cc_db = compile_commands or _find_compile_commands(repo, exe_path)
     cc_kwargs: dict[str, Any] = {"compile_commands": str(cc_db)} if cc_db else {}
 
-    if src_path is None and repo is not None and chunk_fn:
+    if src_path is None and repo is not None and chunk_fn and not _DEPENDENCY_SOURCE_RE.search(chosen.source_path or ""):
         try:
             chunk = extract_optimization_chunk(repo, chunk_fn, cpu="local", **cc_kwargs)
             src_path = Path(chunk.file_path).resolve()
@@ -1540,10 +1580,15 @@ def _extract_target_brief(
         )
         return target
 
+    outside = bool(chosen.source_path) and repo is not None and repo.resolve() not in src_path.parents
+    if outside:
+        target["notes"].append(
+            f"`{src_path}` is outside the repository `{repo}` (a dependency?): the lever is how often the project "
+            "calls it and with what, or a change to that dependency.")
     lang = _source_lang(src_path)
     forbid_unsafe = False
     ws_kb: float | None = None
-    chunk_root = repo if (repo is not None and lang == "rust") else src_path
+    chunk_root = repo if (repo is not None and lang == "rust" and not outside) else src_path
     if chunk is None:
         try:
             selector = f"{src_path}:{src_line}" if src_line else chunk_fn

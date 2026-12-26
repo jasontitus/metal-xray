@@ -33,7 +33,7 @@ import signal
 import subprocess
 import tempfile
 import time
-from typing import Any, Iterable
+from typing import Any, Iterable, Optional, Tuple
 
 from .install_hints import install_command
 from .hotspot import HotspotEntry, HotspotReport, _compute_amdahl, demangle_symbols, short_symbol_leaf
@@ -538,10 +538,10 @@ def _python_function(name: str) -> str:
     return function if sep else body
 
 
-def _python_file(name: str) -> str | None:
+def _python_path(name: str) -> str | None:
     body = name[4:]
     _, sep, path = body.rpartition(":")
-    return Path(path).name if sep and path else None
+    return path if sep and path else None
 
 
 def _is_library_source(path: str | None) -> bool:
@@ -598,6 +598,10 @@ def _window(samples: list[PerfSample], warmup_seconds: float, sample_seconds: fl
         start += int(warmup_seconds * 1e9)
     end = start + int(sample_seconds * 1e9) if sample_seconds is not None else None
     return [sample for sample in samples if sample.time_ns >= start and (end is None or sample.time_ns < end)]
+
+
+# (function, dso, (source file, line) or None, offset)
+_Frame = Tuple[str, str, Optional[Tuple[str, int]], Optional[str]]
 
 
 def hotspots_from_samples(
@@ -699,7 +703,7 @@ def hotspots_from_samples(
     attributed_weight = 0.0
     for sample in samples:
         threads.add((sample.pid, sample.tid))
-        stack: list[tuple[str, str, str | None, str | None]] = []  # (function, dso, location, offset)
+        stack: list[_Frame] = []
         library_leaf = None
         for depth, frame in enumerate(sample.frames):
             info = resolved_frames.get(frame_keys[(id(sample), depth)])
@@ -719,7 +723,7 @@ def hotspots_from_samples(
                 if skip:
                     via = chain[0].function
                 for inline_index, item in enumerate(chain[skip:], skip):
-                    location = f"{Path(item.file).name}:{item.line}" if item.file and item.line > 0 else None
+                    location = (item.file, item.line) if item.file and item.line > 0 else None
                     stack.append((item.function, Path(info[0]).name, location,
                                   f"+{hex(info[1])}" if inline_index == len(chain) - 1 else None))
                 if skip:
@@ -750,7 +754,8 @@ def hotspots_from_samples(
             python_weight += weight
             first = python_frames[0]
             leaf, leaf_bin, _, _ = stack[first]
-            leaf_loc = _python_file(leaf)
+            python_path = _python_path(leaf)
+            leaf_loc = (python_path, 0) if python_path else None
             library_leaf = (_INTERPRETER_LOOP.get(stack[0][0], stack[0][0]) if first > 0 else None)
             caller = stack[python_frames[1]][0] if len(python_frames) > 1 else "(root)"
         else:
@@ -804,6 +809,7 @@ def hotspots_from_samples(
         s15, s20, smax = (None, None, None) if ambiguous else _compute_amdahl(share)
         caller = callers[name].most_common(1)[0][0] if callers[name] else "(root)"
         nice = demangled.get(name, name)
+        source, line = locations[name].most_common(1)[0][0] if locations[name] else (None, 0)
         entries.append(HotspotEntry(
             rank=rank, symbol=name, demangled=nice, bare_name=short_symbol_leaf(nice),
             binary=binaries.get(name, "?"),
@@ -811,7 +817,8 @@ def hotspots_from_samples(
             inclusive_pct=round(min(100.0, 100 * inclusive[name] / total), 2) if total else 0.0,
             exclusive_weight=float(weight), inclusive_weight=float(max(weight, inclusive[name])),
             top_caller=demangled.get(caller, caller),
-            source_location=locations[name].most_common(1)[0][0] if locations[name] else None,
+            source_location=Path(source).name + (f":{line}" if line else "") if source else None,
+            source_path=source,
             hot_offsets=[offset for offset, _ in offsets[name].most_common(4)],
             inlined_library_helpers=[
                 {"function": demangled.get(helper, helper), "exclusive_pct": round(100 * value / total, 2)}
@@ -826,7 +833,7 @@ def hotspots_from_samples(
     return entries, total, warnings
 
 
-def _is_system_frame(item: tuple[str, str, str | None, str | None]) -> bool:
+def _is_system_frame(item: _Frame) -> bool:
     """A frame in libc, the loader or the kernel, or a PLT stub on the way there."""
     name, dso = item[0], item[1] or ""
     return (bool(_SYSTEM_DSO_RE.match(dso)) or dso.startswith("[") or name.endswith("@plt")

@@ -1,12 +1,14 @@
 """Which profile `hunt` ranks by, and which source file it shows for the top row."""
+from collections import namedtuple
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
-from cpu_xray import autopilot, trace_instructions
+from cpu_xray import autopilot, linux_perf, trace_instructions
 from cpu_xray.hotspot import HotspotEntry, HotspotReport
 
 
@@ -63,6 +65,87 @@ class InstructionCaptureRankingTests(unittest.TestCase):
                 self.assertEqual(session["profile_mode"], "perf:instructions")
                 self.assertFalse(any(w.startswith("LIBRARY_TIME_ATTRIBUTED") for w in session["warnings"]))
                 shutil.rmtree(self.root / "session")
+
+
+class HotSourceFileTests(unittest.TestCase):
+    """The brief shows the file debug info names, not one that shares its basename."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.repo = self.root / "proj"
+        self.project_file = self.write("proj/src/lib.rs", "pub fn mine() -> u32 { 1 }\npub fn finder() -> u32 { 2 }\n")
+        self.write("proj/Cargo.toml", "[package]\nname = 'proj'\nversion = '0.1.0'\n")
+
+    def write(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def brief(self, function, source_path, line=1):
+        hot = row(1, function, 80.0, source_location=f"{Path(source_path).name}:{line}", source_path=str(source_path))
+        return autopilot._extract_target_brief([hot], self.repo, self.root / "prog", None, 1)
+
+    def test_dependency_with_the_same_basename_is_shown_as_itself(self):
+        dependency = self.write("deps/find-1.0/src/lib.rs", "pub fn find() -> u32 {\n    7\n}\n")
+        target = self.brief("find", dependency, 2)
+        self.assertEqual((target["source_file"], target["source_line"]), (str(dependency), 2))
+        self.assertIn("7", target["snippet"])
+        self.assertNotIn("mine", target["snippet"])
+        self.assertNotIn("source_function", target)
+        self.assertTrue(any("outside the repository" in note for note in target["notes"]))
+
+    def test_dependency_source_that_is_not_here_is_not_guessed(self):
+        # The function-name search would also accept the project's `finder` for `find`.
+        for recorded in ("/home/ci/.cargo/registry/src/index-1/find-1.0/src/lib.rs", "/rustc/0123456789/library/lib.rs"):
+            with self.subTest(recorded=recorded):
+                target = self.brief("find", recorded)
+                self.assertEqual(target["source_file"], recorded)
+                self.assertFalse(target["snippet"])
+                self.assertTrue(any("not found locally" in note for note in target["notes"]))
+
+    def test_file_in_a_subdirectory_wins_over_one_at_the_root(self):
+        self.write("proj/util.c", "int other(void) { return 0; }\n")
+        nested = self.write("proj/src/x/util.c", "int hot(void) { return 1; }\n")
+        for recorded in (str(nested), "/build/proj/src/x/util.c", "src/x/util.c", "./src/x/util.c"):
+            with self.subTest(recorded=recorded):
+                self.assertEqual(self.brief("hot", recorded)["source_file"], str(nested))
+
+    def test_binary_built_elsewhere_needs_more_than_a_basename(self):
+        self.write("proj/util.c", "int hot(void) { return 1; }\n")
+        hot = row(1, "hot", 80.0, source_location="util.c:1")
+        for recorded, expected in (("/build/proj/util.c", True), ("/build/libfoo/util.c", False),
+                                   ("/build/other/src/lib.rs", False)):
+            with self.subTest(recorded=recorded):
+                hot.source_path = recorded
+                self.assertEqual(autopilot._locate_recorded_source(hot, self.repo) is not None, expected)
+
+    def test_source_directory_finds_the_repository_of_an_installed_binary(self):
+        installed = self.root / "bin" / "prog"
+        hot = row(1, "mine", 80.0, source_location="lib.rs:1", source_path=str(self.project_file))
+        repo, _, _ = autopilot._detect_repo_and_build(installed, [hot], None, None)
+        self.assertEqual(repo, self.repo)
+
+    def test_perf_rows_keep_the_directory(self):
+        frames = [SimpleNamespace(function="hot", file="/w/proj/src/x/util.c", line=12)]
+        script = ("   1/1      1.000000:     100 cpu-clock: \n\t    7010 hot (/w/prog)\n\n"
+                  "   2/2      1.000000:     100 cpu-clock: \n\t    7010 py::load:/w/app/main.py (/tmp/perf-2.map)\n\n")
+        samples, _ = linux_perf.parse_perf_script(script)
+        Mapping = namedtuple("Mapping", "path")
+        with patch.object(linux_perf._MappingIndex, "find", side_effect=lambda pid, ip, when: (
+                Mapping("/w/prog") if pid == 1 else None)), \
+                patch.object(linux_perf, "_read_image", return_value=SimpleNamespace(image_uuid="id")), \
+                patch.object(linux_perf, "_object_address", return_value=0x10), \
+                patch.object(linux_perf, "_is_file_backed", return_value=True), \
+                patch("builtins.open", mock_open(read_data=b"\x7fELF")), \
+                patch.object(linux_perf, "_symbolize", return_value={0x10: frames}), \
+                patch.object(linux_perf, "demangle_symbols", side_effect=lambda names: {n: n for n in names}):
+            entries, _, _ = linux_perf.hotspots_from_samples(samples, [])
+        rows = {entry.bare_name: (entry.source_location, entry.source_path) for entry in entries}
+        self.assertEqual(rows["hot"], ("util.c:12", "/w/proj/src/x/util.c"))
+        self.assertEqual(rows["load"], ("main.py", "/w/app/main.py"))
 
 
 if __name__ == "__main__":

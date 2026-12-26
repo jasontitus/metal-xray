@@ -217,6 +217,8 @@ class HotspotEntry:
     amdahl_speedup_if_1_5x: float | None = 1.0
     amdahl_speedup_if_2_0x: float | None = 1.0
     amdahl_max_ceiling: float | None = 1.0
+    # The file of `source_location` as debug info records it, with its directory.
+    source_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
