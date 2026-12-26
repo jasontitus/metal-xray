@@ -27,6 +27,7 @@ import math
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 from typing import Any
@@ -529,9 +530,12 @@ def evaluate_and_sweep_llm_response(
             remember_snapshot(baseline_copy)
         elif baseline_standalone_file is not None:
             baseline_path = Path(baseline_standalone_file).resolve()
-            baseline_copy = ProjectCopy(baseline_path.parent, Path(stack.enter_context(tempfile.TemporaryDirectory())) / "baseline")
-            frozen_standalone = baseline_copy.path(baseline_path)
-            remember_snapshot(baseline_copy)
+            # The verifier reads the text of this one file, so nothing around it is copied or watched.
+            frozen_standalone = (Path(stack.enter_context(tempfile.TemporaryDirectory()))
+                                 / ("baseline" + baseline_path.suffix))
+            shutil.copyfile(baseline_path, frozen_standalone)
+            application_snapshot.setdefault(str(baseline_path), source_digest(frozen_standalone))
+            verify_source_snapshot(application_snapshot)
         for label, defines, code in raw_variants:
             ev = VariantEvaluation(label=label, defines=defines, compiled=False)
             evals.append(ev)

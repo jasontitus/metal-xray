@@ -120,6 +120,44 @@ class TestIsolatedSweep(unittest.TestCase):
         self.assertEqual(result.winning_label, "second")
         self.assertIn("TILE: usize = 2", result.winning_code)
 
+    def test_standalone_baseline_in_the_temp_directory_is_copied_alone(self):
+        passed = diff_tester.DiffTestVerdict(ok=True, parity_passed=True, bug_category="NONE",
+                                           diagnostic_summary="verified", abba_result=accepted_evidence())
+        # The usual place for a scratch file is also where the evaluation makes its own copies.
+        shared = self.root / "tmp"
+        shared.mkdir()
+        baseline = shared / "base.rs"
+        baseline.write_text(self.original)
+        unrelated = shared / "someone_elses.rs"
+        unrelated.write_text("fn a() {}\n")
+        used = []
+
+        def fuzz(base, candidate, **kwargs):
+            used.append((base.suffix, base.read_text(), sorted(p.name for p in base.parent.iterdir())))
+            unrelated.write_text("fn edited_meanwhile() {}\n")
+            return passed
+
+        with patch.object(tempfile, "tempdir", str(shared)), patch.object(
+                autotuner, "run_differential_micro_fuzz", side_effect=fuzz):
+            result = self.sweep(baseline_standalone_file=baseline, output_capacity=4096)
+        self.assertIsNotNone(result.winning_label)
+        self.assertEqual(used[0], (".rs", self.original, ["baseline.rs"]))
+        self.assertEqual(set(result.application_snapshot), {str(self.source), str(baseline)})
+
+    def test_standalone_baseline_changed_during_evaluation_is_refused(self):
+        baseline = self.root / "base.rs"
+        baseline.write_text(self.original)
+
+        def fuzz(base, candidate, **kwargs):
+            self.assertEqual(base.read_text(), self.original)
+            baseline.write_text("pub fn transform() { loop {} }\n")
+            return diff_tester.DiffTestVerdict(ok=True, parity_passed=True, bug_category="NONE",
+                                               diagnostic_summary="verified", abba_result=accepted_evidence())
+
+        with patch.object(autotuner, "run_differential_micro_fuzz", side_effect=fuzz), \
+                self.assertRaisesRegex(ValueError, "changed since evaluation began"):
+            self.sweep(baseline_standalone_file=baseline, output_capacity=4096)
+
     def test_synthetic_timeout_does_not_block_project_tests(self):
         self.analyze.side_effect = subprocess.TimeoutExpired("rustc", 1)
         with patch.object(autotuner, "_run_project_command", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
