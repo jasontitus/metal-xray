@@ -1,4 +1,5 @@
 """Consumer regressions for loop scope, compiler targets, deps, and timeouts."""
+import os
 from pathlib import Path
 import platform
 import shutil
@@ -383,6 +384,59 @@ class CompilerTimeoutTests(unittest.TestCase):
                 c_context.preprocess(context)
             with self.assertRaisesRegex(c_context.CPreprocessingError, "timed out"):
                 c_context.canonical_cpu("/mock/timeout-clang", "test", cpu.llvm_mtriple, cpu.llvm_mcpu, cpu.isa)
+
+
+@unittest.skipUnless(shutil.which("cargo") and shutil.which("rustc"), "Rust toolchain required")
+class ExternalCrateTests(unittest.TestCase):
+    """A crate with dependencies, built and compiled with the real toolchain."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.write("Cargo.toml", '[package]\nname = "my-app"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\n'
+                                 'renamed = { package = "my-dep", path = "dep" }\n')
+        self.write("dep/Cargo.toml", '[package]\nname = "my-dep"\nversion = "0.3.0"\nedition = "2021"\n')
+        self.dependency = self.write("dep/src/lib.rs", "#[inline(never)]\npub fn twice(x: u32) -> u32 { x * 2 }\n")
+        self.entry = self.write("src/lib.rs", "use renamed::twice;\n#[inline(never)]\npub fn hot(x: u32) -> u32 { twice(x) + 1 }\n")
+        self.cpu = "m1" if platform.machine().lower() in ("arm64", "aarch64") else "intel_kabylake"
+        cache = patch.object(analyzer, "_get_cache_root", return_value=self.root / "cache")
+        cache.start()
+        self.addCleanup(cache.stop)
+
+    def write(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def build(self, **environment):
+        subprocess.run(["cargo", "build", "--release", "--offline"], cwd=self.root, check=True, capture_output=True,
+                       env={**{k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}, **environment})
+
+    def compile(self):
+        provenance = {}
+        ir, _, _, _ = analyzer.compile_source_to_ir_and_asm(self.entry, cpu=self.cpu, provenance=provenance)
+        return ir, provenance
+
+    def test_direct_dependency_resolves_from_the_release_build(self):
+        self.build()
+        ir, provenance = self.compile()
+        self.assertIn("twice", ir)
+        self.assertFalse(provenance["production_equivalent"])
+        self.assertNotIn("Newest of several", provenance["limitations"])
+        self.build(CARGO_PROFILE_RELEASE_DEBUG="1")
+        ir, provenance = self.compile()
+        self.assertIn("twice", ir)
+        self.assertIn("Newest of several release builds used for: renamed (2)", provenance["limitations"])
+
+    def test_edited_dependency_is_not_replaced_by_its_old_build(self):
+        self.build()
+        later = self.dependency.stat().st_mtime + 100
+        os.utime(self.dependency, (later, later))
+        with self.assertRaisesRegex(RuntimeError, r"renamed \(my-dep 0\.3\.0\): sources are newer than the release build"):
+            self.compile()
+
 
 
 if __name__ == "__main__":

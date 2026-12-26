@@ -217,6 +217,66 @@ def _cargo_crate_identity(entry: Path) -> tuple[str, Path] | None:
     return targets[0]["name"].replace("-", "_"), manifest
 
 
+def _cargo_extern_flags(entry: Path, manifest: Path, rust_target: str, deps_dirs: list[Path]) -> tuple[list[str], list[str], list[str]]:
+    """`--extern` flags for the direct dependencies of the crate, taken from its existing release build.
+
+    `-L dependency=` covers only the dependencies of dependencies. Nothing is
+    built here. Returns the flags, the reason for each crate left out, and the
+    crates with several builds of the right version (other features, profile or
+    RUSTFLAGS), where the newest is taken.
+    """
+    proc = subprocess.run(
+        [shutil.which("cargo") or "cargo", "metadata", "--offline", "--locked", "--format-version", "1",
+         "--filter-platform", rust_target, "--manifest-path", str(manifest)],
+        capture_output=True, text=True, timeout=30,
+    )
+    if proc.returncode:
+        return [], [f"cargo metadata cannot list the dependencies: {proc.stderr.strip()[-600:]}"], []
+    metadata = json.loads(proc.stdout)
+    packages = {package["id"]: package for package in metadata["packages"]}
+    owner = next((package["id"] for package in packages.values() for target in package["targets"]
+                  if Path(target["src_path"]).resolve() == entry.resolve()), None)
+    node = next((item for item in (metadata.get("resolve") or {}).get("nodes", []) if item["id"] == owner), None)
+    flags: list[str] = []
+    missing: list[str] = []
+    chosen: list[str] = []
+    for dependency in node["deps"] if node else []:
+        if not any(kind["kind"] is None for kind in dependency["dep_kinds"]):
+            continue  # dev- or build-dependency
+        package = packages[dependency["pkg"]]
+        library = next((target for target in package["targets"]
+                        if {"lib", "rlib", "dylib", "proc-macro"} & set(target["kind"])), None)
+        if library is None:
+            continue
+        source = Path(library["src_path"]).resolve()
+        crate = library["name"].replace("-", "_")
+        artifacts: list[Path] = []
+        stale = False
+        for depfile in sorted(path for ddir in deps_dirs for path in ddir.glob(f"{crate}-*.d")):
+            # Several versions of a crate can sit side by side; the depfile names the sources.
+            rule = re.sub(r"\\\r?\n", "", depfile.read_text()).partition("\n")[0]
+            sources = [(Path(metadata["workspace_root"]) / item).resolve()
+                       for item in _parse_make_dependencies("cpu_xray:" + rule.partition(": ")[2])]
+            artifact = next((path for suffix in (".rlib", ".so", ".dylib", ".dll") for prefix in ("lib", "")
+                             if (path := depfile.with_name(prefix + depfile.stem + suffix)).is_file()), None)
+            if artifact is None or source not in sources:
+                continue
+            if package["source"] is None and any(
+                    path.is_file() and path.stat().st_mtime > artifact.stat().st_mtime for path in sources):
+                stale = True  # an edited path dependency
+                continue
+            artifacts.append(artifact)
+        if artifacts:
+            newest = max(artifacts, key=lambda path: (path.stat().st_mtime_ns, path.name))
+            flags.extend(["--extern", f"{dependency['name']}={newest}"])
+            if len(artifacts) > 1:
+                chosen.append(f"{dependency['name']} ({len(artifacts)})")
+        else:
+            missing.append(f"{dependency['name']} ({package['name']} {package['version']}): "
+                           + ("sources are newer than the release build" if stale else "no release build found"))
+    return flags, missing, chosen
+
+
 def _instrument_c_target_for_retention(src_text: str, target_fn: str) -> str:
     """Ensure a `static` or `FORCE_INLINE` C/C++ target function is emitted intact at `-O3` without preventing its callees from inlining."""
     if not target_fn or not re.match(r"^[A-Za-z_]\w*$", target_fn):
@@ -314,6 +374,12 @@ def compile_source_to_ir_and_asm(
         dependency_dirs = _find_cargo_deps_dirs(entry)
         for ddir in dependency_dirs:
             flags.extend(["-L", f"dependency={ddir}"])
+        missing_externs: list[str] = []
+        chosen_externs: list[str] = []
+        if dependency_dirs and cargo_identity is not None:
+            extern_flags, missing_externs, chosen_externs = _cargo_extern_flags(
+                entry, cargo_identity[1], rust_target, dependency_dirs)
+            flags.extend(extern_flags)
         for k, v in defs.items():
             flags.extend(["--cfg", f'{k}="{v}"' if not isinstance(v, bool) else k])
     else:
@@ -345,6 +411,11 @@ def compile_source_to_ir_and_asm(
             "rustc source/include/environment dep-info; external crate binaries untracked, cache disabled"
             if dependency_dirs else "rustc source/include/environment dep-info"
         )
+        if missing_externs:
+            context["missing_external_crates"] = missing_externs
+        if chosen_externs:
+            context["limitations"] += (" Newest of several release builds used for: " + ", ".join(chosen_externs)
+                                       + "; their features can differ from your build.")
     if c_context is not None:
         context.update(c_context.provenance())
         context.pop("effective_mcpu")
@@ -365,7 +436,8 @@ def compile_source_to_ir_and_asm(
                 capture_output=True, text=True, timeout=45,
             )
             if dep_proc.returncode or _unsupported_cpu_diagnostic(dep_proc.stderr):
-                raise RuntimeError(f"rustc dependency analysis failed for {prof.cpu_id} ({rust_target}): {dep_proc.stderr[-1200:]}")
+                hint = f"\nExternal crates not available: {'; '.join(missing_externs)}. Run `cargo build --release` first." if missing_externs else ""
+                raise RuntimeError(f"rustc dependency analysis failed for {prof.cpu_id} ({rust_target}): {dep_proc.stderr[-1200:]}{hint}")
             if not depfile.is_file():
                 raise RuntimeError("rustc produced no dependency provenance")
             dep_text = re.sub(r"\\\r?\n", "", depfile.read_text())
