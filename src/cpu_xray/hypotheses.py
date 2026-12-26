@@ -17,7 +17,7 @@ import subprocess
 from typing import Any, Iterable
 
 from .experiments import _argv, _digest, _name, _save
-from .profiler import run_abba_comparison
+from .profiler import NONREGRESSION_VERDICTS, run_abba_comparison
 from .workload import analyze_workload, import_telemetry
 
 
@@ -373,7 +373,7 @@ def _candidate_evidence(report: dict[str, Any], identity: str) -> dict[str, Any]
         interval = _intervals(result)
         valid = (row.get("parity_passed") is True and row.get("integrity_verified") is True
                  and _hardware(result) and interval is not None
-                 and result.get("verdict") in ("VERIFIED_FASTER", "NEAR_PARITY"))
+                 and result.get("verdict") in NONREGRESSION_VERDICTS)
         if not valid:
             qualified = False
             continue

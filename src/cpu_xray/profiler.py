@@ -481,6 +481,11 @@ def cpu_time_nonregression_gate(result: ABBAResult | None, *, hunt_saw_pmu: bool
     return {"tier": "cpu_time", "passed": not reasons, "min_ratio": floor, "reasons": reasons, **info}
 
 
+# Verdicts a case may have without blocking a matrix candidate; the matrix checks its bounds
+# against the nonregression floor itself. UNCERTAINTY is a gain that was not proven.
+NONREGRESSION_VERDICTS = ("VERIFIED_FASTER", "NEAR_PARITY", "UNCERTAINTY")
+
+
 def accepts_optimization(result: ABBAResult | None, *, parity_passed: bool) -> bool:
     """Check the hardware result. Uncontrolled runs are point-estimate screens only."""
     gate = getattr(result, "hardware_gate", None)

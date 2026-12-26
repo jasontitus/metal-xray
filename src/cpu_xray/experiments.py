@@ -20,7 +20,10 @@ from typing import Any
 from uuid import uuid4
 
 from . import __version__
-from .profiler import _exec_runner, accepts_optimization, normalize_cpu_list, run_abba_comparison, uncertainty_supports_gain
+from .profiler import (
+    NONREGRESSION_VERDICTS, _exec_runner, accepts_optimization, normalize_cpu_list, run_abba_comparison,
+    uncertainty_supports_gain,
+)
 from .work_metrics import normalize_comparison, validate_work
 
 
@@ -243,7 +246,7 @@ def run_experiment_matrix(manifest_path: str | Path, bundle_path: str | Path) ->
             if not (result.ok and result.fixed_work and result.pmu_ok and result.residency_known
                     and result.quiet_for_timing and result.min_pcore_share is not None
                     and 0.9 <= result.min_pcore_share <= 1 and 0 <= result.noise_cv_pct <= 8
-                    and result.verdict in ("VERIFIED_FASTER", "NEAR_PARITY")
+                    and result.verdict in NONREGRESSION_VERDICTS
                     and uncertainty.get("available") is True):
                 return False
             for metric in ("wall", "cycles"):

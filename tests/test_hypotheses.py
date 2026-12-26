@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from cpu_xray.experiments import run_experiment_matrix
 from cpu_xray.hypotheses import (
-    _classify, evaluate_search, load_experiment_history, rank_hypotheses, run_probe_manifest,
+    _candidate_evidence, _classify, evaluate_search, load_experiment_history, rank_hypotheses, run_probe_manifest,
 )
 from cpu_xray.profiler import ABBAResult, ExecSample
 from cpu_xray.workload import analyze_workload, import_telemetry
@@ -482,6 +482,20 @@ class HypothesisTests(unittest.TestCase):
         self.assertEqual(result["confirmed_wins"], 0)
         self.assertEqual(result["false_recommendations"], ["regression"])
         self.assertFalse(result["results"][0]["confirmed_win"])
+
+    def test_unproven_case_is_judged_by_its_bounds(self):
+        _, report = self.experiment()
+        report["manifest"]["cases"].append({**report["manifest"]["cases"][0], "id": "two"})
+        for lower, expected in ((0.995, True), (0.97, False)):
+            with self.subTest(lower=lower):
+                second = copy.deepcopy(report["confirmation"][0])
+                second["case"] = "two"
+                second["measurement"] = {**measurement(1.03, lower=lower).to_dict(), "verdict": "UNCERTAINTY"}
+                rows = [report["confirmation"][0], second]
+                self.assertIs(_candidate_evidence({**report, "confirmation": rows}, "copy")["confirmed_win"], expected)
+                rows[0] = copy.deepcopy(rows[0])
+                rows[0]["measurement"]["verdict"] = "UNCERTAINTY"
+                self.assertFalse(_candidate_evidence({**report, "confirmation": rows}, "copy")["confirmed_win"])
 
     def test_missing_confirmation_uncertainty_cannot_confirm_heldout_win(self):
         path, report = self.experiment()

@@ -157,6 +157,24 @@ class ExperimentTests(unittest.TestCase):
         self.assertIsNone(report["selected_candidate"])
         self.assertEqual(self.run_abba.call_count, 1)
 
+    def test_case_with_an_unproven_gain_does_not_block_a_verified_one(self):
+        self.spec["cases"].append({**self.spec["cases"][0], "id": "unproven"})
+        verified, unproven = measurement(1.2), measurement(1.03, 0.995, "UNCERTAINTY")
+        self.run_abba.side_effect = [verified, unproven] * 2
+        self.assertEqual(self.run_matrix()["accepted_candidate"], "candidate")
+
+    def test_unproven_gain_alone_or_below_the_floor_is_not_accepted(self):
+        self.spec["cases"].append({**self.spec["cases"][0], "id": "unproven"})
+        for name, first, second in (
+                ("alone", measurement(1.05, 1.005, "UNCERTAINTY"), measurement(1.05, 1.005, "UNCERTAINTY")),
+                ("floor", measurement(1.2), measurement(1.03, 0.97, "UNCERTAINTY"))):
+            with self.subTest(name):
+                self.bundle = self.root / name
+                self.run_abba.side_effect = [first, second]
+                report = self.run_matrix()
+                self.assertIsNone(report["selected_candidate"])
+                self.assertEqual(report["confirmation"], [])
+
     def test_wrong_output_is_preserved_and_never_timed(self):
         (self.root / "cand").write_text(f"#!{sys.executable}\nprint('wrong output')\n")
         report = self.run_matrix()
