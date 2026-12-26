@@ -210,6 +210,56 @@ class OptimizationCoordinatorTests(unittest.TestCase):
         self.assertEqual(signal.getsignal(signal.SIGALRM), previous)
         self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
 
+    def test_guard_for_timed_work_interrupts_once_at_the_deadline(self):
+        budget = coordinator._Budget(self.root, self.manifest["budgets"])
+        maximum = self.manifest["budgets"]["iteration_bytes"]
+        previous = signal.getsignal(signal.SIGALRM)
+        started = time.monotonic()
+        with self.assertRaisesRegex(TimeoutError, "time budget exhausted"):
+            with budget.guard(self.root, started + 0.3, maximum, timed_work=True):
+                time.sleep(5)
+        self.assertGreaterEqual(time.monotonic() - started, 0.3)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(signal.getsignal(signal.SIGALRM), previous)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+        with self.assertRaisesRegex(ValueError, "phase byte budget exhausted"):
+            with budget.guard(self.root, time.monotonic() + 5, maximum, timed_work=True):
+                (self.root / "large").write_bytes(b"x" * maximum)
+
+    def test_output_tree_is_not_scanned_while_served_requests_are_timed(self):
+        _, comparisons, response, build, served, _ = self.finalization_fixture()
+        response.update(ok=True, accepted_optimization=True, verdict="SERVED_VERIFIED_FASTER",
+                        evidence_kind="owned_uninstrumented_http")
+        size = coordinator._size
+        phase = None
+        scans = {"build": 0, "served": 0}
+
+        def counted(root):
+            if phase:
+                scans[phase] += 1
+            return size(root)
+
+        def during(name, work):
+            def run(path, output):
+                nonlocal phase
+                phase = name
+                try:
+                    time.sleep(0.3)
+                    self.assertGreater(signal.getitimer(signal.ITIMER_REAL)[0], 0)
+                    return work(path, output)
+                finally:
+                    phase = None
+            return run
+
+        with patch.object(coordinator, "_size", side_effect=counted), \
+                patch.object(coordinator.engine_build, "run_recipe", side_effect=during("build", build)), \
+                patch.object(coordinator.engine_benchmark, "run_served_experiment", side_effect=during("served", served)):
+            report = self.run_coordinator()
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertEqual(len(comparisons), 1)
+        self.assertGreater(scans["build"], 0)  # builds stay under the byte watchdog
+        self.assertEqual(scans["served"], 0)
+
     def test_progress_follows_published_receipts_and_resume_does_not_remeasure(self):
         events = []
 

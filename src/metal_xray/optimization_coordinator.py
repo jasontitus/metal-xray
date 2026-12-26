@@ -599,9 +599,14 @@ class _Budget:
         self.deadline = time.monotonic() + max(0, limits["total_seconds"] - elapsed)
         self.lock = threading.Lock()
 
-    def check(self, directory=None, deadline=None, maximum=None):
-        if time.monotonic() >= min(self.deadline, deadline or self.deadline):
+    def _remaining(self, deadline=None):
+        remaining = min(self.deadline, deadline or self.deadline) - time.monotonic()
+        if remaining <= 0:
             raise TimeoutError("optimization time budget exhausted")
+        return remaining
+
+    def check(self, directory=None, deadline=None, maximum=None):
+        self._remaining(deadline)
         if _size(self.root) > self.limits["total_bytes"] - _RESERVE:
             raise ValueError("optimization total byte budget exhausted")
         if directory is not None and _size(directory) > maximum - _RESERVE:
@@ -619,7 +624,14 @@ class _Budget:
                 stream.write(data)
 
     @contextmanager
-    def guard(self, directory, deadline, maximum):
+    def guard(self, directory, deadline, maximum, *, timed_work=False):
+        """Enforce the budgets while the body runs.
+
+        With timed_work the only interruption is one alarm at the deadline, and the
+        byte budgets are checked before and after the body: the handler runs on the
+        thread that takes the timestamps, so a scan of the output tree would be
+        measured as latency.
+        """
         # POSIX main-thread alarms interrupt blocking native/build APIs. Their
         # owned-process finally blocks run before the exception reaches us.
         if threading.current_thread() is not threading.main_thread():
@@ -633,12 +645,15 @@ class _Budget:
             # Rearm only after it returns: periodic alarms can recursively enter
             # this handler until Python's stack is exhausted.
             signal.setitimer(signal.ITIMER_REAL, 0)
-            self.check(directory, deadline, maximum)
-            signal.setitimer(signal.ITIMER_REAL, 0.05)
+            if not timed_work:
+                self.check(directory, deadline, maximum)
+            remaining = self._remaining(deadline)
+            signal.setitimer(signal.ITIMER_REAL, remaining if timed_work else 0.05)
 
         self.check(directory, deadline, maximum)
+        remaining = self._remaining(deadline)
         signal.signal(signal.SIGALRM, alarm)
-        signal.setitimer(signal.ITIMER_REAL, 0.05)
+        signal.setitimer(signal.ITIMER_REAL, remaining if timed_work else 0.05)
         try:
             yield
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -1582,6 +1597,7 @@ def _finalize(manifest, finalist, directory, budget, *, overlay_source=None):
         benchmark["candidate"] = {"manifest": str(candidate_manifest), "build_receipt": str(build / "build-receipt.json")}
         comparison = directory / "served-manifest.json"
         budget.save(comparison, benchmark)
+    with budget.guard(directory, budget.deadline, manifest["budgets"]["total_bytes"], timed_work=True):
         result = engine_benchmark.run_served_experiment(comparison, directory / "served")
         if _json((directory / "served" / "result.json").read_bytes()) != result:
             raise ValueError("served benchmark receipt differs from actual result")
