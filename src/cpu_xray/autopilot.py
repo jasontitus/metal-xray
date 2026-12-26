@@ -810,7 +810,7 @@ class _ProtectedInputs:
             if not self._backup_intact(rec):
                 raise OSError("the staging backup is missing or was changed")
             assert rec.backup is not None
-            self._make_way(p, st)
+            self._make_way(p, st, rewrite=same_inode)
             try:
                 if not same_inode:
                     raise OSError("not the original file")
@@ -839,31 +839,62 @@ class _ProtectedInputs:
             link.unlink(missing_ok=True)
             raise
 
-    def _make_way(self, p: Path, st: os.stat_result | None) -> None:
-        """Keep a copy of changed contents, and remove whatever a file cannot simply replace."""
+    def _make_way(self, p: Path, st: os.stat_result | None, *, rewrite: bool = False) -> None:
+        """Keep the changed contents, and remove whatever a file cannot simply replace.
+
+        The change may be an edit the user saved during the run, so nothing is thrown away unseen: if it
+        cannot be kept, this raises and the input stays as it is. ``rewrite``: the file itself is written to.
+        """
         if st is None:
             p.parent.mkdir(parents=True, exist_ok=True)
         elif stat.S_ISREG(st.st_mode):
-            # The change may be an edit the user saved during the run: never throw it away unseen.
-            assert self._stage is not None
-            kept = self._stage / f"in_{[*self._backups, *self._links].index(p)}.after"
-            if 0 < st.st_size <= _MAX_PROTECTED_INPUT_COPY_BYTES:
-                try:
-                    shutil.copy2(p, kept)
-                    self._replaced[p] = kept
-                    self._keep.add(kept)
-                except OSError:
-                    kept.unlink(missing_ok=True)
+            if st.st_size:
+                self._keep_replaced(p, rewrite=rewrite)
         elif stat.S_ISDIR(st.st_mode):
-            os.chmod(p, 0o700)
+            os.chmod(p, stat.S_IMODE(st.st_mode) | 0o700)
             for w_root, w_dirs, _ in os.walk(p, topdown=True, followlinks=False):
                 for d_name in w_dirs:
                     dp = Path(w_root) / d_name
                     if not dp.is_symlink():
-                        os.chmod(dp, 0o700)
-            shutil.rmtree(p)
+                        os.chmod(dp, stat.S_IMODE(os.lstat(dp).st_mode) | 0o700)
+            try:
+                os.rmdir(p)
+            except OSError:
+                self._keep_replaced(p, rewrite=False)
+                if os.path.lexists(p):
+                    shutil.rmtree(p)
         else:
             p.unlink()
+
+    def _keep_replaced(self, p: Path, *, rewrite: bool) -> None:
+        if p in self._replaced:
+            return  # an interrupted restore began again: what is there now is half restored
+        assert self._stage is not None
+        kept = self._stage / f"in_{[*self._backups, *self._links].index(p)}.after"
+        self._keep.add(kept)
+        try:
+            if p.is_dir():
+                try:
+                    os.rename(p, kept)
+                except OSError:  # another file system
+                    shutil.rmtree(kept, ignore_errors=True)
+                    shutil.copytree(p, kept, symlinks=True)
+            else:
+                kept.unlink(missing_ok=True)
+                try:
+                    if rewrite:
+                        raise OSError("a link would change with the file")
+                    os.link(p, kept)
+                except OSError:
+                    shutil.copy2(p, kept)
+        except OSError:
+            self._keep.discard(kept)
+            if kept.is_dir():
+                shutil.rmtree(kept, ignore_errors=True)
+            else:
+                kept.unlink(missing_ok=True)
+            raise
+        self._replaced[p] = kept
 
     def _discard_backups(self) -> None:
         if self._stage is None:

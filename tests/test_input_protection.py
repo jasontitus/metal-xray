@@ -154,6 +154,60 @@ class RestoreTests(InputProtectionCase):
         kept = Path(re.search(r"found after the run is kept at (\S+?\.after)", message).group(1))
         self.assertEqual(kept.read_bytes(), b"edited meanwhile")
 
+    def test_restore_begun_twice_keeps_the_edit_not_the_half_restored_file(self):
+        real = autopilot._copy_over
+        calls = []
+
+        def copy_over(src, dst):
+            calls.append(dst)
+            if len(calls) == 1:
+                os.truncate(dst, 3)
+                raise KeyboardInterrupt
+            real(src, dst)
+
+        with mock.patch.object(autopilot, "_copy_over", side_effect=copy_over):
+            with self.assertRaises(KeyboardInterrupt):
+                with _ProtectedInputs([self.input], set()) as guard:
+                    self.input.write_bytes(b"edited meanwhile")
+                    guard.restore_all()
+        self.assertEqual(self.input.read_bytes(), ORIGINAL)
+        self.assertEqual([p.read_bytes() for p in self.guards()[0].glob("*.after")], [b"edited meanwhile"])
+
+    def test_replaced_contents_are_kept_whatever_their_size(self):
+        for replace in (False, True):  # rewritten in place; a new file in its place
+            with self.subTest(replace=replace), \
+                    mock.patch.object(autopilot, "_MAX_PROTECTED_INPUT_COPY_BYTES", len(ORIGINAL)):
+                with _ProtectedInputs([self.input], set()) as guard:
+                    if replace:
+                        self.input.unlink()
+                    self.input.write_bytes(b"edited meanwhile" * 100)
+                    guard.restore_all()
+                self.assertEqual(self.input.read_bytes(), ORIGINAL)
+                kept = Path(re.search(r"kept at (\S+?\.after)", guard.outcome(self.input)).group(1))
+                self.assertEqual(kept.read_bytes(), b"edited meanwhile" * 100)
+
+    def test_change_that_cannot_be_kept_is_not_overwritten(self):
+        real = shutil.copy2
+
+        def copy2(src, dst, **kwargs):
+            if str(dst).endswith(".after"):
+                raise OSError(28, "No space left on device")
+            return real(src, dst, **kwargs)
+
+        with mock.patch.object(autopilot.shutil, "copy2", side_effect=copy2):
+            message = self.hunt_error('printf "edited meanwhile" > "$1"')
+        self.assertIn("could NOT be restored: No space left on device", message)
+        self.assertEqual(self.input.read_bytes(), b"edited meanwhile")
+        backup = Path(re.search(r"backup is kept at (\S+?\.bak)", message).group(1))
+        self.assertEqual(backup.read_bytes(), ORIGINAL)
+
+    def test_directory_in_place_of_an_input_is_kept_with_its_files(self):
+        message = self.hunt_error('rm "$1"; mkdir -p "$1/sub"; printf moved > "$1/sub/f"; chmod 500 "$1/sub"')
+        self.assertIn("was restored", message)
+        self.assertEqual(self.input.read_bytes(), ORIGINAL)
+        kept = Path(re.search(r"kept at (\S+?\.after)", message).group(1))
+        self.assertEqual((kept / "sub" / "f").read_bytes(), b"moved")
+
     def test_interrupted_restore_does_not_delete_the_backup(self):
         with self.assertRaises(KeyboardInterrupt):
             with _ProtectedInputs([self.input], set()):
