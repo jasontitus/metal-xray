@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 from cpu_xray import profiler
+from cpu_xray.autopilot import hunt_command
 
 
 class RunnerCacheFallbackTests(unittest.TestCase):
@@ -85,6 +86,35 @@ class PrivateDirectoryTests(unittest.TestCase):
         self.path.mkdir(mode=0o700)
         with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
             self.assertFalse(profiler.claim_private_dir(self.path))
+
+
+class DefaultSessionDirectoryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.shared = self.root / "cpu-xray-hunts"
+        patcher = mock.patch.object(tempfile, "tempdir", str(self.root))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tool = self.root / "tool"
+        self.tool.write_text("#!/bin/sh\necho done\n")
+        self.tool.chmod(0o755)
+
+    def session_dir(self) -> Path:
+        return Path(hunt_command([str(self.tool)], cwd=self.root, sample_seconds=1)["session_dir"])
+
+    def test_session_is_not_put_where_others_can_replace_its_baseline(self):
+        self.shared.mkdir()
+        self.shared.chmod(0o777)
+        session = self.session_dir()
+        self.assertEqual(list(self.shared.iterdir()), [])
+        self.assertTrue((session / "baseline" / "tool").is_file())
+        self.assertEqual(session.parent.stat().st_mode & 0o077, 0)
+
+    def test_usual_directory(self):
+        self.assertEqual(self.session_dir().parent, self.shared)
+        self.assertEqual(self.shared.stat().st_mode & 0o022, 0)
 
 
 if __name__ == "__main__":

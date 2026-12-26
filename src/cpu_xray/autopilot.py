@@ -56,6 +56,7 @@ from .ir_asm_analyzer import analyze_source_function
 from .profiler import (
     ABBAResult,
     CPU_TIME_TIER_MIN_ROUNDS,
+    claim_private_dir,
     describe_cpu_time_evidence,
     describe_cpu_time_gate,
     _exec_runner,
@@ -2529,7 +2530,11 @@ def hunt_command(
 
     if output is None:
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        base_out = Path(tempfile.gettempdir()) / "cpu-xray-hunts" / f"{invoked_name}-{stamp}"
+        hunts = Path(tempfile.gettempdir()) / "cpu-xray-hunts"
+        # A session holds the baseline that `iterate` and `confirm` execute.
+        if not claim_private_dir(hunts):
+            hunts = Path(tempfile.mkdtemp(prefix="cpu-xray-hunts-"))
+        base_out = hunts / f"{invoked_name}-{stamp}"
         session_dir = base_out.resolve()
         suffix_n = 1
         while session_dir.exists():
