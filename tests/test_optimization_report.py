@@ -385,6 +385,34 @@ class PRDossierExportTests(unittest.TestCase):
             self.assertNotIn("mysecret123", written)
             self.assertEqual(summarize(eng)["engines"][0]["errors"], [leak])  # The local summary keeps the path.
 
+    def test_exported_errors_hide_common_secrets_disks_and_host_names(self):
+        token = "hf_" + "a1B2" * 6
+        cases = {
+            "env OPENAI_API_KEY=topsecret failed": "env OPENAI_API_KEY=[REDACTED] failed",
+            '{"api_key": "topsecret", "status": 401}': '{"api_key:[REDACTED], "status": 401}',
+            "argv ['--api-key', 'topsecret', '--port', '80']": "argv ['--api-key [REDACTED]', '--port', '80']",
+            "serve --api-key topsecret --port 80": "serve --api-key [REDACTED] --port 80",
+            f"download with {token}": "download with [REDACTED]",
+            "github_pat_topsecret": "[REDACTED]",
+            "Authorization: Basic topsecret": "Authorization: Basic [REDACTED]",
+            "GET https://alice:topsecret@example.org/x": "GET https://[REDACTED]@example.org/x",
+            "missing /Volumes/Alice SSD/run/step.log": "missing /Volumes/[REDACTED]/run/step.log",
+            "ssh alice@alices-mini.local: refused": "ssh [REDACTED].local: refused",
+        }
+        # What a reader needs stays.
+        for text in ("KeyError: 'api_key'", "--api-key-env NAME", "max_tokens: 12, token_ids=3", "hf_hub_download failed",
+                     "engine recipe step failed (1): ~/.local/bin/x", "http://127.0.0.1:8080/v1: 503"):
+            cases[text] = text
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = Path(tmp) / "failed"
+            _make_engine_dir(eng, with_served=False)
+            terminal = json.loads((eng / "optimization.json").read_text())
+            terminal.update(ok=False, verdict="EVIDENCE_FAILED", errors=list(cases))
+            (eng / "optimization.json").write_text(json.dumps(terminal))
+            export_pr_dossier(eng, Path(tmp) / "out")
+            exported = json.loads((Path(tmp) / "out" / "dossier.json").read_text())["summary"]["errors"]
+        self.assertEqual(dict(zip(cases, exported)), cases)
+
     def test_campaign_export_writes_per_engine_subdirs_and_top_dossier(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

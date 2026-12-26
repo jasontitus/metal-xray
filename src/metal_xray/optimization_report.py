@@ -31,14 +31,24 @@ _LOG_ALLOWLIST = (
     "<- ",
 )
 
+_SECRET_NAME = r"(?:api|admin|access|auth|secret|hf|github)[_-]?(?:key|token)|client[_-]?secret|password|passwd"
+
 _REDACT_PATTERNS = (
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"), "Bearer [REDACTED]"),
+    (re.compile(r"(?i)\b(Authorization)[\"']?\s*([=:])\s*[\"']?Basic\s+[A-Za-z0-9+/=]+"), r"\1\2 Basic [REDACTED]"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]+"), "[REDACTED]"),
-    (re.compile(r"\bgh[opsu]_[A-Za-z0-9_]+"), "[REDACTED]"),
-    (re.compile(r'''(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key)\s*([=:])\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;\"']+)'''),
+    (re.compile(r"\b(?:gh[oprsu]|github_pat)_[A-Za-z0-9_]+"), "[REDACTED]"),
+    (re.compile(r"\bhf_[A-Za-z0-9]{20,}"), "[REDACTED]"),
+    # Also OPENAI_API_KEY=..., {"api_key": "..."} and the argument after --api-key, alone or in a printed argv.
+    (re.compile(r"""(?i)(?<![A-Za-z0-9])(%s)["']?\s*([=:])\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;"']+)""" % _SECRET_NAME),
      r"\1\2[REDACTED]"),
+    (re.compile(r"""(?i)(--(?:%s))(?:["']\s*,\s*["']|\s+["']?)(?!-)[^\s,;"']+""" % _SECRET_NAME), r"\1 [REDACTED]"),
+    (re.compile(r"(://)[^/\s:@\"']+:[^/\s@\"']+@"), r"\1[REDACTED]@"),
     (re.compile(r"/Users/[^/\s\"']+"), "/Users/[REDACTED]"),
     (re.compile(r"/home/[^/\s\"']+"), "/home/[REDACTED]"),
+    # The name of a disk can hold spaces; Bonjour host names usually hold the name of the owner.
+    (re.compile(r"/Volumes/[^/\s\"']+(?:(?: [^/\s\"']+){0,3}(?=/))?"), "/Volumes/[REDACTED]"),
+    (re.compile(r"(?<![\w.-])(?:[\w.-]{1,64}@)?[A-Za-z0-9-]{1,63}\.local(?![\w-]|\.\w)"), "[REDACTED].local"),
 )
 
 
