@@ -188,6 +188,21 @@ Total number in stack:
         few = self.inline_report(SAMPLE.replace("compute (in bench) + 0", "compute  (in bench) + 0  [0x100000010]"), {})
         self.assertFalse([w for w in few.warnings if w.startswith("INLINE_NAMES_PARTIAL")])
 
+    def test_inlined_loop_still_counts_for_the_function_around_it(self):
+        sample = """
+Call graph:
+    100 main  (in bench) + 4  [0x100000004]
+      60 encode  (in bench) + 20  [0x100000010]  enc.c:50
+      40 encode  (in bench) + 48  [0x100000020]  enc.c:60
+Total number in stack:
+"""
+        report = self.inline_report(sample, {
+            "0x100000010": ["hash (in bench) (hash.h:7)", "encode (in bench) (enc.c:50)"],
+            "0x100000020": ["encode (in bench) (enc.c:60)"]})
+        self.assertEqual({h.symbol: (h.exclusive_pct, h.inclusive_pct) for h in report.hotspots},
+                         {"hash": (60.0, 60.0), "encode": (40.0, 100.0)})
+
+    # The next graph is made up: runs on a real Mac had no line with both samples of its own and callees.
     def test_inlined_function_does_not_take_over_the_callees(self):
         sample = """
 Call graph:
@@ -205,7 +220,8 @@ Total number in stack:
         self.assertEqual((rows["hash"].source_location, rows["write_block"].source_location), ("hash.h:7", "enc.c:81"))
 
     def test_call_graph_of_a_real_sample_run(self):
-        # `sample` and `atos -i` of macOS 15.8 on a small C program (tests/test_macos_tools.py), shortened.
+        # Copied from a run of tests/test_macos_tools.py on macOS 15.8.3; only the thread number and the name of the
+        # program are changed. That run did not ask atos about 0x100138720, so its answer is not known.
         sample = """
 Call graph:
     714 Thread_1   DispatchQueue_1: com.apple.main-thread  (serial)
@@ -214,23 +230,39 @@ Call graph:
         + 74 encode_outer  (in bench) + 20  [0x10013861c]  mixed.c:35
         + 73 encode_outer  (in bench) + 32  [0x100138628]  mixed.c:36
         +   73 write_outline  (in bench) + 16  [0x10013875c]  mixed.c:31
+        141 main  (in bench) + 184  [0x100138560]  mixed.c:90
+        + 72 pair_outer  (in bench) + 32  [0x100138660]  mixed.c:48
+        + 69 pair_outer  (in bench) + 24  [0x100138658]  mixed.c:47
         140 main  (in bench) + 200  [0x100138570]  mixed.c:91
         + 140 line_outer  (in bench) + 24,36  [0x100138694,0x1001386a0]  mixed.c:59
-        427 main  (in bench) + 232  [0x100138590]  mixed.c:93
-          427 hash_outer  (in bench) + 44,48,...  [0x10013871c,0x100138720,...]  mixed.c:82
+        139 main  (in bench) + 216  [0x100138580]  mixed.c:92
+        + 70 beside_outer  (in bench) + 36  [0x1001386dc]  mixed.c:70
+        + ! 70 beside_call  (in bench) + 16  [0x100138780]  mixed.c:66
+        + 69 beside_outer  (in bench) + 20  [0x1001386cc]  mixed.c:70
+        79 main  (in bench) + 232  [0x100138590]  mixed.c:93
+        + 79 hash_outer  (in bench) + 44,48,...  [0x10013871c,0x100138720,...]  mixed.c:82
+        68 main  (in bench) + 152  [0x100138540]  mixed.c:88
+          68 scan_outer  (in bench) + 16  [0x1001385f0]  mixed.c:24
 Total number in stack (recursive counted multiple, when >=5):
 """
         report = self.inline_report(sample, {
             "0x100138694": ["line_first (in bench) (mixed.c:51)", "line_outer (in bench) (mixed.c:59)"],
             "0x1001386a0": ["line_second (in bench) (mixed.c:55)", "line_outer (in bench) (mixed.c:59)"],
             "0x10013871c": ["hash_helper (in bench) (mixed.c:74)", "hash_outer (in bench) (mixed.c:82)"],
-            "0x100138720": ["hash_helper (in bench) (mixed.c:75)", "hash_outer (in bench) (mixed.c:82)"],
             "0x10013861c": ["encode_helper (in bench) (mixed.c:27)", "encode_outer (in bench) (mixed.c:35)"],
-            "0x10013875c": ["write_outline (in bench) (mixed.c:31)"]})
+            "0x10013875c": ["write_outline (in bench) (mixed.c:31)"],
+            "0x100138660": ["pair_second (in bench) (mixed.c:43)", "pair_outer (in bench) (mixed.c:48)"],
+            "0x100138780": ["beside_call (in bench) (mixed.c:66)"],
+            "0x100138658": ["pair_first (in bench) (mixed.c:39)", "pair_outer (in bench) (mixed.c:47)"],
+            "0x1001386cc": ["beside_helper (in bench) (mixed.c:62)", "beside_outer (in bench) (mixed.c:70)"],
+            "0x1001385f0": ["scan_helper (in bench) (mixed.c:20)", "scan_outer (in bench) (mixed.c:24)"]})
         self.assertEqual(
-            [(h.symbol, h.exclusive_weight, h.probable_pct, h.top_caller) for h in report.hotspots],
-            [("hash_helper", 427, 59.8, "hash_outer"), ("line_outer", 140, 0, "main"),
-             ("encode_helper", 74, 0, "encode_outer"), ("write_outline", 73, 0, "encode_outer")])
+            {h.symbol: (h.exclusive_weight, h.probable_pct, h.top_caller) for h in report.hotspots},
+            {"line_outer": (140, 0, "main"), "hash_helper": (79, 11.06, "hash_outer"),
+             "encode_helper": (74, 0, "encode_outer"), "write_outline": (73, 0, "encode_outer"),
+             "pair_second": (72, 0, "pair_outer"), "pair_first": (69, 0, "pair_outer"),
+             "beside_call": (70, 0, "beside_outer"), "beside_helper": (69, 0, "beside_outer"),
+             "scan_helper": (68, 0, "scan_outer")})
         warning, = [w for w in report.warnings if w.startswith("INLINE_NAMES_PROBABLE")]
         self.assertIn("hash_helper", warning)
         self.assertNotIn("encode_helper", warning)
@@ -239,7 +271,7 @@ Total number in stack (recursive counted multiple, when >=5):
         with patch("cpu_xray.cli.discover_hotspots_live", return_value=report), redirect_stdout(output):
             self.assertEqual(cli.main(["discover", "--", "bench"]), 0)
         text = output.getvalue()
-        self.assertIn("`hash_helper`<br>probable: up to 59.8% may belong", text)
+        self.assertIn("`hash_helper`<br>probable: up to 11.1% may belong", text)
         self.assertEqual(text.count("<br>probable"), 1)
 
     def test_merged_line_with_callees_keeps_them_and_moves_only_its_own_samples(self):
