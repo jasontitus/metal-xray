@@ -1,10 +1,13 @@
 """Sampling windows and whole-workload leverage must remain honest."""
+from contextlib import redirect_stdout
+import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from cpu_xray import cli
 from cpu_xray.hotspot import discover_hotspots_live, parse_macos_sample_output
 
 
@@ -76,12 +79,29 @@ Total number in stack:
 
     def test_merged_addresses_are_not_credited_to_one_inlined_helper(self):
         chains = {"0x100000008": self.helper, "0x10000000c": self.tail}
-        for addresses in ("0x100000008,0x10000000c", "0x100000008,...", "0x100000008,0x1000000ff"):
+        for addresses in ("0x100000008,0x10000000c", "0x100000008,0x10000000c,..."):
             with self.subTest(addresses=addresses):
                 rows = self.merged_leaf(addresses, chains)
                 self.assertNotIn("helper", rows)
                 self.assertEqual(rows["outer"].exclusive_pct, 80)
                 self.assertEqual(rows["outer"].source_location, "bench.c:31")
+                self.assertEqual(rows["outer"].probable_pct, 0)
+
+    def test_helper_with_unknown_addresses_is_named_as_probable(self):
+        chains = {"0x100000008": self.helper}
+        for addresses in ("0x100000008,...", "0x100000008,0x1000000ff", "0x1000000ff,0x100000008"):
+            with self.subTest(addresses=addresses):
+                rows = self.merged_leaf(addresses, chains)
+                self.assertNotIn("outer", rows)
+                self.assertEqual((rows["helper"].exclusive_pct, rows["helper"].probable_pct), (80, 80))
+                self.assertEqual(rows["helper"].top_caller, "outer")
+                self.assertEqual(rows["other"].probable_pct, 0)
+
+    def test_code_inlined_into_the_helper_belongs_to_it(self):
+        nested = ["rotate (in bench) (bits.h:3)", *self.helper]
+        rows = self.merged_leaf("0x100000008,0x10000000c", {"0x100000008": nested, "0x10000000c": self.helper})
+        self.assertEqual((rows["helper"].exclusive_pct, rows["helper"].probable_pct), (80, 0))
+        self.assertEqual((rows["helper"].top_caller, rows["helper"].source_location), ("outer", "bench.c:7"))
 
     def test_leaf_inside_one_inlined_helper_is_still_named_after_it(self):
         same = ["helper (in bench) (bench.c:8)", "outer (in bench) (bench.c:32)"]
@@ -90,6 +110,7 @@ Total number in stack:
             with self.subTest(addresses=addresses):
                 row = self.merged_leaf(addresses, chains)["helper"]
                 self.assertEqual((row.exclusive_pct, row.source_location, row.top_caller), (80, "bench.c:7", "outer"))
+                self.assertEqual(row.probable_pct, 0)
 
     def test_macos_stdin_reopened_for_profile_and_sample(self):
         with TemporaryDirectory() as d:
@@ -182,6 +203,44 @@ Total number in stack:
         self.assertEqual({name: (h.exclusive_pct, h.inclusive_pct, h.top_caller) for name, h in rows.items()},
                          {"write_block": (70.0, 70.0, "encode"), "hash": (30.0, 30.0, "encode")})
         self.assertEqual((rows["hash"].source_location, rows["write_block"].source_location), ("hash.h:7", "enc.c:81"))
+
+    def test_call_graph_of_a_real_sample_run(self):
+        # `sample` and `atos -i` of macOS 15.8 on a small C program (tests/test_macos_tools.py), shortened.
+        sample = """
+Call graph:
+    714 Thread_1   DispatchQueue_1: com.apple.main-thread  (serial)
+      714 start  (in dyld) + 6076  [0x187dbab98]
+        147 main  (in bench) + 168  [0x100138550]  mixed.c:89
+        + 74 encode_outer  (in bench) + 20  [0x10013861c]  mixed.c:35
+        + 73 encode_outer  (in bench) + 32  [0x100138628]  mixed.c:36
+        +   73 write_outline  (in bench) + 16  [0x10013875c]  mixed.c:31
+        140 main  (in bench) + 200  [0x100138570]  mixed.c:91
+        + 140 line_outer  (in bench) + 24,36  [0x100138694,0x1001386a0]  mixed.c:59
+        427 main  (in bench) + 232  [0x100138590]  mixed.c:93
+          427 hash_outer  (in bench) + 44,48,...  [0x10013871c,0x100138720,...]  mixed.c:82
+Total number in stack (recursive counted multiple, when >=5):
+"""
+        report = self.inline_report(sample, {
+            "0x100138694": ["line_first (in bench) (mixed.c:51)", "line_outer (in bench) (mixed.c:59)"],
+            "0x1001386a0": ["line_second (in bench) (mixed.c:55)", "line_outer (in bench) (mixed.c:59)"],
+            "0x10013871c": ["hash_helper (in bench) (mixed.c:74)", "hash_outer (in bench) (mixed.c:82)"],
+            "0x100138720": ["hash_helper (in bench) (mixed.c:75)", "hash_outer (in bench) (mixed.c:82)"],
+            "0x10013861c": ["encode_helper (in bench) (mixed.c:27)", "encode_outer (in bench) (mixed.c:35)"],
+            "0x10013875c": ["write_outline (in bench) (mixed.c:31)"]})
+        self.assertEqual(
+            [(h.symbol, h.exclusive_weight, h.probable_pct, h.top_caller) for h in report.hotspots],
+            [("hash_helper", 427, 59.8, "hash_outer"), ("line_outer", 140, 0, "main"),
+             ("encode_helper", 74, 0, "encode_outer"), ("write_outline", 73, 0, "encode_outer")])
+        warning, = [w for w in report.warnings if w.startswith("INLINE_NAMES_PROBABLE")]
+        self.assertIn("hash_helper", warning)
+        self.assertNotIn("encode_helper", warning)
+
+        output = io.StringIO()
+        with patch("cpu_xray.cli.discover_hotspots_live", return_value=report), redirect_stdout(output):
+            self.assertEqual(cli.main(["discover", "--", "bench"]), 0)
+        text = output.getvalue()
+        self.assertIn("`hash_helper`<br>probable: up to 59.8% may belong", text)
+        self.assertEqual(text.count("<br>probable"), 1)
 
     def test_merged_line_with_callees_keeps_them_and_moves_only_its_own_samples(self):
         sample = """

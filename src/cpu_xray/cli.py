@@ -285,6 +285,8 @@ def cmd_discover(args: argparse.Namespace) -> int:
         label = "<br>running: " if getattr(h, "symbol", "").startswith("py::") else "<br>incl. inlined "
         via = (label + ", ".join(f"`{item['function']}` {item['exclusive_pct']:.1f}%"
                                  for item in helpers[:2])) if helpers else ""
+        if getattr(h, "probable_pct", 0):
+            via += f"<br>probable: up to {h.probable_pct:.1f}% may belong to the function around it"
         lines.append(
             f"| {h.rank} | {h.exclusive_pct:.1f}% | {h.inclusive_pct:.1f}% | "
             f"{amdahl} ({ceiling}) | `{h.demangled}`{via} | `{loc}` | `{h.top_caller}` |"

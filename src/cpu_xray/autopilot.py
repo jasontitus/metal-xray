@@ -1767,8 +1767,9 @@ def _render_turn1_brief(session: dict[str, Any]) -> str:
         lines.append("|---:|---|---|---:|---:|---|---|")
         for idx, h in enumerate(session["hotspots"][:8], start=1):
             loc = h.get("source_location") or "?"
+            note = f" (probable: {h['probable_pct']:.1f}%)" if h.get("probable_pct") else ""
             lines.append(
-                f"| {idx} | `{h['function']}` | `{h.get('binary') or '?'}` | {h['exclusive_pct']:.1f}% | "
+                f"| {idx} | `{h['function']}`{note} | `{h.get('binary') or '?'}` | {h['exclusive_pct']:.1f}% | "
                 f"{_fmt_factor(h.get('amdahl_speedup_if_2_0x'))} | `{loc}` | `{h.get('top_caller') or '?'}` |"
             )
     else:
@@ -3009,6 +3010,7 @@ def hunt_command(
                 "binary": h.binary,
                 "exclusive_pct": h.exclusive_pct,
                 "inclusive_pct": h.inclusive_pct,
+                "probable_pct": h.probable_pct,
                 "top_caller": h.top_caller,
                 "amdahl_speedup_if_2_0x": h.amdahl_speedup_if_2_0x,
                 "amdahl_max_ceiling": h.amdahl_max_ceiling,

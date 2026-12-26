@@ -224,6 +224,9 @@ class HotspotEntry:
     amdahl_max_ceiling: float | None = 1.0
     # The file of `source_location` as debug info records it, with its directory.
     source_path: str | None = None
+    # The part of exclusive_pct that is probably, but not provably, in this inlined function: macOS `sample`
+    # does not name every address, so some of these samples may belong to the function around it.
+    probable_pct: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -256,30 +259,31 @@ def _name_inlined_leaves(nodes: list[dict[str, Any]], binary: Path, load_addr: s
     """Give a node's own samples to the function inlined at its sampled address; return warnings.
 
     Only the own samples move, to a new node below the enclosing function: its
-    callees and its inclusive count stay with it. `sample` can merge several
-    addresses of one function into a single node and does not say how many
-    samples each had. The samples of such a node move only when all of its
-    addresses are in the same inlined function; otherwise they stay with the
-    physical function, located at that function's own source line.
+    callees and its inclusive count stay with it. `sample` merges sampled
+    addresses of one source line into a single node, names some of them, and does
+    not say how many samples each had. The samples stay with the physical function
+    if two of the addresses have no inlined function in common. If not every
+    address is known, the inlined function is only probable, and is marked so.
     """
     leaves = [(idx, n) for idx, n in enumerate(nodes)
               if n["count"] > n["children_sum"] and n["bin"] == binary.name and n["addrs"]]
     weight: collections.Counter[str] = collections.Counter()
     for _, n in leaves:
-        # A list that `sample` cut short is only located, by its first address.
-        n["lookups"] = n["addrs"][:1] if n["more_addrs"] else list(dict.fromkeys(n["addrs"]))
+        n["lookups"] = list(dict.fromkeys(n["addrs"]))
         for addr in n["lookups"]:
             weight[addr] += n["count"] - n["children_sum"]
     # One atos call per address, as the output does not mark where the next one begins: only the hottest get one.
     addresses = sorted(weight, key=lambda addr: (-weight[addr], addr))
     warnings = []
     skipped = set(addresses[_MAX_INLINE_LOOKUPS:])
-    if skipped:
-        own = [(n["count"] - n["children_sum"], n["lookups"]) for _, n in leaves]
-        share = 100.0 * sum(w for w, addrs in own if skipped.intersection(addrs)) / sum(w for w, _ in own)
+    unnamed = [n for _, n in leaves if skipped.issuperset(n["lookups"])]
+    if unnamed:
+        share = 100.0 * sum(n["count"] - n["children_sum"] for n in unnamed) / sum(
+            n["count"] - n["children_sum"] for _, n in leaves)
+        colder = {addr for n in unnamed for addr in n["lookups"]}
         warnings.append(
             f"INLINE_NAMES_PARTIAL: inlined functions were looked up for the {_MAX_INLINE_LOOKUPS} hottest "
-            f"addresses only; {share:.1f}% of the samples in {binary.name}, at {len(skipped)} colder "
+            f"addresses only; {share:.1f}% of the samples in {binary.name}, at {len(colder)} colder "
             "addresses, may be shown under the enclosing function.")
     chains: dict[str, list[tuple[str, str]]] = {}
     try:
@@ -299,19 +303,23 @@ def _name_inlined_leaves(nodes: list[dict[str, Any]], binary: Path, load_addr: s
         found = [chains[addr] for addr in n["lookups"] if addr in chains]
         if not found:
             continue
-        name, location = found[0][0]
-        same = not n["more_addrs"] and len(found) == len(n["lookups"]) and all(c[0][0] == name for c in found)
-        if same and all(len(chain) > 1 for chain in found):
+        # The innermost function that holds every known address; code inlined into a helper is part of the helper.
+        shared = len(os.path.commonprefix([[fn for fn, _ in reversed(chain)] for chain in found]))
+        frame = len(found[0]) - shared
+        caller = found[0][frame + 1][0] if shared > 1 else None
+        if shared == 1 and len({chain[0][0] for chain in found}) == 1 and all(len(chain) > 1 for chain in found):
+            frame = 0  # one helper, inlined in several places
+        if frame < len(found[0]) - 1:
+            name, location = found[0][frame]
             own_samples = n["count"] - n["children_sum"]
-            callers = {chain[1][0] for chain in found}
             nodes.append({**n, "count": own_samples, "children_sum": 0.0, "parent_idx": idx,
-                          "sym": name, "loc": location or n["loc"],
-                          "inlined_into": callers.pop() if len(callers) == 1 else None})
+                          "sym": name, "loc": location or n["loc"], "inlined_into": caller,
+                          "probable": n["more_addrs"] or len(found) < len(n["lookups"])})
             n["children_sum"] += own_samples
-        elif same:
-            n["sym"], n["loc"] = name, location or n["loc"]
-        elif len(found[0]) > 1:
-            n["loc"] = found[0][-1][1]  # the first address is in an inlined callee
+        elif all(len(chain) == 1 for chain in found):
+            n["sym"], n["loc"] = found[0][0][0], found[0][0][1] or n["loc"]
+        else:
+            n["loc"] = found[0][-1][1]  # the first address can be in an inlined callee
     return warnings
 
 
@@ -387,6 +395,7 @@ def parse_macos_sample_output(
 
     excl = collections.Counter()
     incl = collections.Counter()
+    probable: collections.Counter[str] = collections.Counter()
     sym_bin: dict[str, str] = {}
     sym_loc: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     sym_off: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
@@ -420,6 +429,8 @@ def parse_macos_sample_output(
 
         if self_w > 0:
             excl[sym] += self_w
+            if node.get("probable"):
+                probable[sym] += self_w
             if node["loc"] and not node["loc"].endswith(":0"):
                 sym_loc[sym][node["loc"]] += self_w
             if node["offsets"]:
@@ -473,11 +484,20 @@ def parse_macos_sample_output(
                     {"function": helper, "exclusive_pct": round(weight / denom * 100.0, 2)}
                     for helper, weight in helpers[sym].most_common(8)
                 ],
+                probable_pct=round(probable[sym] / denom * 100.0, 2),
                 amdahl_speedup_if_1_5x=s15,
                 amdahl_speedup_if_2_0x=s20,
                 amdahl_max_ceiling=smax,
             )
         )
+
+    marked = [e for e in entries if e.probable_pct]
+    if marked:
+        warnings.append(
+            "INLINE_NAMES_PROBABLE: `sample` did not name every address, or not every one could be looked up. The known "
+            "ones are in the inlined function, but part of these samples may belong to the function around it: "
+            + ", ".join(f"{e.bare_name} (up to {e.probable_pct:.1f}%)" for e in marked[:5])
+            + (f" and {len(marked) - 5} more." if len(marked) > 5 else "."))
 
     return HotspotReport(
         mode="live_sample",
