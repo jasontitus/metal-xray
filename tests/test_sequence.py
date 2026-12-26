@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -437,6 +438,29 @@ class SequenceTests(unittest.TestCase):
             cf_res = sequence.replay_sequence(bundle, [self.src / "stream_codec.c"], control=True)
         self.assertFalse(cf_res.ok)
         self.assertEqual(cf_res.bug_category, "CONTROL_FAILED")
+
+    def test_calibration_does_not_count_process_startup_as_replay_time(self):
+        def calibrate(startup_ms, rep_ms, *, hiccup_run=None, returncode=0):
+            clock, calls = [0.0], []
+
+            def run(command, **kwargs):
+                calls.append(int(command[-1]))
+                clock[0] += (startup_ms + calls[-1] * rep_ms + (60 if len(calls) == hiccup_run else 0)) / 1000
+                return subprocess.CompletedProcess(command, returncode)
+
+            with patch.object(sequence.subprocess, "run", side_effect=run), \
+                    patch.object(sequence.time, "monotonic", side_effect=lambda: clock[0]):
+                return sequence._calibrate_reps(Path("replay"), Path("inputs"), 60.0, {})
+
+        for startup_ms, rep_ms, hiccup_run in ((2, 0.005, None), (2, 0.005, 1), (2, 0.005, 4), (30, 0.5, None),
+                                               (2, 0.0001, None), (0, 1, None), (5, 90, None), (5, 700, None)):
+            with self.subTest(startup_ms=startup_ms, rep_ms=rep_ms, hiccup_run=hiccup_run):
+                reps, share = calibrate(startup_ms, rep_ms, hiccup_run=hiccup_run)
+                replay = max(200, rep_ms)
+                self.assertAlmostEqual(reps * rep_ms, replay, delta=0.12 * replay)
+                self.assertAlmostEqual(share, startup_ms / (startup_ms + reps * rep_ms), places=3)
+        self.assertEqual(calibrate(2, 0.005, returncode=1), (1, None))
+        self.assertEqual(calibrate(0, 0), (sequence._MAX_CALIBRATED_REPS, None))
 
     def test_adversarial_stdout_spoof_early_exit_cast_expr_and_toctou_defenses(self):
         # 1. Noisy stdout without trailing newline does NOT corrupt the private evidence FD.

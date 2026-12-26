@@ -1273,22 +1273,53 @@ def _reverify_staged_inputs(staged_records: dict[str, tuple[Path, str, int]]) ->
             raise ValueError("staged input modified during timed ABBA execution: " + rel)
 
 
-def _calibrate_reps(binary: Path, staged_root: Path, timeout: float, env: dict[str, str]) -> int:
-    """Measure one untimed rep to pick reps targeting ~200 ms of actual kernel work."""
-    t0 = time.monotonic()
-    try:
-        proc = subprocess.run(
-            [str(binary), "iters", str(staged_root), "1"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=min(timeout, 15.0), env=env,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return 1
-    dt_ms = (time.monotonic() - t0) * 1000.0
-    if proc.returncode != 0 or dt_ms <= 0:
-        return 1
-    # Target ~200 ms per ABBA child so fixed process/fread startup stays < ~2%.
-    return max(1, min(100000, int(round(200.0 / max(dt_ms, 0.05)))))
+_TARGET_CHILD_MS = 200.0
+_MAX_CALIBRATED_REPS = 10_000_000
+
+
+def _calibrate_reps(binary: Path, staged_root: Path, timeout: float, env: dict[str, str]) -> tuple[int, float | None]:
+    """Pick reps for ~200 ms of replay per child, and estimate the startup share of that child.
+
+    Startup (exec, loading, reading inputs) is in every child, so the time of a
+    rep comes from the difference between two rep counts. The share is None
+    if the calibration failed.
+    """
+    def child_ms(reps: int) -> float | None:
+        # The fastest of up to three runs, so that one interrupted run does not look like work.
+        times: list[float] = []
+        while len(times) < 3 and sum(times) < 500.0:
+            t0 = time.monotonic()
+            try:
+                proc = subprocess.run(
+                    [str(binary), "iters", str(staged_root), str(reps)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=min(timeout, 15.0), env=env,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if proc.returncode != 0:
+                return None
+            times.append((time.monotonic() - t0) * 1000.0)
+        return min(times)
+
+    single = child_ms(1)
+    if single is None:
+        return 1, None
+    reps = 2
+    while True:
+        total = child_ms(reps)
+        if total is None:
+            return 1, None
+        replay = total - single
+        if replay >= _TARGET_CHILD_MS / 10 or reps >= _MAX_CALIBRATED_REPS:
+            break
+        reps = min(reps * 8, _MAX_CALIBRATED_REPS)
+    if replay <= 0:
+        return _MAX_CALIBRATED_REPS, None
+    per_rep = replay / (reps - 1)
+    chosen = max(1, min(_MAX_CALIBRATED_REPS, int(round(_TARGET_CHILD_MS / per_rep))))
+    startup = max(0.0, single - per_rep)
+    return chosen, startup / (startup + chosen * per_rep)
 
 
 def _seal_bundle(destination: Path, sequence: dict[str, Any], root: Path,
@@ -1679,7 +1710,17 @@ def replay_sequence(bundle: str | Path, sources: list[str | Path], *,
 
         staged_root = workspace / "staged_inputs"
         staged_records = _stage_verified_inputs(sequence, root, staged_root)
-        chosen_reps = reps if reps is not None else _calibrate_reps(base_bin, staged_root, timeout, exec_env)
+        chosen_reps = reps
+        if chosen_reps is None:
+            chosen_reps, startup_share = _calibrate_reps(base_bin, staged_root, timeout, exec_env)
+            if startup_share is None:
+                limitations.append(
+                    f"Rep calibration failed; each timed child runs {chosen_reps} rep(s) and may be mostly process "
+                    "startup, which pulls ratios toward 1. Set --reps.")
+            elif startup_share > 0.02:
+                limitations.append(
+                    f"About {100 * startup_share:.0f}% of each timed baseline child is process startup and input "
+                    "loading, which pulls ratios toward 1. Raise --reps to reduce it.")
 
         if not candidate_sources:
             if prov_fp is not None:
