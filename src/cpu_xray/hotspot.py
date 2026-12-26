@@ -357,15 +357,21 @@ def parse_macos_sample_output(
                                     caller_inl = cm.group("fn").strip()
                             if im:
                                 addr_to_inline[addr] = (im.group("fn").strip(), im.group("loc") or "", caller_inl)
-                    for n in nodes:
-                        if (n["count"] - n["children_sum"]) > 0 and n["first_addr"] in addr_to_inline:
+                    for idx, n in enumerate(list(nodes)):
+                        self_w = n["count"] - n["children_sum"]
+                        if self_w > 0 and n["first_addr"] in addr_to_inline:
                             inl_fn, inl_loc, inl_caller = addr_to_inline[n["first_addr"]]
                             if inl_fn and not inl_fn.startswith("0x"):
-                                n["sym"] = inl_fn
-                                if inl_loc:
-                                    n["loc"] = inl_loc
                                 if inl_caller:
-                                    n["inlined_into"] = inl_caller
+                                    # Only the node's own samples are in the inlined function; its callees
+                                    # and its inclusive count stay with the enclosing one.
+                                    nodes.append({**n, "count": self_w, "children_sum": 0.0, "parent_idx": idx,
+                                                  "sym": inl_fn, "loc": inl_loc or n["loc"],
+                                                  "inlined_into": inl_caller})
+                                    n["children_sum"] += self_w
+                                else:
+                                    n["sym"] = inl_fn
+                                    n["loc"] = inl_loc or n["loc"]
             except Exception:
                 pass
 

@@ -125,6 +125,22 @@ class TestSampling(unittest.TestCase):
         few = self.inline_report(SAMPLE.replace("compute (in bench) + 0", "compute  (in bench) + 0  [0x100000010]"), {})
         self.assertFalse([w for w in few.warnings if w.startswith("INLINE_NAMES_PARTIAL")])
 
+    def test_inlined_function_does_not_take_over_the_callees(self):
+        sample = """
+Call graph:
+    100 main  (in bench) + 4  [0x100000004]
+      100 encode  (in bench) + 8  [0x100000010]  enc.c:50
+        70 write_block  (in bench) + 0  [0x100000020]  enc.c:80
+Total number in stack:
+"""
+        report = self.inline_report(sample, {
+            "0x100000010": ["hash (in bench) (hash.h:7)", "encode (in bench) (enc.c:51)", "main (in bench) (enc.c:9)"],
+            "0x100000020": ["write_block (in bench) (enc.c:81)"]})
+        rows = {h.symbol: h for h in report.hotspots}
+        self.assertEqual({name: (h.exclusive_pct, h.inclusive_pct, h.top_caller) for name, h in rows.items()},
+                         {"write_block": (70.0, 70.0, "encode"), "hash": (30.0, 30.0, "encode")})
+        self.assertEqual((rows["hash"].source_location, rows["write_block"].source_location), ("hash.h:7", "enc.c:81"))
+
     def _discover(self, *, exited=False, wall_ms=3000, warmup=0.5, sampler_exit=0):
         events = []
         child = Mock(pid=12345)
