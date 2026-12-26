@@ -1,0 +1,269 @@
+"""Backup, restore and reporting of a workload's own input files (`_ProtectedInputs`)."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+import unittest
+from unittest import mock
+
+from cpu_xray import autopilot
+from cpu_xray.autopilot import _ProtectedInputs, confirm_session, hunt_command, iterate_session
+
+ORIGINAL = b"the user's only copy\n"
+
+
+class InputProtectionCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        # Backups go to the temp directory: use a private one, so leftovers can be counted.
+        self.stage = self.root / "tmpdir"
+        self.stage.mkdir()
+        patcher = mock.patch.object(tempfile, "tempdir", str(self.stage))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.input = self.work / "data.bin"
+        self.input.write_bytes(ORIGINAL)
+        self.stderr = io.StringIO()
+        redirect = contextlib.redirect_stderr(self.stderr)
+        redirect.__enter__()
+        self.addCleanup(redirect.__exit__, None, None, None)
+
+    def guards(self) -> list[Path]:
+        return sorted(self.stage.glob("cpu-xray-input-guard-*"))
+
+    def tool(self, body: str) -> str:
+        script = self.work / "tool"
+        script.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+        script.chmod(0o755)
+        return "./tool"
+
+    def hunt_error(self, body: str, *args: str) -> str:
+        with self.assertRaises(ValueError) as caught:
+            hunt_command([self.tool(body), *(args or ("data.bin",))], output=self.root / "session", cwd=self.work)
+        return str(caught.exception)
+
+
+class RestoreTests(InputProtectionCase):
+    def disk_full(self):
+        """Every write of a restored file fails; the backup itself was already made."""
+        return mock.patch.object(autopilot.shutil, "copyfileobj", side_effect=OSError(28, "No space left on device"))
+
+    def test_failed_restore_keeps_the_backup_and_says_where(self):
+        real_copy2 = shutil.copy2
+
+        def copy2(src, dst, **kwargs):
+            if "input-guard" in str(src):
+                raise OSError(28, "No space left on device")
+            return real_copy2(src, dst, **kwargs)
+
+        with self.disk_full(), mock.patch.object(autopilot.shutil, "copy2", side_effect=copy2):
+            message = self.hunt_error('printf corrupted > "$1"')
+        self.assertNotIn("was restored", message)
+        self.assertIn("could NOT be restored", message)
+        self.assertIn("No space left on device", message)
+        backup = Path(re.search(r"backup is kept at (\S+?\.bak)", message).group(1))
+        self.assertEqual(backup.read_bytes(), ORIGINAL)
+        # The directory names each original, for whoever finds it later.
+        manifest = json.loads((backup.parent / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIn({"original": str(self.input), "backup": str(backup)}, manifest["files"])
+        self.assertIn(str(backup), self.stderr.getvalue())
+
+    def test_restore_all_returns_only_what_it_restored(self):
+        other = self.work / "other.bin"
+        other.write_bytes(b"second input\n")
+        with _ProtectedInputs([self.input, other], set()) as guard:
+            self.input.unlink()
+            other.unlink()
+            real = autopilot._copy_file_atomic
+
+            def fail_one(src, dst):
+                if dst == other:
+                    raise PermissionError(13, "Permission denied")
+                real(src, dst)
+
+            with mock.patch.object(autopilot, "_copy_file_atomic", side_effect=fail_one):
+                self.assertEqual(guard.restore_all(), [self.input])
+        self.assertIn("was restored", guard.outcome(self.input))
+        self.assertIn("could NOT be restored", guard.outcome(other))
+        self.assertEqual([p.read_bytes() for p in self.guards()[0].glob("*.bak")], [b"second input\n"])
+
+    def test_input_in_a_directory_without_new_files_is_restored_in_place(self):
+        # As in a read-only directory with a writable file: mkstemp next to the input fails.
+        inode = self.input.stat().st_ino
+        with _ProtectedInputs([self.input], set()) as guard:
+            self.input.write_bytes(b"x")
+            with mock.patch.object(autopilot, "_copy_file_atomic", side_effect=PermissionError(13, "denied")):
+                self.assertEqual(guard.restore_all(), [self.input])
+        self.assertEqual(self.input.read_bytes(), ORIGINAL)
+        self.assertEqual(self.input.stat().st_ino, inode)
+
+    def test_every_name_of_a_hard_linked_input_is_restored(self):
+        twin = self.work / "twin.bin"
+        os.link(self.input, twin)
+        with _ProtectedInputs([self.input], set()) as guard:
+            self.input.write_bytes(b"corrupted through one name")
+            guard.restore_all()
+        self.assertEqual(self.input.read_bytes(), ORIGINAL)
+        self.assertEqual(twin.read_bytes(), ORIGINAL)
+
+    def test_removed_parent_directory_is_recreated(self):
+        nested = self.work / "sub" / "dir" / "in.bin"
+        nested.parent.mkdir(parents=True)
+        nested.write_bytes(ORIGINAL)
+        message = self.hunt_error('rm -rf sub', "sub/dir/in.bin")
+        self.assertIn("deleted pre-existing input", message)
+        self.assertIn("was restored", message)
+        self.assertEqual(nested.read_bytes(), ORIGINAL)
+        self.assertEqual(self.guards(), [])
+
+    def test_restored_input_keeps_its_time_and_mode_and_leaves_no_backup(self):
+        self.input.chmod(0o640)
+        before = self.input.stat()
+        message = self.hunt_error('rm "$1"')
+        self.assertIn("was restored from staging backup", message)
+        after = self.input.stat()
+        self.assertEqual((after.st_mtime_ns, after.st_mode), (before.st_mtime_ns, before.st_mode))
+        self.assertEqual(self.guards(), [])
+        self.assertEqual(self.stderr.getvalue(), "")
+
+    def test_contents_replaced_by_a_restore_are_kept(self):
+        # An edit the user saves while the workload runs looks exactly like a change by the workload.
+        message = self.hunt_error('printf "edited meanwhile" > "$1"')
+        self.assertEqual(self.input.read_bytes(), ORIGINAL)
+        kept = Path(re.search(r"found after the run is kept at (\S+?\.after)", message).group(1))
+        self.assertEqual(kept.read_bytes(), b"edited meanwhile")
+
+    def test_interrupted_restore_does_not_delete_the_backup(self):
+        with self.assertRaises(KeyboardInterrupt):
+            with _ProtectedInputs([self.input], set()):
+                self.input.unlink()
+                patcher = mock.patch.object(autopilot, "_copy_file_atomic", side_effect=KeyboardInterrupt)
+                patcher.start()
+                self.addCleanup(patcher.stop)
+                raise RuntimeError("first interruption")
+        (guard,) = self.guards()
+        self.assertEqual((guard / "in_0.bak").read_bytes(), ORIGINAL)
+        self.assertIn(str(guard), self.stderr.getvalue())
+
+    def test_failed_backup_leaves_nothing_behind(self):
+        with mock.patch.object(autopilot, "_sha256", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                _ProtectedInputs([self.input], set()).__enter__()
+        self.assertEqual(self.guards(), [])
+
+
+class LargeInputTests(InputProtectionCase):
+    """Inputs above the copy limit only have a hard link as backup."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(autopilot, "_MAX_PROTECTED_INPUT_COPY_BYTES", 4)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_in_place_overwrite_is_reported_as_unrecoverable(self):
+        os.utime(self.input, ns=(10**18, 10**18))
+        message = self.hunt_error('printf corrupted > "$1"')
+        self.assertIn("modified pre-existing file", message)
+        self.assertNotIn("was restored", message)
+        self.assertIn("could NOT be restored", message)
+        self.assertNotIn("kept at", message)
+        # The file must not look untouched.
+        self.assertNotEqual(self.input.stat().st_mtime_ns, 10**18)
+        self.assertEqual(self.guards(), [])
+
+    def test_deleted_input_gets_its_own_inode_back(self):
+        inode = self.input.stat().st_ino
+        message = self.hunt_error('rm "$1"')
+        self.assertIn("was restored", message)
+        self.assertEqual(self.input.read_bytes(), ORIGINAL)
+        self.assertEqual(self.input.stat().st_ino, inode)
+        self.assertEqual(sorted(p.name for p in self.work.iterdir()), ["data.bin", "tool"])
+
+    def test_overwritten_then_deleted_input_is_not_called_restored(self):
+        message = self.hunt_error('printf corrupted > "$1"; rm "$1"')
+        self.assertNotIn("was restored", message)
+        self.assertIn("could NOT be restored", message)
+
+    def test_input_without_any_backup_is_reported(self):
+        with mock.patch.object(autopilot.os, "link", side_effect=OSError(1, "Operation not permitted")):
+            message = self.hunt_error('rm "$1"')
+        self.assertIn("could NOT be restored", message)
+        self.assertIn("no backup", message)
+
+    def test_mode_change_alone_is_undone(self):
+        self.input.chmod(0o644)
+        with _ProtectedInputs([self.input], set()) as guard:
+            self.input.chmod(0o600)
+            self.assertEqual(guard.restore_all(), [self.input])
+        self.assertEqual(self.input.stat().st_mode & 0o777, 0o644)
+
+
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class SessionMessageTests(InputProtectionCase):
+    """`iterate` and `confirm` report the same outcome as `hunt` for each kind of run."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(autopilot, "_MAX_PROTECTED_INPUT_COPY_BYTES", 4)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.source = self.repo / "tool.sh"
+        for name in ("a.bin", "b.bin", "c.bin"):
+            (self.work / name).write_bytes(ORIGINAL)
+
+    def session(self, **kwargs):
+        self.write_source("")
+        shutil.copy(self.source, self.repo / "tool")
+        return hunt_command([str(self.repo / "tool"), "a.bin"], output=self.root / "session", cwd=self.work,
+                            repo=self.repo, build_cmd="cp tool.sh tool", sample_seconds=1, cases=["b.bin"], **kwargs)
+
+    def write_source(self, extra: str):
+        self.source.write_text(f'#!/bin/sh\ncat "$1"\n{extra}\n', encoding="utf-8")
+        self.source.chmod(0o755)
+
+    def corrupt(self, name: str) -> str:
+        return f'if [ "$1" = {name} ]; then printf corrupted > "$1"; fi'
+
+    def iterate(self, name: str):
+        self.write_source(self.corrupt(name))
+        return iterate_session(self.root / "session", hypothesis="t", rounds=2, control=False, simulate="never")
+
+    def test_candidate_that_corrupts_a_large_input(self):
+        self.session()
+        for name in ("a.bin", "b.bin"):
+            with self.subTest(run="iterate", input=name):
+                row = self.iterate(name)
+                self.assertEqual(row["verdict"], "PARITY_FAILED")
+                self.assertIn("could NOT be restored", row["error"])
+                self.assertNotIn("restored from", row["error"])
+                (self.work / name).write_bytes(ORIGINAL)
+        self.write_source(self.corrupt("a.bin") + "\n" + self.corrupt("c.bin"))
+        shutil.copy(self.source, self.repo / "tool")
+        report = confirm_session(self.root / "session", held_out=["c.bin"], rounds=1, control=False,
+                                 use_current_binary=True, file_access_check=False)
+        for error in (report["primary"]["error"], report["held_out"][0]["error"]):
+            self.assertIn("could NOT be restored", error)
+            self.assertNotIn("restored from", error)
+
+    def test_baseline_that_corrupts_a_case_input(self):
+        self.write_source(self.corrupt("b.bin"))
+        with mock.patch.object(self, "write_source"):
+            with self.assertRaisesRegex(ValueError, r"--case #1 .*modified pre-existing file .*could NOT be restored"):
+                self.session()
+
+
+if __name__ == "__main__":
+    unittest.main()

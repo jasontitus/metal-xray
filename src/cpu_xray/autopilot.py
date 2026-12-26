@@ -20,6 +20,7 @@ into a durable, fail-closed optimization session for an LLM agent or engineer:
 """
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -35,7 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 from .bottleneck import host_has_avx, measure_bottleneck, recorded_compiler, render_bottleneck
 from .cost_model import (
@@ -346,8 +347,8 @@ _MAX_PROTECTED_INPUT_COPY_BYTES = 256 * 1024 * 1024
 _INPUT_PROTECTION_LIMITATION = (
     "Static argv path inspection only covers positional file arguments and standard -o/--output flags; "
     "pre-existing regular inputs up to 256 MiB are copied in full (larger inputs use a same-directory hardlink "
-    "backup that recovers unlinks/renames, not in-place byte overwrites), and files discovered indirectly via "
-    "config files, environment variables, directory traversal, or hardcoded paths are not backed up. "
+    "backup that recovers unlinks/renames, not in-place byte overwrites, which are reported as not restored), and "
+    "files discovered indirectly via config files, environment variables, directory traversal, or hardcoded paths are not backed up. "
     "Use disposable copies and keep-original flags (-k / -o) for arbitrary commands."
 )
 _DEFAULT_DELETE_COMPRESSORS = frozenset({
@@ -581,15 +582,42 @@ def _reject_known_destructive_argv(
             )
 
 
+def _copy_over(src: Path, dst: Path) -> None:
+    """Rewrite the bytes of the existing regular file ``dst``, keeping its inode."""
+    with open(src, "rb") as source, os.fdopen(os.open(dst, os.O_WRONLY | os.O_NOFOLLOW), "wb") as target:
+        shutil.copyfileobj(source, target)
+        target.truncate()
+
+
+class _InputBackup(NamedTuple):
+    backup: Path | None  # None: too large to copy and no hard link was possible
+    size: int
+    mtime_ns: int
+    atime_ns: int
+    mode: int
+    sha256: str | None  # None: the backup, if any, is a hard link to the original inode
+    inode: tuple[int, int]
+
+
 class _ProtectedInputs:
-    """Stage pre-existing regular input files before a baseline dry-run and restore them on deletion/mutation."""
+    """Stage pre-existing regular input files before a run and restore them on deletion/mutation.
+
+    A backup is deleted only when it is no longer needed: the input was untouched, or it was
+    restored. ``outcome`` says what happened to a path, so callers never claim a restore that failed.
+    """
 
     def __init__(self, candidates: list[Path], explicit_outputs: set[Path]) -> None:
         self._candidates = candidates
         self._explicit = explicit_outputs
-        self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._stage: Path | None = None
         self._sibling_links: list[Path] = []
-        self._backups: dict[Path, tuple[Path, int, int, int, int, str | None]] = {}
+        self._backups: dict[Path, _InputBackup] = {}
+        self._restoring = False
+        self._restore_done = False
+        self._restored: set[Path] = set()
+        self._failed: dict[Path, str] = {}
+        self._replaced: dict[Path, Path] = {}
+        self._keep: set[Path] = set()
 
     def __enter__(self) -> _ProtectedInputs:
         to_protect: list[tuple[Path, os.stat_result]] = []
@@ -604,141 +632,204 @@ class _ProtectedInputs:
                 to_protect.append((p, st))
         if not to_protect:
             return self
-        self._temp_dir = tempfile.TemporaryDirectory(prefix="cpu-xray-input-guard-")
-        stage_root = Path(self._temp_dir.name)
-        for idx, (p, st) in enumerate(to_protect):
-            bpath = stage_root / f"in_{idx}.bak"
-            digest: str | None = None
-            if st.st_size <= _MAX_PROTECTED_INPUT_COPY_BYTES:
-                shutil.copy2(p, bpath)
-                digest = _sha256(bpath)
-            else:
-                linked = False
-                try:
-                    os.link(p, bpath)
-                    linked = True
-                except OSError:
-                    sib = p.parent / f".cpu-xray-guard-{os.getpid()}-{idx}.bak"
-                    try:
-                        os.link(p, sib)
-                        bpath = sib
-                        self._sibling_links.append(sib)
-                        linked = True
-                    except OSError:
-                        linked = False
-                if not linked:
-                    continue
-            self._backups[p] = (bpath, st.st_size, st.st_mtime_ns, st.st_atime_ns, st.st_mode, digest)
+        self._stage = Path(tempfile.mkdtemp(prefix="cpu-xray-input-guard-"))
+        try:
+            for idx, (p, st) in enumerate(to_protect):
+                bpath: Path | None = self._stage / f"in_{idx}.bak"
+                digest: str | None = None
+                if st.st_size <= _MAX_PROTECTED_INPUT_COPY_BYTES:
+                    shutil.copy2(p, bpath)
+                    digest = _sha256(bpath)
+                else:
+                    bpath = self._hard_link_backup(p, bpath)
+                self._backups[p] = _InputBackup(bpath, st.st_size, st.st_mtime_ns, st.st_atime_ns, st.st_mode,
+                                                digest, (st.st_dev, st.st_ino))
+            # Whoever finds this directory after a crash can tell which file each backup belongs to.
+            _write_json_atomic(self._stage / "manifest.json", {"files": [
+                {"original": str(p), "backup": str(rec.backup)}
+                for p, rec in self._backups.items() if rec.backup is not None
+            ]})
+        except BaseException:
+            self._discard_backups()
+            raise
         return self
+
+    def _hard_link_backup(self, path: Path, staged: Path) -> Path | None:
+        # The stage directory's random name keeps a backup kept by an earlier run from being in the way.
+        sibling = path.parent / f".{staged.parent.name}-{staged.name}"
+        for link in (staged, sibling):
+            try:
+                os.link(path, link)
+            except OSError:
+                continue
+            if link is sibling:
+                self._sibling_links.append(sibling)
+            return link
+        return None
 
     def changed_content(self, path: Path) -> bool:
         rec = self._backups.get(path)
         if rec is None:
             return False
-        _, exp_size, _, _, exp_mode, exp_sha = rec
         try:
             st = os.lstat(path)
         except OSError:
             return True
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             return True
-        if stat.S_IMODE(st.st_mode) != stat.S_IMODE(exp_mode) or st.st_size != exp_size:
+        if stat.S_IMODE(st.st_mode) != stat.S_IMODE(rec.mode) or st.st_size != rec.size:
             return True
-        if exp_sha is not None:
+        if rec.sha256 is not None:
             try:
-                return _sha256(path) != exp_sha
+                return _sha256(path) != rec.sha256
             except OSError:
                 return True
         return False
 
     def restore_all(self) -> list[Path]:
+        """Restore every changed input; return the paths that really hold their original content again."""
         restored: list[Path] = []
-        for p, (bpath, exp_size, mtime_ns, atime_ns, mode, exp_sha) in self._backups.items():
+        self._restoring = True
+        for p, rec in self._backups.items():
             try:
-                needs_restore = False
-                try:
-                    st = os.lstat(p)
-                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                        needs_restore = True
-                    elif (
-                        st.st_size != exp_size
-                        or st.st_mtime_ns != mtime_ns
-                        or stat.S_IMODE(st.st_mode) != stat.S_IMODE(mode)
-                    ):
-                        needs_restore = True
-                    elif exp_sha is not None and _sha256(p) != exp_sha:
-                        needs_restore = True
-                except OSError:
-                    needs_restore = True
-                if not needs_restore or not os.path.lexists(bpath):
+                if not self.changed_content(p) and os.lstat(p).st_mtime_ns == rec.mtime_ns:
                     continue
-                try:
-                    st_bak = os.lstat(bpath)
-                    if stat.S_ISREG(st_bak.st_mode):
-                        os.chmod(bpath, stat.S_IMODE(mode) | 0o400)
-                except OSError:
-                    pass
-                if not bpath.is_file():
-                    continue
-                if os.path.lexists(p):
-                    try:
-                        st_cur = os.lstat(p)
-                        if stat.S_ISLNK(st_cur.st_mode):
-                            p.unlink()
-                        elif stat.S_ISDIR(st_cur.st_mode):
-                            try:
-                                os.chmod(p, 0o700)
-                            except OSError:
-                                pass
-                            for w_root, w_dirs, w_files in os.walk(p, topdown=True, followlinks=False):
-                                w_rp = Path(w_root)
-                                for d_name in w_dirs:
-                                    dp = w_rp / d_name
-                                    try:
-                                        if not stat.S_ISLNK(os.lstat(dp).st_mode):
-                                            os.chmod(dp, 0o700)
-                                    except OSError:
-                                        pass
-                                for f_name in w_files:
-                                    fp = w_rp / f_name
-                                    try:
-                                        if not stat.S_ISLNK(os.lstat(fp).st_mode):
-                                            os.chmod(fp, 0o600)
-                                    except OSError:
-                                        pass
-                            shutil.rmtree(p)
-                        elif not stat.S_ISREG(st_cur.st_mode):
-                            p.unlink()
-                    except OSError:
-                        pass
-                _copy_file_atomic(bpath, p)
-                try:
-                    os.chmod(p, stat.S_IMODE(mode))
-                    os.utime(p, ns=(atime_ns, mtime_ns))
-                except OSError:
-                    pass
+                self._restore(p, rec)
+            except OSError as exc:
+                reason = exc.strerror or str(exc)
+                if rec.backup is not None and self._backup_intact(rec):
+                    self._keep.add(rec.backup)
+                    reason += f"; its backup is kept at {rec.backup}"
+                self._failed[p] = reason
+            else:
+                self._failed.pop(p, None)
+                self._restored.add(p)
                 restored.append(p)
-            except OSError:
-                continue
+        self._restoring = False
+        self._restore_done = True
         return restored
+
+    def outcome(self, path: Path) -> str:
+        """What became of a changed input, for error messages."""
+        if path in self._failed:
+            text = f"the original content could NOT be restored: {self._failed[path]}"
+        elif path in self._restored:
+            text = "original file was restored from staging backup"
+        else:
+            text = "its content is unchanged"
+        if path in self._replaced:
+            text += f"; the version found after the run is kept at {self._replaced[path]}"
+        return text
+
+    @staticmethod
+    def _backup_intact(rec: _InputBackup) -> bool:
+        assert rec.backup is not None
+        try:
+            if rec.sha256 is not None:
+                return _sha256(rec.backup) == rec.sha256
+            st = os.lstat(rec.backup)
+        except OSError:
+            return False
+        return (st.st_size, st.st_mtime_ns) == (rec.size, rec.mtime_ns)
+
+    def _restore(self, p: Path, rec: _InputBackup) -> None:
+        try:
+            st: os.stat_result | None = os.lstat(p)
+        except (FileNotFoundError, NotADirectoryError):
+            st = None
+        same_inode = st is not None and stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) == rec.inode
+        if same_inode:
+            with contextlib.suppress(OSError):  # not ours, but perhaps writable
+                os.chmod(p, stat.S_IMODE(rec.mode) | 0o600)
+        if rec.sha256 is None:
+            if same_inode:
+                # The hard-link backup is this same file: copying it back would restore nothing.
+                if (st.st_size, st.st_mtime_ns) != (rec.size, rec.mtime_ns):
+                    raise OSError("it is too large to be copied beforehand and was changed in place")
+            else:
+                if rec.backup is None:
+                    raise OSError("it is too large to be copied and could not be hard-linked, so there is no backup")
+                if not self._backup_intact(rec):
+                    raise OSError("it is too large to be copied beforehand and was changed in place, then replaced")
+                self._make_way(p, st)
+                link = p.parent / f".{rec.backup.parent.name}-{rec.backup.name}.restore"
+                os.link(rec.backup, link)
+                try:
+                    os.replace(link, p)
+                except BaseException:
+                    link.unlink(missing_ok=True)
+                    raise
+        elif not (same_inode and _sha256(p) == rec.sha256):
+            if not self._backup_intact(rec):
+                raise OSError("the staging backup is missing or was changed")
+            assert rec.backup is not None
+            self._make_way(p, st)
+            try:
+                if not same_inode:
+                    raise OSError("not the original file")
+                # Reaches every hard link of the input, and works where no new file can be created.
+                _copy_over(rec.backup, p)
+            except OSError:
+                _copy_file_atomic(rec.backup, p)
+            if _sha256(p) != rec.sha256:
+                raise OSError("the restored copy does not match the original")
+        with contextlib.suppress(OSError):
+            os.chmod(p, stat.S_IMODE(rec.mode))
+            os.utime(p, ns=(rec.atime_ns, rec.mtime_ns))
+
+    def _make_way(self, p: Path, st: os.stat_result | None) -> None:
+        """Keep a copy of changed contents, and remove whatever a file cannot simply replace."""
+        if st is None:
+            p.parent.mkdir(parents=True, exist_ok=True)
+        elif stat.S_ISREG(st.st_mode):
+            # The change may be an edit the user saved during the run: never throw it away unseen.
+            assert self._stage is not None
+            kept = self._stage / f"in_{list(self._backups).index(p)}.after"
+            if 0 < st.st_size <= _MAX_PROTECTED_INPUT_COPY_BYTES:
+                try:
+                    shutil.copy2(p, kept)
+                    self._replaced[p] = kept
+                    self._keep.add(kept)
+                except OSError:
+                    kept.unlink(missing_ok=True)
+        elif stat.S_ISDIR(st.st_mode):
+            os.chmod(p, 0o700)
+            for w_root, w_dirs, _ in os.walk(p, topdown=True, followlinks=False):
+                for d_name in w_dirs:
+                    dp = Path(w_root) / d_name
+                    if not dp.is_symlink():
+                        os.chmod(dp, 0o700)
+            shutil.rmtree(p)
+        else:
+            p.unlink()
+
+    def _discard_backups(self) -> None:
+        if self._stage is None:
+            return
+        for sib in self._sibling_links:
+            if sib not in self._keep:
+                with contextlib.suppress(OSError):
+                    sib.unlink()
+        if not self._keep:
+            shutil.rmtree(self._stage, ignore_errors=True)
+            return
+        for child in self._stage.glob("in_*"):
+            if child not in self._keep:
+                with contextlib.suppress(OSError):
+                    child.unlink()
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         try:
-            if exc_type is not None:
-                try:
-                    self.restore_all()
-                except OSError:
-                    pass
+            if exc_type is not None and not self._restore_done:
+                self.restore_all()
         finally:
-            for sib in self._sibling_links:
-                try:
-                    sib.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            self._sibling_links.clear()
-            if self._temp_dir is not None:
-                self._temp_dir.cleanup()
-                self._temp_dir = None
+            if self._restoring:
+                print(f"cpu-xray: restoring the input files was interrupted; their backups are kept in {self._stage} "
+                      "(manifest.json names the originals)", file=sys.stderr)
+            else:
+                self._discard_backups()
+                for p in [*self._failed, *(p for p in self._replaced if p not in self._failed)]:
+                    print(f"cpu-xray: input file {p}: {self.outcome(p)}", file=sys.stderr)
 
 
 def _check_local_dynamic_deps(exe_path: Path, repo: Path | None) -> list[str]:
@@ -2146,7 +2237,8 @@ def _record_cases(raw_cases: list[str], *, primary_args: list[str], frozen_exe: 
                             or guard.changed_content(path)
                         ):
                             guard.restore_all()
-                            raise ValueError(f"--case #{index} ({raw}) deleted or modified pre-existing file {path}")
+                            raise ValueError(f"--case #{index} ({raw}) deleted or modified pre-existing file {path} "
+                                             f"({guard.outcome(path)})")
                     runs.append(run)
             first, second = runs
             if first["exit_code"] != second["exit_code"]:
@@ -2218,7 +2310,7 @@ def _check_cases(session: dict[str, Any], *, cand_exe: str, work_cwd: Path, stdi
                             case_guard.restore_all()
                             return (
                                 f"{label}: candidate deleted or modified pre-existing input file {p_in} "
-                                "(restored from staging backup)",
+                                f"({case_guard.outcome(p_in)})",
                                 summary,
                             )
             if "error" in run:
@@ -2452,14 +2544,14 @@ def hunt_command(
                         input_guard.restore_all()
                         raise ValueError(
                             f"workload deleted pre-existing input file `{p}` (e.g. `gzip`/`zstd --rm`); "
-                            "original file was restored from staging backup. "
+                            f"{input_guard.outcome(p)}. "
                             "Use a non-destructive command (e.g. `gzip -k` or `zstd -o out.zst`) for repeatable benchmarking."
                         )
                     if (sz0, mt0, ino0) != (sz1, mt1, ino1) or input_guard.changed_content(p):
                         input_guard.restore_all()
                         raise ValueError(
                             f"workload modified pre-existing file `{p}` in place; "
-                            "original file was restored from staging backup. "
+                            f"{input_guard.outcome(p)}. "
                             "Remove pre-existing outputs before `hunt` or pass `--output-file` explicitly."
                         )
                 if not existed_before and exists_after and is_lnk1:
@@ -3446,7 +3538,7 @@ def _iterate_session_locked(
                             parity_ok=False,
                             error=(
                                 f"candidate deleted or modified pre-existing input file: {p_in} "
-                                "(restored from staging backup)"
+                                f"({iter_guard.outcome(p_in)})"
                             ),
                             cand_sha=cand_sha,
                         )
@@ -4167,7 +4259,7 @@ def _confirm_session_locked(
         if prim_input_mutated is not None:
             prim_error = (
                 f"candidate deleted or modified pre-existing input file: {prim_input_mutated} "
-                "(restored from staging backup)"
+                f"({prim_guard.outcome(prim_input_mutated)})"
             )
             prim_parity_error = prim_error
         elif ps.timed_out or ps.exit_code != session["baseline"]["exit_code"]:
@@ -4358,7 +4450,8 @@ def _confirm_session_locked(
                         or ho_guard.changed_content(p)
                     ):
                         ho_guard.restore_all()
-                        raise ValueError(f"held-out #{idx} deleted or mutated pre-existing file: {p}")
+                        raise ValueError(f"held-out #{idx} deleted or mutated pre-existing file: {p} "
+                                         f"({ho_guard.outcome(p)})")
                     if not ex0 and ex1 and lnk1:
                         ho_guard.restore_all()
                         raise ValueError(f"held-out #{idx} created a symlink output: {p}")
@@ -4396,7 +4489,7 @@ def _confirm_session_locked(
                         ho_guard.restore_all()
                         ho_err = (
                             f"held-out #{idx} candidate deleted or mutated pre-existing input file: "
-                            f"{cand_input_mutated} (restored from staging backup)"
+                            f"{cand_input_mutated} ({ho_guard.outcome(cand_input_mutated)})"
                         )
                         ho_parity_err = ho_err
                     elif cs.timed_out or cs.exit_code != bs.exit_code:
