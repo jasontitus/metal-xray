@@ -66,6 +66,15 @@ class ImportBenchTests(unittest.TestCase):
         self.assertEqual(entry["point_ns"], 9.5)
         self.assertEqual(entry["samples_ns"], [10.0, 9.0])
 
+    def test_criterion_benchmark_loaded_directly_keeps_its_name(self):
+        for baseline in ("new", "main"):
+            self.write(f"crit/my_bench/{baseline}/estimates.json",
+                       {"mean": {"point_estimate": 10.0}, "median": {"point_estimate": 9.5}})
+        bench = self.tmp / "crit" / "my_bench"
+        for path in (bench, bench / "new" / "estimates.json", bench / "main" / "estimates.json"):
+            with self.subTest(path=path):
+                self.assertEqual(list(load_results(path)), ["my_bench"])
+
     def test_go_bench_text(self):
         text = ("goos: linux\nBenchmarkParse-8   \t 1000\t 1200 ns/op\t 64 B/op\t 2 allocs/op\n"
                 "BenchmarkParse-8   \t 1000\t 1000 ns/op\nPASS\n")

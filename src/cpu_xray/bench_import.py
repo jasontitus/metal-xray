@@ -79,11 +79,10 @@ def _pytest_benchmark(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 def _criterion_file(path: Path, root: Path) -> tuple[str, dict[str, Any]]:
     estimates = json.loads(path.read_text())
-    bench_dir = path.parent.parent if path.parent.name in ("new", "base") else path.parent
-    try:
-        name = str(bench_dir.relative_to(root)) or bench_dir.name
-    except ValueError:
-        name = bench_dir.name
+    # <benchmark>/<baseline>/estimates.json; a saved baseline can have any name.
+    bench_dir = path.resolve().parent.parent
+    root = root.resolve()
+    name = str(bench_dir.relative_to(root)) if bench_dir != root and bench_dir.is_relative_to(root) else bench_dir.name
     samples: list[float] = []
     sample_file = path.parent / "sample.json"
     if sample_file.is_file():
