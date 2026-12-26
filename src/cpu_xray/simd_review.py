@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import dependencies, simd_report, workload
 from .cpu_profiles import CPUProfile
-from .simd import classify_instruction
+from .simd import LOOKUP_CATEGORIES, classify_instruction
 
 
 _LIMITATIONS = [
@@ -95,9 +95,11 @@ def _join(simd: dict, dep: dict, isa: str) -> tuple[list[dict], list[dict]]:
             raise ValueError("Selected sample weight/address does not match SIMD leaf heat")
         # Capstone and LLVM may print different operand dialects. Compare their
         # conservative classifications rather than requiring textual equality.
+        # The SIMD report adds table-lookup categories, which one instruction cannot show.
+        reported = {**match["classification"], "categories": [
+            category for category in match["classification"]["categories"] if category not in LOOKUP_CATEGORIES]}
         classification = classifications[address]
-        if any(classification[key] != match["classification"][key]
-               for key in ("kind", "width_bits", "scalable", "categories")):
+        if any(classification[key] != reported[key] for key in ("kind", "width_bits", "scalable", "categories")):
             raise ValueError("Decoder and SIMD classification disagree at a selected sampled PC")
         hot.append(match)
     total = _weight(right["total_sample_weight"])

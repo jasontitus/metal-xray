@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from cpu_xray import simd_review as review
 from cpu_xray.cpu_profiles import CPU_PROFILES
-from cpu_xray.simd import classify_instruction
+from cpu_xray.simd import classify_instruction, lookup_categories
 import test_release_compare as fixtures
 
 
@@ -124,6 +124,20 @@ class SimdReviewTests(unittest.TestCase):
         self.dep = original
         del self.dep["provenance"]["artifact_sha256"]
         self.assertFalse(self.run_review()["available"])
+
+    def test_sampled_table_lookup_does_not_read_as_a_decoder_disagreement(self):
+        body = ["ldrb w9, [x0], #1", "eor w9, w9, w1", "and x9, x9, #0xff", "ldr w9, [x3, x9, lsl #2]",
+                "eor w1, w9, w1, lsr #8", "subs x2, x2, #1", "b.ne 0x1000"]
+        (position, categories), = lookup_categories(body, self.cpu.isa).items()
+        self.assertEqual(set(categories), {"wide_table_lookup", "table_recurrence"})
+        for extra in (categories, ["byte_table_lookup"]):
+            with self.subTest(extra=extra):
+                self.simd, self.dep = self.reports(body, {position: 20.0})
+                self.simd["hot_instructions"][0]["classification"]["categories"] += extra  # as simd_report does
+                result = self.run_review()
+                self.assertTrue(result["available"], result["unavailable_reason"])
+                self.simd["hot_instructions"][0]["classification"]["categories"].append("shuffle")
+                self.assertIn("classification disagree", self.run_review()["unavailable_reason"])
 
     def test_selected_address_and_weight_mismatches_fail_closed(self):
         original = copy.deepcopy(self.dep)

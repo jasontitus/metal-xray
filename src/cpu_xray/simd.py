@@ -579,6 +579,10 @@ def dependent_byte_lookups(instructions: Sequence[str], isa: str, *, window: int
             if item["entry_bits"] == 8}
 
 
+# Categories that need neighbouring instructions; `classify_instruction` never returns them.
+LOOKUP_CATEGORIES = frozenset(("byte_table_lookup", "wide_table_lookup", "table_recurrence"))
+
+
 def lookup_categories(instructions: Sequence[str], isa: str) -> dict[int, list[str]]:
     """Per-position table-lookup categories for a contiguous sequence."""
     result: dict[int, list[str]] = {}
