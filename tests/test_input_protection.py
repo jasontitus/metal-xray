@@ -506,6 +506,32 @@ class SessionMessageTests(InputProtectionCase):
             self.assertIn("could NOT be restored", error)
             self.assertNotIn("restored from", error)
 
+    def test_older_session_whose_workload_writes_through_a_symlink(self):
+        # Such a `hunt` ignored the file behind the link; now each run of the candidate is stopped for it.
+        (self.work / "out").symlink_to("made.bin")
+        self.write_source("")
+        shutil.copy(self.source, self.repo / "tool")
+        hunt_command([str(self.repo / "tool"), "a.bin", "out"], output=self.root / "session", cwd=self.work,
+                     repo=self.repo, build_cmd="cp tool.sh tool", sample_seconds=1, cases=["b.bin out"])
+        (self.work / "made.bin").write_bytes(b"left there by the hunt\n")
+        path = self.root / "session" / "session.json"
+        session = json.loads(path.read_text(encoding="utf-8"))
+        self.write_source('cat "$1" > "$2"')
+
+        def errors() -> list[str]:
+            row = iterate_session(self.root / "session", hypothesis="t", rounds=2, control=False, simulate="never")
+            report = confirm_session(self.root / "session", rounds=1, control=False, use_current_binary=True,
+                                     file_access_check=False)
+            return [row["error"], report["primary"]["error"], report["cases"]["error"]]
+
+        for error in errors():
+            self.assertIn("deleted or modified", error)
+            self.assertNotIn("run `hunt` again", error)
+        del session["explicit_outputs"]
+        path.write_text(json.dumps(session), encoding="utf-8")
+        for error in errors():
+            self.assertIn("run `hunt` again", error)
+
     def test_baseline_that_corrupts_a_case_input(self):
         self.write_source(self.corrupt("b.bin"))
         with mock.patch.object(self, "write_source"):

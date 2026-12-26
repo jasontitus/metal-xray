@@ -2430,6 +2430,14 @@ def _explicit_outputs(session: dict[str, Any]) -> list[Path]:
     return [Path(p) for p in session.get("explicit_outputs") or []]
 
 
+def _old_session_hint(session: dict[str, Any], path: Path, candidates: list[Path]) -> str:
+    """`hunt` used to ignore what the baseline wrote through a symlink, so the candidate may not be to blame."""
+    if "explicit_outputs" in session or all(_symlink_target(c) != path for c in candidates):
+        return ""
+    return ("; this session is older than the check of files behind symlinks: if the original program writes "
+            "this file too, run `hunt` again")
+
+
 def _check_cases(session: dict[str, Any], *, cand_exe: str, work_cwd: Path, stdin_path: str | None,
                  timeout_s: float, scratch: Path, tol: dict[str, Any] | None, allow_different_output: bool,
                  verify_cmd: str | None, verify_cases: bool,
@@ -2470,7 +2478,7 @@ def _check_cases(session: dict[str, Any], *, cand_exe: str, work_cwd: Path, stdi
                             case_guard.restore_all()
                             return (
                                 f"{label}: candidate deleted or modified pre-existing input file {p_in} "
-                                f"({case_guard.outcome(p_in)})",
+                                f"({case_guard.outcome(p_in)}{_old_session_hint(session, p_in, case_cands)})",
                                 summary,
                             )
             if "error" in run:
@@ -3711,7 +3719,7 @@ def _iterate_session_locked(
                             parity_ok=False,
                             error=(
                                 f"candidate deleted or modified pre-existing input file: {p_in} "
-                                f"({iter_guard.outcome(p_in)})"
+                                f"({iter_guard.outcome(p_in)}{_old_session_hint(session, p_in, iter_cands)})"
                             ),
                             cand_sha=cand_sha,
                         )
@@ -4432,7 +4440,8 @@ def _confirm_session_locked(
         if prim_input_mutated is not None:
             prim_error = (
                 f"candidate deleted or modified pre-existing input file: {prim_input_mutated} "
-                f"({prim_guard.outcome(prim_input_mutated)})"
+                f"({prim_guard.outcome(prim_input_mutated)}"
+                f"{_old_session_hint(session, prim_input_mutated, prim_cands)})"
             )
             prim_parity_error = prim_error
         elif ps.timed_out or ps.exit_code != session["baseline"]["exit_code"]:
