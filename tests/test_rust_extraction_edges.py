@@ -26,6 +26,18 @@ class TestRustExtractionEdges(unittest.TestCase):
             self.assertEqual(chunk.file_path, str((root / "b" / "kernel.rs").resolve()))
             self.assertIn("{ 2 }", chunk.function_source)
 
+    def test_partial_name_is_not_taken_for_the_function(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "lib.rs").write_text("pub fn rehash_table() -> u8 { 1 }\npub fn compress_bound() -> u8 { 2 }\n")
+            with self.assertRaisesRegex(ValueError, "`hash` not found.*similar names: rehash_table$"):
+                extract_optimization_chunk(root, "hash")
+            self.assertEqual(extract_optimization_chunk(root, "rehash_table").target_function, "rehash_table")
+            # The C function of a mixed tree: Rust only has a function whose name contains it.
+            (root / "codec.c").write_text("int compress(int x) { return x; }\n")
+            with self.assertRaisesRegex(ValueError, "Mixed source tree requires an explicit C source"):
+                extract_optimization_chunk(root, "compress")
+
     def test_explicit_wrapper_is_not_retargeted_to_unresolved_callee(self):
         chunk = self.chunk("""
 pub fn walk(input: &[u8]) -> u8 { remote::hot(input) }

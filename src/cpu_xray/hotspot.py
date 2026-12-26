@@ -1674,7 +1674,7 @@ def extract_optimization_chunk(
             matches_rust = any(
                 item.kind == "fn" and (
                     matches_location(item) if location_file is not None
-                    else rust_target.lower() in item.name.lower()
+                    else rust_target == item.name
                 ) for item in rust_items
             )
             if not matches_rust:
@@ -1712,8 +1712,6 @@ def extract_optimization_chunk(
             if len(parts) >= 2:
                 mod_hint = parts[-2]
         candidates = [fn for fn in fns if fn.name == bare]
-        if not candidates and not is_c:
-            candidates = [fn for fn in fns if bare.lower() in fn.name.lower()]
         if mod_hint and len(candidates) > 1:
             mod_cands = [fn for fn in candidates if Path(fn.file_path).stem == mod_hint]
             if mod_cands:
@@ -1726,7 +1724,11 @@ def extract_optimization_chunk(
             chosen = candidates[0]
 
     if chosen is None:
-        raise (CPreprocessingError if is_c else ValueError)(f"Target function `{target}` not found under {root}")
+        wanted = "" if location_file is not None else short_symbol_leaf(target).lower()
+        similar = sorted({fn.name for fn in fns if wanted and wanted in fn.name.lower()})[:5]
+        raise (CPreprocessingError if is_c else ValueError)(
+            f"Target function `{target}` not found under {root}"
+            + (f"; similar names: {', '.join(similar)}" if similar else ""))
 
     # A textual call graph cannot prove module/method identity. Keep the requested
     # definition rather than silently retargeting a wrapper to a guessed callee.
