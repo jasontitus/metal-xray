@@ -692,9 +692,9 @@ def hotspots_from_samples(
                         "inline-function attribution (falling back to perf symbols).")
 
     def row_key(item: _Frame) -> tuple[str, str]:
-        # A library can define a function of the same name as the executable. One Python function in several
-        # processes has several perf maps, but its name holds the path of its file.
-        return item[0], "" if item[0].startswith("py::") else item[1]
+        # A library can define a function of the same name as the executable. A perf map belongs to one
+        # process, not to a binary: the same Python or JIT function in two processes is one row.
+        return item[0], "" if re.fullmatch(r"perf-\d+\.map", item[1]) or item[0].startswith("py::") else item[1]
 
     exclusive: collections.Counter = collections.Counter()
     inclusive: collections.Counter = collections.Counter()

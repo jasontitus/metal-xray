@@ -151,6 +151,9 @@ class PerfReviewRegressionTests(unittest.TestCase):
             + sample(3, (0x2000, "hash", "/w/prog"), (0x3000, "parse", "/w/prog"))
             + sample(4, (0x5000, "py::run:/w/app.py", "/tmp/perf-1.map"))
             + sample(5, (0x5000, "py::run:/w/app.py", "/tmp/perf-2.map")))
+        jit, _, _ = linux_perf.hotspots_from_samples(*linux_perf.parse_perf_script("".join(
+            sample(pid, (0x5000, "LazyCompile:*hot", f"/tmp/perf-{pid}.map")) for pid in (1, 2))))
+        self.assertEqual([(e.symbol, e.exclusive_pct) for e in jit], [("LazyCompile:*hot", 100.0)])
         with patch.object(linux_perf, "demangle_symbols", side_effect=lambda names: {n: n for n in names}):
             shown, _, _ = linux_perf.hotspots_from_samples(samples, mappings, include_system=True)
             project, _, _ = linux_perf.hotspots_from_samples(samples, mappings)
