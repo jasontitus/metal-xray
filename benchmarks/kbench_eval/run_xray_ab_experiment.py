@@ -330,6 +330,14 @@ def is_verified_fast_m4(score_row: dict[str, Any]) -> bool:
     )
 
 
+def _not_scored_feedback(status: str, error: str) -> str:
+    return (
+        f"Your Metal kernel could not be scored (`{status}`: `{error[:300]}`), so its correctness and speed are unknown. "
+        "Check dispatch sizes, buffer indices, and that every loop ends. "
+        "Output one complete ```metal``` block and one ```json``` dispatch block."
+    )
+
+
 def build_turn2_messages(
     turn1_msgs: list[dict[str, str]],
     turn1_visible: str,
@@ -362,6 +370,8 @@ def build_turn2_messages(
                 "Carefully check boundary/tail guards on odd shapes, memory strides/layouts, shared-memory barriers, and FP32 accumulation. "
                 "Output one complete ```metal``` block and one ```json``` dispatch block."
             )
+        elif st != "correct":
+            fb = _not_scored_feedback(st, err_txt)
         else:
             wls = score_row.get("workloads") or []
             wl_lines = [
@@ -420,6 +430,8 @@ def build_turn2_messages(
             "and missing `threadgroup_barrier(mem_flags::mem_threadgroup)` before reading shared arrays.\n\n"
             f"### Turn-1 AIR Static Inspection\n```text\n{cand_dossier}\n```\n"
         )
+    elif st != "correct":
+        fb = _not_scored_feedback(st, err_txt)
     else:
         cand_dossier = render_synthesis_dossier(
             cand_code,
@@ -472,7 +484,9 @@ def generate_chat_batch(
         }
         try:
             resp, dt = post_chat(base_url, api_key, body, timeout_s=300.0, max_retries=3)
-            choice = (resp.get("choices") or [{}])[0]
+            if not resp.get("choices"):
+                raise ValueError(f"response without choices: {str(resp.get('error') or resp)[:300]}")
+            choice = resp["choices"][0]
             msg = choice.get("message") or {}
             raw_content = msg.get("content") or ""
             raw_reason = msg.get("reasoning_content") or msg.get("reasoning") or ""
@@ -507,6 +521,21 @@ def generate_chat_batch(
     return [r for r in results if r is not None]
 
 
+def generate_complete_batch(requests_list: list[dict[str, Any]], **options: Any) -> list[dict[str, Any]]:
+    """Generate every answer, or raise: a failed API call is not an answer and must never be scored as one."""
+    gens = generate_chat_batch(requests_list, **options)
+    failed = [i for i, g in enumerate(gens) if not g["ok"]]
+    if failed:
+        print(f"  [GEN] {len(failed)} API calls failed; trying these once more", flush=True)
+        for i, again in zip(failed, generate_chat_batch([requests_list[i] for i in failed], **options)):
+            gens[i] = again
+    errors = [f"{g['arm']} T{g['turn']} {g['task_id']}: {g['error']}" for g in gens if not g["ok"]]
+    if errors:
+        raise RuntimeError(f"{len(errors)} of {len(gens)} API calls failed, so this batch was not scored: "
+                           + "; ".join(errors[:5]))
+    return gens
+
+
 def _wait_until_mini_idle(max_wait_s: int = 180) -> None:
     """Polite yield: if `week_supervisor.py` currently holds `gpu-lock.sh` on `m4-mini`, wait cleanly."""
     t0 = time.monotonic()
@@ -527,6 +556,9 @@ def _wait_until_mini_idle(max_wait_s: int = 180) -> None:
         time.sleep(6.0)
 
 
+MISSING_SCORE_ROW = {"status": "harness_error", "error": "missing score row"}
+
+
 def score_candidates_polite_m4(
     items_to_score: list[dict[str, Any]],
     cache_path: Path,
@@ -542,6 +574,8 @@ def score_candidates_polite_m4(
             score_cache = json.loads(cache_path.read_text(encoding="utf-8"))
         except Exception:
             score_cache = {}
+        # Earlier versions kept a lost score row as the result of that answer.
+        score_cache = {k: v for k, v in score_cache.items() if v != MISSING_SCORE_ROW}
 
     # Deduplicate by `task_id + sha256(visible_answer)`
     pending_by_key: dict[str, dict[str, Any]] = {}
@@ -628,7 +662,9 @@ def score_candidates_polite_m4(
             for r in (json.loads(ln) for ln in local_scores_file.read_text(encoding="utf-8").splitlines() if ln.strip())
         }
         for idx, item in enumerate(chunk):
-            sc = scored_rows.get(idx, {"status": "harness_error", "error": "missing score row"})
+            if idx not in scored_rows:
+                continue
+            sc = scored_rows[idx]
             score_cache[item["cache_key"]] = sc
             print(
                 f"    [scored M4 Pro] {item['task_id']}: status={sc.get('status')} "
@@ -637,6 +673,10 @@ def score_candidates_polite_m4(
             )
 
         cache_path.write_text(json.dumps(score_cache, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        missing = [item["task_id"] for idx, item in enumerate(chunk) if idx not in scored_rows]
+        if missing:
+            raise RuntimeError("the scorer returned no row for " + ", ".join(missing)
+                               + "; the other scores are cached, so run the experiment again")
 
     out_map: dict[tuple[str, str], dict[str, Any]] = {}
     for it in items_to_score:
@@ -735,7 +775,7 @@ def run_model_experiment(
             )
 
     print(f"\n=== [{model_id}] Turn 1 Generation ({len(t1_reqs)} calls across 3 arms) ===", flush=True)
-    t1_gens = generate_chat_batch(t1_reqs, model=model_id, base_url=base_url, api_key=api_key, workers=workers)
+    t1_gens = generate_complete_batch(t1_reqs, model=model_id, base_url=base_url, api_key=api_key, workers=workers)
     tasks_map = {t["task_id"]: t for t, _ in tasks}
 
     # Apply zero-oracle static specialization selector on `arm2_xray_autotune`
@@ -773,7 +813,7 @@ def run_model_experiment(
             )
 
     print(f"\n=== [{model_id}] Turn 2 Iterative Optimization ({len(t2_reqs)} unsolved/suboptimal items) ===", flush=True)
-    t2_gens = generate_chat_batch(t2_reqs, model=model_id, base_url=base_url, api_key=api_key, workers=workers) if t2_reqs else []
+    t2_gens = generate_complete_batch(t2_reqs, model=model_id, base_url=base_url, api_key=api_key, workers=workers) if t2_reqs else []
     for g in t2_gens:
         clean_vis, t_specs = strip_tuning_block(g["raw_visible"])
         if g["arm"] == "arm2_xray_autotune" and t_specs:

@@ -2,9 +2,11 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import patch
@@ -128,6 +130,105 @@ class FusionScoringTests(unittest.TestCase):
         score = self.score(self.rows({"ok": True, "parity_ok": False, "max_abs_diff": 3.5}))
         self.assertEqual((score["status"], score["error"]), ("incorrect", "incorrect:max_abs_diff=3.5"))
         self.assertFalse(self.waits)
+
+
+class ModelExperimentTests(unittest.TestCase):
+    CORRECT = {"status": "correct", "speedup": 1.0, "min_speedup": 1.0, "workloads": []}
+
+    def setUp(self):
+        self.ab = load("run_xray_ab_experiment")
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.out = Path(temporary.name)
+        self.calls = []
+        self.scored = []
+
+    def run_experiment(self, post_chat):
+        def post(base_url, api_key, body, **kwargs):
+            self.calls.append(body["messages"][-1]["content"])
+            return post_chat(self.calls[-1]), 0.1
+
+        def score(items, cache_path, work_dir, **kwargs):
+            self.scored.append([item["visible_answer"] for item in items])
+            return {(i["task_id"], self.ab.sha256_text(i["visible_answer"])): self.CORRECT for i in items}
+
+        with patch.object(self.ab, "post_chat", side_effect=post), \
+                patch.object(self.ab, "score_candidates_polite_m4", side_effect=score), \
+                patch.object(self.ab, "build_turn1_messages",
+                             side_effect=lambda task, arm: [{"role": "user", "content": "T1 " + arm}]), \
+                patch.object(self.ab, "build_turn2_messages",
+                             side_effect=lambda messages, visible, row, task, arm: [{"role": "user", "content": "T2 " + arm}]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            return self.ab.run_model_experiment("lab/model", [({"task_id": "task", "prompt_sha256": "p"}, "slow")],
+                                                self.out, base_url="http://127.0.0.1:1", api_key="none", workers=1)
+
+    @staticmethod
+    def answer(prompt):
+        return {"choices": [{"message": {"content": "answer to " + prompt}, "finish_reason": "stop"}]}
+
+    def test_a_failed_api_call_is_never_scored_or_saved_as_completed(self):
+        for turn in ("T1", "T2"):
+            for name, failure in (("exception", OSError("HTTP 429")), ("no choices", {"error": "HTTP 429"})):
+                with self.subTest(turn=turn, failure=name):
+                    self.calls.clear()
+                    self.scored.clear()
+
+                    def post(prompt):
+                        if prompt == turn + " arm1_xray_dossier":
+                            if isinstance(failure, Exception):
+                                raise failure
+                            return failure
+                        return self.answer(prompt)
+
+                    with self.assertRaisesRegex(RuntimeError, "1 of 3 API calls failed.*arm1_xray_dossier.*429"):
+                        self.run_experiment(post)
+                    self.assertEqual(len(self.scored), 0 if turn == "T1" else 1)
+                    self.assertNotIn("", [answer for batch in self.scored for answer in batch])
+                    self.assertFalse((self.out / "model" / "trajectories.json").exists())
+
+    def test_a_call_that_succeeds_when_repeated_is_scored_in_its_place(self):
+        def post(prompt):
+            if prompt == "T1 arm1_xray_dossier" and self.calls.count(prompt) == 1:
+                raise OSError("HTTP 503")
+            return self.answer(prompt)
+
+        summary = self.run_experiment(post)
+        self.assertTrue(summary["completed"])
+        self.assertEqual(self.scored[0], ["answer to T1 " + arm for arm in
+                                          ("arm0_raw", "arm1_xray_dossier", "arm2_xray_autotune")])
+        self.assertEqual(len(self.calls), 7)
+
+    def test_a_lost_score_row_is_neither_a_result_nor_cached(self):
+        cache = self.out / "cache.json"
+        cache.write_text(json.dumps({"a:sha:x": {"status": "harness_error", "error": "missing score row"},
+                                     "c:sha:x": self.CORRECT}))
+        items = [{"task_id": name, "visible_answer": "x", "prompt_sha256": "p"} for name in "abc"]
+        sent = []
+
+        def run(command, **kwargs):
+            if command[0] == "rsync" and command[-1].endswith("scores.jsonl"):
+                rows = [json.loads(line) for line in
+                        (Path(command[-1]).parent / "generations.jsonl").read_text().splitlines()]
+                sent.append([row["task_id"] for row in rows])
+                Path(command[-1]).write_text("".join(json.dumps({**self.CORRECT, "sample_idx": row["sample_idx"]}) + "\n"
+                                                     for row in rows if row["task_id"] != "b" or len(sent) > 1))
+            return types.SimpleNamespace(returncode=0, stdout="free", stderr="")
+
+        with patch.object(self.ab.subprocess, "run", side_effect=run), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "no row for b"):
+                self.ab.score_candidates_polite_m4(items, cache, self.out)
+            scores = self.ab.score_candidates_polite_m4(items, cache, self.out)
+        self.assertEqual(sent, [["a", "b"], ["b"]])
+        self.assertEqual({row["status"] for row in scores.values()}, {"correct"})
+
+    def test_an_answer_without_a_score_is_not_called_correct(self):
+        row = {"status": "harness_error", "error": "GPU hang"}
+        for arm in ("arm0_raw", "arm1_xray_dossier"):
+            with self.subTest(arm):
+                message = self.ab.build_turn2_messages([], "answer", row, {}, arm)[-1]["content"]
+                self.assertIn("GPU hang", message)
+                self.assertNotIn("numerically correct", message)
+                self.assertNotIn("passed correctness", message)
 
 
 if __name__ == "__main__":
