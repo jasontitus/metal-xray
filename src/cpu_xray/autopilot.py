@@ -180,7 +180,7 @@ def _run_shell_cmd(
         raise ValueError("command string must be non-empty")
     sh = shutil.which("sh") or "/bin/sh"
     env = {**os.environ, **extra_env} if extra_env else None
-    return _exec_runner([sh, "-c", cmd], timeout_s, cwd=cwd, env=env)
+    return _exec_runner([sh, "-c", cmd], timeout_s, cwd=cwd, env=env, errors="replace")
 
 
 def _parse_source_location(loc: str | None) -> tuple[str | None, int | None]:

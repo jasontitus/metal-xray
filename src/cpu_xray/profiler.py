@@ -651,10 +651,13 @@ def uncertainty_supports_gain(result: ABBAResult) -> bool:
 
 
 def _exec_runner(cmd: list[str], timeout_s: float, *, cwd: str | Path | None = None,
-                 env: dict[str, str] | None = None, text: bool = True) -> subprocess.CompletedProcess:
-    """Own and clean the workload group on completion, timeout, or interruption."""
+                 env: dict[str, str] | None = None, text: bool = True,
+                 errors: str | None = None) -> subprocess.CompletedProcess:
+    """Own and clean the workload group on completion, timeout, or interruption.
+
+    `errors="replace"` is for the user's own commands, whose output need not be UTF-8."""
     with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=text, start_new_session=True, cwd=cwd, env=env) as proc:
+                          text=text, errors=errors, start_new_session=True, cwd=cwd, env=env) as proc:
         try:
             stdout, stderr = proc.communicate(timeout=timeout_s)
         finally:

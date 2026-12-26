@@ -528,6 +528,18 @@ class CallchainOptionTests(unittest.TestCase):
                     linux_perf.record_command(["true"], Path("x"))
             self.assertEqual("--user-callchains" in popen.call_args[0][0], supported)
 
+    def test_workload_stderr_that_is_not_utf8_does_not_end_the_recording(self):
+        from cpu_xray import linux_perf
+        caps = {"event": "cycles:u", "user_only": True, "user_callchains": True, "hardware_cycles": True}
+        with tempfile.TemporaryDirectory() as tmp:
+            perf = Path(tmp) / "perf"
+            perf.write_text("#!/bin/sh\nprintf 'caf\\351\\n' >&2\nexit 3\n")
+            perf.chmod(0o755)
+            with mock.patch.object(linux_perf, "find_perf", return_value=str(perf)), \
+                    mock.patch.object(linux_perf, "perf_capabilities", return_value=caps):
+                _, warnings = linux_perf.record_command(["true"], Path(tmp) / "perf.data")
+        self.assertTrue([w for w in warnings if "caf\N{REPLACEMENT CHARACTER}" in w], warnings)
+
 
 def _abba(cycles, wall, resolution, passed=False):
     def interval(low, high):

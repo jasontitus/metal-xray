@@ -236,7 +236,7 @@ def record_command(
         with stdout_sink() as sink:
             proc = subprocess.Popen(command, cwd=str(cwd) if cwd is not None else None,
                                     stdin=stdin_handle if stdin_handle is not None else subprocess.DEVNULL,
-                                    stdout=sink, stderr=subprocess.PIPE, text=True,
+                                    stdout=sink, stderr=subprocess.PIPE, text=True, errors="replace",
                                     start_new_session=True, env={**os.environ, **env} if env else None)
     finally:
         if stdin_handle is not None:

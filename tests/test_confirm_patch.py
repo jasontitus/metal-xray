@@ -103,6 +103,15 @@ class ConfirmPatchTests(unittest.TestCase):
         self.assertTrue(self.iterate(revert_on_reject=True)["reverted"])
         self.assertIn("puts", (self.repo / "prog.c").read_text())
 
+    def test_output_that_is_not_utf8_does_not_end_the_confirmation(self):
+        self.hunt()
+        self.write("prog.c", SLOW.replace("putchar('7')", "puts(\"7\"); return 0"))
+        latin1 = "printf 'caf\\351\\n'"
+        self.assertTrue(self.iterate(promote=True, verify_cmd=latin1)["promoted"])
+        report = self.confirm(test_cmds=[latin1, latin1 + "; exit 1"])
+        self.assertEqual([t["passed"] for t in report["tests"]], [True, False])
+        self.assertIn("caf\N{REPLACEMENT CHARACTER}", report["tests"][1]["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

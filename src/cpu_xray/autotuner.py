@@ -503,7 +503,7 @@ def evaluate_and_sweep_llm_response(
         try:
             environment = copy.environment()
             proc = _run_project_command(copy.command(shlex.split(command)), cwd=str(copy.cwd),
-                                        timeout_s=timeout, env=environment)
+                                        timeout_s=timeout, env=environment, errors="replace")
         except (OSError, subprocess.TimeoutExpired) as exc:
             category = category + "_TIMEOUT" if isinstance(exc, subprocess.TimeoutExpired) else category
             diagnostic = str(exc)
