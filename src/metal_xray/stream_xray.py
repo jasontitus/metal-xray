@@ -371,7 +371,7 @@ def parse_xctrace_file_activity(xml_text: str, *, pid: int | None = None) -> lis
                 continue
             if ts_ns < 0 or dur_ns < 0:
                 continue
-            op_node = _first("operation", "syscall", "name")
+            op_node = _first("call", "operation", "syscall", "name")  # xctrace of Xcode 16.4: "call"
             op = ((op_node.get("fmt") or op_node.text or "") if op_node is not None else "").lower()
             size_node = _first("bytes", "size", "byte-count")
             nbytes = 0
@@ -1192,6 +1192,14 @@ def stream_profile(
             "category": "ssd_unavailable",
             "message": "SSD activity was not measured: xctrace export gave no syscall table (see "
                        "file-activity-export.log). The SSD figures of this report are missing data, not zero activity.",
+        })
+    ssd_events = [ev for ev in events if ev.get("tid") == "xctrace-io"]
+    if ssd_events and not any(ev["bytes"] for ev in ssd_events):
+        report.setdefault("findings", []).append({
+            "severity": "low",
+            "category": "ssd_sizes_unavailable",
+            "message": "The SSD calls are counted and timed, but their sizes were not recorded: MB and GB/s of this "
+                       "report are missing data, not zero.",
         })
     if proc.returncode:
         report["recording_note"] = (f"xctrace stopped the target at --time-limit and exited with status "

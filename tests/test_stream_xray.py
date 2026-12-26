@@ -127,6 +127,24 @@ class StreamXrayTests(unittest.TestCase):
         self.assertEqual(rep["critical_path"]["attribution_mode"], "temporal_overlap")
         self.assertAlmostEqual(rep["critical_path"]["stalled_on_ssd_ms"], 2.0)
 
+    # From a recording with Xcode 16.4: the first columns of the table, and an mprotect row as it was there. The
+    # pread row is the same row with another call. The log had cut off the later columns.
+    REAL_SYSCALL_XML = """<?xml version="1.0"?>
+<trace-query-result>
+<node xpath='//trace-toc[1]/run[1]/data[1]/table[33]'><schema name="syscall"><col><mnemonic>start</mnemonic><name>Start Time</name><engineering-type>start-time</engineering-type></col><col><mnemonic>thread</mnemonic><name>Thread</name><engineering-type>thread</engineering-type></col><col><mnemonic>call</mnemonic><name>Call</name><engineering-type>syscall</engineering-type></col><col><mnemonic>duration</mnemonic><name>Duration</name><engineering-type>duration</engineering-type></col><col><mnemonic>process</mnemonic><name>Process</name><engineering-type>process</engineering-type></col><col><mnemonic>cputime</mnemonic><name>CPU Time</name><engineering-type>duration-on-core</engineering-type></col></schema>
+<row><start-time id="18" fmt="00:00.378.222">378222166</start-time><thread id="2" fmt="Main Thread"/><syscall id="19" fmt="mprotect">BSC_mprotect</syscall><duration id="20" fmt="5.79 µs">5792</duration><process id="4" fmt="engine (42)"><pid id="5" fmt="42">42</pid></process><sentinel/></row>
+<row><start-time id="37" fmt="00:00.378.230">378230625</start-time><thread ref="2"/><syscall id="38" fmt="pread">BSC_pread</syscall><duration id="39" fmt="2.67 µs">2666</duration><process ref="4"/><sentinel/></row>
+</node></trace-query-result>"""
+
+    def test_calls_of_a_real_system_call_table_are_found(self):
+        event, = stream_xray.parse_xctrace_file_activity(self.REAL_SYSCALL_XML, pid=42)
+        self.assertEqual((event["event"], event["ts_ns"], event["dur_ns"]), ("ssd.pread", 378230625, 2666))
+        self.assertEqual(stream_xray.parse_xctrace_file_activity(self.REAL_SYSCALL_XML, pid=9), [])
+        with tempfile.TemporaryDirectory() as directory:
+            report = self._xctrace_stream_profile(directory, exports={"syscall": (0, self.REAL_SYSCALL_XML)})
+        self.assertEqual(report["ssd"]["reads"], 1)
+        self.assertIn("sizes were not recorded", json.dumps(report["findings"]))  # 0 MB would be a wrong claim
+
     def test_only_read_and_write_calls_count_as_ssd_transfers(self):
         # A System Call Trace has every call of the process; "bsdthread" contains "read".
         def events(call):
