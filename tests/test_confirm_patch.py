@@ -94,6 +94,15 @@ class ConfirmPatchTests(unittest.TestCase):
         self.assertFalse([a for a in report["advisories"] if "fast.h" in a])
         self.assert_rebuilds(report["patch_path"])
 
+    def test_diff_noprefix_does_not_break_promote_and_revert(self):
+        self.git("config", "diff.noprefix", "true")
+        self.hunt()
+        self.write("prog.c", SLOW.replace("putchar('7')", "puts(\"7\"); return 0"))
+        self.assertTrue(self.iterate(promote=True)["promoted"])
+        self.write("prog.c", "broken\n")
+        self.assertTrue(self.iterate(revert_on_reject=True)["reverted"])
+        self.assertIn("puts", (self.repo / "prog.c").read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

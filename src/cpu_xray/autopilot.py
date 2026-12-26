@@ -1314,7 +1314,9 @@ def _git_diff_vs_head(git_root: Path | None) -> tuple[bytes, list[str], list[str
             raise ValueError(f"Cannot capture candidate patch: {os.fsdecode(proc.stderr).strip()}")
         return proc.stdout
 
-    patch = capture("diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "HEAD")
+    # Fixed prefixes: `git apply` expects a/ and b/, whatever diff.noprefix or diff.mnemonicPrefix say.
+    patch = capture("diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv",
+                    "--src-prefix=a/", "--dst-prefix=b/", "HEAD")
     names = capture("diff", "--name-only", "--no-renames", "-z", "HEAD")
     others = capture("ls-files", "--others", "--exclude-standard", "-z")
     if bool(patch) != bool(names):
