@@ -1370,9 +1370,10 @@ def _index_sampled_site_locations(inst_rep: Any) -> tuple[dict[str, tuple[str, i
     return by_fn, paths
 
 
-# Sources that belong to a dependency or toolchain wherever they were built.
+# Sources that belong to a dependency or toolchain wherever they were built. Container images
+# often build the project itself in /usr/src/<name>; distributions keep debug sources in /usr/src/debug.
 _DEPENDENCY_SOURCE_RE = re.compile(
-    r"^/(?:usr|Library|System|Applications)/|^/rustc/|/registry/src/|/git/checkouts/|/pkg/mod/|/site-packages/")
+    r"^/(?:usr(?!/src/(?!debug/)|/local/src/)|Library|System|Applications)/|^/rustc/|/registry/src/|/git/checkouts/|/pkg/mod/|/site-packages/")
 
 
 def _locate_recorded_source(hotspot: HotspotEntry, repo: Path | None) -> Path | None:

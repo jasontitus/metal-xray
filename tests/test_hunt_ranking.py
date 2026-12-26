@@ -99,7 +99,8 @@ class HotSourceFileTests(unittest.TestCase):
 
     def test_dependency_source_that_is_not_here_is_not_guessed(self):
         # The function-name search would also accept the project's `finder` for `find`.
-        for recorded in ("/home/ci/.cargo/registry/src/index-1/find-1.0/src/lib.rs", "/rustc/0123456789/library/lib.rs"):
+        for recorded in ("/home/ci/.cargo/registry/src/index-1/find-1.0/src/lib.rs", "/rustc/0123456789/library/lib.rs",
+                         "/usr/include/c++/13/src/lib.rs", "/usr/src/debug/find-1.0/src/lib.rs"):
             with self.subTest(recorded=recorded):
                 target = self.brief("find", recorded)
                 self.assertEqual(target["source_file"], recorded)
@@ -121,6 +122,11 @@ class HotSourceFileTests(unittest.TestCase):
             with self.subTest(recorded=recorded):
                 hot.source_path = recorded
                 self.assertEqual(autopilot._locate_recorded_source(hot, self.repo) is not None, expected)
+
+    def test_project_built_in_a_container_is_found_here(self):
+        for recorded in ("/usr/src/app/src/lib.rs", "/usr/local/src/proj/src/lib.rs", "/app/src/lib.rs"):
+            with self.subTest(recorded=recorded):
+                self.assertEqual(self.brief("mine", recorded)["source_file"], str(self.project_file))
 
     def test_source_directory_finds_the_repository_of_an_installed_binary(self):
         installed = self.root / "bin" / "prog"
