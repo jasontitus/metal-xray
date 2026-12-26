@@ -209,19 +209,80 @@ TARBALL_URL="https://codeload.github.com/jasontitus/metal-xray/tar.gz/refs/heads
 INSTALL_DIR="${METAL_XRAY_HOME:-$HOME/.local/share/metal-xray}"
 BIN_DIR="${XRAY_BIN_DIR:-$HOME/.local/bin}"
 
+refuse() {
+  echo "install.sh: $1" >&2
+  exit 1
+}
+
+is_install() {
+  [ -f "$1/skills/metal-xray/scripts/metal-xray" ]
+}
+
+# Decide what to do with INSTALL_DIR before anything is changed. It may be any directory the user
+# named: only one that holds metal-xray is ever updated or replaced, and none is deleted.
+if [ -d "$INSTALL_DIR" ]; then
+  INSTALL_DIR="$(CDPATH='' cd "$INSTALL_DIR" && pwd -P)"  # a symlink to the install stays in place
+fi
+if [ ! -e "$INSTALL_DIR" ] && [ ! -L "$INSTALL_DIR" ]; then
+  ACTION="create"
+elif [ ! -d "$INSTALL_DIR" ]; then
+  refuse "$INSTALL_DIR exists and is not a directory. Nothing was changed."
+elif [ -z "$(ls -A "$INSTALL_DIR")" ]; then
+  ACTION="fill"
+elif ! is_install "$INSTALL_DIR"; then
+  refuse "$INSTALL_DIR is not empty and does not hold metal-xray. Nothing was changed. Move it away, or set METAL_XRAY_HOME to a new directory such as $INSTALL_DIR/metal-xray."
+elif [ ! -e "$INSTALL_DIR/.git" ]; then  # .git is a file in a worktree or submodule
+  ACTION="replace"
+elif command -v git >/dev/null 2>&1; then
+  ACTION="update"
+else
+  refuse "$INSTALL_DIR is a git checkout, but git is not available to update it. Nothing was changed."
+fi
+
+STAGING=""
+PREVIOUS=""
+cleanup() {
+  # Stopped between the two moves: put the working install back.
+  if [ -n "$PREVIOUS" ] && [ -d "$PREVIOUS" ] && [ ! -e "$INSTALL_DIR" ]; then
+    mv "$PREVIOUS" "$INSTALL_DIR" || echo "install.sh: the previous install is in $PREVIOUS" >&2
+  fi
+  if [ -n "$STAGING" ]; then
+    rm -rf "$STAGING" || true
+  fi
+}
+
+# Download next to INSTALL_DIR and move the result into place only when it is complete.
+fetch_install() {
+  STAGING="$(mktemp -d "$(dirname "$INSTALL_DIR")/.metal-xray-install.XXXXXX")"
+  trap cleanup EXIT
+  if command -v git >/dev/null 2>&1; then
+    git clone --depth 1 --quiet "$REPO_URL" "$STAGING/new"
+  else
+    mkdir "$STAGING/new"
+    curl -fsSL "$TARBALL_URL" | tar -xz -C "$STAGING/new" --strip-components=1
+  fi
+  if ! is_install "$STAGING/new" || [ ! -f "$STAGING/new/skills/cpu-xray/scripts/cpu-xray" ]; then
+    refuse "the download is not a complete metal-xray tree; $INSTALL_DIR was not changed."
+  fi
+  case "$ACTION" in
+    fill) rmdir "$INSTALL_DIR" ;;
+    replace)
+      PREVIOUS="$INSTALL_DIR.previous-$(date +%Y%m%d)-$$"
+      mv "$INSTALL_DIR" "$PREVIOUS"
+      ;;
+  esac
+  mv "$STAGING/new" "$INSTALL_DIR"
+  if [ -n "$PREVIOUS" ]; then
+    echo "Kept the previous install, with any changes made there, in $PREVIOUS (delete it when no longer needed)"
+  fi
+}
+
 mkdir -p "$(dirname "$INSTALL_DIR")" "$BIN_DIR"
 
-if command -v git >/dev/null 2>&1; then
-  if [ -d "$INSTALL_DIR/.git" ]; then
-    git -C "$INSTALL_DIR" pull --ff-only --quiet
-  else
-    rm -rf "$INSTALL_DIR"
-    git clone --depth 1 --quiet "$REPO_URL" "$INSTALL_DIR"
-  fi
+if [ "$ACTION" = "update" ]; then
+  git -C "$INSTALL_DIR" pull --ff-only --quiet
 else
-  rm -rf "$INSTALL_DIR"
-  mkdir -p "$INSTALL_DIR"
-  curl -fsSL "$TARBALL_URL" | tar -xz -C "$INSTALL_DIR" --strip-components=1
+  fetch_install
 fi
 
 ln -sfn "$INSTALL_DIR/skills/metal-xray/scripts/metal-xray" "$BIN_DIR/metal-xray"
