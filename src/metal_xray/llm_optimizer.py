@@ -329,16 +329,8 @@ def _estimated_gpu_us(
     air_prof = parse_air_llvm_ir(
         ir_txt, function_name=function_name, backend_tag=backend, metal_std=chip_prof.metal_std, original_msl=code
     )
-    est_d = evaluate_kernel_cost(air_prof, dispatch, [workload], chip_prof).to_dict()
-    raw_us = next(
-        (est_d[k_us] for k_us in ("est_total_us", "est_latency_us", "est_gpu_us", "median_est_us") if isinstance(est_d.get(k_us), (int, float))),
-        None,
-    )
-    if raw_us is None and isinstance(est_d.get("per_workload"), list) and est_d["per_workload"]:
-        w0 = est_d["per_workload"][0]
-        if isinstance(w0, dict):
-            raw_us = next((v for k_w, v in w0.items() if k_w.endswith("_us") and isinstance(v, (int, float))), None)
-    return float(raw_us) if isinstance(raw_us, (int, float)) else float("inf")
+    estimate = evaluate_kernel_cost(air_prof, dispatch, [workload], chip_prof)
+    return estimate.geomean_est_us if estimate.eligible_for_ranking else float("inf")
 
 
 def run_lazy_best_of_k_metal_optimization(

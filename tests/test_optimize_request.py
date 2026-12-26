@@ -1,5 +1,6 @@
 """`metal-xray optimize` with its real harness; only the model, the native runner and the AIR compiler are stand-ins."""
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -9,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from metal_xray import cli, diff_tester, llm_optimizer, measurement
+from metal_xray import air_analyzer, cli, diff_tester, llm_optimizer, measurement
 
 
 def kernel(body, name="my_kernel"):
@@ -210,6 +211,27 @@ class OptimizeRequestTests(unittest.TestCase):
                                      ["contract_error", "contract_error", "compiled_unique"])
                     self.assertIn("no kernel `my_kernel`", rollouts[0]["feedback"])
                     self.assertIn("buffer parameters", rollouts[1]["feedback"])
+
+    def compile_with_provenance(self, code, **options):
+        """As a real local compile: AIR without names of locals, after a first line with the hash of the source."""
+        barrier = "  call void @air.wg.barrier(i32 2, i32 1)\n" * code.count("threadgroup_barrier")
+        text = AIR.format(name="my_kernel", source="").replace("  ret void", barrier + "  ret void")
+        return air_analyzer._with_provenance(text, {
+            "source_sha256": hashlib.sha256(code.encode()).hexdigest(), "compile_succeeded": True,
+            "specialization_evidence": air_analyzer._preprocessed_specialization_evidence("kernel void my_kernel() {}"),
+        }), "stand-in", None
+
+    def test_finalists_are_the_candidates_with_the_lowest_estimate(self):
+        self.compile = self.compile_with_provenance
+        barrier = "threadgroup_barrier(mem_flags::mem_device); "
+        slow = [kernel(barrier * count + "out[tid] = s[0] * a[tid];") for count in (3, 2)]
+        self.replies = [f"```metal\n{code}\n```" for code in (*slow, FASTER)]
+        code, report, errors = self.optimize("--k", "3", "--concurrency", "1", "--max-finalists", "1")
+        estimates = [row["est_gpu_us"] for row in report["turns"][0]["rollouts"]]
+        self.assertEqual(len(set(estimates) - {None}), 3)
+        self.assertEqual(estimates, sorted(estimates, reverse=True))
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual(report["best_winner"]["label"], "t1_r2")
 
     def test_renamed_kernel_is_repaired_in_the_next_turn(self):
         self.compile = compile_to_air
