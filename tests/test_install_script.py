@@ -238,6 +238,37 @@ class InstallDirectoryTests(InstallCase):
         self.assertEqual((self.dir / "VERSION").read_text(), "old")
         self.assertEqual([p.name for p in self.dir.parent.iterdir()], ["metal-xray"])
 
+    def test_relative_target_with_spaces_and_a_slash(self):
+        self.assert_installed(self.install(METAL_XRAY_HOME="my tools/xray/"), self.root / "my tools" / "xray")
+
+    def test_commands_linked_inside_the_target(self):
+        local = self.home / ".local"  # holds the default ~/.local/bin
+        self.assert_installed(self.install(METAL_XRAY_HOME=str(local)), local)
+        shutil.rmtree(self.home)
+        self.old_install()
+        run = self.install(XRAY_BIN_DIR=str(self.dir / "bin"))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertTrue((self.dir / "bin" / "cpu-xray").is_file())
+
+    def test_target_that_appears_during_the_download_is_left_alone(self):
+        self.stub("git", f"""
+mkdir -p "{self.dir}" && echo mine > "{self.dir}/notes.txt"
+for target in "$@"; do :; done
+mkdir -p "$target" && cp -R "{self.payload}/." "$target/"
+""")
+        run = self.install()
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("appeared", run.stderr)
+        self.assertEqual([p.name for p in self.dir.iterdir()], ["notes.txt"])
+        self.assertEqual([p.name for p in self.dir.parent.iterdir()], ["metal-xray"])
+
+    def test_interrupted_download_leaves_nothing_behind(self):
+        self.old_install()
+        self.stub("git", 'for target in "$@"; do :; done; mkdir -p "$target"; kill -TERM "$PPID"; sleep 0.2')
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertEqual((self.dir / "VERSION").read_text(), "old")
+        self.assertEqual([p.name for p in self.dir.parent.iterdir()], ["metal-xray"])
+
     def test_checkout_is_updated_in_place(self):
         for kind in ("dir", "file"):  # a clone; a git worktree
             with self.subTest(git=kind):

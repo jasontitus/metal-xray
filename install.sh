@@ -208,6 +208,10 @@ setup_stack() {
 REPO_URL="${XRAY_SOURCE_REPO:-https://github.com/jasontitus/metal-xray.git}"
 TARBALL_URL="https://codeload.github.com/jasontitus/metal-xray/tar.gz/refs/heads/main"
 INSTALL_DIR="${METAL_XRAY_HOME:-$HOME/.local/share/metal-xray}"
+case "$INSTALL_DIR" in
+  /*) ;;
+  *) INSTALL_DIR="$PWD/$INSTALL_DIR" ;;  # the links made below need the full path
+esac
 BIN_DIR="${XRAY_BIN_DIR:-$HOME/.local/bin}"
 
 refuse() {
@@ -272,6 +276,9 @@ fetch_install() {
       mv "$INSTALL_DIR" "$PREVIOUS"
       ;;
   esac
+  if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then  # mv would put the new tree inside it
+    refuse "$INSTALL_DIR appeared during the download and was left alone. Run install.sh again."
+  fi
   mv "$STAGING/new" "$INSTALL_DIR"
   if [ -n "$PREVIOUS" ]; then
     echo "Kept the previous install, with any changes made there, in $PREVIOUS (delete it when no longer needed)"
@@ -294,13 +301,14 @@ if [ "$DRY_RUN" = "1" ]; then
   exit 0
 fi
 
-mkdir -p "$(dirname "$INSTALL_DIR")" "$BIN_DIR"
+mkdir -p "$(dirname "$INSTALL_DIR")"
 
 if [ "$ACTION" = "update" ]; then
   git -C "$INSTALL_DIR" pull --ff-only --quiet
 else
   fetch_install
 fi
+mkdir -p "$BIN_DIR"  # only now: it can be inside INSTALL_DIR
 
 ln -sfn "$INSTALL_DIR/skills/metal-xray/scripts/metal-xray" "$BIN_DIR/metal-xray"
 ln -sfn "$INSTALL_DIR/skills/cpu-xray/scripts/cpu-xray"     "$BIN_DIR/cpu-xray"
