@@ -174,6 +174,17 @@ class TestHeadlessReceipts(unittest.TestCase):
         stderr = stack.enter_context(redirect_stderr(io.StringIO()))
         return stdout, stderr
 
+    def test_detected_host_profile_is_not_looked_up_again_by_its_id(self):
+        with ExitStack() as stack:
+            self.setup_driver(stack, "unused.rs", "--cpus", "local")
+            host = SimpleNamespace(cpu_id="m3_pro")
+            stack.enter_context(patch.object(driver, "resolve_cpu_profile", return_value=host))
+            stack.enter_context(patch.object(driver, "call_chat_completions", return_value="candidate"))
+            evaluate = stack.enter_context(patch.object(driver, "evaluate_and_sweep_llm_response", return_value=report(True)))
+            self.assertEqual(driver.main(), 0)
+            self.assertEqual(driver.build_llm_optimization_prompt.call_args.kwargs["target_cpus"], ["local"])
+            self.assertEqual(evaluate.call_args.kwargs["target_cpus"], ["local"])
+
     def test_later_network_failure_keeps_prior_rejected_report_without_applying(self):
         with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
             source = Path(td) / "lib.rs"

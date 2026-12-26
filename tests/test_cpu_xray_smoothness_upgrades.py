@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from cpu_xray import cli
+from cpu_xray import cli, cpu_profiles
 from cpu_xray.autopilot import hunt_command, iterate_session
 from cpu_xray.autotuner import AutotuneSweepReport, VariantEvaluation, parse_llm_optimization_response
 from cpu_xray.diff_tester import _stress_lengths
@@ -90,6 +91,40 @@ class TestCPUXRaySmoothnessUpgrades(unittest.TestCase):
                 mock.patch("cpu_xray.profiler.subprocess.run", return_value=idle_ioreg):
             quiet = inspect_apple_unified_contention(gpu_busy_threshold_pct=35.0)
             self.assertFalse(quiet["contended"])
+
+    def test_optimize_keeps_the_detected_host_profile(self) -> None:
+        source = "pub fn sum(p: &[u8]) -> u64 { p.iter().map(|&b| b as u64).sum() }\n"
+        for cpu_id, name in (("m3_pro", "Apple M3 Pro"), ("m2", "Apple M2")):
+            host = replace(cpu_profiles.CPU_PROFILES["m2_max"], cpu_id=cpu_id, display_name=name, l2_kb=12345)
+            prompts, evaluated = [], []
+
+            def fake_chat(messages, **kwargs):
+                prompts.append(messages[-1]["content"])
+                return "```rust\n" + source + "```"
+
+            def fake_eval(raw_reply, **kwargs):
+                evaluated.append([cpu_profiles.resolve_cpu_profile(c) for c in kwargs["target_cpus"]])
+                abba = mock.Mock(cycle_reduction_ratio=2.0, wall_speedup=2.0)
+                return AutotuneSweepReport(
+                    ok=True, function_name="sum", parsed_variants_count=1, compiling_variants_count=1,
+                    winning_label="default", winning_code=source, parity_passed=True, abba_result=abba)
+
+            with self.subTest(cpu=cpu_id), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.dict(os.environ, {"CPU_XRAY_CPU_PROFILE": ""}), \
+                    mock.patch.object(cpu_profiles, "_local_profile", return_value=host), \
+                    mock.patch("cpu_xray.llm_optimizer.accepts_autotune_winner", return_value=True):
+                src_f = Path(tmp) / "lib.rs"
+                src_f.write_text(source, encoding="utf-8")
+                vault = Path(tmp) / "vault.jsonl"
+                res = run_lazy_best_of_k_cpu_optimization(
+                    src_f, function_name="sum", model="mock", api_base="http://127.0.0.1:1/v1",
+                    baseline_standalone_file=src_f, k=1, turns=1, concurrency=1,
+                    emit_xray_trace=vault, chat_fn=fake_chat, eval_fn=fake_eval)
+                self.assertTrue(res["ok"])
+                self.assertIn(name, prompts[0])
+                self.assertNotIn("M2 Max", prompts[0])
+                self.assertEqual(evaluated, [[host]])
+                self.assertEqual(json.loads(vault.read_text())["hardware_id"], cpu_id)
 
     def test_ir_vault_quarantine_and_lazy_best_of_k_cpu_optimizer(self) -> None:
         self.assertEqual(default_temperature_ladder(4), [0.0, 0.35, 0.35, 0.35])

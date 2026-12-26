@@ -236,7 +236,9 @@ def run_lazy_best_of_k_cpu_optimization(
             "--base-bench, --cand-bench, and --fixed-work"
         )
 
-    cpus = [resolve_cpu_profile(c).cpu_id for c in (target_cpus or ["local"])]
+    # `local` can be a profile measured on this host, which its id does not name.
+    cpus = list(target_cpus or ["local"])
+    cpu_ids = [resolve_cpu_profile(c).cpu_id for c in cpus]
     src = Path(source_path).resolve()
     chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
     chunk = extract_optimization_chunk(chunk_root, function_name, cpu=cpus[0])
@@ -414,10 +416,10 @@ def run_lazy_best_of_k_cpu_optimization(
             bit_exact=True,
             contended=False,
             split=trace_split,
-            hardware_id=cpus[0],
+            hardware_id=cpu_ids[0],
             source_path=str(chunk.file_path),
             function_name=chunk.target_function,
-            forensics={"winning_label": best_report.winning_label, "cpus": cpus},
+            forensics={"winning_label": best_report.winning_label, "cpus": cpu_ids},
             repair_trajectory=[{"turns_executed": len(turns_log)}],
             metadata={"model": model, "k": k, "mode": mode, "llm_calls": llm_calls},
         )

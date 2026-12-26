@@ -172,7 +172,8 @@ def _main() -> int:
     cpus = [c.strip() for c in args.cpus.split(",") if c.strip()]
     if not cpus:
         raise ValueError("--cpus requires at least one CPU profile")
-    cpus = [resolve_cpu_profile(cpu).cpu_id for cpu in cpus]
+    for cpu in cpus:  # Fail before any request; keep the names, because an id does not identify `local`.
+        resolve_cpu_profile(cpu)
     if args.working_set_kb is not None and (not math.isfinite(args.working_set_kb) or args.working_set_kb <= 0):
         raise ValueError("--working-set-kb must be finite and positive")
     if args.output_capacity is not None and args.output_capacity < 0:
