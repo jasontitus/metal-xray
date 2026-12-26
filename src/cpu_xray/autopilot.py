@@ -3034,7 +3034,15 @@ def _safe_revert_repo(
                 if rel not in set(added_since_head) and os.path.lexists(git_root / rel):
                     cand_p = git_root / rel
                     if rel in incumbent_changed_set and cand_p.is_file() and not cand_p.is_symlink():
-                        continue
+                        # An unstaged file is in no snapshot or candidate.patch: replace it only if it
+                        # still is what promoted.patch, applied to this temporary index, creates.
+                        same = _exec_runner(
+                            [git, "--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", "--no-textconv",
+                             "--", rel], 15, cwd=git_root, env=idx_env)
+                        if same.returncode == 0:
+                            continue
+                        return False, (f"revert skipped: untracked file `{rel}` was edited after it was promoted, "
+                                       "and collides with promoted.patch")
                     return False, f"revert skipped: untracked path `{rel}` collides with promoted.patch"
         for rel in set(added_since_head) | set(promoted_added_files):
             cand_p = git_root / rel
