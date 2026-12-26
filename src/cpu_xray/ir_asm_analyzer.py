@@ -234,25 +234,26 @@ def _cargo_extern_flags(entry: Path, manifest: Path, rust_target: str, deps_dirs
         return [], [f"cargo metadata cannot list the dependencies: {proc.stderr.strip()[-600:]}"], []
     metadata = json.loads(proc.stdout)
     packages = {package["id"]: package for package in metadata["packages"]}
-    owner = next((package["id"] for package in packages.values() for target in package["targets"]
-                  if Path(target["src_path"]).resolve() == entry.resolve()), None)
-    node = next((item for item in (metadata.get("resolve") or {}).get("nodes", []) if item["id"] == owner), None)
-    flags: list[str] = []
-    missing: list[str] = []
-    chosen: list[str] = []
-    for dependency in node["deps"] if node else []:
-        if not any(kind["kind"] is None for kind in dependency["dep_kinds"]):
-            continue  # dev- or build-dependency
-        package = packages[dependency["pkg"]]
-        library = next((target for target in package["targets"]
-                        if {"lib", "rlib", "dylib", "proc-macro"} & set(target["kind"])), None)
-        if library is None:
-            continue
-        source = Path(library["src_path"]).resolve()
-        crate = library["name"].replace("-", "_")
+    nodes = {item["id"]: item for item in (metadata.get("resolve") or {}).get("nodes", [])}
+    # Only this workspace's own build: a `target` directory further up belongs to someone else.
+    own = [Path(metadata[key]).resolve() for key in ("workspace_root", "target_directory")]
+    deps_dirs = [ddir for ddir in deps_dirs if any(ddir.resolve().is_relative_to(root) for root in own)]
+
+    def library_dependencies(package_id: str) -> list[dict]:
+        return [dependency for dependency in nodes.get(package_id, {"deps": []})["deps"]
+                if any(kind["kind"] is None for kind in dependency["dep_kinds"])]  # not dev- or build-dependencies
+
+    def library(package: dict) -> dict | None:
+        return next((target for target in package["targets"]
+                     if {"lib", "rlib", "dylib", "proc-macro"} & set(target["kind"])), None)
+
+    def builds(package: dict) -> tuple[list[Path], bool]:
+        """The up-to-date artifacts of a package, and whether an edited path dependency has older ones."""
+        target = library(package)
+        source = Path(target["src_path"]).resolve()
         artifacts: list[Path] = []
         stale = False
-        for depfile in sorted(path for ddir in deps_dirs for path in ddir.glob(f"{crate}-*.d")):
+        for depfile in sorted(path for ddir in deps_dirs for path in ddir.glob(f"{target['name'].replace('-', '_')}-*.d")):
             # Several versions of a crate can sit side by side; the depfile names the sources.
             rule = re.sub(r"\\\r?\n", "", depfile.read_text()).partition("\n")[0]
             sources = [(Path(metadata["workspace_root"]) / item).resolve()
@@ -263,9 +264,31 @@ def _cargo_extern_flags(entry: Path, manifest: Path, rust_target: str, deps_dirs
                 continue
             if package["source"] is None and any(
                     path.is_file() and path.stat().st_mtime > artifact.stat().st_mtime for path in sources):
-                stale = True  # an edited path dependency
+                stale = True
                 continue
             artifacts.append(artifact)
+        return artifacts, stale
+
+    owner = next((package["id"] for package in packages.values() for target in package["targets"]
+                  if Path(target["src_path"]).resolve() == entry.resolve()), None)
+    flags: list[str] = []
+    missing: list[str] = []
+    chosen: list[str] = []
+    for dependency in library_dependencies(owner) if owner else []:
+        package = packages[dependency["pkg"]]
+        if library(package) is None:
+            continue
+        artifacts, stale = builds(package)
+        # Its build also contains the path dependencies below it, as they were then.
+        below, pending = set(), [dependency["pkg"]]
+        while pending and not stale:
+            for item in library_dependencies(pending.pop()):
+                if item["pkg"] not in below:
+                    below.add(item["pkg"])
+                    pending.append(item["pkg"])
+                    inner = packages[item["pkg"]]
+                    if inner["source"] is None and library(inner) and builds(inner) == ([], True):
+                        artifacts, stale = [], True
         if artifacts:
             newest = max(artifacts, key=lambda path: (path.stat().st_mtime_ns, path.name))
             flags.extend(["--extern", f"{dependency['name']}={newest}"])

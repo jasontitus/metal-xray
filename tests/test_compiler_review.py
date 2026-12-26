@@ -437,6 +437,29 @@ class ExternalCrateTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r"renamed \(my-dep 0\.3\.0\): sources are newer than the release build"):
             self.compile()
 
+    def test_edited_dependency_of_a_dependency_is_noticed(self):
+        self.write("dep/Cargo.toml", '[package]\nname = "my-dep"\nversion = "0.3.0"\nedition = "2021"\n[dependencies]\n'
+                                     'inner = { path = "../inner" }\n')
+        self.write("inner/Cargo.toml", '[package]\nname = "inner"\nversion = "0.1.0"\nedition = "2021"\n')
+        inner = self.write("inner/src/lib.rs", "pub fn two() -> u32 { 2 }\n")
+        self.dependency.write_text("#[inline(never)]\npub fn twice(x: u32) -> u32 { x * inner::two() }\n")
+        self.build()
+        self.assertIn("twice", self.compile()[0])
+        later = inner.stat().st_mtime + 100
+        os.utime(inner, (later, later))
+        with self.assertRaisesRegex(RuntimeError, r"renamed \(my-dep 0\.3\.0\): sources are newer than the release build"):
+            self.compile()
+
+    def test_build_directory_above_the_workspace_is_not_used(self):
+        outer, self.root = self.root, self.root / "checkout"
+        for name in ("Cargo.toml", "dep/Cargo.toml", "dep/src/lib.rs", "src/lib.rs"):
+            self.write(name, (outer / name).read_text())
+        self.entry = self.root / "src/lib.rs"
+        self.build()
+        self.compile()
+        (self.root / "target").rename(outer / "target")
+        with self.assertRaisesRegex(RuntimeError, r"renamed \(my-dep 0\.3\.0\): no release build found"):
+            self.compile()
 
 
 if __name__ == "__main__":
