@@ -173,6 +173,36 @@ class TestCContextCLI(unittest.TestCase):
                 with self.assertRaises(CPreprocessingError):
                     require_spliceable_chunk(extract_optimization_chunk(self.source, "kernel"))
 
+    def test_code_outside_the_expanded_definition_is_not_replaced(self):
+        function, winner = "int kernel(int x) {\n  return x + 1;\n}\n", "int kernel(int x) { return 1 + x; }"
+        for before in ("#define DECLARE(name) static int name;\nDECLARE(state)\n",
+                       "#define DEFINE(name) int name(int x) { return x; }\nDEFINE(other)\n",
+                       "#define HOT\nHOT\n", '_Pragma("clang diagnostic push")\n'):
+            with self.subTest(before=before):
+                self.source.write_text(before + function)
+                chunk = extract_optimization_chunk(self.source, "kernel")
+                require_spliceable_chunk(chunk)
+                self.assertEqual(splice_candidate_into_file_text(
+                    before + function, chunk.start_line, chunk.end_line, winner), before + winner + "\n")
+
+    def test_function_whose_raw_end_is_uncertain_is_refused(self):
+        after = "int after(int x) { return x; }\n"
+        for name, text in (
+            ("kernel.c", "#ifndef A\nint kernel(int x) {\n#else\nint kernel(long x) {\n#endif\n  return 1;\n}\n" + after),
+            ("kernel.c", "int kernel(int x) {\n#ifndef A\n  if (x) {\n#else\n  if (!x) {\n#endif\n  return 1; }\n"
+                         "  return 0;\n}\n" + after),
+            ("kernel.c", "#define DECLARE(name) static int name;\nDECLARE(state) int kernel(int x) { return state; }\n"),
+            ("kernel.cpp", "#define END }\nnamespace a {\nint kernel(int x) { if (x) { return 1; END return 0; }\n"
+                           + after + "}\n"),
+            ("kernel.cpp", 'const char *s = R"(say "hi // no { )";\n// doc\nint kernel(int x) { return x; }\n'
+                           + after + 'const char *t = "q";\n'),
+        ):
+            with self.subTest(text=text):
+                source = self.root / name
+                source.write_text(text)
+                with self.assertRaises(CPreprocessingError):
+                    require_spliceable_chunk(extract_optimization_chunk(source, "kernel"))
+
     def test_macro_generated_function_cannot_be_applied_to_unverified_raw_lines(self):
         self.source.write_text(
             "#define DEFINE(name) int name(int x) { return x + 5; }\nDEFINE(kernel)\n"

@@ -405,7 +405,7 @@ def active_items(context: CContext):
 
 def original_span(item) -> tuple[int, int] | None:
     """Validate whole raw declaration boundaries before allowing source rewrites."""
-    from .hotspot import _find_matching_brace, _mask_c_comments, _scan_c_items_linear
+    from .hotspot import _mask_c_comments, _scan_c_items_linear
 
     path = Path(item.file_path)
     text = path.read_text()
@@ -421,21 +421,30 @@ def original_span(item) -> tuple[int, int] | None:
     if len(candidates) != 1:
         return None
     candidate = candidates[0]
-    masked = code.splitlines()[candidate.start_line - 1:candidate.end_line]
+    # The expansion knows where the definition is. Raw lines before it can hold a macro that
+    # declares something else or is empty here; it was never shown, so it stays in the file.
+    start, end = max(candidate.start_line, item.start_line), candidate.end_line
+    if end != item.end_line:
+        return None  # braces from a macro or from both branches of an #if
+    masked = _mask_c_comments(text, literals=True).splitlines()[start - 1:end]
     # The splice replaces whole lines: a comment before the first token of the
     # first line, or after the closing brace, would be lost with it.
-    raw_last = lines[candidate.end_line - 1]
     indent = len(masked[0]) - len(masked[0].lstrip())
-    if lines[candidate.start_line - 1][:indent].strip() or raw_last[len(masked[-1].rstrip()):].strip():
+    if lines[start - 1][:indent].strip() or lines[end - 1][len(masked[-1].rstrip()):].strip():
         return None
-    snippet = "\n".join(masked)
-    declaration = re.search(rf"\b{re.escape(item.name)}\s*\([^;{{}}]*\)\s*\{{", snippet)
-    if declaration is None or any(c in snippet[:declaration.start()] for c in ";{}#"):
-        return None
-    closing = _find_matching_brace(snippet, declaration.end() - 1)
-    if snippet[closing + 1:].strip():
-        return None
-    return candidate.start_line, candidate.end_line
+    snippet = "\n".join(masked).rstrip()
+    pattern = rf"\b{re.escape(item.name)}\s*\([^;{{}}]*\)\s*\{{"
+    for source in (snippet, _mask_c_comments(item.source, literals=True)):
+        declaration = re.search(pattern, source)
+        prefix = source[:declaration.start()] if declaration else ";"
+        if any(c in prefix for c in ";{}#") or prefix.count("(") != prefix.count(")"):
+            return None
+    depth = 0
+    for position, char in enumerate(snippet):
+        depth += (char == "{") - (char == "}")
+        if char == "}" and depth <= 0:
+            return (start, end) if depth == 0 and position == len(snippet) - 1 else None
+    return None
 
 
 @_context_errors

@@ -780,15 +780,16 @@ def _find_matching_brace(text: str, open_pos: int) -> int:
 
 
 _C_TOKEN_RE = re.compile(
-    r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|/\*.*?(?:\*/|\Z)|//(?:\\\r?\n|[^\n])*', re.DOTALL,
+    r'\b(?:u8|[uUL])?R"(?P<delimiter>[^()\\\s]{0,16})\(.*?\)(?P=delimiter)"|\b\d(?:\'?[\w.])*'  # raw string, 1'000
+    r'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|/\*.*?(?:\*/|\Z)|//(?:\\\r?\n|[^\n])*', re.DOTALL,
 )
 _C_LEADING_SPACE_RE = re.compile(r"\s+|/\*.*?\*/|//(?:\\\r?\n|[^\n])*", re.DOTALL)
 
 
-def _mask_c_comments(text: str) -> str:
-    """Blank C/C++ comments, keeping string literals, offsets and line numbers."""
+def _mask_c_comments(text: str, *, literals: bool = False) -> str:
+    """Blank C/C++ comments, and strings and characters if asked, keeping offsets and line numbers."""
     return _C_TOKEN_RE.sub(
-        lambda m: re.sub(r"\S", " ", m[0]) if m[0][0] == "/" else m[0], text,
+        lambda m: re.sub(r"\S", " ", m[0]) if m[0][0] == "/" or literals and not m[0][0].isdigit() else m[0], text,
     )
 
 
