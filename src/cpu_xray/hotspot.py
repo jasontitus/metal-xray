@@ -269,9 +269,12 @@ def parse_macos_sample_output(
     body = sample_txt[cg_idx:end_idx] if cg_idx >= 0 else sample_txt
 
     nodes: list[dict[str, Any]] = []
+    unread: list[str] = []
     for raw_line in body.splitlines():
         m = _SAMPLE_NODE_RE.match(raw_line)
         if not m:
+            if re.match(r"[\s+!:|]*\d+\s+\S.*\(in ", raw_line):
+                unread.append(raw_line.strip())
             continue
         depth = len(m.group("prefix") or "")
         raw_addrs = (m.group("addrs") or "").strip()
@@ -308,6 +311,10 @@ def parse_macos_sample_output(
 
     warnings = ["AMDAHL_UNAVAILABLE: blocked or multiple thread stacks do not establish CPU-work shares."] \
         if ambiguous_work else []
+    if unread:
+        warnings.append(
+            f"CALL_GRAPH_LINES_UNREAD({len(unread)}): the samples of these frames are counted for their callers, "
+            f"which can look hotter than they are. The binary or a library may be stripped. First: `{unread[0][:160]}`")
 
     # Resolve inlined DWARF leaf functions (`static` C / Rust LTO) on leaf nodes using `/usr/bin/atos -i` when binary_path is known
     atos_bin = "/usr/bin/atos"

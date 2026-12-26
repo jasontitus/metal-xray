@@ -141,6 +141,16 @@ Total number in stack:
                          {"write_block": (70.0, 70.0, "encode"), "hash": (30.0, 30.0, "encode")})
         self.assertEqual((rows["hash"].source_location, rows["write_block"].source_location), ("hash.h:7", "enc.c:81"))
 
+    def test_unreadable_frames_are_reported(self):
+        frame = "10 ???  (in bench)  load address 0x100000000 + 0x3f2c  [0x100003f2c]"
+        with patch("cpu_xray.hotspot.demangle_symbols", side_effect=lambda names: {n: n for n in names}):
+            report = parse_macos_sample_output(SAMPLE.replace("10 compute (in bench) + 0", frame))
+            clean = parse_macos_sample_output(SAMPLE.replace(
+                "Call graph:\n", "Call graph:\n    100 Thread_1   DispatchQueue_1: com.apple.main-thread  (serial)\n"))
+        warning, = [w for w in report.warnings if w.startswith("CALL_GRAPH_LINES_UNREAD(1)")]
+        self.assertIn("load address", warning)
+        self.assertFalse([w for w in clean.warnings if "UNREAD" in w])
+
     def _discover(self, *, exited=False, wall_ms=3000, warmup=0.5, sampler_exit=0):
         events = []
         child = Mock(pid=12345)
