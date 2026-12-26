@@ -253,6 +253,14 @@ class StreamXrayTests(unittest.TestCase):
             report = self._xctrace_stream_profile(directory, exports={"metal-gpu-intervals": (0, native_xml(""))})
         self.assertEqual(report["critical_path"]["gpu_busy_ms"], 0)  # An empty table is a measurement.
         self.assertNotIn("not measured", json.dumps(report))
+        # A trace without a duration, so there is no window at all.
+        target = {"pid": 42, "exit_status": "0", "termination_reason": "exit(0)", "name": "engine",
+                  "end_reason": None, "duration_ns": None}
+        with tempfile.TemporaryDirectory() as directory:
+            report = self._xctrace_stream_profile(
+                directory, target=target, exports={"metal-gpu-intervals": (0, native_xml("")), "syscall": (0, no_table)})
+        self.assertEqual((report["ok"], report["reason"]), (False, "no timeline events in window"))
+        self.assertIn("SSD activity was not measured", report["findings"][0]["message"])
 
     def test_leading_trailing_stalls_strict_pid_and_validation_guards(self):
         # 1) Leading SSD stall [0, 8ms] -> GPU pass [8ms, 10ms] -> trailing CPU verify_build [10ms, 15ms]

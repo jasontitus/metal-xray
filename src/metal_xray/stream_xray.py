@@ -1187,7 +1187,7 @@ def stream_profile(
     report = analyze_stream_timeline(events, nvme_ceiling_gbs=ceiling_gbs)
     report["output_dir"] = str(out)
     if ssd_unavailable:
-        report["findings"].insert(0, {
+        report.setdefault("findings", []).insert(0, {  # a report without events has none
             "severity": "medium",
             "category": "ssd_unavailable",
             "message": "SSD activity was not measured: xctrace export gave no syscall table (see "
