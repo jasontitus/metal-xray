@@ -144,12 +144,16 @@ int work(void) {
                         'namespace a __attribute__((visibility("default")))', 'extern "C++"', 'extern "C"'):
             with self.subTest(opening=opening):
                 source = self.source(
-                    "#define API_EXPORT\n" + opening + " {\nstruct item { int v; };\nint work(int n) { return n; }\n}\n", "work.cpp")
+                    "#define API_EXPORT\n" + opening + " {\nstruct item { int v; };\nint work(int n) { return n; }\n}\n"
+                    "int next(int n) { return n; }\n", "work.cpp")
                 items = {(item.kind, item.name) for item in index_source_tree(source)}
                 self.assertLessEqual({("struct", "item"), ("fn", "work")}, items)
                 self.assertNotIn(("fn", "__attribute__"), items)
                 chunk = extract_optimization_chunk(source, "work")
                 self.assertEqual((chunk.start_line, chunk.end_line), (4, 4))
+                self.assertTrue(chunk.preprocessing_provenance["spliceable"])
+                chunk = extract_optimization_chunk(source, "next")
+                self.assertEqual((chunk.start_line, chunk.end_line), (6, 6))
                 self.assertTrue(chunk.preprocessing_provenance["spliceable"])
         # `namespace` is an ordinary identifier in C.
         source = self.source("int work(int namespace __attribute__((unused))) { if (1) { return 1; } return 2; }\n")

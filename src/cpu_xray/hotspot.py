@@ -1050,7 +1050,7 @@ def _scan_c_items_linear(
                 i += 1
             continue
 
-        if ch == ";":
+        if ch in ";}":  # `}` closes a namespace or `extern "C"`
             last_top_delim = i + 1
             i += 1
             continue
