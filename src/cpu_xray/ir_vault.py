@@ -36,7 +36,12 @@ def sanitize_path_pii(text: str | None) -> str | None:
     """Replace local `/Users/<name>` or `/home/<name>` prefixes with `$HOME`."""
     if text is None:
         return None
-    return _HOME_PATH_RE.sub("$HOME", str(text))
+    text = str(text)
+    # This user's own home can be elsewhere (/root, /export/home/<name>) or have a space in its name.
+    for home in {os.path.expanduser("~"), os.path.realpath(os.path.expanduser("~"))}:
+        if home.startswith("/") and home != "/":
+            text = re.sub(re.escape(home) + r"(?![\w.-])", "$HOME", text)
+    return _HOME_PATH_RE.sub("$HOME", text)
 
 
 def _scrub(value: Any) -> Any:

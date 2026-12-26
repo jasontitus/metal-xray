@@ -25,7 +25,7 @@ from cpu_xray.autopilot import hunt_command, iterate_session
 from cpu_xray.autotuner import AutotuneSweepReport, VariantEvaluation, parse_llm_optimization_response
 from cpu_xray.diff_tester import _stress_lengths
 from cpu_xray.doctor import diagnose
-from cpu_xray.ir_vault import IR_VAULT_SCHEMA, append_ir_vault_record
+from cpu_xray.ir_vault import IR_VAULT_SCHEMA, append_ir_vault_record, sanitize_path_pii
 from cpu_xray.llm_optimizer import default_temperature_ladder, run_lazy_best_of_k_cpu_optimization
 from cpu_xray.profiler import ABBAResult, inspect_apple_unified_contention, query_host_status
 
@@ -132,6 +132,17 @@ class TestCPUXRaySmoothnessUpgrades(unittest.TestCase):
                 self.assertEqual(json.loads((Path(tmp) / "other.jsonl").read_text())["hardware_id"], cpu_id)
                 self.assertEqual(evaluated[0], [host])
                 self.assertEqual(json.loads(vault.read_text())["hardware_id"], cpu_id)
+
+    def test_ir_vault_scrubs_a_home_that_is_not_under_home_or_users(self) -> None:
+        from metal_xray import ir_vault as metal_vault
+        for sanitize in (sanitize_path_pii, metal_vault.sanitize_path_pii):
+            for home in ("/export/homes/alice", "/Users/Alice Example", "/root"):
+                with self.subTest(module=sanitize.__module__, home=home), mock.patch.dict(os.environ, HOME=home):
+                    self.assertEqual(sanitize(f"cwd={home}; flags=-I{home}/include"),
+                                     "cwd=$HOME; flags=-I$HOME/include")
+                    self.assertEqual(sanitize("/rooted/x.c"), "/rooted/x.c")
+            with mock.patch.dict(os.environ, HOME="/"):
+                self.assertEqual(sanitize("/usr/x.c"), "/usr/x.c")
 
     def test_ir_vault_scrubs_home_paths_in_every_field(self) -> None:
         from metal_xray import ir_vault as metal_vault
