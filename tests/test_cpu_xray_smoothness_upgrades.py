@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -131,6 +132,29 @@ class TestCPUXRaySmoothnessUpgrades(unittest.TestCase):
                 self.assertEqual(json.loads((Path(tmp) / "other.jsonl").read_text())["hardware_id"], cpu_id)
                 self.assertEqual(evaluated[0], [host])
                 self.assertEqual(json.loads(vault.read_text())["hardware_id"], cpu_id)
+
+    def test_ir_vault_scrubs_home_paths_in_every_field(self) -> None:
+        from metal_xray import ir_vault as metal_vault
+        chunk = ("/* TU=/home/alice/zlib/crc.c; cwd=/home/alice/zlib; flags=-I/Users/zoë.b/include -O2 */\n"
+                 "int f(void) { return 1 + 1; }\n")
+        for append in (append_ir_vault_record, metal_vault.append_ir_vault_record):
+            with self.subTest(module=append.__module__), tempfile.TemporaryDirectory() as tmp:
+                vault = Path(tmp) / "vault.jsonl"
+                receipt = append(
+                    vault, domain="cpu", task_id="/home/alice/zlib::f", baseline_code=chunk,
+                    winner_code=chunk.replace("1 + 1", "2"), speedup_x=2.0, parity_passed=True,
+                    source_path="/home/alice/zlib/crc.c", function_name="/home/alice/zlib/crc.c:12",
+                    hardware_id="/home/alice", forensics={"/home/alice/a": [("/home/alice/b", 3, None)]},
+                    repair_trajectory=[{"log": "/home/alice/c: error"}], metadata={"cwd": "/home/alice"})
+                self.assertTrue(receipt["emitted"])
+                text = vault.read_text()
+                self.assertNotRegex(text, r"alice|zo")
+                record = json.loads(text)
+                self.assertIn("TU=$HOME/zlib/crc.c; cwd=$HOME/zlib; flags=-I$HOME/include -O2", record["baseline_code"])
+                self.assertEqual(record["forensics"], {"$HOME/a": [["$HOME/b", 3, None]]})
+                for kind in ("baseline", "winner"):  # The hashes belong to the stored text.
+                    stored = record[f"{kind}_code"].strip().encode()
+                    self.assertEqual(record[f"{kind}_sha256"], hashlib.sha256(stored).hexdigest())
 
     def test_rollout_that_raises_does_not_lose_the_winner_before_it(self) -> None:
         source = "pub fn sum(p: &[u8]) -> u64 { p.iter().map(|&b| b as u64).sum() }\n"

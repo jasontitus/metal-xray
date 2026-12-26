@@ -8,7 +8,7 @@ Adversarial invariants:
    even if `split="train"` was requested, preventing benchmark contamination.
 3. Unverified, contended, or non-improving (`speedup < min_speedup` or `<= 1.0`)
    runs are refused (`emitted=False`) and never written to the vault.
-4. Writes are `flock`-serialized, home paths are scrubbed (`$HOME/...`), and duplicate
+4. Writes are `flock`-serialized, home paths are scrubbed (`$HOME/...`) in every field, and duplicate
    `(domain, task_id, baseline_sha256, winner_sha256, hardware_id)` records are skipped.
 """
 from __future__ import annotations
@@ -29,7 +29,7 @@ _HOLDOUT_MARKER_RE = re.compile(
     r"(?:^|[/._:-])(?:dev40|val_m3(?:_36)?|val_m4(?:_20)?|holdout|cpu_xray_holdout|kbench_eval|panel11|eval_quarantine|test_holdout)(?:$|[/._:-])",
     re.IGNORECASE,
 )
-_HOME_PATH_RE = re.compile(r"/(?:Users|home)/[A-Za-z0-9_.-]+")
+_HOME_PATH_RE = re.compile(r"/(?:Users|home)/[\w.-]+")
 
 
 def sanitize_path_pii(text: str | None) -> str | None:
@@ -37,6 +37,17 @@ def sanitize_path_pii(text: str | None) -> str | None:
     if text is None:
         return None
     return _HOME_PATH_RE.sub("$HOME", str(text))
+
+
+def _scrub(value: Any) -> Any:
+    """`sanitize_path_pii` for every string in a JSON value, keys included."""
+    if isinstance(value, str):
+        return sanitize_path_pii(value)
+    if isinstance(value, dict):
+        return {_scrub(key): _scrub(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub(item) for item in value]
+    return value
 
 
 def is_quarantined_identifier(*values: str | None) -> bool:
@@ -109,6 +120,9 @@ def append_ir_vault_record(
     elif effective_split != "train":
         quarantine_reason = f"split={effective_split}"
 
+    # Extracted C/C++ chunks name the source path, the working directory and the include flags.
+    baseline_code, winner_code = _scrub(baseline_code), _scrub(winner_code)
+    hardware_id = _scrub(str(hardware_id))
     base_sha = _sha256_text(baseline_code.strip())
     win_sha = _sha256_text(winner_code.strip())
     dedup_key = _sha256_text(
@@ -118,7 +132,7 @@ def append_ir_vault_record(
                 "task_id": clean_task_id,
                 "baseline_sha256": base_sha,
                 "winner_sha256": win_sha,
-                "hardware_id": str(hardware_id),
+                "hardware_id": hardware_id,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -131,13 +145,13 @@ def append_ir_vault_record(
         "recorded_at": int(time.time()),
         "domain": domain,
         "task_id": clean_task_id,
-        "function_name": function_name,
+        "function_name": _scrub(function_name),
         "source_path": clean_source_path,
         "split": effective_split,
         "requested_split": split,
         "training_eligible": training_eligible,
         "quarantine_reason": quarantine_reason,
-        "hardware_id": str(hardware_id),
+        "hardware_id": hardware_id,
         "speedup_x": round(float(speedup_x), 6),
         "parity_passed": True,
         "bit_exact": bool(bit_exact),
@@ -145,9 +159,9 @@ def append_ir_vault_record(
         "winner_sha256": win_sha,
         "baseline_code": baseline_code,
         "winner_code": winner_code,
-        "forensics": forensics or {},
-        "repair_trajectory": repair_trajectory or [],
-        "metadata": metadata or {},
+        "forensics": _scrub(forensics or {}),
+        "repair_trajectory": _scrub(repair_trajectory or []),
+        "metadata": _scrub(metadata or {}),
     }
     encoded_line = json.dumps(record, sort_keys=True, allow_nan=False) + "\n"
 
