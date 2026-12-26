@@ -331,6 +331,36 @@ class StreamXrayTests(unittest.TestCase):
                     self.assertTrue(report["ok"])
                     self.assertEqual("recording_note" in report, target is limited)
 
+    def test_line_cut_by_the_time_limit_is_dropped_and_reported(self):
+        whole = self._sample_events_jsonl()
+        clean = {"pid": 42, "exit_status": "0", "termination_reason": "exit(0)", "name": "engine",
+                 "end_reason": "Target app exited", "duration_ns": 10_000_000}
+        limited = {**clean, "exit_status": "9", "termination_reason": "SIGKILL", "end_reason": "Time limit reached"}
+
+        def profile(timeline, target=limited, status=54):
+            with tempfile.TemporaryDirectory() as directory:
+                return self._xctrace_stream_profile(directory, timeline=timeline, target=target, status=status)
+
+        report = profile(whole + '{"v": 1, "ts_ns": 1000000000')
+        self.assertEqual(report["event_count"], 5)
+        finding, = [row for row in report["findings"] if row["category"] == "timeline_cut"]
+        self.assertIn("last line", finding["message"])
+        for timeline in (whole, whole.rstrip("\n")):  # nothing is cut
+            report = profile(timeline)
+            self.assertEqual(report["event_count"], 5)
+            self.assertNotIn("timeline_cut", json.dumps(report))
+        only = profile('{"v": 1, "ts_ns": 1000000000')
+        self.assertEqual((only["ok"], only["findings"][0]["category"]), (False, "timeline_cut"))
+        cut = '{"v": 1, "ts_'
+        for name, timeline, options in (
+                ("no time limit", whole + cut, {"target": clean, "status": 0}),
+                ("in the middle", cut + "\n" + whole, {}),
+                ("a whole last line", whole + cut + "\n", {}),
+                ("not a cut object", whole + "garbage", {}),
+                ("object with garbage", whole + '{"v": 1} garbage', {})):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "invalid timeline JSON on line"):
+                profile(timeline, **options)
+
     def test_missing_trace_tables_are_not_reported_as_zero_activity(self):
         no_table = "<?xml version='1.0'?>\n<trace-query-result/>"
         for export in ((1, ""), (0, ""), (0, no_table)):

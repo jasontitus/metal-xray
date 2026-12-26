@@ -415,6 +415,17 @@ def _parse_transfer_calls(xml_text: str, pid: int | None) -> tuple[list[dict[str
     return events, unproven
 
 
+def _without_cut_line(text: str) -> str:
+    """The timeline without a last line that ends inside its JSON object, as a killed writer leaves it."""
+    start = text.rfind("\n") + 1
+    if text[start:].lstrip().startswith("{"):
+        try:
+            json.JSONDecoder().raw_decode(text[start:].lstrip())
+        except ValueError:
+            return text[:start]
+    return text
+
+
 def _withhold_ssd_figures(report: dict[str, Any]) -> None:
     """Nothing was measured, so no figure may read as zero."""
     if "ssd" not in report:  # a report without events
@@ -1163,9 +1174,15 @@ def stream_profile(
     events: list[dict[str, Any]] = []
     ssd_unavailable = False
     left_out: list[dict[str, Any]] = []
+    timeline_cut = False
     xctrace_duration_ms: float | None = None
     if timeline_file.is_file() and timeline_file.stat().st_size > 0:
-        events = parse_timeline_jsonl(timeline_file, start_after=start_after, end_before=end_before)
+        source: str | Path = timeline_file
+        if time_limited:
+            text = timeline_file.read_text(encoding="utf-8", errors="replace")
+            timeline_cut = _without_cut_line(text) != text
+            source = _without_cut_line(text) if timeline_cut else timeline_file
+        events = parse_timeline_jsonl(source, start_after=start_after, end_before=end_before)
         if target.get("duration_ns"):
             xctrace_duration_ms = round(int(target["duration_ns"]) / 1e6, 3)
     elif target:
@@ -1210,6 +1227,13 @@ def stream_profile(
 
     report = analyze_stream_timeline(events, nvme_ceiling_gbs=ceiling_gbs)
     report["output_dir"] = str(out)
+    if timeline_cut:
+        report.setdefault("findings", []).append({
+            "severity": "low",
+            "category": "timeline_cut",
+            "message": "The stop at --time-limit cut off the last line of timeline.jsonl. That event is not in this "
+                       "report, and the engine may have had others that it had not written yet.",
+        })
     if left_out or ssd_unavailable:
         for finding in report.get("findings", []):
             finding["message"] = finding["message"].replace("CPU/SSD overlap is healthy — ", "")
